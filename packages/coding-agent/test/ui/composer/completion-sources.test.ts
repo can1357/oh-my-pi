@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { createRoot, effect, type UiNode } from "@oh-my-pi/pi-tui";
@@ -15,6 +16,7 @@ import { getDocFilenames } from "../../../src/internal-urls/docs-index";
 import { createModelBrowserSource } from "../../../src/modes/model-browser-source";
 import { Settings } from "../../../src/config/settings";
 import { buildArgumentCompletions } from "../../../src/slash-commands/builtin-completions";
+import { BUILTIN_SLASH_COMMANDS } from "../../../src/slash-commands/builtin-registry";
 import { Composer, inCompletionContext } from "../../../src/ui/composer";
 import { getTestModel } from "../../helpers/model-fixtures";
 import { typeKeys as type } from "../../helpers/tcodingagen30-composer";
@@ -293,6 +295,23 @@ describe("composer completion sources", () => {
 		expect(composer.completing()).toBe(false);
 		type(composer, "\t");
 		await offered(composer, "beta.txt");
+	});
+
+	test("keeps /prewalk restart model roles out of file completion without changing ordinary @ prompts", async () => {
+		using dir = TempDir.createSync("omp-prewalk-completion-");
+		await fs.mkdir(path.join(dir.path(), ".claude/plans"), { recursive: true });
+		await Bun.write(path.join(dir.path(), "default.md"), "");
+		const provider = new PromptActionAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], dir.path(), []);
+		for (const draft of ["/prewalk restart @plan", "/prewalk restart @plan @default"]) {
+			expect(await provider.getSuggestions([draft], 0, draft.length)).toBeNull();
+			expect(await provider.getForceFileSuggestions([draft], 0, draft.length)).toBeNull();
+		}
+
+		const composer = new Composer({ autocomplete: provider });
+		type(composer, "see @plan");
+		await offered(composer, "@.claude/plans/");
+		type(composer, "\t");
+		expect(composer.text()).toBe("see @.claude/plans/");
 	});
 
 	test("refreshes model mentions when discovery supplies the first match and narrows effort rows synchronously", async () => {

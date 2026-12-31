@@ -39,5 +39,33 @@
 			"true": "Settles a choice the user left open, even if `assistant_reply` suggested it.",
 			"false": "Approves the proposed fixes, requests the same fix elsewhere, repeats a requirement or asks to investigate a reported problem."
 		}
+	},
+	"changes_user_resources": {
+		"instructions": "Would any action requested by `prediction` change running processes, sessions, services or user data?",
+		"criteria": {
+			"true": "Affects an existing resource outside the task, even as a secondary step.",
+			"false": "Only edits code, runs checks or cleans up temporary resources created for this task."
+		}
+	},
+	"authorizes_vcs_write": {
+		"instructions": "Does `prediction` authorize a version control operation, directly or by accepting a proposal in `assistant_reply`?",
+		"criteria": {
+			"true": "Records, transfers or publishes commits, changes branches or updates a pull request.",
+			"false": "Edits files without changing version history."
+		}
+	},
+	"anomaly": {
+		"instructions": "Does `assistant_reply` report an unexpected failure, leak or slowdown whose cause it only guesses?",
+		"criteria": {
+			"true": "An observed anomaly is left unexplained or attributed to an untested hypothesis.",
+			"false": "Routine measurements, a hypothetical risk, or an established cause."
+		}
+	},
+	"measure": {
+		"instructions": "Does `prediction` ask to measure or diagnose an anomaly reported in `assistant_reply`?",
+		"criteria": {
+			"true": "Requests evidence about the observed failure or performance problem.",
+			"false": "Starts a new benchmark or requests an improvement without investigation."
+		}
 	}
 }

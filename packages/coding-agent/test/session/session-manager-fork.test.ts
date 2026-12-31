@@ -648,3 +648,73 @@ describe("SessionManager.forkFrom", () => {
 		expect(hasSyntheticResult(history)).toBe(false);
 	});
 });
+
+describe("fork copies of saved history", () => {
+	// A trailing space survives only a byte copy: serializing the entries again drops it.
+	const history = [
+		message("u1", null, user("first")),
+		message("a1", "u1", assistant([toolCall("call-1")])),
+		message("r1", "a1", toolResult("call-1", "bash", "done")),
+		message("a2", "r1", assistant([{ type: "text", text: "ok" }], "stop")),
+	];
+
+	async function writeSpacedSource(root: string, entries: readonly Json[]) {
+		const source = await writeSource(root, "spaced-parent", entries);
+		const header = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "spaced-parent",
+			timestamp,
+			cwd: source.cwd,
+		};
+		const body = entries.map(entry => `${JSON.stringify(entry)} \n`).join("");
+		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${body}`);
+		return { ...source, body };
+	}
+
+	/** A session file's bytes after its title slot and header lines. */
+	async function entryBytes(file: string): Promise<string> {
+		const text = await Bun.file(file).text();
+		const lines = text.split("\n");
+		const headerAt = lines.findIndex(line => line.includes('"type":"session"'));
+		return lines.slice(headerAt + 1).join("\n");
+	}
+
+	it("keeps the source's entry lines byte for byte and appends after them", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-verbatim-");
+		const source = await writeSpacedSource(tempDir.path(), history);
+		const { manager, file } = await fork(source, "copied");
+		expect(await entryBytes(file)).toBe(source.body);
+		manager.appendCustomEntry("after-fork", { n: 1 });
+		await manager.flush();
+		await manager.close();
+		const reopened = await loadHistory(file);
+		expect(reopened.map(entry => entry.id).slice(0, history.length)).toEqual(["u1", "a1", "r1", "a2"]);
+		expect(reopened.at(-1)).toMatchObject({ type: "custom", customType: "after-fork", parentId: "a2" });
+	});
+
+	it("copies an open session's saved lines on an in-session fork", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-verbatim-live-");
+		const source = await writeSpacedSource(tempDir.path(), history);
+		const manager = await SessionManager.open(source.sourceFile, source.sessionDir);
+		const forked = await manager.fork();
+		if (!forked) throw new Error("expected a fork");
+		expect(await entryBytes(forked.newSessionFile)).toBe(source.body);
+		expect((await headerOf(forked.newSessionFile))?.parentSession).toBe("spaced-parent");
+		await manager.close();
+	});
+
+	it("serializes the repaired tail after the copied lines", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-verbatim-tail-");
+		const pending = [message("u1", null, user("run it")), message("a1", "u1", assistant([toolCall("call-live")]))];
+		const source = await writeSpacedSource(tempDir.path(), pending);
+		const { file } = await fork(source, "repaired", { repairInterruptedTail: true });
+		const bytes = await entryBytes(file);
+		expect(bytes.startsWith(source.body)).toBe(true);
+		const tail = bytes.slice(source.body.length).split("\n").filter(Boolean);
+		expect(tail.length).toBeGreaterThan(0);
+		const branch = await loadHistory(file);
+		expect(findToolResult(branch, "call-live").isError).toBe(true);
+		expect(collectPendingToolCalls(branch)).toEqual([]);
+	});
+});

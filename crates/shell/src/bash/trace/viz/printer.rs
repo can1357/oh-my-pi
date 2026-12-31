@@ -1493,10 +1493,12 @@ impl<S: VizSource> Printer<'_, S> {
 			unit:     c.unit,
 			source:   c.source,
 		};
-		let text = if matches!(style, "cmd" | "arg") {
-			literal(w).unwrap_or_else(|| printer.word(w))
+		let (text, style) = if matches!(style, "cmd" | "arg") {
+			let value = literal(w);
+			let style = analysis::word_style(w, value.as_deref(), style);
+			(value.unwrap_or_else(|| printer.word(w)), style)
 		} else {
-			printer.word(w)
+			(printer.word(w), style)
 		};
 		let inline = text.contains('‹');
 		let mut seg =

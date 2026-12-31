@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -8,6 +9,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { WORK_SLICE_MS } from "../utils/sliced-work";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -199,7 +201,7 @@ export interface SessionStorage {
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void;
+	writeLinesSync?(path: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -231,7 +233,7 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
+	writeLinesAtomic?(path: string, lines: readonly SessionLine[], options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
 	/**
@@ -602,19 +604,48 @@ function withPublishLease<T>(profile: string, target: string, operation: () => T
 	}
 }
 
-/** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
+/**
+ * One piece of a streamed session body: a JSONL line, or a byte run of whole lines copied from
+ * another session file as they are.
+ */
+export type SessionLine = string | Uint8Array;
+
+const lineDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** The concatenation of `lines` as one string, for backends that take whole text. */
+export function joinSessionLines(lines: readonly SessionLine[]): string {
+	let text = "";
+	for (const line of lines) text += typeof line === "string" ? line : lineDecoder.decode(line);
+	return text;
+}
+
+/** Approximate size (UTF-16 units) buffered per staging-file write when streaming a body. */
 const LINE_STREAM_CHUNK = 1 << 20;
+
+/**
+ * Whether `line` is written on its own: a byte run, or a string at least a chunk long, which joining
+ * with its neighbors would only copy.
+ */
+function writesAlone(line: SessionLine): boolean {
+	return typeof line !== "string" || line.length >= LINE_STREAM_CHUNK;
+}
 
 /**
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
  * Runs as the `session.rewrite` loop phase.
  */
-function writeLinesToFileSync(target: string, lines: readonly string[]): void {
+function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): void {
 	withLoopPhase("session.rewrite", () => {
 		const fd = fs.openSync(target, "w");
 		try {
 			let chunk = "";
 			for (const line of lines) {
+				if (writesAlone(line)) {
+					if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+					chunk = "";
+					fs.writeFileSync(fd, line);
+					continue;
+				}
 				chunk += line;
 				if (chunk.length < LINE_STREAM_CHUNK) continue;
 				fs.writeFileSync(fd, chunk);
@@ -630,24 +661,42 @@ function writeLinesToFileSync(target: string, lines: readonly string[]): void {
 /**
  * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
  * `target` must be a fresh path: a sink does not truncate an existing file.
- * A file sink flushes synchronously once its buffer fills, so each run of
- * writes between backpressure waits is a `session.rewrite` loop phase.
+ * Short lines are joined into {@link LINE_STREAM_CHUNK}-sized strings first: a
+ * sink write per line costs several times the bytes it moves.
+ * The sink can flush synchronously, so bound each `session.rewrite` slice
+ * even if no write reports backpressure.
  */
-async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
+async function writeLinesToFile(target: string, lines: readonly SessionLine[]): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
 		let next = 0;
+		let deadline = performance.now() + WORK_SLICE_MS;
 		while (next < lines.length) {
 			let written: number | Promise<number> = 0;
 			pushLoopPhase("session.rewrite");
 			try {
-				while (next < lines.length && typeof written === "number") written = sink.write(lines[next++]);
+				do {
+					const line = lines[next++];
+					if (typeof line !== "string" || line.length >= LINE_STREAM_CHUNK) {
+						written = sink.write(line);
+					} else {
+						let chunk = line;
+						while (next < lines.length && chunk.length < LINE_STREAM_CHUNK && !writesAlone(lines[next])) {
+							chunk += lines[next++];
+						}
+						written = sink.write(chunk);
+					}
+				} while (next < lines.length && typeof written === "number" && performance.now() < deadline);
 			} finally {
 				popLoopPhase();
 			}
 			// Backpressured writes can reject after end() has otherwise completed.
 			// Do not publish a partial transcript before every write is confirmed.
 			if (typeof written !== "number") await written;
+			if (next < lines.length && performance.now() >= deadline) {
+				await setImmediate();
+				deadline = performance.now() + WORK_SLICE_MS;
+			}
 		}
 	} catch (err) {
 		try {
@@ -702,9 +751,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
 	 * the lines are then joined and routed through it.
 	 */
-	writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+	writeLinesSync(fpath: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void {
 		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
-			this.writeTextSync(fpath, lines.join(""), options);
+			this.writeTextSync(fpath, joinSessionLines(lines), options);
 			return;
 		}
 		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
@@ -838,9 +887,13 @@ export class FileSessionStorage implements SessionStorage {
 	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
 	 * full rewrite: the lines are then joined and routed through it.
 	 */
-	async writeLinesAtomic(fpath: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void> {
+	async writeLinesAtomic(
+		fpath: string,
+		lines: readonly SessionLine[],
+		options?: WriteTextAtomicOptions,
+	): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
-			return this.writeTextAtomic(fpath, lines.join(""), options);
+			return this.writeTextAtomic(fpath, joinSessionLines(lines), options);
 		}
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}

@@ -77,7 +77,8 @@ function isContentCache(payload: unknown): boolean {
 		case "openaiResponsesHistory" satisfies ProviderPayload["type"]:
 			return payload.dt === true;
 		case "cursorHistory" satisfies ProviderPayload["type"]:
-		case "geminiNativeContent" satisfies ProviderPayload["type"]:
+		// Written by the removed Factory Droid Gemini transport; nothing replays it now.
+		case "geminiNativeContent":
 			return true;
 		default:
 			return false;

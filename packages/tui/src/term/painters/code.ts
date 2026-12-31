@@ -6,6 +6,7 @@
  * they are cut. A `tone` colors unhighlighted text.
  */
 import type { TspCodeProps, TspTone } from "@oh-my-pi/pi-wire";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { highlightCode, supportsLanguage } from "../../text/highlight";
 import { languageFromPath } from "../../text/lang";
 import { replaceTabs, truncate, visibleWidth, wrap } from "../../text/width";
@@ -16,7 +17,8 @@ definePainter("code", (node, cx): Block => {
 	const theme = cx.theme;
 	const width = cx.width;
 	if (width <= 0) return EMPTY_BLOCK;
-	const source = (props.text ?? "").replace(/\r\n?/g, "\n");
+	// Source text is plain: a file's own escape sequences (OSC 52 clipboard writes, cursor moves) never reach the terminal.
+	const source = sanitizeText((props.text ?? "").replace(/\r\n?/g, "\n"));
 	if (source.length === 0) return EMPTY_BLOCK;
 	const lines = source.split("\n").map(line => replaceTabs(line));
 	const lang = props.lang ?? (props.path ? languageFromPath(props.path) : undefined);

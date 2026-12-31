@@ -10,7 +10,12 @@ import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/to
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-const QUIET = { "archive.enabled": false, "commit.enabled": false, "disassembler.backend": "none" } as const;
+const QUIET = {
+	"archive.enabled": false,
+	"commit.enabled": false,
+	"disassembler.backend": "none",
+	"media.enabled": false,
+} as const;
 const preludeNames = (session: AgentSession) => session.getEvalPreludes().map(definition => definition.name);
 const preludeNotices = (session: AgentSession) =>
 	session.agent.state.messages.filter(
@@ -32,7 +37,14 @@ describe("AgentSession eval preludes", () => {
 
 	async function start(settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) {
 		const session = await kit.start({ settings, ...options });
-		const mock = createMockModel({ handler: { content: ["ok"] } });
+		// Replies that read the session model's prompt cache keep it warm, so mid-session changes are held
+		// off the prefix.
+		const model = session.model!;
+		const mock = createMockModel({
+			provider: model.provider,
+			id: model.id,
+			handler: { content: ["ok"], usage: { input: 1, cacheRead: 100 } },
+		});
 		session.agent.streamFn = mock.stream;
 		return { session, mock };
 	}
@@ -60,8 +72,8 @@ describe("AgentSession eval preludes", () => {
 
 		// The prefix assertion below depends on browser.enabled finishing its asynchronous MCP-filter reconcile.
 		const browserReconciled = Promise.withResolvers<void>();
-		const refresh = session.refreshBaseSystemPrompt.bind(session);
-		const refreshSpy = vi.spyOn(session, "refreshBaseSystemPrompt").mockImplementation(async (...args) => {
+		const refresh = session.proposeHeadRefresh.bind(session);
+		const refreshSpy = vi.spyOn(session, "proposeHeadRefresh").mockImplementation(async (...args) => {
 			await refresh(...args);
 			browserReconciled.resolve();
 		});

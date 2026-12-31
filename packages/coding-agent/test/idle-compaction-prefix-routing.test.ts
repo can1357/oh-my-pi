@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -18,7 +20,8 @@ import {
 import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
-import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { appendTrimmableTurn, assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
 function flushSettlingCheck(): Promise<void> {
@@ -106,15 +109,16 @@ describe("prefix-aware idle compaction routing", () => {
 
 	it("defers a cross-provider switch until the next user submission and cancels a switch back before submission", async () => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage(userMessage("recent task"));
-		sessionManager.appendMessage(assistantMessage());
+		appendTrimmableTurn(sessionManager);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["soft", "spotlight"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 3600,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -154,8 +158,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 	it("exposes and cancels pending cold-resume and model-switch compaction before submission", async () => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage(userMessage("recent task"));
-		sessionManager.appendMessage(assistantMessage());
+		appendTrimmableTurn(sessionManager);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -163,7 +166,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 3600,
-				"compaction.spotlightTargetTokens": 80_000,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -191,7 +194,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 
 		// Switching back to the original model clears the pending preview.
@@ -205,7 +208,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "shake",
 			methods: ["shake"],
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 
 		// Cancelling clears the pending preview and prevents the next user turn from compacting.
@@ -220,18 +223,159 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 		await session.prompt("run shake on this switch");
 		expect(shake).toHaveBeenCalledTimes(1);
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 	});
 
+	describe("a submission queued after a model switch", () => {
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		const switchShake = expect.objectContaining({
+			idleMarker: expect.objectContaining({ method: "shake", trigger: "model-switch" }),
+		});
+
+		/** A session whose next submission after a switch owes the model-switch shake the composer previews. */
+		function startSession(responses: MockResponse[]) {
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			appendTrimmableTurn(sessionManager);
+			const created = harness.create({
+				sessionManager,
+				mock: { responses },
+				settings: {
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["shake"],
+					"compaction.idleThresholdTokens": 1,
+					"compaction.idleTimeoutSeconds": 3600,
+					"compaction.spotlightTargetTokens": 200,
+				},
+			});
+			created.session.agent.replaceMessages(created.session.buildDisplaySessionContext().messages);
+			harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+			const shake = vi.spyOn(created.session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: 1,
+				blocksDropped: 0,
+				tokensFreed: 100,
+			});
+			return { ...created, shake };
+		}
+
+		const sentText = (messages: readonly AgentMessage[]) => JSON.stringify(messages);
+
+		it("runs the model-switch pass before the queue drains it", async () => {
+			const { session, mock, shake } = startSession([{ content: ["answered"] }]);
+			const ended = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "agent_end") ended.resolve();
+			});
+			await session.setModel(other);
+			expect(session.getPendingColdCompaction()?.method).toBe("shake");
+
+			await session.steer("queued after the switch");
+			await withTimeout(ended.promise, 2_000, "the queued submission never ran");
+			await session.waitForIdle();
+
+			expect(shake).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalledWith("elide", switchShake);
+			expect(mock.calls).toHaveLength(1);
+			expect(sentText(mock.calls[0]!.context.messages)).toContain("queued after the switch");
+			expect(session.getPendingColdCompaction()).toBeUndefined();
+		});
+
+		it("runs the model-switch pass before a running turn delivers a steer", async () => {
+			const { session, mock, shake } = startSession([
+				{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
+				{ content: ["answered"] },
+			]);
+			const started = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			const schema = type({});
+			const tool: AgentTool<typeof schema> = {
+				name: "pause",
+				label: "Pause",
+				description: "Wait for release",
+				parameters: schema,
+				async execute() {
+					started.resolve();
+					await released.promise;
+					return { content: [{ type: "text", text: "released" }], details: {} };
+				},
+			};
+			session.agent.setTools([tool]);
+
+			const run = session.prompt("start");
+			await withTimeout(started.promise, 2_000, "tool did not start");
+			await session.setModel(other);
+			await session.steer("steered after the switch");
+			expect(shake).not.toHaveBeenCalled();
+			released.resolve();
+			await run;
+			await session.waitForIdle();
+
+			expect(shake).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalledWith("elide", switchShake);
+			expect(mock.calls).toHaveLength(2);
+			expect(sentText(mock.calls[1]!.context.messages)).toContain("steered after the switch");
+		});
+	});
+
+	it.each([
+		{ managed: true, source: "server", tokens: 500, pending: false },
+		{ managed: true, source: "server", tokens: 25_000, pending: true },
+		{ managed: true, source: "estimate", tokens: 500, pending: true },
+		{ managed: false, source: "server", tokens: 500, pending: true },
+	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, pending }) => {
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const timestamp = Date.now() - 86_400_000;
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp });
+		sessionManager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+				timestamp,
+				stopReason: "toolUse",
+			}),
+		);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "old task ".repeat(20_000) }],
+			isError: false,
+			timestamp,
+		});
+		const answer = assistantMessage("old reply", { timestamp: timestamp + 1_000 });
+		answer.usage.contextTokens = tokens;
+		answer.usage.contextTokensSource = source;
+		sessionManager.appendMessage(answer);
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 20_000,
+				"compaction.idleTimeoutSeconds": 300,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.providerSessionState.set("stateful", { close() {}, managesServerContext: () => managed });
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		});
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		expect(session.getPendingColdCompaction()?.method).toBe(pending ? "shake" : undefined);
+		await session.prompt("resume");
+		expect(shake).toHaveBeenCalledTimes(pending ? 1 : 0);
+	});
+
 	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
 		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
-		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+		appendTrimmableTurn(sessionManager, tenDaysAgo);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -239,7 +383,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 300,
-				"compaction.spotlightTargetTokens": 64_000,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -260,7 +404,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "idle-timeout",
-			targetTokens: 64_000,
+			targetTokens: 200,
 		});
 
 		// Cancelling suppresses the cold-resume pass on the next user turn.
@@ -274,8 +418,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const resumedSession = () => {
 			const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 			const sessionManager = SessionManager.inMemory(harness.cwd);
-			sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
-			sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+			appendTrimmableTurn(sessionManager, tenDaysAgo);
 			const { session } = harness.create({
 				sessionManager,
 				settings: {
@@ -283,6 +426,7 @@ describe("prefix-aware idle compaction routing", () => {
 					"compaction.idleMethodOrder": ["spotlight", "shake"],
 					"compaction.idleThresholdTokens": 1,
 					"compaction.idleTimeoutSeconds": 300,
+					"compaction.spotlightTargetTokens": 200,
 				},
 			});
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -380,6 +524,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -485,6 +630,110 @@ describe("prefix-aware idle compaction routing", () => {
 		).toBe(false);
 	});
 
+	it.each([
+		{
+			name: "leaves history alone when a cold shake would free a sliver of the context",
+			contextTokens: 60_000,
+			shakes: 0,
+		},
+		{
+			name: "shakes on a cold cache when the same output is a large share of the context",
+			contextTokens: 6_000,
+			shakes: 1,
+		},
+	])("$name", async ({ contextTokens, shakes }) => {
+		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		appendTrimmableTurn(sessionManager, twoHoursAgo);
+
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"spotlight.experiment.enabled": true,
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 500,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
+		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+		session.agent.getApiKey = () => "test-key";
+		session.agent.streamFn = () => {
+			throw new Error("stop-before-network");
+		};
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: contextTokens,
+			contextWindow: 200_000,
+			percent: contextTokens / 2_000,
+		});
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+			state: "cold",
+			reason: { kind: "expired", at: Date.now() - 60_000 },
+			inferred: false,
+			tier: "long",
+			touchedAt: twoHoursAgo,
+			ttlMs: 3_600_000,
+			cachedTokens: contextTokens,
+			nextTokens: contextTokens,
+		});
+		const rank = vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+			scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: "savings-share",
+		}));
+		const warnings: string[] = [];
+		const ended: string[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_end") return;
+			ended.push(event.action);
+			if (event.errorMessage) warnings.push(event.errorMessage);
+		});
+
+		// The composer announces exactly what the send then does.
+		expect(session.getPendingColdCompaction()?.method).toBe(shakes > 0 ? "spotlight" : undefined);
+		try {
+			await session.prompt("cold followup");
+		} catch (err) {
+			if (!(err instanceof Error) || !err.message.includes("stop-before-network")) throw err;
+		}
+
+		const deltas = sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+		expect(deltas).toHaveLength(shakes);
+		// A pass that cannot pay off never buys a ranking, and is no fault to warn about.
+		expect(rank.mock.calls.length > 0).toBe(shakes > 0);
+		expect(ended).toEqual(shakes > 0 ? ["spotlight"] : []);
+		expect(warnings).toEqual([]);
+	});
+
+	it("previews a cold shake once the branch holds something worth trimming", () => {
+		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo }));
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+
+		appendTrimmableTurn(sessionManager, tenDaysAgo);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		expect(session.getPendingColdCompaction()?.method).toBe("shake");
+	});
+
 	it("skips spotlight when Stencil auth or Spotlight privileges (403 waitlisted) are absent and advances cleanly to the next method", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
@@ -516,12 +765,30 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// Without Stencil auth (no env var, no stencil authStorage entry, not in Tern), Spotlight is unavailable.
-		expect(spotlightSessionAccess(session.settings, undefined, "anthropic", {})).toBe("unavailable");
+		const spotlightOn = { "spotlight.experiment.enabled": true };
+		expect(spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {})).toBe("unavailable");
 		expect(
-			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
-				STENCIL_API_KEY: "valid-token",
-			}),
+			spotlightSessionAccess(
+				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				undefined,
+				"anthropic",
+				{ STENCIL_API_KEY: "valid-token" },
+			),
 		).toBe("unavailable");
+		// A credential alone does not turn Spotlight on: with the setting off, nothing may call it.
+		const credentialed = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
+		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
+		expect(spotlightSessionAccess(Settings.isolated(credentialed), undefined, "anthropic", credentialEnv)).toBe(
+			"unavailable",
+		);
+		expect(
+			spotlightSessionAccess(
+				Settings.isolated({ ...credentialed, ...spotlightOn }),
+				undefined,
+				"anthropic",
+				credentialEnv,
+			),
+		).toBe("unknown");
 		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
 		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "cold",
@@ -551,7 +818,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Verify 403 waitlisted denial immediately disables Spotlight availability for that Stencil account.
 		const deniedUrl = "http://waitlisted-compaction.test/v1/spotlight";
-		const waitlistedSettings = Settings.isolated({ "spotlight.url": deniedUrl });
+		const waitlistedSettings = Settings.isolated({ ...spotlightOn, "spotlight.url": deniedUrl });
 		const deniedToken = "waitlisted-compaction-token";
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
 			"unknown",
@@ -580,11 +847,7 @@ describe("prefix-aware idle compaction routing", () => {
 			url: deniedUrl,
 			timeoutMs: 5_000,
 			credential: { resolve: async () => entitledToken, close() {} } as never,
-			fetch: (async () =>
-				Response.json({
-					answers: { q: { scores: [0.5] } },
-					usage: { input_tokens: 1 },
-				})) as unknown as typeof fetch,
+			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
 		});
 		await entitled.probeAccess();
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");

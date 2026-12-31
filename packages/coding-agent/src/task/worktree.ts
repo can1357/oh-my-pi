@@ -10,6 +10,7 @@ import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger,
 import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
+import { parseGitBool } from "../utils/git-config";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
@@ -71,7 +72,7 @@ export async function getRepoRoot(cwd: string): Promise<string> {
 	const { repoRoot, gitDir, commonDir } = repo.info();
 	// A linked work tree's git dir differs from the common dir; git ignores
 	// `core.bare` there, so only the main git dir can be bare.
-	if (gitDir === commonDir && isGitTrue(await repo.configGet("core.bare"))) {
+	if (gitDir === commonDir && parseGitBool(await repo.configGet("core.bare")) === true) {
 		// The listing names the bare repository itself too, by its real path, and
 		// in git's forward-slash form on Windows; `path.resolve` normalizes both.
 		const own = new Set(
@@ -87,15 +88,6 @@ export async function getRepoRoot(cwd: string): Promise<string> {
 		);
 	}
 	return repoRoot;
-}
-
-/** Whether a git config value reads as true; unset and unparsable values count as false. */
-function isGitTrue(value: string | null | undefined): boolean {
-	if (!value) return false;
-	const normalized = value.trim().toLowerCase();
-	if (normalized === "true" || normalized === "yes" || normalized === "on") return true;
-	const number = Number(normalized);
-	return Number.isInteger(number) && number !== 0;
 }
 
 const GIT_NO_INDEX_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";

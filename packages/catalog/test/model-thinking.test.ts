@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	clampThinkingLevelForModel,
 	defaultSupportedEffort,
@@ -9,6 +10,7 @@ import {
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
 	requireSupportedEffort,
+	resolveServedEffortForModel,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig, ThinkingControlMode } from "@oh-my-pi/pi-catalog/types";
 
@@ -207,6 +209,8 @@ describe("effort ladder and wire map", () => {
 		map?: Record<string, string>,
 	): Row[] => ids.map(id => [build(id), tiers, map]);
 	const deepseekV4 = { mode: "effort" as const, efforts: efforts("low high max") };
+	// DeepSeek V4 folds the unserved medium/xhigh into high instead of clamping down.
+	const deepseekFold = { medium: "high", xhigh: "high" };
 	const rows: Row[] = [
 		[completions("glm-5.1", "fireworks", FIREWORKS), MIN_TO_XHIGH, { minimal: "none" }],
 		[completions("qwen/qwen3-32b", "groq", "https://api.groq.com/openai/v1"), "low medium high"],
@@ -216,7 +220,7 @@ describe("effort ladder and wire map", () => {
 				compat: { reasoningEffortMap: { max: "max-plus" } },
 			}),
 			"low high max",
-			{ max: "max-plus" },
+			{ max: "max-plus", ...deepseekFold },
 		],
 		// OpenRouter-hosted Anthropic models carry wire-exact adaptive ladders.
 		[completions("anthropic/claude-opus-4.7", "openrouter", OPENROUTER), LOW_TO_MAX],
@@ -233,16 +237,22 @@ describe("effort ladder and wire map", () => {
 			["deepseek-v4-flash", "deepseek-v4-flash:0731", "deepseek-v4-pro"],
 			id => mk(id, "ollama-chat", "ollama-cloud", { baseUrl: OLLAMA }),
 			"low high max",
+			deepseekFold,
 		),
 		[mk("deepseek-v3.2", "ollama-chat", "ollama-cloud", { baseUrl: OLLAMA }), "high max"],
 		// #9134: the ladder is a model property, also on the Responses transport.
-		[mk("deepseek-v4-flash", "openai-responses", "opencode-go", { baseUrl: GO }), "low high max"],
-		[completions("deepseek-v4-pro", "opencode-go", GO), "low high max"],
+		[mk("deepseek-v4-flash", "openai-responses", "opencode-go", { baseUrl: GO }), "low high max", deepseekFold],
+		[completions("deepseek-v4-pro", "opencode-go", GO), "low high max", deepseekFold],
 		[completions("space-bunny-free", "opencode-go", GO), LOW_TO_MAX],
 		// #8517: the discovered dated SKU keeps its ladder (route suffix too); the undated route stays high-only.
-		[openRouter("deepseek/deepseek-v4-pro-0813", { thinking: deepseekV4 }), "low high max"],
-		[openRouter("deepseek/deepseek-v4-pro-0813:nitro", { thinking: deepseekV4 }), "low high max"],
-		[openRouter("deepseek/deepseek-v4-pro"), "high"],
+		[openRouter("deepseek/deepseek-v4-pro-0813", { thinking: deepseekV4 }), "low high max", deepseekFold],
+		[openRouter("deepseek/deepseek-v4-pro-0813:nitro", { thinking: deepseekV4 }), "low high max", deepseekFold],
+		[openRouter("deepseek/deepseek-v4-pro"), "high", deepseekFold],
+		// The fold only aliases: a host that publishes medium keeps sending it.
+		[
+			openRouter("deepseek/deepseek-v4-flash", { thinking: th("effort", "minimal low medium high xhigh") }),
+			"minimal low medium high xhigh",
+		],
 		// #10543: Gemini 3.7+ Flash drops minimal only on direct google-level transports.
 		[mk("gemini-3.7-flash", "google-vertex", "google-vertex"), "low medium high"],
 		[mk("gemini-3.8-flash", "google-generative-ai", "google"), "low medium high"],
@@ -383,6 +393,19 @@ describe("thinking-related compat", () => {
 			[claude(id), { supportsThinkingBindingControls: true, supportsPerMessageEffort: true }],
 			[vertexClaude(id), { supportsThinkingBindingControls: false, supportsPerMessageEffort: false }],
 		]),
+		// Stencil Cloud passes the controls' betas on, except the one for tools defined inside a message.
+		...["fable-5-2", "haiku-5-5", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"].map((id): Row => [
+			claude(`anthropic/claude-${id}`, "stencil"),
+			{
+				supportsThinkingBindingControls: true,
+				supportsMidConversationSystem: true,
+				supportsTurnScopedSystem: true,
+				supportsMidConversationToolChanges: true,
+				supportsPerMessageEffort: true,
+				supportsThinkingDisplayTitles: true,
+				toolRedefinition: undefined,
+			},
+		]),
 		[claude("claude-opus-5"), { supportsPerMessageEffort: true }],
 		[vertexClaude("claude-opus-5"), { supportsPerMessageEffort: false }],
 		// Vertex rejects tool_removal but accepts mid-conversation system.
@@ -488,9 +511,16 @@ describe("thinking-related compat", () => {
 
 describe("Gemini 4", () => {
 	it("drives every line with its thinkingLevel ladder on direct Google transports, whatever discovery says", () => {
-		// Google documents LOW/MEDIUM/HIGH: thinkingBudget and THINKING_LEVEL_MINIMAL both 400.
-		for (const id of ["gemini-4-argon", "gemini-4-argon-cyber-permissive", "gemini-4-hydrogen"]) {
-			const ladder = id === "gemini-4-hydrogen" ? "low medium high xhigh" : "low medium high";
+		// Google documents LOW/MEDIUM/HIGH for Argon/Carbon, xhigh for Hydrogen, and minimal..xhigh for Helium.
+		const expectedLadders = {
+			"gemini-4-argon": "low medium high",
+			"gemini-4-argon-cyber-permissive": "low medium high",
+			"gemini-4-hydrogen": "low medium high xhigh",
+			"gemini-helium": MIN_TO_XHIGH,
+			"gemini-4-helium": MIN_TO_XHIGH,
+		} as const;
+		for (const id in expectedLadders) {
+			const ladder = expectedLadders[id as keyof typeof expectedLadders];
 			for (const [provider, api] of [
 				["google-vertex", "google-vertex"],
 				["google", "google-generative-ai"],
@@ -600,6 +630,12 @@ describe("model thinking runtime helpers", () => {
 			Effort.High,
 		],
 		[
+			"folds medium into high on the bundled DeepSeek V4 ladder",
+			getBundledModel("stencil", "deepseek/deepseek-v4.1-flash"),
+			Effort.Medium,
+			Effort.High,
+		],
+		[
 			"climbs down when the alias names an unserved tier",
 			gateway("low high", { medium: "max" }),
 			Effort.Medium,
@@ -624,6 +660,14 @@ describe("model thinking runtime helpers", () => {
 		});
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
 		expect(model.thinking?.effortMap).toBeUndefined();
+	});
+
+	it("resolves effort aliases to served tiers without clamping unsupported levels", () => {
+		const model = gateway("low high max", { medium: "high", xhigh: "max" });
+		expect(resolveServedEffortForModel(model, Effort.XHigh)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Medium)).toBe(Effort.High);
+		expect(resolveServedEffortForModel(model, Effort.Max)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Minimal)).toBeUndefined();
 	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {

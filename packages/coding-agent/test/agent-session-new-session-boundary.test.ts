@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, AppendOnlyContextManager, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -122,23 +122,12 @@ describe("AgentSession.newSession boundary", () => {
 		for (const run of cleanup.splice(0).reverse()) await run();
 	});
 
-	it("invalidates a primed append-only context and retargets routing identity to the new session", async () => {
-		const { agent, session, sessionManager } = await createHarness();
-		const appendOnlyContext = new AppendOnlyContextManager();
-		agent.setAppendOnlyContext(appendOnlyContext);
-		appendOnlyContext.syncMessages([
-			{ role: "user", content: "previous conversation" },
-			{ role: "assistant", content: "previous answer" },
-		]);
-		appendOnlyContext.build({ systemPrompt: ["Test"], messages: [], tools: [] }, { intentTracing: false });
-		expect(appendOnlyContext.log.length).toBeGreaterThan(0);
-		expect(appendOnlyContext.prefix.built).toBe(true);
+	it("retargets routing identity to the new session", async () => {
+		const { session, sessionManager } = await createHarness();
 		const previousSessionId = session.sessionId;
 
 		expect(await session.newSession()).toBe(true);
 
-		expect(appendOnlyContext.log.length).toBe(0);
-		expect(appendOnlyContext.prefix.built).toBe(false);
 		expect(session.sessionId).not.toBe(previousSessionId);
 		expect(session.sessionId).toBe(sessionManager.getSessionId());
 	});
@@ -282,7 +271,7 @@ describe("AgentSession.newSession boundary", () => {
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		const originalId = sessionManager.getSessionId();
 		const refresh = gate();
-		spyOn(session, "refreshBaseSystemPrompt").mockImplementation(refresh.pass);
+		spyOn(session, "proposeHeadRefresh").mockImplementation(refresh.pass);
 
 		expect(await expectHeldUntilOpened(session, refresh, session.resetSessionContext())).toEqual({ droppedCount: 1 });
 		expect(sessionManager.getSessionId()).toBe(originalId);

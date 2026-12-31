@@ -155,7 +155,11 @@ function extractRevision(cls: CompiledClass, bare: string): string | undefined {
 		if (tail === undefined) continue;
 		const digit = tail.search(/[0-9]/);
 		if (digit === -1) return undefined;
-		const revision = parseRevisionPrefix(tail.slice(digit));
+		let value = tail.slice(digit);
+		// `gpt-52-codex` and `claude-opus-45` drop the dot: two lone digits are major and minor.
+		// A real two-digit major (`gpt-10`) would misread as 1.0: revisit the prefix before one ships.
+		if (rule.collapsed && /^[0-9]{2}(?![0-9a-z.])/.test(value)) value = `${value[0]}.${value.slice(1)}`;
+		const revision = parseRevisionPrefix(value);
 		return revision ? formatRevision(revision) : undefined;
 	}
 	return undefined;

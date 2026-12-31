@@ -379,7 +379,7 @@ describe("status line usage refresh", () => {
 			await refresh(line);
 			await refresh(line, 5 * 60_000);
 			expect(fetches).toBe(2);
-			expect(notices).toEqual(["Saved Codex reset on codex@example.com (ws-team) expires in 5h · /usage"]);
+			expect(notices).toEqual(["Saved OpenAI Codex reset on codex@example.com (ws-team) expires in 5h · /usage"]);
 		});
 
 		it("warns about a banked Claude reset the provider will not spend yet", async () => {
@@ -405,7 +405,7 @@ describe("status line usage refresh", () => {
 			const notices: string[] = [];
 			await refresh(noticeLine(async () => [codex, claude()], await openStorage(), notices));
 			expect(notices).toHaveLength(1);
-			expect(notices[0]).toContain("2 saved Claude resets on claude@example.com expire, soonest in 6h");
+			expect(notices[0]).toContain("2 saved Anthropic resets on claude@example.com expire, soonest in 6h");
 		});
 
 		it("warns about each saved reset once across conversations and omp processes", async () => {
@@ -436,7 +436,7 @@ describe("status line usage refresh", () => {
 			// The warned reset was spent; another one comes due.
 			state.creditExpiresAt = [Date.now() + 5 * 60_000 + 2 * HOUR + 30_000];
 			await refresh(later, 5 * 60_000);
-			expect(notices).toEqual([notices[0], "Saved Codex reset on codex@example.com expires in 2h · /usage"]);
+			expect(notices).toEqual([notices[0], "Saved OpenAI Codex reset on codex@example.com expires in 2h · /usage"]);
 		});
 
 		it("does not warn again when focus moves to a subagent and back", async () => {

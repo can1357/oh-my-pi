@@ -7,12 +7,7 @@ import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, r
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 function isGatewayImageApi(api: string): boolean {
-	return (
-		api === "openai-images" ||
-		api === "openrouter-images" ||
-		api === "google-generative-ai" ||
-		api === "factory-droid-agent"
-	);
+	return api === "openai-images" || api === "openrouter-images" || api === "google-generative-ai";
 }
 
 async function handleImages(
@@ -85,6 +80,7 @@ async function handleImages(
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			sessionId,
 		});
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);

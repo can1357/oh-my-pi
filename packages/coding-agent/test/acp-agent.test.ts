@@ -8,7 +8,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,12 +16,13 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
+import * as statsDashboard from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
 	AcpAgent,
@@ -38,8 +39,10 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
+	type HookMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -49,7 +52,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
@@ -157,7 +160,7 @@ const textDelta = (message: object, delta: string) => messageUpdate(message, { t
 
 type QueuedText = { text: string; images: unknown[] };
 type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
-type StoredMessage = Message | CustomMessage;
+type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
@@ -215,8 +218,8 @@ class FakeAgentSession {
 		return Settings.instance;
 	}
 
-	get sessionName(): string {
-		return this.sessionManager.getHeader()?.title ?? `Session ${this.sessionId}`;
+	get sessionName(): string | undefined {
+		return this.sessionManager.getSessionName();
 	}
 
 	get modelRegistry(): {
@@ -401,6 +404,7 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
+	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
@@ -421,9 +425,19 @@ class FakeAgentSession {
 	}
 	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
 	setSlashCommands(_commands: unknown[]): void {}
+	isSpotlightCompactionAvailable(): boolean {
+		return false;
+	}
 	setActiveToolsByName(_toolNames: string[]): void {}
 	setMcpServerInstructionsSource(_source: unknown): void {}
+	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
+	readonly effectiveExtensionRoots = undefined;
+	reloadSources = LiveAgentSession.prototype.reloadSources;
+	async reloadAll(reload: () => Promise<unknown>) {
+		await reload();
+		return { head: "unchanged", errors: [] };
+	}
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
 	async sendUserMessage(_content: string, _options?: unknown): Promise<void> {}
@@ -689,6 +703,506 @@ async function storeSession(harness: AgentHarness, messages: StoredMessage[]): P
 	return stored;
 }
 
+describe("ACP session titles", () => {
+	afterEach(disposeTestSessions);
+
+	it("renames an unloaded session without starting it and reports the stored title in session/list", async () => {
+		const bootstrapTitle = Promise.withResolvers<UpdateOf<"session_info_update">>();
+		const harness = await createHarness({
+			sessionUpdateHook: ({ update }) => {
+				if (update.sessionUpdate === "session_info_update" && update.title === "Check the parser") {
+					bootstrapTitle.resolve(update);
+				}
+			},
+		});
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		await stored.dispose();
+		const before = harness.sessionFactoryOptions.length;
+		expect(
+			await harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "  Check\n\tthe parser  " }),
+		).toEqual({
+			title: "Check the parser",
+		});
+		expect(harness.sessionFactoryOptions).toHaveLength(before);
+		const listed = (await harness.agent.listSessions({})).sessions.find(
+			session => session.sessionId === stored.sessionId,
+		);
+		expect(listed?.title).toBe("Check the parser");
+		await loadSession(harness, stored.sessionId);
+		expect(await bootstrapTitle.promise).toEqual({ sessionUpdate: "session_info_update", title: "Check the parser" });
+		const manager = harness.sessions.at(-1)!.sessionManager;
+		expect(manager.getSessionName()).toBe("Check the parser");
+		expect(await manager.setSessionName("New generated title", "auto")).toBe(false);
+	});
+
+	describe("threads", () => {
+		const say = (session: FakeAgentSession, text: string) => {
+			session.sessionManager.appendMessage(userMessage(text));
+			session.sessionManager.appendMessage(makeAssistantMessage("Done."));
+		};
+		const rows = async (harness: AgentHarness) =>
+			(await harness.agent.listSessions({ cwd: harness.cwdA })).sessions.map(row => [row.sessionId, row.title]);
+
+		it("lists, renames, forks and loads the conversation a thread went on in", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await session.sessionManager.setSessionName("Before the switch", "user");
+			const original = session.sessionManager.getSessionFile()!;
+			await session.newSession();
+			await session.sessionManager.ensureOnDisk();
+			// Nothing was said in the new session yet, so the thread keeps its row.
+			expect(await rows(harness)).toEqual([[sessionId, "Before the switch"]]);
+
+			await harness.agent.setSessionTitle({ sessionId, title: "Open rename" });
+			expect(await session.sessionManager.setSessionName("Generated", "auto")).toBe(false);
+			expect(await rows(harness)).toEqual([[sessionId, "Open rename"]]);
+			say(session, "After.");
+			const continued = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			await harness.agent.setSessionTitle({ sessionId, title: "Closed rename" });
+			expect(await rows(harness)).toEqual([[sessionId, "Closed rename"]]);
+			expect(await Bun.file(original).text()).not.toContain("rename");
+
+			const fork = await harness.agent.unstable_forkSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+			const forked = harness.sessions.at(-1)!;
+			expect(JSON.stringify(forked.sessionManager.getEntries())).toContain("After.");
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(continued);
+			// The fork is a thread of its own, not the newest session of this one.
+			expect((await rows(harness)).map(([id]) => id).sort()).toEqual([sessionId, fork.sessionId].sort());
+		});
+
+		it.each(["unsaved", "deleted"])("falls back to the previous conversation when the last one is %s", async last => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			await session.sessionManager.setSessionName("Second", "user");
+			const second = session.sessionId;
+			await session.newSession();
+			if (last === "deleted") say(session, "Third.");
+			await session.sessionManager.flush();
+			const third = session.sessionManager.getSessionFile()!;
+			await harness.agent.closeSession({ sessionId });
+			if (last === "deleted") await fs.promises.rm(third);
+			expect(await rows(harness)).toEqual([[sessionId, "Second"]]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("lists a branched thread once", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await session.sessionManager.flush();
+			const leaf = session.sessionManager.getEntries().at(-1)!.id;
+			await session.switchSession(session.sessionManager.createBranchedSession(leaf)!);
+			say(session, "Branched.");
+			const branched = session.sessionId;
+			expect(branched).not.toBe(sessionId);
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(branched);
+		});
+
+		it("leaves both threads their own conversation when an extension switches one to the other", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Thread A.");
+			await session.sessionManager.setSessionName("Thread A", "user");
+			const other = await storeSession(harness, [userMessage("Thread B."), makeAssistantMessage("Done.")]);
+			await other.sessionManager.setSessionName("Thread B", "user");
+			const file = other.sessionManager.getSessionFile()!;
+			await other.dispose();
+			await session.switchSession(file);
+			await harness.agent.closeSession({ sessionId });
+			expect(Object.fromEntries(await rows(harness))).toEqual({
+				[sessionId]: "Thread A",
+				[other.sessionId]: "Thread B",
+			});
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(sessionId);
+		});
+
+		it("stays on its latest conversation when an earlier one is renamed elsewhere", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.sessionManager.flush();
+			const first = session.sessionManager.getSessionFile()!;
+			await session.newSession();
+			say(session, "Second.");
+			await session.sessionManager.setSessionName("Second", "user");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			// As the terminal's resume picker does; this makes the first file the most recently modified.
+			await Bun.sleep(5);
+			await SessionManager.renameSessionTitle(first, "First renamed", { cwd: harness.cwdA });
+			expect(await rows(harness)).toEqual([[sessionId, "Second"]]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("renames through the live writer when a load reached the same session by the thread's ID", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			const read = Promise.withResolvers<void>();
+			const register = Promise.withResolvers<void>();
+			const switchSession = FakeAgentSession.prototype.switchSession;
+			const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+				this: FakeAgentSession,
+				sessionPath,
+			) {
+				const switched = await switchSession.call(this, sessionPath);
+				read.resolve();
+				await register.promise;
+				return switched;
+			});
+			const load = loadSession(harness, sessionId);
+			const tasks: Promise<unknown>[] = [load];
+			try {
+				await Promise.race([read.promise, load]);
+				const other = await storeSession(harness, [userMessage("Other."), makeAssistantMessage("Done.")]);
+				await other.dispose();
+				const rename = harness.agent.setSessionTitle({ sessionId: second, title: "By its own ID" });
+				tasks.push(rename);
+				// An unrelated rename started later finishes while this one waits for the load.
+				await harness.agent.setSessionTitle({ sessionId: other.sessionId, title: "Other" });
+				expect(await settlesThisTick(rename)).toBe(false);
+			} finally {
+				register.resolve();
+				await Promise.all(tasks);
+				spy.mockRestore();
+			}
+			const live = harness.sessions.at(-1)!;
+			const opened = harness.sessions.findLast(candidate => candidate.sessionId === second) ?? live;
+			expect(opened.sessionManager.getSessionName()).toBe("By its own ID");
+			expect(await opened.sessionManager.setSessionName("Generated", "auto")).toBe(false);
+		});
+
+		it("follows a thread whose first session has a caller-supplied ID that sorts last", async () => {
+			const harness = await createHarness();
+			const sessionId = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+			const first = SessionManager.create(harness.cwdA);
+			await first.newSession({ sessionId });
+			first.appendMessage(userMessage("First."));
+			first.appendMessage(makeAssistantMessage("Done."));
+			await first.close();
+			await Bun.sleep(5);
+			await loadSession(harness, sessionId);
+			const session = harness.sessions.at(-1)!;
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("keeps a session started while the thread is being opened in the thread", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await harness.agent.closeSession({ sessionId });
+			// As when another process writes the file: opening it moves the conversation to a new one.
+			const switchSession = FakeAgentSession.prototype.switchSession;
+			const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+				this: FakeAgentSession,
+				sessionPath,
+			) {
+				await switchSession.call(this, sessionPath);
+				return await this.fork();
+			});
+			try {
+				await loadSession(harness, sessionId);
+			} finally {
+				spy.mockRestore();
+			}
+			const moved = harness.sessions.at(-1)!;
+			expect(moved.sessionId).not.toBe(sessionId);
+			say(moved, "After.");
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(moved.sessionId);
+		});
+
+		it("ignores a recorded move to a session older than the thread", async () => {
+			const harness = await createHarness();
+			const older = await storeSession(harness, [userMessage("Older."), makeAssistantMessage("Done.")]);
+			const thread = await storeSession(harness, [userMessage("Thread."), makeAssistantMessage("Done.")]);
+			await older.dispose();
+			await thread.dispose();
+			await Bun.write(
+				path.join(getAgentDir(), "acp-session-handles.json"),
+				JSON.stringify({ [thread.sessionId]: older.sessionId }),
+			);
+			expect((await rows(harness)).map(([id]) => id).sort()).toEqual([older.sessionId, thread.sessionId].sort());
+		});
+
+		it("still follows a thread recorded in acp-session-handles.json", async () => {
+			const harness = await createHarness();
+			const original = await storeSession(harness, [userMessage("Before."), makeAssistantMessage("Done.")]);
+			const continued = await storeSession(harness, [userMessage("After."), makeAssistantMessage("Done.")]);
+			await original.dispose();
+			await continued.dispose();
+			const { sessionId } = original;
+			await Bun.write(
+				path.join(getAgentDir(), "acp-session-handles.json"),
+				JSON.stringify({ [sessionId]: continued.sessionId }),
+			);
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(continued.sessionId);
+		});
+
+		it("opens the conversation being closed, not an older one, when a load overlaps the close", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			const closing = Promise.withResolvers<void>();
+			const dispose = session.dispose.bind(session);
+			const spy = spyOn(session, "dispose").mockImplementation(async () => {
+				await closing.promise;
+				await dispose();
+			});
+			const close = harness.agent.closeSession({ sessionId });
+			const load = loadSession(harness, sessionId);
+			try {
+				expect(await settlesThisTick(load)).toBe(false);
+			} finally {
+				closing.resolve();
+				await Promise.all([close, load]);
+				spy.mockRestore();
+			}
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+	});
+
+	it("names the unknown session in the error of every method that opens a stored one", async () => {
+		const harness = await createHarness();
+		const error = { code: -32002, data: { sessionId: "missing" } };
+		const target = { sessionId: "missing", cwd: harness.cwdA, mcpServers: [] };
+		await expect(harness.agent.setSessionTitle({ sessionId: "missing", title: "T" })).rejects.toMatchObject(error);
+		await expect(harness.agent.loadSession(target)).rejects.toMatchObject(error);
+		await expect(harness.agent.unstable_forkSession(target)).rejects.toMatchObject(error);
+	});
+
+	it("clears a sent title when the session turns unnamed right after a reload", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await harness.agent.setSessionTitle({ sessionId, title: "Named" });
+		await loadSession(harness, sessionId);
+		// A switch before the bootstrap timer fires.
+		await session.newSession();
+		await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS * 3);
+		expect(updatesOf(harness, "session_info_update", sessionId).at(-1)).toEqual({
+			sessionUpdate: "session_info_update",
+			title: null,
+		});
+	});
+
+	it("never clears the client's own title for an unnamed session, and resends a title on every load", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		await stored.dispose();
+		const { sessionId } = stored;
+		const titlesAfterLoad = async () => {
+			const before = harness.updates.length;
+			await loadSession(harness, sessionId);
+			await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS * 3);
+			return updatesOf(harness, "session_info_update", sessionId, before);
+		};
+		expect(await titlesAfterLoad()).toEqual([]);
+		await harness.agent.setSessionTitle({ sessionId, title: "Named" });
+		const named = { sessionUpdate: "session_info_update" as const, title: "Named" };
+		expect(await titlesAfterLoad()).toEqual([named]);
+		expect(await titlesAfterLoad()).toEqual([named]);
+
+		// A switch to an unnamed session does clear the title this client was sent.
+		const before = harness.updates.length;
+		await harness.sessions.at(-1)!.newSession();
+		expect(updatesOf(harness, "session_info_update", sessionId, before)).toEqual([
+			{ sessionUpdate: "session_info_update", title: null },
+		]);
+	});
+
+	it("renames through the live writer if session/load has read the journal", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		const other = await storeSession(harness, []);
+		const file = stored.sessionManager.getSessionFile();
+		await stored.dispose();
+		await other.dispose();
+		const read = Promise.withResolvers<void>();
+		const register = Promise.withResolvers<void>();
+		const switchSession = FakeAgentSession.prototype.switchSession;
+		const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+			this: FakeAgentSession,
+			sessionPath,
+		) {
+			const switched = await switchSession.call(this, sessionPath);
+			if (sessionPath === file) {
+				read.resolve();
+				await register.promise;
+			}
+			return switched;
+		});
+		const load = loadSession(harness, stored.sessionId);
+		const tasks: Promise<unknown>[] = [load];
+		try {
+			await Promise.race([read.promise, load]);
+			const rename = harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "Loaded parser session" });
+			tasks.push(rename);
+			// An unrelated journal can advance while this rename waits for registration.
+			await harness.agent.setSessionTitle({ sessionId: other.sessionId, title: "Other session" });
+			expect(await settlesThisTick(rename)).toBe(false);
+			register.resolve();
+			await load;
+			expect(await rename).toEqual({ title: "Loaded parser session" });
+			const live = harness.sessions.at(-1)!;
+			expect(live.sessionManager.getSessionName()).toBe("Loaded parser session");
+			expect(await live.sessionManager.setSessionName("Late generated title", "auto")).toBe(false);
+		} finally {
+			register.resolve();
+			await Promise.allSettled(tasks);
+			spy.mockRestore();
+		}
+	});
+
+	it("session/resume reads the new title when the offline rename starts first", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		const other = await storeSession(harness, []);
+		const file = stored.sessionManager.getSessionFile();
+		await stored.dispose();
+		await other.dispose();
+		const entered = Promise.withResolvers<void>();
+		const write = Promise.withResolvers<void>();
+		const renameSessionTitle = SessionManager.renameSessionTitle;
+		const spy = spyOn(SessionManager, "renameSessionTitle").mockImplementation(
+			async (sessionPath, title, options) => {
+				if (sessionPath === file) {
+					entered.resolve();
+					await write.promise;
+				}
+				return renameSessionTitle(sessionPath, title, options);
+			},
+		);
+		const rename = harness.agent.setSessionTitle({ sessionId: stored.sessionId, title: "Saved parser session" });
+		const tasks: Promise<unknown>[] = [rename];
+		try {
+			await Promise.race([entered.promise, rename]);
+			const resume = harness.agent.resumeSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+			tasks.push(resume);
+			await loadSession(harness, other.sessionId);
+			expect(await settlesThisTick(resume)).toBe(false);
+			write.resolve();
+			await Promise.all([rename, resume]);
+			expect(
+				harness.sessions
+					.findLast(session => session.sessionId === stored.sessionId)
+					?.sessionManager.getSessionName(),
+			).toBe("Saved parser session");
+		} finally {
+			write.resolve();
+			await Promise.allSettled(tasks);
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		{ name: "publishes a generated title once after the prompt returns", rename: false },
+		{ name: "preserves the client title when an in-flight generated title returns", rename: true },
+	])("$name", async ({ rename }) => {
+		const { cwdA: cwd } = await createHarness();
+		const titleStarted = Promise.withResolvers<void>();
+		const titleReply = Promise.withResolvers<MockResponse>();
+		const titleUpdate = Promise.withResolvers<void>();
+		const generated = "🧪 FLAKY: Fix flaky park tests";
+		const expected = rename ? "My park tests" : generated;
+		const side = createMockModel({
+			handler: () => {
+				titleStarted.resolve();
+				return titleReply.promise;
+			},
+		});
+		const { session, sessionManager } = createTestSession({
+			responses: [{ content: ["I found the flaky test."] }],
+			sessionManager: SessionManager.create(cwd),
+			settings: { "title.icons": "emoji" },
+			config: { autoTitle: true, sideStreamFn: side.stream },
+		});
+		const fork = spyOn(session, "runEphemeralTurn");
+		const titles: UpdateOf<"session_info_update">[] = [];
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+				sessionUpdate: async ({ update }) => {
+					if (update.sessionUpdate === "session_info_update" && update.title) titles.push(update);
+					if (update.sessionUpdate === "session_info_update" && update.title === expected) titleUpdate.resolve();
+				},
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async () => session,
+		);
+		const previous = Bun.env.PI_NO_TITLE;
+		delete Bun.env.PI_NO_TITLE;
+		try {
+			await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+			const turn = client.prompt({ sessionId, prompt: [{ type: "text", text: "Fix the flaky park tests." }] });
+			expect((await turn).stopReason).toBe("end_turn");
+			await titleStarted.promise;
+
+			if (rename) {
+				await expect(client.setSessionTitle({ sessionId: "missing", title: "Title" })).rejects.toMatchObject({
+					code: -32002,
+				});
+				await expect(client.setSessionTitle({ sessionId, title: " \r\n\t " })).rejects.toMatchObject({
+					code: -32602,
+				});
+				await expect(client.setSessionTitle({ sessionId, title: "🧪".repeat(256) })).rejects.toMatchObject({
+					code: -32602,
+				});
+				expect(await client.setSessionTitle({ sessionId, title: "  My\npark tests  " })).toEqual({
+					title: expected,
+				});
+			}
+			titleReply.resolve({
+				content: ['<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky park tests</title>'],
+			});
+			await fork.mock.results[0]?.value;
+			await titleUpdate.promise;
+			// Let the bootstrap snapshot and any deferred title delivery finish before looking for duplicates.
+			await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS);
+			expect(titles).toEqual([{ sessionUpdate: "session_info_update", title: expected }]);
+			expect((await client.listSessions({})).sessions).toContainEqual(
+				expect.objectContaining({ sessionId, title: expected }),
+			);
+			expect(sessionManager.getSessionName()).toBe(expected);
+			await client.closeSession({ sessionId });
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_NO_TITLE;
+			else Bun.env.PI_NO_TITLE = previous;
+			titleReply.resolve({ content: ["<title/>"] });
+			fork.mockRestore();
+			await clientToAgent.writable.close();
+			await server.closed;
+			await agentToClient.writable.close();
+			await client.closed;
+		}
+	});
+});
+
 /** Stores `messages`, loads them over ACP and returns that session's replayed updates. */
 async function replay(messages: StoredMessage[]): Promise<{ harness: AgentHarness; updates: SessionUpdate[] }> {
 	const harness = await createHarness();
@@ -746,6 +1260,108 @@ const modeIds = (harness: AgentHarness, from = 0) =>
 	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
 
 describe("ACP agent", () => {
+	it("reports only delivered tool starts during their owning turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "failed") {
+					throw new Error("delivery failed");
+				}
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "call-1") {
+					started.resolve();
+					await release.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "call-1",
+				toolName: "write",
+				args: { path: "hello.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "failed",
+				toolName: "write",
+				args: { path: "failed.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "secret",
+				toolName: "write",
+				args: { path: "agent://peer" },
+			});
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const delivered = Promise.resolve(check("call-1", "write"));
+		expect(await settlesThisTick(delivered)).toBe(false);
+		expect(await check("call-1", "bash")).toBe(false);
+		expect(await check("secret", "write")).toBe(false);
+		expect(await check("failed", "write")).toBe(false);
+		release.resolve();
+		expect(await delivered).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+		expect(await check("call-1", "write")).toBe(false);
+	});
+
+	it("expires published starts when a response-local ID is reused within a prompt", async () => {
+		const endStarted = Promise.withResolvers<void>();
+		const releaseEnd = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const id = "ollama:0:write";
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call_update" && notification.update.toolCallId === id) {
+					endStarted.resolve();
+					await releaseEnd.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			started.resolve();
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write twice");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const start = (path: string) =>
+			session.emit({ type: "tool_execution_start", toolCallId: id, toolName: "write", args: { path } });
+		start("first.txt");
+		expect(await check(id, "write")).toBe(true);
+		session.emit({
+			type: "tool_execution_end",
+			toolCallId: id,
+			toolName: "write",
+			isError: false,
+			result: { content: [], details: {} },
+		});
+		await endStarted.promise;
+		expect(await check(id, "write")).toBe(false);
+		start("another.txt");
+		expect(await check(id, "write")).toBe(true);
+		// A suppressed start must also replace any stale start, even without an intervening end.
+		start("agent://peer");
+		expect(await check(id, "write")).toBe(false);
+		// A late delivery of the old end must not erase a newer published start.
+		start("later.txt");
+		expect(await check(id, "write")).toBe(true);
+		releaseEnd.resolve();
+		await Bun.sleep(0);
+		expect(await check(id, "write")).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
@@ -770,9 +1386,9 @@ describe("ACP agent", () => {
 		expect(elicitations.map(request => request.sessionId)).toEqual([sessionId]);
 		await session.clientBridge?.requestPermission?.({ toolCallId: "call", toolName: "test", title: "Run tool" }, []);
 		expect(permissions.map(request => request.sessionId)).toEqual([sessionId]);
+		const continued = session.sessionId;
 
 		// After the handle closes (as across an agent restart), loading it reopens the conversation that continued under it.
-		const continued = session.sessionId;
 		await harness.agent.closeSession({ sessionId });
 		await loadSession(harness, sessionId);
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
@@ -850,6 +1466,16 @@ describe("ACP agent", () => {
 		await expect(
 			harness.agent.setSessionMode({ sessionId: forked.sessionId, modeId: "default" }),
 		).rejects.toMatchObject({ code: -32002 });
+	});
+
+	it("switches plan mode through /plan like the mode selector", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		await promptText(harness, sessionId, "/plan on");
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(modeIds(harness).at(-1)).toBe("plan");
+		await promptText(harness, sessionId, "/plan off");
+		expect(session.planModeState).toBeUndefined();
+		expect(modeIds(harness).at(-1)).toBe("default");
 	});
 
 	it("advertises plan mode and emits schema-valid mode updates", async () => {
@@ -1576,6 +2202,23 @@ describe("ACP agent", () => {
 		expectAcpNotifications(harness.updates);
 	});
 
+	it("omits internal reminders from ACP history without filtering identical user text", async () => {
+		const text = "<system-reminder>Update the todo list.</system-reminder>";
+		const timestamp = Date.now();
+		const { harness } = await replay([
+			userMessage("Check the build"),
+			{ role: "developer", content: [{ type: "text", text }], timestamp },
+			{ role: "custom", customType: "ttsr-injection", content: "Style reminder", display: false, timestamp },
+			{ role: "hookMessage", customType: "legacy", content: "\n", display: false, timestamp },
+			userMessage(text),
+		]);
+
+		expect(updatesOf(harness, "user_message_chunk").map(update => update.content)).toEqual([
+			{ type: "text", text: "Check the build" },
+			{ type: "text", text },
+		]);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -2034,7 +2677,7 @@ describe("ACP agent", () => {
 		});
 	});
 
-	it("refreshes task agent descriptions on ACP /reload-plugins", async () => {
+	it("refreshes task agent descriptions on ACP /reload keep", async () => {
 		const harness = await createHarness();
 		const agentFile = path.join(harness.cwdA, ".omp", "agents", "acp-reload-agent.md");
 		const agentDefinition = (version: string) =>
@@ -2051,7 +2694,7 @@ describe("ACP agent", () => {
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 
 		await Bun.write(agentFile, agentDefinition("VERSION_TWO"));
-		await promptText(harness, created.sessionId, "/reload-plugins");
+		await promptText(harness, created.sessionId, "/reload keep");
 		expect(taskTool.description).toContain("VERSION_TWO");
 		expect(taskTool.description).not.toContain("VERSION_ONE");
 	});
@@ -2062,29 +2705,34 @@ describe("ACP agent", () => {
 	it("advertises ACP-safe builtins and skill commands", async () => {
 		const { harness, sessionId, session } = await openSession();
 		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload keep");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
+		expect(names).toEqual(expect.arrayContaining(["fast", "plan", "retry", "force", "handoff", "skill:sample"]));
+		const hidden = ["settings", "copy", "loop", "login", "new", "fork", "btw", "delete", "resume"];
 		hidden.push("agents", "extensions", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
 	});
 
 	it("includes extension-registered commands in available_commands_update and excludes ACP-builtin collisions", async () => {
-		const { harness, sessionId, session } = await openSession();
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
 		// Extension command colliding with a custom TS command; extension wins (dispatch order).
 		session.customCommands = [{ command: { name: "my-ext-cmd", description: "Custom TS version" } }];
-		// "fast" collides with an ACP builtin; "model:foo" would dispatch to the `/model` builtin.
-		(session as { extensionRunner: unknown }).extensionRunner = {
-			getRegisteredCommands: (reserved?: Set<string>) =>
-				[
-					{ name: "my-ext-cmd", description: "Extension command", handler: async () => {} },
-					{ name: "fast", description: "Would shadow builtin", handler: async () => {} },
-					{ name: "model:foo", description: "Colon-shadowed by /model", handler: async () => {} },
-				].filter(cmd => !reserved?.has(cmd.name)),
-		};
-		await promptText(harness, sessionId, "/reload-plugins");
+		const file = path.join(harness.cwdA, "commands.ts");
+		const source = (description: string) => `export default pi => {
+			const register = (name, description) => pi.registerCommand(name, { description, handler: async () => {} });
+			register("my-ext-cmd", ${JSON.stringify(description)});
+			register("fast", "Would shadow builtin");
+			register("model:foo", "Colon-shadowed by /model");
+		};`;
+		const load = () => loadExtensions([file], harness.cwdA);
+		const runner = session.extensionRunner!;
+		await Bun.write(file, source("Original extension command"));
+		await runner.addExtensions((await load()).extensions);
+		runner.setExtensionReloader(async () => load);
+
+		await Bun.write(file, source("Extension command"));
+		await promptText(harness, sessionId, "/reload");
 
 		const commands = advertisedCommands(harness, sessionId);
 		const names = commands.map(command => command.name);
@@ -2352,11 +3000,12 @@ describe("ACP agent", () => {
 			inferences[1]!.title.resolve("Rename cancellation isolation");
 			expect((await secondPrompt).stopReason).toBe("end_turn");
 			expect(session.sessionManager.getSessionName()).toBe("Rename cancellation isolation");
-			expect(updatesOf(harness, "session_info_update", sessionId, before)).toContainEqual({
-				sessionUpdate: "session_info_update",
-				title: "Rename cancellation isolation",
-				updatedAt: expect.any(String),
-			});
+			expect(updatesOf(harness, "session_info_update", sessionId, before).filter(update => update.title)).toEqual([
+				{
+					sessionUpdate: "session_info_update",
+					title: "Rename cancellation isolation",
+				},
+			]);
 		} finally {
 			for (const inference of inferences) {
 				inference.started.resolve();
@@ -2489,6 +3138,155 @@ describe("ACP agent", () => {
 		expect((await followUpPromise).stopReason).toBe("end_turn");
 	});
 
+	describe("bash display terminals", () => {
+		type Meta = Record<string, { terminal_id: string; data?: string; exit_code?: number | null } | undefined>;
+		const metaOf = (update: SessionUpdate) => (update._meta ?? {}) as Meta;
+		const DISPLAY = { _meta: { terminal_output: true } };
+		const start = (toolCallId: string) =>
+			({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "build" } }) as const;
+		const finish = (toolCallId: string, result: unknown, isError = false) =>
+			({ type: "tool_execution_end", toolCallId, toolName: "bash", result, isError }) as const;
+		const textResult = (text: string, details: Record<string, unknown> = {}) => ({
+			content: [{ type: "text", text }],
+			details,
+		});
+
+		/** Runs one prompt whose agent work is `work`, and returns the bash call's updates in wire order. */
+		async function runTurn(
+			clientCapabilities: ClientCapabilities,
+			work: (session: FakeAgentSession, open: () => ((chunk: string) => void) | undefined) => void,
+		) {
+			const { harness, sessionId, session } = await openSession({ clientCapabilities });
+			const finishTurn = holdPromptStreaming(session);
+			const heldPrompt = session.prompt;
+			const worked = Promise.withResolvers<void>();
+			session.prompt = async text => {
+				work(session, () => session.clientBridge?.openToolOutput?.("tc-1"));
+				worked.resolve();
+				return heldPrompt(text);
+			};
+			const prompt = promptText(harness, sessionId, "go");
+			await worked.promise;
+			finishTurn();
+			await prompt;
+			return toolUpdates(
+				harness.updates.map(n => n.update),
+				"tc-1",
+			);
+		}
+
+		it("creates the terminal on the tool_call, streams each chunk once, then reports the exit code", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				// The run can print before the start event was handled; that output must not be lost.
+				const write = open()!;
+				write("early\n");
+				session.emit(start("tc-1"));
+				write("la");
+				write("te\n");
+				session.emit(finish("tc-1", textResult("early\nlate\n[exit code 3]", { exitCode: 3 }), true));
+				write("after exit\n");
+			});
+
+			expect(updates[0]!.sessionUpdate).toBe("tool_call");
+			const terminalId = metaOf(updates[0]!).terminal_info!.terminal_id;
+			expect(updates[0]!.content).toEqual([{ type: "terminal", terminalId }]);
+			expect(updates.flatMap(update => metaOf(update).terminal_output?.data ?? [])).toEqual(["early\n", "late\n"]);
+			const last = updates.at(-1)!;
+			expect(last).toMatchObject({ status: "failed", content: [{ type: "terminal", terminalId }] });
+			expect(metaOf(last).terminal_exit).toMatchObject({ terminal_id: terminalId, exit_code: 3 });
+		});
+
+		it("keeps color across split chunks but never forwards sequences that reach past the card", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				for (const chunk of [
+					"\x1b[3",
+					"2mgreen\x1b[0m\r\x1b[K",
+					"\x1b]52;c;c2Vj",
+					"cmV0\x07",
+					"\x1b]0;title\x1b",
+					"\\\x1b[?1049h\x1b[6n\x07ok\n",
+				]) {
+					write(chunk);
+				}
+				session.emit(finish("tc-1", textResult("green\nok")));
+			});
+			const output = updates.map(update => metaOf(update).terminal_output?.data ?? "").join("");
+			expect(output).toBe("\x1b[32mgreen\x1b[0m\r\x1b[Kok\n");
+		});
+
+		it("does not repeat the output in progress updates the terminal already covers", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				open()!("line\n");
+				session.emit({
+					type: "tool_execution_update",
+					toolCallId: "tc-1",
+					toolName: "bash",
+					args: { command: "build" },
+					partialResult: textResult("line"),
+				});
+				session.emit(finish("tc-1", textResult("line")));
+			});
+			const progress = updates.find(update => "status" in update && update.status === "in_progress");
+			expect(progress).toBeDefined();
+			expect(progress).not.toHaveProperty("rawOutput");
+			expect(updates.at(-1)).toMatchObject({ status: "completed", rawOutput: textResult("line") });
+		});
+
+		it("bounds one update when a command floods, and says that output was skipped", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				for (let i = 0; i < 50_000; i++) write(`\x1b[31mline ${i}\x1b[0m\n`);
+				session.emit(finish("tc-1", textResult("tail")));
+			});
+			const output = updates.flatMap(update => metaOf(update).terminal_output?.data ?? []);
+			expect(Math.max(...output.map(data => data.length))).toBeLessThan(70_000);
+			expect(output.join("")).toContain("output skipped");
+			expect(output.join("")).toEndWith("\x1b[31mline 49999\x1b[0m\n");
+		});
+
+		it("shows the result text when nothing was streamed", async () => {
+			const updates = await runTurn(DISPLAY, session => {
+				session.emit(start("tc-1"));
+				session.emit(finish("tc-1", textResult("token=[redacted]")));
+			});
+			expect(metaOf(updates.at(-1)!).terminal_output?.data).toBe("token=[redacted]");
+			expect(metaOf(updates.at(-1)!).terminal_exit?.exit_code).toBe(0);
+		});
+
+		it("keeps a backgrounded command's terminal live and ends it with the turn", async () => {
+			const updates = await runTurn(DISPLAY, (session, open) => {
+				session.emit(start("tc-1"));
+				const write = open()!;
+				write("one\n");
+				session.emit(
+					finish("tc-1", textResult("one", { async: { state: "running", jobId: "bash_1", type: "bash" } })),
+				);
+				write("two\n");
+			});
+			const output = updates.flatMap(update => metaOf(update).terminal_output?.data ?? []);
+			expect(output[0]).toBe("one\n");
+			expect(output[1]).toContain("bash_1");
+			expect(output[2]).toBe("two\n");
+			const exits = updates.filter(update => metaOf(update).terminal_exit);
+			expect(exits).toEqual([updates.at(-1)!]);
+			expect(metaOf(exits[0]!).terminal_exit?.exit_code).toBeNull();
+		});
+
+		it("sends plain text to a client that only offers to run terminals itself", async () => {
+			const updates = await runTurn({ terminal: true }, (session, open) => {
+				session.emit(start("tc-1"));
+				expect(open()).toBeUndefined();
+				session.emit(finish("tc-1", textResult("done")));
+			});
+			expect(updates.every(update => !metaOf(update).terminal_info && !metaOf(update).terminal_exit)).toBe(true);
+			expect(updates.at(-1)!.content).toContainEqual({ type: "content", content: { type: "text", text: "done" } });
+		});
+	});
+
 	it("does not re-open backgrounded tool calls on in_progress update and clears openToolCallIds across turns", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const finishTurn1 = holdPromptStreaming(session);
@@ -2562,6 +3360,8 @@ describe("ACP agent", () => {
 				}
 			},
 		});
+		// The cancelled response waits for accepted updates up to this bound; the client holds one.
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
 		const finishPrompt = holdPromptStreaming(session);
 		const heldPrompt = session.prompt;
 		const eventsEmitted = Promise.withResolvers<void>();
@@ -2628,6 +3428,26 @@ describe("ACP agent", () => {
 		};
 		return { blocked: blocked.promise, release: () => release.resolve() };
 	}
+
+	it("skips async-delivery drain passes when cancelled during the agent end idle wait", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const idle = blockIdle(session);
+		let drainCalls = 0;
+		session.asyncJobDrain = async () => {
+			drainCalls++;
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "cancel during idle");
+		await idle.blocked;
+		try {
+			await harness.agent.cancel({ sessionId });
+			idle.release();
+			expect((await prompt).stopReason).toBe("cancelled");
+			expect(drainCalls).toBe(0);
+		} finally {
+			idle.release();
+		}
+	});
 
 	it("waits for AgentSession idle cleanup after agent_end and serializes prompts queued meanwhile", async () => {
 		const { harness, sessionId, session } = await openSession();
@@ -2699,6 +3519,379 @@ describe("ACP agent", () => {
 			expect(chunkTexts(harness)).toContain("Recovered answer.");
 		} finally {
 			deliveryRelease.resolve();
+		}
+	});
+
+	it("waits for a delayed tool result before the prompt response even with overlapping agent ends", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				const update = notification.update;
+				if (update.sessionUpdate !== "tool_call_update" || update.toolCallId !== "mcp-slow") return;
+				blocked.resolve();
+				await release.promise;
+			},
+		});
+		scriptPrompt(session, () =>
+			session.emit(
+				{
+					type: "tool_execution_end",
+					toolCallId: "mcp-slow",
+					toolName: "mcp_example",
+					isError: false,
+					result: { content: [{ type: "text", text: "result delivered" }], details: {} },
+				},
+				{ type: "agent_end", messages: [] },
+				{ type: "agent_end", messages: [] },
+			),
+		);
+		const prompt = promptText(harness, sessionId, "run MCP tool");
+		await blocked.promise;
+		try {
+			expect(await settlesThisTick(prompt)).toBe(false);
+			release.resolve();
+			expect(await prompt).toMatchObject({ stopReason: "end_turn" });
+			const updates = harness.updates.map(notification => notification.update);
+			expect(toolUpdates(updates, "mcp-slow")).toEqual([
+				expect.objectContaining({
+					sessionUpdate: "tool_call_update",
+					status: "completed",
+					content: expect.arrayContaining([
+						{ type: "content", content: { type: "text", text: "result delivered" } },
+					]),
+				}),
+			]);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("waits for a follow-up tool update started during the first agent end idle drain", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "followup-slow") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		let delivered = false;
+		session.asyncJobDrain = async () => {
+			if (delivered) return false;
+			delivered = true;
+			session.emit(
+				{
+					type: "tool_execution_end",
+					toolCallId: "followup-slow",
+					toolName: "mcp_example",
+					isError: false,
+					result: { content: [{ type: "text", text: "followup result" }], details: {} },
+				},
+				{ type: "agent_end", messages: [{ ...makeAssistantMessage("partial follow-up"), stopReason: "length" }] },
+			);
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "run followup");
+		await blocked.promise;
+		try {
+			expect(await settlesThisTick(prompt)).toBe(false);
+			release.resolve();
+			expect((await prompt).stopReason).toBe("max_tokens");
+			expect(
+				toolUpdates(
+					harness.updates.map(n => n.update),
+					"followup-slow",
+				),
+			).toHaveLength(1);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("drops a cancelled slash command's late output after the next prompt starts", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		const nextStarted = Promise.withResolvers<void>();
+		const nextRelease = Promise.withResolvers<void>();
+		const launch = spyOn(statsDashboard, "launchStatsDashboard").mockImplementation(async () => {
+			blocked.resolve();
+			await release.promise;
+			return {
+				url: "http://localhost",
+				get message() {
+					resumed.resolve();
+					return "late dashboard result";
+				},
+			};
+		});
+		try {
+			const { harness, sessionId, session } = await openSession();
+			session.prompt = async () => {
+				nextStarted.resolve();
+				await nextRelease.promise;
+				session.finishTurn();
+				return true;
+			};
+			const first = promptText(harness, sessionId, "/stats");
+			await blocked.promise;
+			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
+			const cancel = harness.agent.cancel({ sessionId });
+			const next = promptText(harness, sessionId, "next turn");
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			await nextStarted.promise;
+			release.resolve();
+			await resumed.promise;
+			await Bun.sleep(0);
+			expect(chunkTexts(harness, sessionId)).not.toContain("late dashboard result");
+			nextRelease.resolve();
+			await next;
+		} finally {
+			nextRelease.resolve();
+			release.resolve();
+			launch.mockRestore();
+		}
+	});
+
+	it("drains an in-flight slash command chunk before the cancelled response", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const launch = spyOn(statsDashboard, "launchStatsDashboard").mockResolvedValue({
+			url: "http://localhost",
+			message: "dashboard",
+		});
+		try {
+			const { harness, sessionId } = await openSession({
+				sessionUpdateHook: async ({ update }) => {
+					if (
+						update.sessionUpdate === "agent_message_chunk" &&
+						update.content.type === "text" &&
+						update.content.text === "Syncing session files..."
+					) {
+						blocked.resolve();
+						await release.promise;
+					}
+				},
+			});
+			const first = promptText(harness, sessionId, "/stats");
+			await blocked.promise;
+			const cancel = harness.agent.cancel({ sessionId });
+			expect(await settlesThisTick(first)).toBe(false);
+			release.resolve();
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
+		} finally {
+			release.resolve();
+			launch.mockRestore();
+		}
+	});
+
+	it("drains an accepted multi-update handler before a cancelled prompt response", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "cancel-todo") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		scriptPrompt(session, () =>
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "cancel-todo",
+				toolName: "todo",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: "updated" }],
+					details: { phases: [{ name: "Work", tasks: [{ content: "Finish", status: "pending" }] }] },
+				},
+			}),
+		);
+		const prompt = promptText(harness, sessionId, "cancel during result");
+		await blocked.promise;
+		const cancel = harness.agent.cancel({ sessionId });
+		try {
+			expect(await settlesThisTick(prompt)).toBe(false);
+			release.resolve();
+			await cancel;
+			expect((await prompt).stopReason).toBe("cancelled");
+			expect(updatesOf(harness, "plan")).toEqual([
+				expect.objectContaining({ entries: [expect.objectContaining({ content: "Finish" })] }),
+			]);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("keeps cancellation ownership when the abort makes the prompt reject during an update", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const abortWake = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "abort-reject") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		session.abort = async () => {
+			abortWake.resolve();
+		};
+		session.prompt = async () => {
+			session.isStreaming = true;
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "abort-reject",
+				toolName: "mcp_example",
+				isError: false,
+				result: { content: [{ type: "text", text: "pending" }], details: {} },
+			});
+			await abortWake.promise;
+			throw new Error("aborted prompt");
+		};
+		const prompt = promptText(harness, sessionId, "cancel while pending");
+		const result = rejection(prompt);
+		await blocked.promise;
+		const cancel = harness.agent.cancel({ sessionId });
+		try {
+			await cancel;
+			expect(await settlesThisTick(result)).toBe(false);
+			release.resolve();
+			expect(await result).toBeUndefined();
+			expect((await prompt).stopReason).toBe("cancelled");
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("bounds cancellation when both abort and an accepted update remain pending", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "cancel-stuck") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
+		let abortCalls = 0;
+		session.abort = () => {
+			abortCalls++;
+			return Promise.withResolvers<void>().promise;
+		};
+		scriptPrompt(session, () =>
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "cancel-stuck",
+				toolName: "mcp_example",
+				isError: false,
+				result: { content: [{ type: "text", text: "pending" }], details: {} },
+			}),
+		);
+		const prompt = promptText(harness, sessionId, "cancel stuck update");
+		await blocked.promise;
+		const cancel = harness.agent.cancel({ sessionId });
+		try {
+			expect(await prompt).toMatchObject({ stopReason: "cancelled" });
+			await cancel;
+			expect(session.disposed).toBe(true);
+			expect(abortCalls).toBe(1);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it.each(["local command", "/force bash /local-command"])(
+		"keeps cancellation while %s drains a slow update",
+		async input => {
+			const blocked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { harness, sessionId, session } = await openSession({
+				sessionUpdateHook: async ({ update }) => {
+					if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "local-before-cancel") {
+						blocked.resolve();
+						await release.promise;
+					}
+				},
+			});
+			scriptPrompt(
+				session,
+				() =>
+					session.emit({
+						type: "tool_execution_end",
+						toolCallId: "local-before-cancel",
+						toolName: "mcp_example",
+						isError: false,
+						result: { content: [{ type: "text", text: "pending" }], details: {} },
+					}),
+				false,
+			);
+			const prompt = promptText(harness, sessionId, input);
+			await blocked.promise;
+			await Bun.sleep(0);
+			const cancel = harness.agent.cancel({ sessionId });
+			try {
+				expect(await settlesThisTick(prompt)).toBe(false);
+				release.resolve();
+				await cancel;
+				expect((await prompt).stopReason).toBe("cancelled");
+			} finally {
+				release.resolve();
+			}
+		},
+	);
+
+	it("drops later frames after a cancel deadline and does not block the next prompt", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "expired-todo") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
+		const originalPrompt = session.prompt.bind(session);
+		scriptPrompt(session, () =>
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "expired-todo",
+				toolName: "todo",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: "updated" }],
+					details: { phases: [{ name: "Work", tasks: [{ content: "late plan", status: "pending" }] }] },
+				},
+			}),
+		);
+		const first = promptText(harness, sessionId, "first");
+		await blocked.promise;
+		const cancel = harness.agent.cancel({ sessionId });
+		try {
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			session.prompt = originalPrompt;
+			const next = promptText(harness, sessionId, "next");
+			const outcome = await Promise.race([next, Bun.sleep(250).then(() => "timeout" as const)]);
+			release.resolve();
+			await next;
+			expect(outcome).toMatchObject({ stopReason: "end_turn" });
+			await Bun.sleep(0);
+			expect(updatesOf(harness, "plan")).toEqual([]);
+		} finally {
+			release.resolve();
 		}
 	});
 
@@ -3355,6 +4548,35 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("exposes record.mcpManager to the session and clears it on close (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			const installed = hostManagerSpy.mock.calls.at(-1)?.[0] as
+				| { getConnectedServers?: () => string[] }
+				| undefined;
+			expect(installed).toBeDefined();
+			expect(typeof installed?.getConnectedServers).toBe("function");
+
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("clears host mcpManager when no MCP servers are configured (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
 		}
 	}, 15_000);
 

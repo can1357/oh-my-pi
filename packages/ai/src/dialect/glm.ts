@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import {
 	buildArgShapes,
@@ -530,6 +531,8 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 const definition: DialectDefinition = {
 	dialect: "glm",
 	prompt: dialectPrompt,
+	resultOpeners: [RESPONSE_OPEN],
+	markup: literalOpeners(OUTSIDE_TAGS),
 	createScanner: options => new GLMInbandScanner(options),
 	renderToolCall,
 	renderAssistantToolCalls,

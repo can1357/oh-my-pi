@@ -46,7 +46,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
-const RIGHT = "\x1b[C";
+const TAB = "\t";
 const CTRL_E = "\x05";
 
 /** Raw input of the keys these tests press, as key ids. */
@@ -344,7 +344,7 @@ describe("/annotate contracts", () => {
 		});
 		spyOn(vcs, "repo").mockReturnValue({} as VcsRepo);
 		const repoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("acme/project");
-		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", author: { login: "octocat" } }]);
+		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", user: { login: "octocat" } }]);
 		const target = createResolvedReviewTarget("pr", "PR acme/project#42", SAMPLE_DIFF, "PR has no diff");
 		const resolvePrReviewTarget = vi.fn(
 			async (_cwd: string, _ctx: CustomCommandContext, _ref: ReviewPrRef) => target,
@@ -465,7 +465,7 @@ describe("/annotate contracts", () => {
 		const assistant = entry();
 		const { ctx, pasted, pickedSelections } = createContext({
 			branch: [userEntry("u", "go"), assistant],
-			customKeys: [RIGHT, ENTER],
+			customKeys: [TAB, ENTER],
 		});
 		const generateTextReviewContextSummary = noSummary();
 		const result = await runAnnotateCommand(API, "session", ctx, {

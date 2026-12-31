@@ -1,9 +1,10 @@
 /** Gallery fixtures for shell and supervised-service tools. */
 import { FileChanges } from "../../tools/file-changes";
+import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import type { GalleryFixture } from "./types";
 
 /** What `sed -i` and a Python script changed, as a bash result lists it (`details.changes`). */
-function galleryFileChanges() {
+function galleryFileChanges(extraRoutes: readonly string[] = []) {
 	const changes = new FileChanges();
 	changes.add({
 		path: "src/config.ts",
@@ -11,6 +12,19 @@ function galleryFileChanges() {
 		after: 'export const name = "omp";\nexport const retries = 5;\nexport const verbose = false;\n',
 	});
 	changes.add({ path: "src/generated/routes.ts", before: null, after: 'export const routes = ["/", "/login"];\n' });
+	changes.add({
+		path: "src/generated/handlers/login.ts",
+		before: null,
+		after: "export function login(): Response {\n\treturn new Response(null, { status: 204 });\n}\n",
+	});
+	changes.add({ path: "src/generated/legacy.ts", before: "export const legacy = true;\n", after: null });
+	for (const route of extraRoutes) {
+		changes.add({
+			path: `src/generated/handlers/${route}.ts`,
+			before: null,
+			after: `export const route = "/${route}";\n`,
+		});
+	}
 	return changes.details();
 }
 
@@ -85,6 +99,16 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 			content: [{ type: "text", text: "wrote src/generated/routes.ts" }],
 			details: { exitCode: 0, wallTimeMs: 212, access: "execute", ...(await galleryFileChanges()) },
 		},
+	},
+
+	changes: {
+		label: "Files a call changed",
+		args: fileChangeCalls(
+			"gallery",
+			"bash",
+			await galleryFileChanges(["account", "billing", "feed", "help", "inbox", "logout", "search", "settings"]),
+		)[0]!.args,
+		result: { content: [] },
 	},
 
 	bash_service: {

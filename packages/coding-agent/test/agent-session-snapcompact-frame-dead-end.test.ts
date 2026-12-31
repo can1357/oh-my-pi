@@ -225,10 +225,10 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		const shape = snapcompact.resolveShape(model);
 		const textPerFrame = Math.ceil((snapcompact.geometry(shape).capacity * 1.15) / 4);
 		// A kept tool result before the archive leaves room for fewer text-priced frames than the
-		// host's image budget (5) allows, so the frame price, not that cap, decides the count.
+		// host's frame cap (half its 5-image budget) allows, so the frame price, not that cap, decides the count.
 		const { session, userId, compact } = await setup({
 			model,
-			kept: { text: "kept output line\n".repeat(5_000), beforeArchive: true },
+			kept: { text: "kept output line\n".repeat(7_400), beforeArchive: true },
 		});
 		const keptTokens = session.sessionManager
 			.getBranch()

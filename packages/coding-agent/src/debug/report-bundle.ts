@@ -451,8 +451,7 @@ interface SessionWalk {
 
 /**
  * The session folder is a spill root, and so is each child directory beside a regular transcript that subagent
- * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
- * whose name holds `.bak` makes no spill root.
+ * discovery reads (`isSubSessionTranscriptName` with the default scope).
  * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
  * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive

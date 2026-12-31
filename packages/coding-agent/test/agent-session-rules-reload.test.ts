@@ -7,19 +7,27 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** Kit whose sessions discover rules from disk (`rules` left unset). */
 const newKit = () => new LeanSessionKit("pi-rules-reload-", { keys: ["openai"] });
 
-/** Points the process-global agent dir (where user-scope `RULES.md` resolves, not `agentDir`) at `dir` until disposed. */
+/**
+ * Points the process-global agent dir (where user-scope `RULES.md` resolves, not `agentDir`) at `dir` until
+ * disposed. Disposal also releases the shared `<agent-dir>/models.db` handle opened under `dir`, so Windows can
+ * delete it.
+ */
 function redirectAgentDir(dir: string): Disposable {
 	const original = process.env.PI_CODING_AGENT_DIR;
 	setAgentDir(dir);
 	return {
 		[Symbol.dispose]() {
+			closeModelCache();
 			setAgentDir(original || path.join(getConfigRootDir(), "agent"));
 			if (!original) delete process.env.PI_CODING_AGENT_DIR;
 		},
@@ -40,7 +48,7 @@ describe("AgentSession sticky RULES.md reload on session reset", () => {
 		const rulesMd = scope === "user" ? kit.dir.join("RULES.md") : kit.dir.join(".omp", "RULES.md");
 		if (seedInitial) await Bun.write(rulesMd, "ORIGINAL_STICKY");
 		const session = await kit.start();
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		expect(session.systemPrompt.join("\n").includes("ORIGINAL_STICKY")).toBe(seedInitial);
 
 		await Bun.write(rulesMd, "UPDATED_STICKY");
@@ -61,7 +69,7 @@ it("resolves rule://<name> for a rulebook rule created after startup once the co
 			.getToolByName("read")!
 			.execute("read-rule", { path: "rule://reload-book" }, new AbortController().signal)
 			.then(result => JSON.stringify(result.content), String);
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	expect(await readRule()).not.toContain("RULEBOOK_BODY");
 
 	await Bun.write(
@@ -119,6 +127,85 @@ it("re-arms once-mode TTSR rules for a new session but not when clearing the sam
 	expect(triggered).toEqual([firstId, newId]);
 });
 
+// If this regresses, a running subagent keeps the rules, skills or context files of its spawn after `/reload tree`.
+it("/reload tree hands live subagents their parent's current rules, skills and context files", async () => {
+	await using kit = newKit();
+	const write = async (version: string) => {
+		await Bun.write(kit.dir.join(".omp", "RULES.md"), `RULE_${version}`);
+		await Bun.write(
+			kit.dir.join(".omp", "skills", "probe", "SKILL.md"),
+			`---\nname: probe\ndescription: SKILL_${version}\n---\nBody\n`,
+		);
+	};
+	const contextFiles = (version: string) => [
+		{ path: kit.dir.join("AGENTS.md"), content: `AGENTS_${version}` },
+		{ path: kit.dir.join("CLAUDE.md"), content: `CONTEXT_${version}` },
+	];
+	await write("v1");
+	const agentRegistry = new AgentRegistry();
+	let mainContext = contextFiles("v1");
+	const main = await kit.start({ agentRegistry, agentId: "Main", skills: undefined });
+	const current = main.inheritableContext.bind(main);
+	// The kit's sessions discover no context files, so main's are supplied here.
+	main.inheritableContext = async () => ({ ...(await current()), contextFiles: mainContext });
+	await main.foldHead();
+	const sub = async (agentId: string, parent: AgentSession, parentAgentId: string, inherits = true) =>
+		kit.start({
+			agentRegistry,
+			agentId,
+			parentAgentId,
+			parentTaskPrefix: agentId,
+			taskDepth: 1,
+			excludeAgentsMd: true,
+			...(await parent.inheritableContext()),
+			inheritContext: inherits ? context => context : undefined,
+		});
+	// Registered before its parent, so only the walk's order serves the parent first.
+	const grandchild = await sub("0-Child-0-Grand", main, "0-Child");
+	const child = await sub("0-Child", main, "Main");
+	const pinned = await sub("1-Pinned", main, "Main", false);
+	const seen = (session: AgentSession) => {
+		const prompt = session.systemPrompt.join("\n");
+		return {
+			markers: [...new Set(prompt.match(/\b(?:RULE|CONTEXT|AGENTS)_v\d/g))].sort(),
+			skill: session.skills.find(skill => skill.name === "probe")?.description,
+		};
+	};
+	const v1 = { markers: ["CONTEXT_v1", "RULE_v1"], skill: "SKILL_v1" };
+	for (const session of [child, grandchild, pinned]) {
+		await session.foldHead();
+		expect(seen(session)).toEqual(v1);
+	}
+
+	await write("v2");
+	mainContext = contextFiles("v2");
+	await main.reloadContext();
+	expect(await main.reloadSubagents()).toEqual({ reloaded: 3, changed: 2, failed: [] });
+
+	const v2 = { markers: ["CONTEXT_v2", "RULE_v2"], skill: "SKILL_v2" };
+	expect(seen(child)).toEqual(v2);
+	expect(seen(grandchild)).toEqual(v2);
+	// Lists another caller fixed stay fixed.
+	expect(seen(pinned)).toEqual(v1);
+
+	// `/reload tree` in the child's own view.
+	await write("v3");
+	mainContext = contextFiles("v3");
+	await main.reloadContext();
+	await child.reloadContext();
+	await child.reloadSubagents();
+	const v3 = { markers: ["CONTEXT_v3", "RULE_v3"], skill: "SKILL_v3" };
+	expect(seen(child)).toEqual(v3);
+	expect(seen(grandchild)).toEqual(v3);
+
+	// A parent that cannot answer leaves the child on what it has.
+	main.inheritableContext = async () => {
+		throw new Error("parent is gone");
+	};
+	expect((await main.reloadSubagents()).failed).toEqual([]);
+	expect(seen(child)).toEqual(v3);
+});
+
 it("keeps a Settings-only extension rule across rebuilds only in the session that enables it", async () => {
 	await using disabledKit = newKit();
 	await using enabledKit = newKit();
@@ -138,12 +225,12 @@ it("keeps a Settings-only extension rule across rebuilds only in the session tha
 		disableExtensionDiscovery: false,
 	});
 
-	await enabled.refreshBaseSystemPrompt();
+	await enabled.proposeHeadRefresh();
 	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
 	expect(await enabled.resetSessionContext()).toBeTruthy();
 	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
 
 	// The newer, enabled session still owns the process binding.
-	await disabled.refreshBaseSystemPrompt();
+	await disabled.proposeHeadRefresh();
 	expect(disabled.systemPrompt.join("\n")).not.toContain("OVERLAY_EXT_RULE");
 });

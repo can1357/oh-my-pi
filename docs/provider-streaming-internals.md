@@ -241,7 +241,7 @@ Observed behavior in current implementation:
 - malformed SSE framing or chunk JSON surfaces as an exception or stream `error` event
 - malformed Codex SSE JSON/framing throws from the local SSE reader
 - providers do not resume from an individual malformed chunk. Depending on the provider and whether any replay-unsafe output has been emitted, a bounded provider-owned request retry may start a fresh attempt for transient transport or malformed-envelope failures.
-- provider-owned recovery includes bounded empty-completion retries and capability fallbacks such as retrying without rejected strict-tool fields; Azure also has one replay-safe transient provider-error retry
+- provider-owned recovery includes bounded empty-completion retries and capability fallbacks such as retrying without rejected strict-tool fields; Azure also has one replay-safe transient provider-error retry, which skips a transient HTTP error response the transport already retried or declined to retry
 - Codex can fall back from websocket to SSE only before replay-unsafe output is emitted
 - `AgentSession` separately handles message-level auto-retry; it does not replay a stream from the failed chunk
 
@@ -270,7 +270,8 @@ win over environment values; `0` disables that watchdog. Generic transports use
 `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS` and `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS`.
 Without an OpenAI-specific first-event override, their first-event budget is
 floored at the resolved idle budget. Catalog compat can supply provider/model
-fallbacks, including unbounded first-event waits on local backends.
+fallbacks, including unbounded first-event waits on local serving engines; a
+loopback base URL alone does not lift the first-event deadline.
 
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.

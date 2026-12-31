@@ -74,7 +74,7 @@ export type WhitespaceMode = "off" | "whitespace" | "formatting";
 export interface DiffBuildOptions {
 	/** Whitespace handling; defaults to `off`. */
 	whitespace?: WhitespaceMode;
-	/** Exact runs/hunks already computed by the native streaming differ. */
+	/** Runs/hunks already computed by the native streaming differ. */
 	streamResult?: DiffStreamResult;
 }
 

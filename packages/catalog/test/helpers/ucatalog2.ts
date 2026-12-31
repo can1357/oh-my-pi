@@ -1,11 +1,11 @@
 import { afterEach } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import type { Api, FetchImpl, ModelSpec, Provider } from "@oh-my-pi/pi-catalog/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import type { Api, FetchImpl, ModelSpec, Provider } from "@oh-my-pi/pi-catalog/types";
 import { compileCompatRules } from "../../scripts/compat-compiler";
+import { withTempDir } from "./ucatalog1";
+
+export { withTempDir };
 
 export interface FetchCall {
 	url: string;
@@ -65,16 +65,6 @@ export function spec<TApi extends Api>(
 		maxTokens: null,
 		...overrides,
 	} as ModelSpec<TApi>;
-}
-
-/** Runs `body` with a fresh temp directory removed afterwards. */
-export async function withTempDir<T>(body: (dir: string) => Promise<T>): Promise<T> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-ucatalog2-"));
-	try {
-		return await body(dir);
-	} finally {
-		await removeWithRetries(dir);
-	}
 }
 
 /** The compiled KDL rules for `provider`, with its seed rows served by `api` built into models. */

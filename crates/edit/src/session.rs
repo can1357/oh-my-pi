@@ -112,6 +112,8 @@ pub struct FileOutcome {
 	pub text:               String,
 	/// `before` parsed and `after` does not (`omp_ast` summary).
 	pub parse_regressed:    bool,
+	/// Operations rejected while the payload's others applied.
+	pub rejection:          Option<String>,
 }
 
 /// Whole-call apply outcome.
@@ -486,6 +488,7 @@ impl Session {
 				warnings: file.warnings.clone(),
 				text,
 				parse_regressed,
+				rejection: file.rejection.clone(),
 			});
 		}
 

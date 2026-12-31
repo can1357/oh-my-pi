@@ -62,6 +62,35 @@ describe("traceCommands", () => {
 		expect(shellStep(trace)).toBe(step);
 	});
 
+	it("shows a pipeline of simple commands whole, never the filter that started or ended last", async () => {
+		const pipeline = "cargo build 2>&1 | head -30";
+		const running: ShellTrace = {
+			v: 1,
+			seq: 2,
+			t_ns: 10,
+			script: pipeline,
+			units: [
+				{
+					at: 0,
+					line: 1,
+					nodes: [
+						{ k: "and_or", state: "running", lo: 0, hi: pipeline.length },
+						{ k: "pipeline", state: "running", lo: 0, hi: pipeline.length, p: 0 },
+						{ k: "simple", state: "running", lo: 0, hi: 16, p: 1, live: 1, at: 1 },
+						{ k: "simple", state: "running", lo: 19, hi: pipeline.length, p: 1, live: 1, at: 2 },
+					],
+				},
+			],
+		};
+		expect(shellStep(running)).toBe(pipeline);
+
+		const run = (script: string) => executeBash(script, { cwd: dir, timeout: 10_000, onTrace: () => {} });
+		const settled = await run("cd .; grep foo a.txt | head -1; cat a.txt | tail -1");
+		expect(shellStep(settled.trace)).toBe("cat a.txt | tail -1");
+		const loop = await run("for f in a.txt; do cat $f; done | tail -1");
+		expect(shellStep(loop.trace)).toBe("tail -1");
+	});
+
 	it("highlights one slow iteration, never the loop's cumulative runtime", () => {
 		const second = 1e9;
 		const trace: ShellTrace = {

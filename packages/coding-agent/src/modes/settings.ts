@@ -1,12 +1,15 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
+	COMPOSER_BAR_ITEMS,
 	CONTEXT_LINE_MODE_VALUES,
 	CUSTOM_STATUS_LINE_DEFAULTS,
+	DEFAULT_COMPOSER_BAR,
 	STATUS_LINE_PRESET_VALUES,
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
@@ -142,6 +145,16 @@ export const cfgColorBlindMode = register({
 });
 effect(cfgColorBlindMode, setColorBlindMode);
 
+/** The theme preferences `settings` holds, for standalone commands that start the theme themselves. */
+export function themePreferences(settings: Settings): ThemePreferences {
+	return {
+		symbolPreset: cfgSymbolPreset.get(settings),
+		colorBlindMode: cfgColorBlindMode.get(settings),
+		dark: cfgThemeDark.get(settings),
+		light: cfgThemeLight.get(settings),
+	};
+}
+
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
@@ -180,6 +193,44 @@ export const cfgComposerProviderIcon = register({
 		label: "Provider Icon",
 		description:
 			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
+	},
+});
+
+export const cfgComposerBar = register({
+	id: "composer.bar",
+	type: "array",
+	default: [...DEFAULT_COMPOSER_BAR],
+	items: { values: COMPOSER_BAR_ITEMS, label: "composer bar item" },
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Composer Bar",
+		description:
+			"What the native composer bar (Tern's) shows beside the model, effort and Send. The folder, branch and pull request keep their place before the rest and the cost its place after them; the rest show left to right in this order, and when the bar is too narrow, the last ones go first",
+		options: [
+			{ value: "mode", label: "Mode", description: "Plan, a goal and its budget, a loop and its limit" },
+			{ value: "path", label: "Folder", description: "Where the session works; click to move it" },
+			{ value: "git", label: "Branch", description: "The branch and what changed" },
+			{ value: "pr", label: "Pull request", description: "The branch's pull request" },
+			{ value: "cost", label: "Cost", description: "What the session spent" },
+			{ value: "usage", label: "Plan usage", description: "Your subscription's limits" },
+			{ value: "tree", label: "Session tree", description: "Where you are when off the latest turn" },
+			{ value: "cache", label: "Prompt cache", description: "Whether the next message reads from cache" },
+			{ value: "cache_hit", label: "Cache hit rate" },
+			{ value: "cache_read", label: "Cache reads" },
+			{ value: "cache_write", label: "Cache writes" },
+			{ value: "token_total", label: "Tokens" },
+			{ value: "token_in", label: "Input tokens" },
+			{ value: "token_out", label: "Output tokens" },
+			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
+			{ value: "time", label: "Clock" },
+			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
+			{ value: "collab", label: "Collab", description: "Who shares the session" },
+			{ value: "stream", label: "Stream", description: "Viewers of a streamed session" },
+			{ value: "hostname", label: "Host" },
+			{ value: "session", label: "Session ID" },
+		],
+		ordered: true,
 	},
 });
 
@@ -341,6 +392,29 @@ export const cfgTerminalShowImages = register({
 		label: "Show Inline Images",
 		description: "Render images inline in the terminal",
 		condition: "hasImageProtocol",
+	},
+});
+
+export const cfgImagesEvictionStep = register({
+	id: "images.evictionStep",
+	type: "number",
+	default: 25,
+	ui: {
+		tab: "appearance",
+		group: "Images",
+		label: "Image and Audio Eviction Step",
+		description:
+			"When a conversation holds more images, image bytes or decoded audio than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image or recording past the limit.",
+		options: [
+			{
+				value: "0",
+				label: "0%",
+				description: "Drop exactly what is over; a cache break per new image or recording",
+			},
+			{ value: "10", label: "10%", description: "Small steps" },
+			{ value: "25", label: "25%", description: "Default" },
+			{ value: "50", label: "50%", description: "Large steps; fewest cache breaks" },
+		],
 	},
 });
 
@@ -539,7 +613,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report whether the agent is working, waiting on you, done, or failed over OSC 7501, for terminal tab indicators and agent inboxes",
+			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes",
 	},
 });
 
@@ -688,7 +762,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501",
 	},
 });
 
@@ -1042,6 +1116,26 @@ export const cfgDisplayCacheMissMarker = register({
 	},
 });
 
+export const cfgDisplayRequestStatusDelaySeconds = register({
+	id: "display.requestStatusDelaySeconds",
+	type: "number",
+	default: 60,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Request Status Delay",
+		description:
+			"Seconds a reply may show no progress before a line under it explains what its provider request is doing (waiting, retrying, or receiving no data)",
+		options: [
+			{ value: "20", label: "20 seconds" },
+			{ value: "30", label: "30 seconds" },
+			{ value: "60", label: "1 minute" },
+			{ value: "120", label: "2 minutes" },
+			{ value: "300", label: "5 minutes" },
+		],
+	},
+});
+
 export const cfgDisplayShellVisualization = register({
 	id: "display.shellVisualization",
 	type: "boolean",
@@ -1160,13 +1254,40 @@ export const cfgInterruptMode = register({
 export const cfgBtwInject = register({
 	id: "btw.inject",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"When /btw gets an actionable request, correction, or preference for the main session, offer a drafted steer in <inject> tags to send with a click or Alt+I (app.btw.inject)",
+	},
+});
+
+export const cfgBtwTernActions = register({
+	id: "btw.ternActions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "/btw and Aside Tern Actions",
+		description:
+			"In Tern, let /btw and aside answers open new blocks, tabs, sessions and files when you ask. They never launch a command in them, or type into, move or close blocks",
+	},
+});
+
+export const cfgSteeringTarget = register({
+	id: "steeringTarget",
+	type: "enum",
+	values: ["steer", "aside"] as const,
+	default: "steer",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Steering Target",
+		description:
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 
@@ -1623,6 +1744,26 @@ export const cfgPasteLargeMenuThreshold = register({
 			{ value: "250", label: "250 lines" },
 			{ value: "500", label: "500 lines" },
 			{ value: "1000", label: "1000 lines" },
+		],
+	},
+});
+
+export const cfgPasteAutoFileThreshold = register({
+	id: "paste.autoFileThreshold",
+	type: "number",
+	default: 2000,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Prefer File for Large Pastes",
+		description:
+			'For pastes over this many lines, the large-paste menu lists "Attach as local file" first and selects it. 0 keeps the usual order.',
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "500", label: "500 lines" },
+			{ value: "1000", label: "1000 lines" },
+			{ value: "2000", label: "2000 lines" },
+			{ value: "5000", label: "5000 lines" },
 		],
 	},
 });

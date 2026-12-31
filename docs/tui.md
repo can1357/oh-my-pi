@@ -129,7 +129,7 @@ A `<canvas>` receives reports over its painted rows through `onMouse(event)`. `r
 ## Focus, overlays, and cursor
 
 - The surface tracks one focused node; both backends draw the caret/focus ring there and route keys to it.
-- `ctx.ui.custom(factory)` without options shows the view in place of the composer; `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close(), isFocused() }`; `isFocused()` reports whether keyboard focus is on the overlay or a node inside it.
+- `ctx.ui.custom(factory)` without options shows the view in place of the composer (in Tern, right above it: the composer folds to one row under the view while the view holds the keys); `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close(), isFocused() }`; `isFocused()` reports whether keyboard focus is on the overlay or a node inside it.
 - An `editor`/`input` node places the terminal cursor itself; rows objects have no cursor.
 
 ### Built-in full-screen surfaces
@@ -158,7 +158,7 @@ type ExtensionCustomFactory<T> = (
 Behavior in interactive mode (`extension-ui-controller.ts`):
 
 - Saves composer text.
-- Without `options.overlay`, shows your view in place of the composer; with it, as an overlay (`fullscreen` for the alternate screen).
+- Without `options.overlay`, shows your view in place of the composer (Tern keeps the composer, folded under it); with it, as an overlay (`fullscreen` for the alternate screen).
 - `options.onHandle` receives the overlay handle.
 - `options.signal` aborts the flow and rejects its promise with the signal's reason (or `AbortError`); a view returned after cancellation is disposed rather than mounted.
 - Focuses your view: a node root takes focus (handle keys with `onKey`); a rows object gets raw input in `handleInput`.

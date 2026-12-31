@@ -73,6 +73,23 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
 	return isUserQueuedMessage(message) && !("attribution" in message && message.attribution === "agent");
 }
 
+/**
+ * Query text of the user's own submission in a queued batch about to be delivered: its prompts' text, joined.
+ * `""` when the submission carries no text (an image alone); `undefined` when the batch holds no user-authored
+ * prompt, so it owes no cold-resume or model-switch compaction pass.
+ */
+export function queuedSubmissionQuery(messages: readonly AgentMessage[]): string | undefined {
+	const texts: string[] = [];
+	let submitted = false;
+	for (const message of messages) {
+		if (!isUserAuthoredQueuedMessage(message)) continue;
+		submitted = true;
+		const text = queuedTextContent(message);
+		if (text) texts.push(text);
+	}
+	return submitted ? texts.join("\n\n") : undefined;
+}
+
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 
@@ -106,7 +123,12 @@ export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
-	if (message.role !== "custom" || message.display !== false) return false;
+	return message.role === "custom" && isUserCompanionNotice(message);
+}
+
+/** Shared by the pending queue and its on-disk representation. Visibility alone isn't ownership. */
+export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" | "display" | "attribution">): boolean {
+	if (message.display !== false) return false;
 	if (message.customType === SESSION_AGENT_NOTICE_TYPE) return true;
 	return (
 		message.attribution === "user" &&

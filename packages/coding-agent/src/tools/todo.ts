@@ -60,15 +60,13 @@ const InitListEntry = type({
 
 const todoSchema = type({
 	op: TodoOp,
-	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe(
-		"exact task text, never an index or ID; array targets several (not start)",
-	),
+	"list?": InitListEntry.array(),
+	"task?": type("string | string[]"),
 	"phase?": type("string"),
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
-	"items?": type("string").array().describe("tasks for flat init or append"),
+	"items?": type("string").array(),
 });
 
 type TodoParams = TodoSchema;
@@ -372,15 +370,13 @@ function isEncodedContainer(content: string): boolean {
 	}
 }
 
-/** Reject task entries that are not plain text; returns whether any were found. */
-function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean {
+/** Reject task entries that are not plain text, naming the op's accepted shape; returns whether any were found. */
+function rejectNonTextTasks(items: readonly string[], shapeHint: string, errors: string[]): boolean {
 	let rejected = false;
 	for (const content of items) {
 		if (!isEncodedContainer(content)) continue;
 		const preview = content.length > 80 ? `${content.slice(0, 80)}…` : content;
-		errors.push(
-			`Task entries must be plain strings, got ${preview}; group tasks into phases with list: [{phase, items: [...]}]`,
-		);
+		errors.push(`Task entries must be plain strings, got ${preview}; ${shapeHint}`);
 		rejected = true;
 	}
 	return rejected;
@@ -388,6 +384,8 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
+
+const APPEND_SHAPE_HINT = 'append wants items: ["task", ...] and optional phase: "Name" (one phase per call)';
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
@@ -413,7 +411,7 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	const seenPhases = new Set<string>();
 	const seenTasks = new Set<string>();
 	for (const listEntry of list) {
-		if (rejectNonTextTasks(listEntry.items, errors)) continue;
+		if (rejectNonTextTasks(listEntry.items, INIT_SHAPE_HINT, errors)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
 		if (seenPhases.has(name)) {
 			errors.push(`Duplicate phase "${name}" in init list`);
@@ -433,15 +431,11 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 }
 
 function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
-	if (entry.phase === "") {
-		errors.push("Missing phase name for append operation");
-		return phases;
-	}
 	if (!entry.items || entry.items.length === 0) {
 		errors.push("Missing items for append operation");
 		return phases;
 	}
-	if (rejectNonTextTasks(entry.items, errors)) return phases;
+	if (rejectNonTextTasks(entry.items, APPEND_SHAPE_HINT, errors)) return phases;
 
 	// Validate the whole batch before mutating so a failing op reports every
 	// duplicate and leaves nothing half-applied.
@@ -456,9 +450,11 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	}
 	if (hasDuplicate) return phases;
 
-	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
+	// A blank `phase` is how schema-filling models spell "omitted"; both pick the default phase.
+	const requested = entry.phase?.trim() ? entry.phase : undefined;
+	const active = requested === undefined ? nextActionableTask(phases) : undefined;
 	const name =
-		entry.phase ??
+		requested ??
 		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, name);
@@ -552,30 +548,60 @@ function inferTodoOp(args: Record<string, unknown>, hasExistingPhases: boolean):
 	return undefined;
 }
 
+const MAX_ENCODED_OP_DEPTH = 3;
+
 /**
- * Validate execute-time arguments, repairing an omitted `op`. The tool sets
- * `lenientArgValidation`, so the agent loop hands `execute()` the raw
- * arguments when schema validation fails; the only failure repaired here is
- * a missing `op` alongside an unambiguous payload (models routinely send
- * `{list:[...]}` with no op). Anything else returns the schema error text
- * for a normal model retry.
+ * Models occasionally JSON-encode the whole operation into `op`
+ * (`{op: "{\"op\":\"init\",\"list\":[...]}"}`) instead of sending its fields at
+ * the top level. Unwrap that object so validation sees the shape they meant.
+ */
+function unwrapEncodedOp(raw: unknown): unknown {
+	let args = raw;
+	for (let depth = 0; depth < MAX_ENCODED_OP_DEPTH; depth++) {
+		if (!isRecord(args) || typeof args.op !== "string") break;
+		const trimmed = args.op.trim();
+		if (!trimmed.startsWith("{")) break;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			break;
+		}
+		if (!isRecord(parsed)) break;
+		const { op: _encoded, ...outer } = args;
+		args = { ...outer, ...parsed };
+	}
+	return args;
+}
+
+/**
+ * Validate execute-time arguments, repairing shapes models routinely send: an
+ * omitted `op` alongside an unambiguous payload (`{list:[...]}`), or the whole
+ * operation JSON-encoded into `op`. The tool sets `lenientArgValidation`, so
+ * the agent loop hands `execute()` the raw arguments when schema validation
+ * fails. Anything else returns the schema error text for a normal model retry.
  */
 function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntryValue | string {
+	const args = unwrapEncodedOp(raw);
 	// Undeclared keys are otherwise dropped silently, so `{op:"init", tasks:[...]}`
 	// would fail as "missing list" without telling the model which key was wrong.
-	if (isRecord(raw) && (raw.op === "init" || raw.op === "append")) {
-		const unknown = Object.keys(raw).filter(key => !TODO_FIELDS.has(key));
+	if (isRecord(args) && (args.op === "init" || args.op === "append")) {
+		const unknown = Object.keys(args).filter(key => !TODO_FIELDS.has(key));
 		if (unknown.length > 0) {
 			const names = unknown.map(key => `"${key}"`).join(", ");
-			return `Invalid todo arguments: unknown field ${names}; ${raw.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
+			return `Invalid todo arguments: unknown field ${names}; ${args.op === "init" ? INIT_SHAPE_HINT : APPEND_SHAPE_HINT}`;
+		}
+		// `list` is init-only: ignoring it would drop its tasks. An empty one is a filled-in unused param.
+		if (args.op === "append" && Array.isArray(args.list) && args.list.length > 0) {
+			return `Invalid todo arguments: list is only for init; ${APPEND_SHAPE_HINT}`;
 		}
 	}
-	const direct = todoSchema(raw);
+	const direct = todoSchema(args);
 	if (!(direct instanceof type.errors)) return direct;
-	if (isRecord(raw) && raw.op === undefined) {
-		const inferred = inferTodoOp(raw, hasExistingPhases);
+	if (isRecord(args) && args.op === undefined) {
+		const inferred = inferTodoOp(args, hasExistingPhases);
 		if (inferred) {
-			const repaired = todoSchema({ ...raw, op: inferred });
+			const repaired = todoSchema({ ...args, op: inferred });
 			if (!(repaired instanceof type.errors)) return repaired;
 		}
 	}

@@ -24,6 +24,15 @@ export function routedLinkSchemes(): readonly string[] {
 	return linkSchemes();
 }
 
+/**
+ * The routed link schemes an `md` node draws as claimed links (reactive): its own `links` (a thought's
+ * `links: []`) narrow the routed set, never widen it, so a click always lands on a scheme the host handles.
+ */
+export function nodeLinkSchemes(own: readonly string[] | undefined): readonly string[] {
+	const routed = linkSchemes();
+	return own === undefined ? routed : own.filter(scheme => routed.includes(scheme));
+}
+
 /** Set the link schemes the host routes (lowercase, without `:`); `md` blocks repaint on a change. */
 export function setLinkSchemes(schemes: Iterable<string>): void {
 	const next = [...new Set(schemes)].sort();
@@ -36,7 +45,7 @@ definePainter("md", (node, cx) => {
 	const text = props.text ?? "";
 	if (!text.trim()) return EMPTY_BLOCK;
 	const stream = props.stream === true;
-	const schemes = linkSchemes();
+	const schemes = nodeLinkSchemes(props.links);
 	const frame = renderMarkdownFrame(text, cx.width, {
 		theme: cx.theme,
 		stream,

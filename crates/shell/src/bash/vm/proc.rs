@@ -6,7 +6,7 @@ use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::state::Scope;
-pub use crate::bash::store::{Job, JobState};
+pub use crate::bash::store::{Job, JobOrigin, JobState};
 use crate::bash::{
 	Image,
 	event::{OriginChain, ResolvedKind, WaitKey},
@@ -89,6 +89,9 @@ pub struct Vproc {
 	/// all go back to their pre-trap values once the trap's frame is popped,
 	/// so without this the trap could start a second time.
 	pub exit_trap_run:   bool,
+	/// Runs a `>( … )` or a coprocess: its input is fd 0, which it may still
+	/// be reading when the shell that started it is gone.
+	pub reader:          bool,
 	/// Background jobs not yet waited for or reported, current/previous
 	/// job and the `SIGCHLD` trap runs owed.
 	pub jobs:            JobTable,
@@ -485,7 +488,7 @@ impl JobTable {
 			control,
 			notified: false,
 			nohup: false,
-			inherited: false,
+			origin: JobOrigin::Own,
 			wd,
 			os_pid: None,
 		});
@@ -614,11 +617,7 @@ impl JobTable {
 		let mut found = JobLookup::None;
 		for job in self.list.iter().rev() {
 			let hit = if substring {
-				name.is_empty()
-					|| job
-						.text
-						.windows(name.len())
-						.any(|w| w.eq_ignore_ascii_case(name))
+				crate::ascii::contains_ignore_case(&job.text, name)
 			} else {
 				job.text.starts_with(name)
 			};

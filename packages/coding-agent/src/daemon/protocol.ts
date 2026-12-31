@@ -28,7 +28,10 @@ export const DAEMON_PTY_COLUMNS = 120;
 export const DAEMON_PTY_ROWS = 40;
 /** Readiness and wait regexes match line anchors within accumulated output. */
 export const DAEMON_OUTPUT_PATTERN_FLAGS = "mu";
-/** How long restored units wait for their clients to reconnect before idle timers resume. */
+/**
+ * How long restored units wait for their clients to reconnect before idle timers resume, and how
+ * long a session claim waits for its process to take it back after its connection or daemon went away.
+ */
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 /** Env var overriding {@link DAEMON_RESUME_LEASE_GRACE_MS} (milliseconds) in the daemon; for tests. */
 export const DAEMON_RESUME_LEASE_GRACE_ENV = "OMP_DAEMON_RESUME_LEASE_GRACE_MS";
@@ -36,6 +39,19 @@ export const DAEMON_RESUME_LEASE_GRACE_ENV = "OMP_DAEMON_RESUME_LEASE_GRACE_MS";
 export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
 /** Env var overriding {@link DAEMON_IDLE_EXIT_GRACE_MS} (milliseconds) in the daemon; documented in `docs/environment-variables.md`. */
 export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
+
+/**
+ * Milliseconds from env var `name`, parsed as a JavaScript number: `1e6` reads as `1000000`,
+ * `2.5` as `2.5`. When `allowInfinite` is set, `-1` returns `Infinity` (never expire); `0`,
+ * negative values, blank, non-finite, non-numeric, and unset values use `fallback`.
+ */
+export function graceMsFromEnv(name: string, fallback: number, options?: { allowInfinite?: boolean }): number {
+	const raw = process.env[name]?.trim();
+	if (!raw) return fallback;
+	const graceMs = Number(raw);
+	if (options?.allowInfinite && graceMs === -1) return Number.POSITIVE_INFINITY;
+	return Number.isFinite(graceMs) && graceMs > 0 ? graceMs : fallback;
+}
 
 export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";
 

@@ -10,14 +10,15 @@ const ENGINE: SloppyEngine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 
 
 #[tokio::test]
 async fn wrapped_and_bare_updates_have_the_same_targets_preview_and_written_bytes() {
-	for begin in ["*** Begin Patch\n", ""] {
+	for (begin, end) in [("*** Begin Patch\n", "\n*** End Patch"), ("", "\n*** End Patch"), ("", "")]
+	{
 		let ws = Workspace::new(EditMode::Sloppy);
 		ws.write("a.txt", "\u{feff}same\r\n*** Update File: literal\r\nsame\r\n");
 		ws.write("b.txt", "first\nkeep\nlast");
 		let input = format!(
 			"{begin}*** Update File: a.txt\n@@\n *** Update File: \
 			 literal\n-same\n+⟪literal│marker⟫\n+*** Find\n++++ addition  \n*** Update File: \
-			 b.txt\n@@\n-first\n@@\n last\n+new\n*** End Patch"
+			 b.txt\n@@\n-first\n@@\n last\n+new{end}"
 		);
 		let inspection = ENGINE.inspect(&ArgSnapshot {
 			input: Some(input.clone()),

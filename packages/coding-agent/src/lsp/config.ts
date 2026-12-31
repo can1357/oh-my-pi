@@ -1,6 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, pathIsWithinLexical, type WhichOptions } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	isRecord,
+	logger,
+	pathIsWithin,
+	pathIsWithinLexical,
+	WhichCachePolicy,
+	type WhichOptions,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
@@ -20,8 +28,9 @@ export interface LspConfig {
 	idleTimeoutMs?: number;
 	/**
 	 * Servers whose root markers are not in the session cwd itself. Inside the cwd (a monorepo
-	 * package whose `package.json` or `go.mod` sits in a subdirectory), each joins `servers` the
-	 * first time a file is looked up below a directory holding one of its markers. Files outside
+	 * package whose `package.json` or `go.mod` sits in a subdirectory, a marker created after the
+	 * config loaded, or one above a cwd that is a project subdirectory), each joins `servers` the
+	 * first time a file is looked up whose nearest ancestor holds one of its markers. Files outside
 	 * the cwd get the servers their nearest marker directory has markers for, resolved from PATH only:
 	 * a project the agent merely touches is not trusted to supply binaries the way the session cwd is.
 	 */
@@ -39,6 +48,8 @@ interface NestedServers {
 	servers: Record<string, ServerConfig>;
 	/** Every nested server, resolved per project for files outside `cwd`. */
 	candidates: Readonly<Record<string, ServerConfig>>;
+	/** Files that triggered nested activation inside `cwd`, replayed on config refresh. */
+	activationFiles: Set<string>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
@@ -47,6 +58,8 @@ interface NestedServers {
 interface ProjectServers {
 	servers: Record<string, ServerConfig>;
 	unresolved: Record<string, ServerConfig>;
+	/** Candidates whose markers the directory held when this was built; another one's marker appeared since. */
+	considered: ReadonlySet<string>;
 }
 
 // =============================================================================
@@ -235,15 +248,7 @@ export function hasRootMarkers(cwd: string, markers: string[]): boolean {
  * Check whether any ancestor directory of a file is an LSP project root.
  */
 export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
-	if (markers.length === 0) return false;
-
-	let dir = path.dirname(path.resolve(filePath));
-	while (true) {
-		if (hasRootMarkers(dir, markers)) return true;
-		const parent = path.dirname(dir);
-		if (parent === dir) return false;
-		dir = parent;
-	}
+	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
 }
 
 // =============================================================================
@@ -503,9 +508,12 @@ export const DEFAULT_LSP_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectCon
 /** User-level sources only: what the idle checker falls back to when no session loaded a config for a cwd. */
 const USER_ONLY_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: false, localBinaries: false };
 
-/** Lookup roots for project-local binaries: none when the policy forbids them. */
+/**
+ * Lookup roots for project-local binaries (none when the policy forbids them), searching PATH
+ * fresh so an explicit reload sees servers installed or removed since the last config load.
+ */
 function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): ResolveCommandOptions {
-	return { localRoots: policy.localBinaries ? roots : [] };
+	return { localRoots: policy.localBinaries ? roots : [], cache: WhichCachePolicy.Fresh };
 }
 
 export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
@@ -550,7 +558,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map() },
+		nested: { cwd, servers: nested, candidates: { ...nested }, activationFiles: new Set(), external: new Map() },
 		unresolved,
 		policy,
 	};
@@ -562,25 +570,23 @@ function isInside(filePath: string, cwd: string): boolean {
 }
 
 /**
- * The nearest directory from `filePath` upward that holds one of `markers`, or
- * null when none does. Files inside `cwd` stop below it (it lacks the markers,
- * or the server would not be nested); files outside it search to the filesystem root.
+ * The nearest directory from `filePath` upward to the filesystem root that holds one of
+ * `markers`, or null when none does. The session cwd and its ancestors count: a marker
+ * created there after the config loaded, or above a cwd that is a project subdirectory.
  */
-function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): string | null {
-	let dir = path.dirname(path.resolve(filePath));
-	const stop = isInside(dir, cwd) ? path.resolve(cwd) : null;
-	while (dir !== stop) {
+function nearestRootMarkerDir(filePath: string, markers: string[]): string | null {
+	let dir = path.dirname(filePath);
+	while (true) {
 		if (hasRootMarkers(dir, markers)) return dir;
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
 	}
-	return null;
 }
 
 /**
  * Enable the nested servers that claim `filePath`, a file inside the session cwd, and have a
- * root marker between it and the cwd, resolving their binary from that project first.
+ * root marker above it, resolving their binary from the nearer of that project and the cwd first.
  */
 function activateNestedServers(config: LspConfig, filePath: string): void {
 	const nested = config.nested;
@@ -589,13 +595,15 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	let projectDir: string | undefined;
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
-		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
+		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
+		nested.activationFiles.add(filePath);
+		const localRoots = isInside(markerDir, nested.cwd) ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
 		const resolved = resolveCommand(
 			serverConfig.command,
 			nested.cwd,
-			localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
+			localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, localRoots),
 		);
 		if (!resolved) {
 			(config.unresolved ??= {})[name] = serverConfig;
@@ -609,22 +617,37 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	Object.assign(config.servers, activated);
 }
 
-/** The servers of the project at `markerDir`, outside the session cwd, resolved from PATH on first use. */
-function projectServers(nested: NestedServers, markerDir: string): ProjectServers {
-	let project = nested.external.get(markerDir);
-	if (project) return project;
-	project = { servers: {}, unresolved: {} };
-	for (const name in nested.candidates) {
-		const serverConfig = nested.candidates[name];
-		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
-		// No local roots: `.venv/bin` or `node_modules/.bin` of an arbitrary directory never runs.
-		const resolved = resolveCommand(serverConfig.command, markerDir, { localRoots: [] });
-		if (resolved) project.servers[name] = { ...serverConfig, resolvedCommand: resolved };
-		else project.unresolved[name] = serverConfig;
-	}
-	selectTypescriptServer(project.servers, markerDir);
+/**
+ * The servers of the project at `markerDir`, outside the session cwd, resolved from PATH on first
+ * use by `name` (whose marker the directory holds), and again once a marker for `name` appears there.
+ */
+function projectServers(nested: NestedServers, markerDir: string, name: string): ProjectServers {
+	const cached = nested.external.get(markerDir);
+	if (cached?.considered.has(name)) return cached;
+	const project = resolveProjectServers(nested, markerDir);
 	nested.external.set(markerDir, project);
 	return project;
+}
+
+/** Resolve servers at a known project outside the session cwd, without trusting its local binaries. */
+function resolveProjectServers(nested: NestedServers, markerDir: string): ProjectServers {
+	const servers: Record<string, ServerConfig> = {};
+	const unresolved: Record<string, ServerConfig> = {};
+	const considered = new Set<string>();
+	for (const candidate in nested.candidates) {
+		const serverConfig = nested.candidates[candidate];
+		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
+		considered.add(candidate);
+		// No local roots: `.venv/bin` or `node_modules/.bin` of an arbitrary directory never runs.
+		const resolved = resolveCommand(serverConfig.command, markerDir, {
+			localRoots: [],
+			cache: WhichCachePolicy.Fresh,
+		});
+		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved };
+		else unresolved[candidate] = serverConfig;
+	}
+	selectTypescriptServer(servers, markerDir);
+	return { servers, unresolved, considered };
 }
 
 /**
@@ -638,8 +661,8 @@ function externalProjects(config: LspConfig, filePath: string): Array<[string, S
 	for (const name in nested.candidates) {
 		const serverConfig = nested.candidates[name];
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
-		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
-		projects.push([name, serverConfig, markerDir === null ? null : projectServers(nested, markerDir)]);
+		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
+		projects.push([name, serverConfig, markerDir === null ? null : projectServers(nested, markerDir, name)]);
 	}
 	return projects;
 }
@@ -686,6 +709,30 @@ export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOU
 	return config;
 }
 
+/** Reread config and re-resolve previously discovered projects before reload compares client identities. */
+export function refreshConfig(cwd: string, policy: LspSourcePolicy): LspConfig {
+	const previous = configCache.get(cwd)?.get(policyKey(policy))?.nested;
+	configCache.delete(cwd);
+	const config = getConfig(cwd, policy);
+	const nested = config.nested;
+	if (previous && nested) {
+		for (const file of previous.activationFiles) activateNestedServers(config, file);
+		for (const dir of previous.external.keys()) nested.external.set(dir, resolveProjectServers(nested, dir));
+	}
+	return config;
+}
+
+/** Current client configurations, including those lazily resolved for projects outside the session cwd. */
+export function resolvedServerConfigs(config: LspConfig): ServerConfig[] {
+	const servers = Object.values(config.servers);
+	if (config.nested) {
+		for (const { servers: projectServers } of config.nested.external.values()) {
+			for (const name in projectServers) servers.push(projectServers[name]);
+		}
+	}
+	return servers;
+}
+
 /**
  * Idle timeout for clients rooted at `cwd`. Clients are shared across sessions, so this takes the
  * shortest positive timeout any session's loaded config set; with none loaded, user-level config decides.
@@ -711,10 +758,11 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
 // =============================================================================
 
 /**
- * Find all servers that can handle a file based on extension.
- * Returns servers sorted with primary (non-linter) servers first.
+ * Find all servers that can handle a file (absolute, or relative to the session cwd) based on
+ * extension. Returns servers sorted with primary (non-linter) servers first.
  */
-export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
+export function getServersForFile(config: LspConfig, file: string): Array<[string, ServerConfig]> {
+	const filePath = path.resolve(config.nested?.cwd ?? "", file);
 	activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
@@ -738,7 +786,8 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
  * Why no server handles `filePath`: each server that claims its file type and
  * what it lacks (a binary on PATH, or a root marker above the file).
  */
-export function describeMissingServers(config: LspConfig, filePath: string): string {
+export function describeMissingServers(config: LspConfig, file: string): string {
+	const filePath = path.resolve(config.nested?.cwd ?? "", file);
 	const ext = path.extname(filePath) || path.basename(filePath);
 	const reasons: string[] = [];
 	for (const [name, serverConfig] of Object.entries(config.unresolved ?? {})) {

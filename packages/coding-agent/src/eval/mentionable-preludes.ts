@@ -6,18 +6,20 @@
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgBrowserEnabled } from "../tools/browser/settings";
-import { cfgComputerEnabled } from "../tools/settings";
+import { cfgComputerEnabled, cfgMediaEnabled } from "../tools/settings";
 import type { EvalPreludeDefinition } from "./preludes";
 
 /** A prelude a mention switches on. */
 export interface MentionablePrelude {
 	/** Its {@link EvalPreludeDefinition.name}, eval global, and `help://eval/<name>` topic. */
 	readonly name: string;
-	/** Palette row title. */
+	/** Palette row title and mention chip label. */
 	readonly label: string;
 	readonly description: string;
-	/** Native icon name, also its theme glyph (`symbols.icon`). */
+	/** Native icon name. */
 	readonly icon: string;
+	/** Theme symbol key of its glyph, drawn on its terminal palette row and its mention chip. */
+	readonly symbol: string;
 	/** The setting that switches it on; a mention writes a session override, never config. */
 	readonly setting: Setting<boolean>;
 }
@@ -28,20 +30,32 @@ export const COMPUTER_PRELUDE: MentionablePrelude = {
 	label: "Computer use",
 	description: "Screenshots, input and accessibility on this machine",
 	icon: "computer",
+	symbol: "cmd.computer",
 	setting: cfgComputerEnabled,
 };
 
 /** Scripted browser automation. */
 const BROWSER_PRELUDE: MentionablePrelude = {
 	name: "browser",
-	label: "Browser",
+	label: "Browser use",
 	description: "Scripted browser automation",
 	icon: "globe",
+	symbol: "cmd.globe",
 	setting: cfgBrowserEnabled,
 };
 
+/** Images, speech and hosted media models. */
+const MEDIA_PRELUDE: MentionablePrelude = {
+	name: "media",
+	label: "Media generation",
+	description: "Images, speech, video, music and 3D models",
+	icon: "eye",
+	symbol: "icon.camera",
+	setting: cfgMediaEnabled,
+};
+
 /** Every mentionable prelude, in palette order. */
-export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE, BROWSER_PRELUDE];
+export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE, BROWSER_PRELUDE, MEDIA_PRELUDE];
 
 /** The mention URL of `prelude`: its `help://eval/<name>` docs. */
 export function preludeMentionUrl(prelude: MentionablePrelude): string {

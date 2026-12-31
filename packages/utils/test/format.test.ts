@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
+import { flattenLine, formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -71,6 +71,12 @@ describe("formatBytes", () => {
 		expect(formatBytes(512)).toBe("512B");
 		expect(formatBytes(1536)).toBe("1.5KB");
 		expect(formatBytes(2.3 * 1024 * 1024)).toBe("2.3MB");
+	});
+});
+
+describe("flattenLine", () => {
+	it("collapses every whitespace run to one space and trims", () => {
+		expect(flattenLine("  a \t b\n\n c  ")).toBe("a b c");
 	});
 });
 

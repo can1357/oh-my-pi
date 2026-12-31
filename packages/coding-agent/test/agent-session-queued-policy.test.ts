@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
@@ -116,8 +115,8 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
+		// Only credential and model lookups are needed; requests use the local scripted provider.
+		const registry = { getApiKey: async () => "test-key", find: () => undefined } as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {
@@ -297,7 +296,7 @@ describe("queued user delivery policy", () => {
 			expect(fx.prompt(0)).not.toContain("recall-1");
 			if (recalled) expect(fx.prompt(0)).toContain("recall-2");
 			for (const next of ["continue", "after canonical rebuild"]) {
-				if (next !== "continue") await session.refreshBaseSystemPrompt();
+				if (next !== "continue") await session.proposeHeadRefresh();
 				await session.prompt(next);
 				expect(fx.recalls()).toBe(2);
 				if (recalled) expect(fx.prompt(-1).match(/recall-2/g)).toHaveLength(1);
@@ -389,6 +388,7 @@ describe("queued user delivery policy", () => {
 
 	it("discards older real mnemopi background recall when a tool-tail user preparation takes ownership", async () => {
 		const background = gate();
+		const backgroundRecall = vi.spyOn(MnemopiSessionState.prototype, "maybeRecallOnAgentStart");
 		const fx = await setupMemory("mnemopi", async attempt => {
 			if (attempt === 1) await background.pause();
 			return `overlap-recall-${attempt}`;
@@ -408,8 +408,8 @@ describe("queued user delivery policy", () => {
 		await policy.started.promise;
 		expect(fx.recalls()).toBe(2);
 		background.release.resolve();
-		// Drain the fulfilled lookup's promise chain without waiting for elapsed wall-clock time.
-		await setImmediate();
+		// Settles once the older recall has been adopted or discarded.
+		await backgroundRecall.mock.results[0]!.value;
 		session.clearQueue({ forInterrupt: true });
 		const abort = session.abort();
 		policy.release.resolve();
@@ -426,7 +426,7 @@ describe("queued user delivery policy", () => {
 	it.each([64, 512])("bounds real mnemopi staged recall at an injection limit of %s", async limit => {
 		const fx = await setupMemory("mnemopi", () => `recall prefix ${"memory detail ".repeat(500)}recall overflow`);
 		cfgMnemopiInjectionTokenLimit.set(session.settings, limit);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("bounded first recall");
 		// The fixture's base/tool blocks precede the backend-owned instruction blocks.
 		const memoryPrompt = fx.requests[0].systemPrompt?.slice(BASE.length + 1).join("\n\n") ?? "";
@@ -435,7 +435,7 @@ describe("queued user delivery policy", () => {
 		expect(memoryPrompt.includes("recall prefix")).toBe(limit !== 64);
 
 		cfgMnemopiInjectionTokenLimit.set(session.settings, 6000);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("use the committed full recall");
 		expect(fx.recalls()).toBe(1);
 		expect(fx.prompt(1)).toContain("recall overflow");
@@ -533,7 +533,7 @@ describe("queued user delivery policy", () => {
 		const { requests, events, pausePreparation } = setup(undefined, async () => ({ systemPrompt: rebuilt }), {
 			policy,
 		});
-		pausePreparation(() => session.refreshBaseSystemPrompt());
+		pausePreparation(() => session.proposeHeadRefresh());
 		await session.steer("first");
 		await session.waitForIdle();
 		expect(events).toHaveLength(1);

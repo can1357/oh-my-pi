@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	SealedCredentialError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -209,6 +210,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.list": (storage, provider) => storage.credentials.list(provider),
 		"credentials.has": (storage, provider) => storage.credentials.has(provider),
 		"credentials.hasOAuth": (storage, provider) => storage.credentials.hasOAuth(provider),
+		"credentials.isSealed": (storage, provider) => storage.credentials.isSealed(provider),
 		"credentials.hasSubscription": (storage, provider) => storage.credentials.hasSubscription(provider),
 		"credentials.getOAuth": (storage, provider) => storage.credentials.getOAuth(provider),
 		"credentials.set": (storage, provider, credential) => storage.credentials.set(provider, credential),
@@ -352,19 +354,26 @@ function hookOptions(wire: WireSlowModeHookOptions): AnthropicSlowModeHookOption
 	};
 }
 
-const serveSlowModeLane: RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> = {
-	isActive: (lane, now) => lane.isActive(now),
-	activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
-	allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
-	wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
-	status: (lane, now, lowPriority) => lane.status(now, lowPriority),
-	availability: (lane, now) => lane.availability(now),
-	accept: (lane, now) => lane.accept(now),
-	stop: (lane, reason, now) => lane.stop(reason, now),
-	reset: lane => lane.reset(),
-	observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
-	onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
-};
+function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> {
+	return {
+		isActive: (lane, now) => lane.isActive(now),
+		activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
+		allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
+		wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
+		status: (lane, now, lowPriority) => lane.status(now, lowPriority),
+		availability: (lane, now) => lane.availability(now),
+		accept: (lane, now) => lane.accept(now),
+		stop: (lane, reason, now) => lane.stop(reason, now),
+		reset: lane => lane.reset(),
+		observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
+		onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
+		onStatusChange: (lane, listener) =>
+			trackWorkerSubscription(
+				state.subscriptions,
+				lane.onStatusChange(() => settleQuietly(listener())),
+			),
+	};
+}
 
 /** Main-side implementation of {@link ModelRegistryProtocol} for one worker. */
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
@@ -437,6 +446,11 @@ function registerAuthErrors(): void {
 	if (authErrorsRegistered) return;
 	authErrorsRegistered = true;
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
+	registerRpcError("SealedCredentialError", message => {
+		const error = new SealedCredentialError("");
+		error.message = message;
+		return error;
+	});
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
 		error.message = message;
@@ -491,7 +505,7 @@ export const authService: ThreadService = {
 		link.exportClass<AnthropicSlowModeController, SlowModeLaneProtocol>(
 			SLOW_MODE_LANE_KIND,
 			(value): value is AnthropicSlowModeController => value instanceof AnthropicSlowModeController,
-			serveSlowModeLane,
+			serveSlowModeLane(peerState(link)),
 		);
 	},
 

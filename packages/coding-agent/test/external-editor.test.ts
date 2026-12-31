@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getEditorCommand, openInEditor, resolveEditorSpawnCommand } from "../src/utils/external-editor";
+import {
+	editInEditorLive,
+	getEditorCommand,
+	openInEditor,
+	resolveEditorSpawnCommand,
+} from "../src/utils/external-editor";
 
 interface MutableProcess {
 	platform: NodeJS.Platform;
@@ -39,6 +44,56 @@ describe("getEditorCommand", () => {
 		else Bun.env.EDITOR = editor;
 		setPlatform(platform);
 		expect(getEditorCommand()).toBe(command);
+	});
+});
+
+describe("editInEditorLive", () => {
+	it("hands over each save while the editor is open, including one that replaces the file", async () => {
+		const tempDir = TempDir.createSync("live-editor-");
+		try {
+			// An editor that saves, waits until omp has taken that save, then saves again by replacing the file.
+			const marker = path.join(tempDir.path(), "taken");
+			const editor = path.join(tempDir.path(), "editor.ts");
+			await Bun.write(
+				editor,
+				[
+					'import * as fs from "node:fs";',
+					"const file = process.argv[2];",
+					'fs.writeFileSync(file, "first\\n");',
+					`const marker = ${JSON.stringify(marker)};`,
+					"const deadline = Date.now() + 10_000;",
+					"while (!fs.existsSync(marker) && Date.now() < deadline) await Bun.sleep(10);",
+					'fs.writeFileSync(file + ".tmp", "second");',
+					'fs.renameSync(file + ".tmp", file);',
+				].join("\n"),
+			);
+			const saves: string[] = [];
+			await editInEditorLive(
+				`"${process.execPath}" "${editor}"`,
+				"original",
+				text => {
+					saves.push(text);
+					fs.writeFileSync(marker, "");
+				},
+				{ extension: ".txt" },
+			);
+			expect(saves).toEqual(["first", "second"]);
+		} finally {
+			await tempDir.remove();
+		}
+	});
+
+	it("hands over nothing when the editor closes without a change, even for text ending in a newline", async () => {
+		const tempDir = TempDir.createSync("live-editor-");
+		try {
+			const editor = path.join(tempDir.path(), "editor.ts");
+			await Bun.write(editor, "process.exit(0);");
+			const saves: string[] = [];
+			await editInEditorLive(`"${process.execPath}" "${editor}"`, "line\n", text => saves.push(text));
+			expect(saves).toEqual([]);
+		} finally {
+			await tempDir.remove();
+		}
 	});
 });
 

@@ -47,7 +47,8 @@ use x11rb::{
 };
 
 use super::{
-	input::button_detail,
+	input::{button_detail, scroll_notches},
+	keyboard_state::lock_group,
 	keymap::{self, KeyStep, Keymap},
 	text_mapping::TextMapping,
 	uinput::{UInputDevice, X_KEYCODE_OFFSET},
@@ -55,7 +56,7 @@ use super::{
 };
 use crate::desktop::{
 	backend::{Modifiers, MouseButton},
-	control,
+	control, cursor,
 	error::{CoreResult, DesktopError},
 	keys::KeyName,
 };
@@ -121,6 +122,8 @@ pub(super) struct Mpx {
 	/// it stays plugged off the pair (see [`Mpx::create`]).
 	probe:           Option<UInputDevice>,
 	keyboard:        Option<VirtualKeyboard>,
+	/// The layout group locked on the pair's keyboard for its last keys.
+	group:           u8,
 	text_mapping:    TextMapping,
 	/// A timeout can leave kernel events in flight. Never retarget that pair
 	/// to another window after an uncertain dispatch.
@@ -328,6 +331,7 @@ impl Mpx {
 			pointer_slave,
 			probe,
 			keyboard: None,
+			group: 0,
 			uncertain: false,
 			sent: false,
 			#[cfg(test)]
@@ -397,11 +401,16 @@ impl Mpx {
 			this.drain();
 			this.check_target(target, start.0, start.1)?;
 			this.button(detail, true)?;
+			let mut point = (f64::from(start.0), f64::from(start.1));
+			let held = cursor::begin_drag(point);
 			let mut confirmed = this.wait_raw(this.pointer_slave, Raw::ButtonPress(detail), 1)?;
 			control::wait(DRAG_ARM)?;
 			this.drain();
 			for (index, &(dx, dy)) in steps.iter().enumerate() {
 				this.motion(dx, dy)?;
+				point.0 += f64::from(dx);
+				point.1 += f64::from(dy);
+				held.dragged(point);
 				control::sent_gap_wait(DRAG_STEP_DELAY, index + 1 == steps.len())?;
 			}
 			// Every step is out: the end and the release follow even after a
@@ -420,7 +429,8 @@ impl Mpx {
 		})
 	}
 
-	/// Wheel detents over `(x, y)`; `dy > 0` scrolls down and `dx > 0` right,
+	/// Wheel detents over `(x, y)` for a scroll by `(dx, dy)` pixels
+	/// ([`scroll_notches`]); `dy > 0` scrolls down and `dx > 0` right,
 	/// matching X buttons 5 and 7. libinput turns the detents into the XI2
 	/// smooth-scroll events GTK reads.
 	pub(super) fn scroll(
@@ -430,7 +440,7 @@ impl Mpx {
 		dx: f64,
 		dy: f64,
 	) -> CoreResult<()> {
-		let detents = wheel_detents(dx, dy);
+		let detents = wheel_detents(dx, dy)?;
 		self.gesture(target, Modifiers::default(), &[], None, true, |this| {
 			this.warp(x, y)?;
 			let Some((&(horizontal, value), earlier)) = detents.split_last() else {
@@ -515,7 +525,7 @@ impl Mpx {
 		self.text_mapping.bind(&mut keymap, text)?;
 		let steps = keymap.plan_text(text)?;
 		let before = self.text_mapping.presses();
-		self.deliver_keys(target, &steps).map_err(|mut error| {
+		self.deliver_keys(target, &steps, 0).map_err(|mut error| {
 			if self.text_mapping.presses() != before {
 				error
 					.message
@@ -527,13 +537,15 @@ impl Mpx {
 
 	pub(super) fn key_chord(&mut self, target: Window, keys: &[KeyName]) -> CoreResult<()> {
 		self.begin(false)?;
-		let steps = self.keyboard_keymap()?.plan_chord(keys)?;
-		self.deliver_keys(target, &steps)
+		let keymap = self.keyboard_keymap()?;
+		let steps = keymap.plan_chord(keys)?;
+		self.deliver_keys(target, &steps, keymap.chord_group(keys).unwrap_or(0))
 	}
 
-	fn deliver_keys(&mut self, target: Window, steps: &[KeyStep]) -> CoreResult<()> {
+	fn deliver_keys(&mut self, target: Window, steps: &[KeyStep], group: u8) -> CoreResult<()> {
 		self.warm()?;
 		self.focus(target)?;
+		self.lock_group(group)?;
 		let result = self.emit_keys(steps);
 		if result.is_err() {
 			self.uncertain = true;
@@ -613,6 +625,7 @@ impl Mpx {
 		}
 		self.warm()?;
 		self.focus(target)?;
+		self.lock_group(keymap.chord_group(keys).unwrap_or(0))?;
 		let presses: Vec<KeyStep> = keycodes
 			.iter()
 			.map(|&keycode| KeyStep { keycode, press: true })
@@ -1032,6 +1045,20 @@ impl Mpx {
 		warmed
 	}
 
+	/// Locks the layout group the next keys are planned on. A pair starts on
+	/// the first, where most keymaps keep every key, and any other is locked
+	/// again each time: a keyboard plugged in since may have reset it.
+	fn lock_group(&mut self, group: u8) -> CoreResult<()> {
+		if group != 0 || self.group != 0 {
+			// Not the first until confirmed, so that a failure locks again next
+			// time.
+			self.group = group.max(1);
+			lock_group(&self.conn, self.master_keyboard, group)?;
+			self.group = group;
+		}
+		Ok(())
+	}
+
 	/// Pushes a symbol-less key through the whole pipeline of a keyboard
 	/// just attached to the pair, before real text.
 	fn warm_up(&self, device: &mut UInputDevice, slave: u16) -> CoreResult<()> {
@@ -1189,15 +1216,17 @@ fn relative_steps(path: &[(i16, i16)]) -> Vec<(i32, i32)> {
 	steps
 }
 
-/// One `(horizontal, evdev value)` per wheel detent. evdev `REL_WHEEL` is
-/// positive up and `REL_HWHEEL` positive right.
-fn wheel_detents(dx: f64, dy: f64) -> Vec<(bool, i32)> {
-	let vertical = dy.abs().round() as usize;
-	let horizontal = dx.abs().round() as usize;
-	let mut detents = Vec::with_capacity(vertical + horizontal);
-	detents.extend(std::iter::repeat_n((false, if dy > 0.0 { -1 } else { 1 }), vertical));
-	detents.extend(std::iter::repeat_n((true, if dx > 0.0 { 1 } else { -1 }), horizontal));
+/// One `(horizontal, evdev value)` per wheel detent of a scroll by `(dx, dy)`
+/// pixels. evdev `REL_WHEEL` is positive up and `REL_HWHEEL` positive right.
+fn wheel_detents(dx: f64, dy: f64) -> CoreResult<Vec<(bool, i32)>> {
+	let (horizontal, vertical) = scroll_notches(dx, dy)?;
+	let mut detents =
+		Vec::with_capacity((vertical.unsigned_abs() + horizontal.unsigned_abs()) as usize);
 	detents
+		.extend(std::iter::repeat_n((false, -vertical.signum()), vertical.unsigned_abs() as usize));
+	detents
+		.extend(std::iter::repeat_n((true, horizontal.signum()), horizontal.unsigned_abs() as usize));
+	Ok(detents)
 }
 
 fn hierarchy_len(payload_bytes: usize) -> u16 {
@@ -2522,6 +2551,7 @@ mod tests {
 			.deviceid;
 		let conn = Arc::new(conn);
 		Mpx {
+			group: 0,
 			text_mapping: TextMapping::new(Arc::clone(&conn)),
 			conn,
 			root,
@@ -2643,13 +2673,20 @@ mod tests {
 	}
 
 	#[test]
-	fn wheel_detents_follow_x_button_directions() {
+	fn wheel_detents_follow_x_button_directions_in_pixels() {
 		// X: dy > 0 is button 5 (down) = REL_WHEEL -1; dx > 0 is button 7
-		// (right) = REL_HWHEEL +1.
-		assert_eq!(wheel_detents(0.0, 2.0), vec![(false, -1), (false, -1)]);
-		assert_eq!(wheel_detents(0.0, -1.0), vec![(false, 1)]);
-		assert_eq!(wheel_detents(1.0, 0.0), vec![(true, 1)]);
-		assert_eq!(wheel_detents(-1.0, 0.0), vec![(true, -1)]);
-		assert!(wheel_detents(0.2, -0.4).is_empty());
+		// (right) = REL_HWHEEL +1. One detent per 100 px, at least one.
+		assert_eq!(wheel_detents(0.0, 200.0).unwrap(), vec![(false, -1), (false, -1)]);
+		assert_eq!(wheel_detents(0.0, -100.0).unwrap(), vec![(false, 1)]);
+		assert_eq!(wheel_detents(1.0, 0.0).unwrap(), vec![(true, 1)]);
+		assert_eq!(wheel_detents(-149.0, 0.0).unwrap(), vec![(true, -1)]);
+		assert!(wheel_detents(0.0, 0.0).unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_oversized_scroll_is_refused_before_any_detent() {
+		assert_eq!(wheel_detents(0.0, 27_300.0).unwrap().len(), 273);
+		assert!(wheel_detents(0.0, 27_400.0).is_err());
+		assert!(wheel_detents(f64::INFINITY, 0.0).is_err());
 	}
 }

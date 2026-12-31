@@ -44,7 +44,8 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
  * later (issue #20158); `--append-system-prompt` only reaches the model, never
  * the first frame (terminal hosts such as Tern pass it on every launch);
  * `--config` overlays are checked once read (`overlaysKeepPrepaint`);
- * `--prepaint` picks the mode.
+ * `--prepaint` picks the mode; `--resume-prefix` carries a launcher's argv words
+ * for the resume report and cannot change the first frame.
  */
 const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"-e": true,
@@ -53,6 +54,7 @@ const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"--config": true,
 	"--only-mcp": true,
 	"--prepaint": true,
+	"--resume-prefix": true,
 };
 
 /** What a launch argv says about the first frame. */

@@ -5,30 +5,37 @@ use super::{vars::Slot, *};
 const WHEN_EXIT: &str = "\0when exit";
 const WHEN_CONTINUE: &str = "\0when continue";
 
-enum Loop<T> { Value(T), Next, Last, Redo }
+pub(super) enum Loop<T> { Value(T), Next, Last, Redo }
 
-/// Program counter shared by ready statements and operations that can suspend.
-pub(super) struct Statements<'a> {
-	block: &'a Block,
-	cx: Cx,
-	ix: usize,
-	last: Option<usize>,
-	pub(super) result: Ret,
+/// The statement whose value is the block's, or `None` when that value is unused.
+pub(super) fn value_statement(block: &Block, cx: Cx) -> Option<usize> {
+	if cx == Cx::Void { return None; }
+	block.stmts.iter().rposition(|stmt| !matches!(&stmt.kind,
+		StmtKind::Empty | StmtKind::Use(_) | StmtKind::Sub(_) | StmtKind::Phase(..) | StmtKind::Format
+		| StmtKind::Package(Package { block: None, .. })))
 }
 
-pub(super) enum Step { Done, Poll, Deferred }
+/// What a loop or postfix condition tests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Test {
+	/// The truth of the value.
+	Truth,
+	/// Whether a read produced anything (`while (my $line = <$fh>)`).
+	Defined,
+	/// The same, after assigning the value to `$_` (`while (<$fh>)`).
+	Topic,
+}
 
-impl<'a> Statements<'a> {
-	pub(super) fn new(block: &'a Block, cx: Cx, ix: usize, result: Ret) -> Self {
-		let last = if cx == Cx::Void { None } else { block.stmts.iter().rposition(|stmt| !matches!(&stmt.kind,
-			StmtKind::Empty | StmtKind::Use(_) | StmtKind::Sub(_) | StmtKind::Phase(..) | StmtKind::Format
-			| StmtKind::Package(Package { block: None, .. }))) };
-		Self { block, cx, ix, last, result }
-	}
-	fn context(&self) -> Cx { if Some(self.ix) == self.last { self.cx } else { Cx::Void } }
-	fn advance(&mut self, ret: Ret) {
-		if Some(self.ix) == self.last { self.result = ret; }
-		self.ix += 1;
+impl Test {
+	/// `implicit` conditions (`while`) assign a bare read to the topic. `e` is ungrouped.
+	pub(super) fn of(e: &Expr, implicit: bool) -> Self {
+		if tests_definedness(e) { return if implicit { Self::Topic } else { Self::Defined }; }
+		match &e.kind {
+			// A scalar assignment preserves defined-but-false results such as key "0".
+			// A list assignment instead returns a count, which is zero at exhaustion.
+			ExprKind::Binary(Binary::Assign, lhs, rhs) if tests_definedness(rhs) && !Interp::list_target(lhs) => Self::Defined,
+			_ => Self::Truth,
+		}
 	}
 }
 
@@ -37,13 +44,17 @@ fn matches_label(target: &Option<Rc<str>>, label: Option<&str>) -> bool {
 }
 
 #[inline]
-fn loop_flow<T>(result: PResult<T>, label: Option<&str>) -> PResult<Loop<T>> {
-	match result {
-		Ok(value) => Ok(Loop::Value(value)),
-		Err(Flow::Next(l)) if matches_label(&l, label) => Ok(Loop::Next),
-		Err(Flow::Last(l)) if matches_label(&l, label) => Ok(Loop::Last),
-		Err(Flow::Redo(l)) if matches_label(&l, label) => Ok(Loop::Redo),
-		Err(flow) => Err(flow),
+pub(super) fn loop_flow<T>(result: PResult<T>, label: Option<&str>) -> PResult<Loop<T>> {
+	match result { Ok(value) => Ok(Loop::Value(value)), Err(flow) => loop_exit(flow, label) }
+}
+
+/// The loop control a flow means to the loop labelled `label`; any other flow passes through.
+pub(super) fn loop_exit<T>(flow: Flow, label: Option<&str>) -> PResult<Loop<T>> {
+	match flow {
+		Flow::Next(l) if matches_label(&l, label) => Ok(Loop::Next),
+		Flow::Last(l) if matches_label(&l, label) => Ok(Loop::Last),
+		Flow::Redo(l) if matches_label(&l, label) => Ok(Loop::Redo),
+		flow => Err(flow),
 	}
 }
 
@@ -89,12 +100,11 @@ fn label_anywhere(block: &Block, label: &str) -> bool {
 	}))
 }
 
-fn assigns_topic(expr: &Expr) -> bool {
+/// Whether a condition on this read tests definedness rather than truth.
+pub(super) fn tests_definedness(expr: &Expr) -> bool {
 	matches!(&ungroup(expr).kind, ExprKind::Readline(_) | ExprKind::Quote(QuoteKind::Glob, _)
 		| ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Readline | Builtin::Glob | Builtin::Readdir | Builtin::Each, _), .. }))
 }
-
-fn tests_definedness(expr: &Expr) -> bool { assigns_topic(expr) }
 
 /// op.c `looks_like_bool`: a `when` condition used as a plain boolean instead of a smartmatch against `$_`.
 fn looks_like_bool(e: &Expr) -> bool {
@@ -120,24 +130,28 @@ fn looks_like_bool(e: &Expr) -> bool {
 
 impl Interp<'_> {
 	/// Compile a Perl file, performing compile-time callbacks as parsing proceeds.
-	pub fn compile(&mut self, src: &[u8], file: &str) -> Result<Rc<Program>, PStr> {
+	/// A failure is not reported yet: pass it to `compile_failed`, or run the program elsewhere.
+	pub fn compile(&mut self, src: &[u8], file: &str) -> PResult<Rc<Program>> {
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.compile_async(src, file)) }
 	}
 
-	async fn compile_async(&mut self, src: &[u8], file: &str) -> Result<Rc<Program>, PStr> {
+	/// Report a failed compilation as perl does, running END blocks where it does: the diagnostic still to be
+	/// written, if any. `compile_status` is then the exit status.
+	pub fn compile_failed(&mut self, flow: Flow) -> PStr {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.compile_diagnostic(flow)) }
+	}
+
+	async fn compile_async(&mut self, src: &[u8], file: &str) -> PResult<Rc<Program>> {
 		self.phase = "START";
 		self.compile_status = 255;
 		self.compile_interrupted = false;
 		let hints = self.default_hints.clone();
-		let result = self.parse_unit_async(hints, false, |this| parser::parse_program(src, file, "main", this)).await;
-		let program = match result {
-			Ok(program) => program,
-			Err(flow) => return Err(self.compile_diagnostic(flow).await),
-		};
+		let program = self.parse_unit_async(hints, false, |this| parser::parse_program(src, file, "main", this)).await?;
 		self.install_data(&program, true);
 		self.phase = "CHECK";
-		if let Err(flow) = self.run_phase_queue(Phase::Check).await { return Err(self.compile_diagnostic(flow).await); }
+		self.run_phase_queue(Phase::Check).await?;
 		self.phase = "START";
 		Ok(program)
 	}
@@ -150,7 +164,7 @@ impl Interp<'_> {
 			let status = self.flow_status(flow);
 			self.compile_status = if self.special_value("main::^C").truthy() { status }
 			else {
-				self.pop_scope().await;
+				self.pop_scope();
 				let _ = func::sys::finish_argv(self);
 				self.finish_main(status).await
 			};
@@ -239,7 +253,7 @@ impl Interp<'_> {
 		let main = match init { Ok(()) => self.run_statements_async(&program.body, Cx::Void).await.map(|_| ()), Err(flow) => Err(flow) };
 		// A run the shell cancelled ends as a killed process does.
 		if self.is_cancelled() { self.vanish(); }
-		self.pop_scope().await;
+		self.pop_scope();
 		let cleanup = self.drain_destructors(false);
 		let finish = func::sys::finish_argv(self);
 		let status = main.and(cleanup).and(finish).err().map_or(0, |flow| self.flow_status(flow));
@@ -289,6 +303,7 @@ impl Interp<'_> {
 		self.nested(async move |this| this.scoped_async(async move |this| this.run_statements_async(b, cx).await).await).await
 	}
 
+	/// Run `f` in a scope of its own that also restores the match variables, as every Perl block does.
 	pub(super) fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
 		let saved_match = self.last_match.clone();
 		let result = self.scope_slots(f);
@@ -303,13 +318,14 @@ impl Interp<'_> {
 		result
 	}
 
-	fn scope_slots<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+	/// `scoped` for a construct that is not a block of its own: a match in the condition of an `if` stays
+	/// visible after it, and one loop iteration's stays visible in the next.
+	pub(super) fn scope_slots<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
 		let package = self.package.clone();
 		let hints = self.active_hints.clone();
 		self.push_scope();
 		let result = f(self);
-		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
-		unsafe { crate::deep::run(self.pop_scope()) };
+		self.pop_scope();
 		self.package = package;
 		self.active_hints = hints;
 		self.finish_scope(result)
@@ -320,7 +336,7 @@ impl Interp<'_> {
 		let hints = self.active_hints.clone();
 		self.push_scope();
 		let result = f(self).await;
-		self.pop_scope().await;
+		self.pop_scope();
 		self.package = package;
 		self.active_hints = hints;
 		self.finish_scope(result)
@@ -340,6 +356,7 @@ impl Interp<'_> {
 	}
 
 	pub(super) fn run_statements(&mut self, block: &Block, cx: Cx) -> PResult<Ret> {
+		if self.has_headroom() { return self.direct_statements(block, cx, 0, Ret::no_value(cx)); }
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.run_statements_async(block, cx)) }
 	}
@@ -348,55 +365,31 @@ impl Interp<'_> {
 		self.run_statements_at(block, cx, 0, Ret::no_value(cx))
 	}
 
-	async fn run_statements_at(&mut self, block: &Block, cx: Cx, ix: usize, result: Ret) -> PResult<Ret> {
-		let mut cursor = Statements::new(block, cx, ix, result);
-		let step = self.run_ready(&mut cursor)?;
-		if matches!(step, Step::Done) { Ok(cursor.result) } else { self.resume_statements(cursor, step).await }
-	}
-
-	/// Advance only while the statement, including its checkpoint, cannot call
-	/// Perl. A miss identifies the next operation; completed statements never replay.
-	pub(super) fn run_ready(&mut self, cursor: &mut Statements<'_>) -> PResult<Step> {
-		if !self.quiet_statement() { return Ok(Step::Poll); }
-		self.run_quiet(cursor)
-	}
-
-	pub(super) fn run_quiet(&mut self, cursor: &mut Statements<'_>) -> PResult<Step> {
-		while let Some(stmt) = cursor.block.stmts.get(cursor.ix) {
+	async fn run_statements_at(&mut self, block: &Block, cx: Cx, mut ix: usize, mut result: Ret) -> PResult<Ret> {
+		if self.has_headroom() { return self.direct_statements(block, cx, ix, result); }
+		let last = value_statement(block, cx);
+		while let Some(stmt) = block.stmts.get(ix) {
 			self.statement_location(&stmt.location);
-			if self.is_cancelled() { return Err(Flow::Cancelled); }
-			let Some(ret) = self.ready_statement(stmt, cursor.context()) else { return Ok(Step::Deferred); };
-			cursor.advance(ret?);
-		}
-		Ok(Step::Done)
-	}
-
-	pub(super) async fn resume_statements(&mut self, mut cursor: Statements<'_>, mut step: Step) -> PResult<Ret> {
-		loop {
-			let result = match step {
-				Step::Done => return Ok(cursor.result),
-				Step::Deferred => self.deferred_statement(&cursor.block.stmts[cursor.ix], cursor.context()).await,
-				Step::Poll => {
-					let Some(stmt) = cursor.block.stmts.get(cursor.ix) else { return Ok(cursor.result); };
-					self.statement_location(&stmt.location);
-					self.poll()?;
-					self.run_statement(stmt, cursor.context()).await
+			self.poll()?;
+			match self.run_statement(stmt, if Some(ix) == last { cx } else { Cx::Void }).await {
+				Ok(ret) => {
+					if Some(ix) == last { result = ret; }
+					ix += 1;
 				}
-			};
-			match result {
 				Err(Flow::Goto(GotoTarget::Label(label))) => {
-					let (ix, value) = Box::pin(self.resume_label(cursor.block, label, cursor.cx)).await?;
-					cursor.ix = ix;
-					if let Some(v) = value { cursor.result = v; cursor.ix += 1; }
+					let (at, value) = Box::pin(self.resume_label(block, label, cx)).await?;
+					ix = at;
+					if let Some(v) = value { result = v; ix += 1; }
 				}
-				Ok(ret) => cursor.advance(ret),
 				Err(flow) => return Err(flow),
 			}
-			step = self.run_ready(&mut cursor)?;
 		}
+		Ok(result)
 	}
 
-	async fn resume_label(&mut self, block: &Block, label: Rc<str>, cx: Cx) -> PResult<(usize, Option<Ret>)> {
+	/// Continue `block` at `label`: the statement index to run next, and the value of the construct the
+	/// label was inside, if that already ran.
+	pub(super) async fn resume_label(&mut self, block: &Block, label: Rc<str>, cx: Cx) -> PResult<(usize, Option<Ret>)> {
 		let mut target = label;
 		loop {
 			self.poll()?;
@@ -521,26 +514,11 @@ impl Interp<'_> {
 	}
 
 	pub(super) async fn run_statement(&mut self, stmt: &Stmt, cx: Cx) -> PResult<Ret> {
-		if let Some(result) = self.ready_statement(stmt, cx) { result } else { self.deferred_statement(stmt, cx).await }
+		if self.has_headroom() { return self.direct_statement(stmt, cx); }
+		self.deferred_statement(stmt, cx).await
 	}
 
-	fn ready_statement(&mut self, stmt: &Stmt, cx: Cx) -> Option<PResult<Ret>> {
-		let StmtKind::Expr(e) = &stmt.kind else { return None; };
-		let result = match &e.kind {
-			ExprKind::Binary(Binary::Assign, lhs, rhs) => Ok(Ret::One(self.immediate_declaration(lhs, rhs, cx)?)),
-			ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Return, origin), args, .. })
-				if self.depth < 8188 && self.pending.is_none() && self.builtin_uses_core(Builtin::Return, *origin) => {
-				let &(context, false) = self.eval_contexts.last()? else { return None; };
-				let ret = match args { Some(e) => Ret::One(self.eval_immediate(e, context)?), None => Ret::no_value(context) };
-				Err(Flow::Return(ret))
-			}
-			_ => Ok(Ret::One(self.eval_immediate(e, cx)?)),
-		};
-		self.commit_declarations();
-		Some(result)
-	}
-
-	async fn deferred_statement(&mut self, stmt: &Stmt, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn deferred_statement(&mut self, stmt: &Stmt, cx: Cx) -> PResult<Ret> {
 		let at = self.depth;
 		let result = match &stmt.kind {
 			StmtKind::Expr(e) => self.eval_deferred(e, cx, 2).await,
@@ -560,7 +538,7 @@ impl Interp<'_> {
 					Loop::Value(v) => Ok(v), _ => Ok(Ret::no_value(cx)),
 				}
 			 }).await,
-			StmtKind::If(branches, otherwise) => self.scoped_async(async move |this| { 
+			StmtKind::If(branches, otherwise) => self.scope_slots_async(async move |this| {
 				let mut last = Value::Undef;
 				for (condition, negate, body) in branches {
 					let v = this.eval_scalar_async(condition).await?;
@@ -611,35 +589,12 @@ impl Interp<'_> {
 				if var.as_ref().is_some_and(|e| matches!(&ungroup(e).kind, ExprKind::Unary(Unary::Reference, _))) {
 					this.aliasing_enabled()?;
 				}
-				let mut aliases = this.foreach_items(list).await?;
+				let aliases = this.foreach_items(list).await?;
 				this.commit_declarations();
-				// `for my $x (...)`: bind each element directly (the general aliasing logic, resolved once).
-				let lexical = var.as_ref().and_then(|v| match &v.kind {
-					ExprKind::Declare(DeclKind::My | DeclKind::State, _, target, _) => match &ungroup(target).kind {
-						ExprKind::Variable(Sigil::Scalar, name) => Some((this.lexicals.resolve(Sigil::Scalar, name), name)),
-						_ => None,
-					},
-					_ => None,
-				});
-				let simple = match body.stmts.as_slice() {
-					[Stmt { kind: StmtKind::Expr(e), location, .. }] if continue_.is_none()
-						&& matches!(&e.kind, ExprKind::Binary(_, a, b) if !matches!(a.kind, ExprKind::Call(_)) && !matches!(b.kind, ExprKind::Call(_))) => Some((e, location)),
-					_ => None,
-				};
-				if let (Some((_, name)), Some((e, loc)), ForeachItems::Range(range, _)) = (lexical, simple, &mut aliases) {
-					this.accumulate_range(range, name, e, loc)?;
-				}
+				let lexical = this.foreach_register(var.as_ref());
 				for alias in aliases {
-					let step = if let Some((id, _)) = lexical {
-						// The ordinary polls bracket entry to the iteration and its first statement.
-						// With no Perl work pending there, a successful numeric update needs neither a
-						// fresh scope stack entry nor an interpreter frame. A retained alias still gets
-						// a fresh counter cell from the iterator.
-						if let Some((e, loc)) = simple && this.quiet_statement() {
-							if this.is_cancelled() { return Err(Flow::Cancelled); }
-							if this.try_numeric_iteration(id, &alias, e) { this.statement_location(loc); continue; }
-						}
-						this.scope_slots_async(async move |this| { 
+					let step = if let Some(id) = lexical {
+						this.scope_slots_async(async move |this| {
 							this.put_resolved_pad(id, Slot::Scalar(alias));
 							this.run_iteration(body, continue_.as_ref(), label, Cx::Void).await
 						 }).await?
@@ -730,21 +685,34 @@ impl Interp<'_> {
 
 	async fn condition(&mut self, e: &Expr, negate: bool, implicit: bool) -> PResult<bool> {
 		let e = ungroup(e);
-		if implicit && assigns_topic(e) {
-			let v = self.eval_scalar_async(e).await?;
-			let defined = !v.is_undef();
-			let topic = self.topic();
-			if matches!(v, Value::Str(_) | Value::Undef) && !topic.registered() && !topic.is_magical() && !self.is_readonly_sv(&topic) {
-				if let Value::Str(old) = topic.replace(v) { self.sys.recycle_record(old.bytes); }
-				topic.set_pos(None);
-			} else { self.write_sv(&topic, v)?; }
-			return Ok(defined != negate);
-		}
-		if tests_definedness(e) || matches!(&e.kind,
-			ExprKind::Binary(Binary::Assign, lhs, rhs) if !Self::list_target(lhs) && tests_definedness(rhs)) {
-			return Ok(!self.eval_scalar_async(e).await?.is_undef() != negate);
-		}
-		Ok(self.eval_truth(e).await? != negate)
+		let holds = match Test::of(e, implicit) {
+			Test::Truth => self.eval_truth(e).await?,
+			Test::Defined => !self.eval_scalar_async(e).await?.is_undef(),
+			Test::Topic => {
+				let v = self.eval_scalar_async(e).await?;
+				self.assign_topic(v)?
+			}
+		};
+		Ok(holds != negate)
+	}
+
+	/// Store a record read by a loop condition in `$_`, recycling the previous record's buffer.
+	/// Returns whether there was one.
+	pub(super) fn assign_topic(&mut self, v: Value) -> PResult<bool> {
+		let defined = !v.is_undef();
+		let topic = self.topic();
+		if matches!(v, Value::Str(_) | Value::Undef) && !topic.registered() && !topic.is_magical() && !self.is_readonly_sv(&topic) {
+			if let Value::Str(old) = topic.replace(v) { self.sys.recycle_record(old.bytes); }
+			topic.set_pos(None);
+		} else { self.write_sv(&topic, v)?; }
+		Ok(defined)
+	}
+
+	/// The register of a foreach variable that is a plain lexical declaration (`for my $x`).
+	pub(super) fn foreach_register(&mut self, var: Option<&Expr>) -> Option<usize> {
+		let ExprKind::Declare(DeclKind::My | DeclKind::State, _, target, _) = &var?.kind else { return None; };
+		let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(target).kind else { return None; };
+		Some(self.lexicals.resolve(Sigil::Scalar, name))
 	}
 
 	/// A loop/branch condition's outcome and the value it produced (a `while` statement's own value is its final,
@@ -752,17 +720,15 @@ impl Interp<'_> {
 	async fn condition_value(&mut self, e: &Expr, negate: bool, implicit: bool) -> PResult<(bool, Value)> {
 		let e = ungroup(e);
 		let v = self.eval_scalar_async(e).await?;
-		let truth = if implicit && assigns_topic(e) {
-			let topic = self.topic();
-			let defined = !v.is_undef();
-			self.write_sv(&topic, v.clone())?;
-			defined
-		} else if tests_definedness(e) || matches!(&e.kind,
-			ExprKind::Binary(Binary::Assign, lhs, rhs) if !Self::list_target(lhs) && tests_definedness(rhs)) {
-			// A scalar assignment preserves defined-but-false results such as key "0".
-			// A list assignment instead returns a count, which is zero at exhaustion.
-			!v.is_undef()
-		} else { self.truthy(&v)? };
+		let truth = match Test::of(e, implicit) {
+			Test::Truth => self.truthy(&v)?,
+			Test::Defined => !v.is_undef(),
+			Test::Topic => {
+				let topic = self.topic();
+				self.write_sv(&topic, v.clone())?;
+				!v.is_undef()
+			}
+		};
 		Ok((truth != negate, v))
 	}
 
@@ -771,7 +737,7 @@ impl Interp<'_> {
 			self.poll()?;
 			let mark = cont.map(|_| self.locals_mark());
 			let result = self.run_statements_async(body, cx).await;
-			if let Some(mark) = mark { self.unwind_locals(mark).await; }
+			if let Some(mark) = mark { self.unwind_locals(mark); }
 			let result = match result {
 				Ok(v) => v,
 				Err(Flow::Last(l)) if matches_label(&l, label) => return Ok(Loop::Last),
@@ -798,11 +764,7 @@ impl Interp<'_> {
 			let bounds = async {
 				let start = self.eval_scalar_async(from).await?;
 				let end = self.eval_scalar_async(to).await?;
-				Ok(match ops::numeric_range_bounds(&start, &end) {
-					Some(Ok((lo, hi))) => ForeachItems::Range(lo..=hi, None),
-					Some(Err(message)) => return Err(self.die_msg(message)),
-					None => ForeachItems::Aliases(aliases(ops::range(&start, &end).map_err(|m| self.die_msg(m))?).into_iter()),
-				})
+				self.range_items(&start, &end)
 			}.await;
 			self.loc = old;
 			return bounds;
@@ -810,50 +772,12 @@ impl Interp<'_> {
 		Ok(ForeachItems::Aliases(self.eval_aliases_async(list).await?.into_iter()))
 	}
 
-	/// A lexical range counter read only as an integer by a single `+=`/`-=` need not be
-	/// materialized as a Perl cell. Hoist the proven plain operands out of the loop; if an
-	/// IV would overflow, leave that iteration and the rest to normal IV/UV/NV arithmetic.
-	fn accumulate_range(&mut self, range: &mut std::ops::RangeInclusive<i64>, iterator: &str, e: &Expr, loc: &Location) -> PResult<()> {
-		if range.is_empty() || !self.quiet_statement() { return Ok(()); }
-		let ExprKind::Binary(Binary::AssignOp(op @ (Compound::Add | Compound::Sub)), lhs, rhs) = &e.kind else { return Ok(()); };
-		let ExprKind::Variable(Sigil::Scalar, name) = &lhs.kind else { return Ok(()); };
-		if name.as_ref() == iterator { return Ok(()); }
-		let is_iterator = |v: &Expr| matches!(&v.kind, ExprKind::Variable(Sigil::Scalar, n) if n.as_ref() == iterator);
-		let scale = match &rhs.kind {
-			_ if is_iterator(rhs) => 1,
-			ExprKind::Binary(Binary::Mul, a, b) if self.in_constant || self.active_hints.constant_overloads.is_empty() => {
-				match (&a.kind, &b.kind) {
-					(_, ExprKind::Int(n)) if is_iterator(a) => *n,
-					(ExprKind::Int(n), _) if is_iterator(b) => *n,
-					_ => return Ok(()),
-				}
-			}
-			_ => return Ok(()),
-		};
-		let Some(Slot::Scalar(cell)) = self.pad_slot_at(lhs, Sigil::Scalar, name) else { return Ok(()); };
-		if self.is_readonly_sv(cell) { return Ok(()); }
-		let mut sum = match cell.plain_value().as_deref() {
-			Some(Value::Int(n)) => *n, Some(Value::Undef) => 0, _ => return Ok(()),
-		};
-		// Only the host cancellation check can interrupt this run: no alarms, destructors,
-		// tied handles, constant handlers or other Perl callbacks can become active in it.
-		let cell = cell.clone();
-		let mut changed = false;
-		let mut cancelled = false;
-		while !range.is_empty() {
-			if self.is_cancelled() { cancelled = true; break; }
-			let Some(term) = range.start().checked_mul(scale) else { break; };
-			let Some(next) = (if *op == Compound::Add { sum.checked_add(term) } else { sum.checked_sub(term) }) else { break; };
-			sum = next;
-			changed = true;
-			let _ = range.next();
+	pub(super) fn range_items(&mut self, start: &Value, end: &Value) -> PResult<ForeachItems> {
+		match ops::numeric_range_bounds(start, end) {
+			Some(Ok((lo, hi))) => Ok(ForeachItems::Range(lo..=hi, None)),
+			Some(Err(message)) => Err(self.die_msg(message)),
+			None => Ok(ForeachItems::Aliases(aliases(ops::range(start, end).map_err(|m| self.die_msg(m))?).into_iter())),
 		}
-		if changed {
-			cell.set_number(Num::Int(sum));
-			cell.set_pos(None);
-			self.statement_location(loc);
-		}
-		if cancelled { Err(Flow::Cancelled) } else { Ok(()) }
 	}
 
 	async fn modifier(&mut self, stmt: &Stmt, modifier: Modifier, e: &Expr, cx: Cx, label: Option<&str>) -> PResult<Ret> {
@@ -868,25 +792,12 @@ impl Interp<'_> {
 				self.run_statement(stmt, cx).await
 			} else { Ok(Ret::no_value(cx)) },
 			Modifier::For => {
-				let mut result = Ret::no_value(cx);
-				for alias in self.foreach_items(e).await? {
-					let out = self.with_topic_async(alias, async move |this| { 
-						loop {
-							this.poll()?;
-							// Keep the last value in its final place; normal iterations only return
-							// a tag, not another Result<Loop<Ret>> containing the same scalar.
-							match loop_flow(this.run_statement(stmt, cx).await, label)? {
-								Loop::Redo => continue, step => return Ok(step),
-							}
-						}
-					 }).await?;
-					match out {
-						Loop::Last => break,
-						Loop::Value(v) => result = v,
-						_ => {}
-					}
-				}
-				Ok(result)
+				let items = self.foreach_items(e).await?;
+				// The loop restores the match variables, but has no lexical scope of its own.
+				let saved_match = self.last_match.clone();
+				let result = self.postfix_foreach(stmt, items, cx, label).await;
+				self.last_match = saved_match;
+				result
 			}
 			Modifier::While | Modifier::Until => {
 				let post = matches!(&stmt.kind, StmtKind::Expr(Expr { kind: ExprKind::Block(_, false), .. }));
@@ -913,6 +824,26 @@ impl Interp<'_> {
 				self.when_exit(result)
 			} else { Ok(Ret::no_value(cx)) },
 		}
+	}
+
+	async fn postfix_foreach(&mut self, stmt: &Stmt, items: ForeachItems, cx: Cx, label: Option<&str>) -> PResult<Ret> {
+		let mut result = Ret::no_value(cx);
+		for alias in items {
+			let out = self.with_topic_async(alias, async move |this| {
+				loop {
+					this.poll()?;
+					match loop_flow(this.run_statement(stmt, cx).await, label)? {
+						Loop::Redo => continue, step => return Ok(step),
+					}
+				}
+			}).await?;
+			match out {
+				Loop::Last => break,
+				Loop::Value(v) => result = v,
+				_ => {}
+			}
+		}
+		Ok(result)
 	}
 
 	async fn when_test(&mut self, e: &Expr) -> PResult<bool> {
@@ -983,7 +914,7 @@ impl Interp<'_> {
 }
 
 /// What a foreach loop iterates over (see `Interp::foreach_items`).
-enum ForeachItems {
+pub(super) enum ForeachItems {
 	Aliases(std::vec::IntoIter<Sv>),
 	/// Counters of a numeric range; the previous counter's cell is recycled when nothing retained it.
 	Range(std::ops::RangeInclusive<i64>, Option<Sv>),
@@ -991,12 +922,17 @@ enum ForeachItems {
 
 impl Iterator for ForeachItems {
 	type Item = Sv;
-	fn next(&mut self) -> Option<Sv> {
+	fn next(&mut self) -> Option<Sv> { self.next_item(0) }
+}
+
+impl ForeachItems {
+	/// The next element, when the loop itself still holds `held` references to the previous one.
+	pub(super) fn next_item(&mut self, held: usize) -> Option<Sv> {
 		match self {
 			Self::Aliases(items) => items.next(),
 			Self::Range(range, last) => {
 				let i = range.next()?;
-				if let Some(sv) = last.as_ref() && Rc::strong_count(sv) == 1 && Rc::weak_count(sv) == 0
+				if let Some(sv) = last.as_ref() && Rc::strong_count(sv) == 1 + held && Rc::weak_count(sv) == 0
 					&& !sv.is_magical() && !sv.registered() && !sv.is_blessed() {
 					sv.set_number(Num::Int(i));
 					sv.set_pos(None);

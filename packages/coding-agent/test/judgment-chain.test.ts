@@ -503,6 +503,11 @@ describe("ChainJudge", () => {
 			failure: () => Response.json({ error: { message: "This model is unavailable", code: 404 } }, { status: 404 }),
 		},
 		{
+			name: "a 400 naming the model as unserved",
+			failure: () =>
+				Response.json({ error: { message: "jev-preview is not a model of Anker US" } }, { status: 400 }),
+		},
+		{
 			name: "a gateway's credentials-exhausted 502",
 			failure: () =>
 				Response.json(
@@ -522,6 +527,21 @@ describe("ChainJudge", () => {
 			expect((await judge().judge(LEVEL_REQUEST)).answers.level.choice).toBe("high");
 		}
 		expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, OPENROUTER_DECISIONS_URL]);
+	});
+
+	it.each([
+		{ name: "names no model", message: "questions: too many entries" },
+		{ name: "names another model", message: "jev-preview-2 is not a model of Anker US" },
+		{ name: "names a longer version of the model", message: "model jev-preview.1 not found" },
+	])("keeps retrying a candidate whose 400 $name", async ({ message }) => {
+		const { judge } = setup([JEV_PREVIEW, OPENROUTER_JEV]);
+		const { urls } = mockFetch(url =>
+			url === TYPESAFE_URL ? Response.json({ error: { message } }, { status: 400 }) : undefined,
+		);
+		for (let call = 0; call < 2; call++) {
+			expect((await judge().judge(LEVEL_REQUEST)).answers.level.choice).toBe("high");
+		}
+		expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, TYPESAFE_URL, OPENROUTER_DECISIONS_URL]);
 	});
 
 	it("skips text-only chat and local candidates for image judgments", async () => {
@@ -1061,6 +1081,30 @@ describe("ChainJudge", () => {
 			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
 			return Object.assign(cache, { [Symbol.dispose]: () => cache.close() });
 		};
+
+		it("falls back past an out-of-range noul answer without caching it, journaling its billed usage", async () => {
+			using tempDir = TempDir.createSync("omp-judgment-noul-range-");
+			using cache = openCache(tempDir);
+			// $1000/M input tokens: the rejected 8-token reply bills $0.008.
+			const priced = { ...JEV_PREVIEW, cost: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 } } as Model<Api>;
+			const { judge } = setup([priced, OPENROUTER_JEV]);
+			const { urls } = mockFetch(url =>
+				url === TYPESAFE_URL ? noulDecision(priced.id, 1.2) : noulDecision(OPENROUTER_JEV.id),
+			);
+			const onUsage = vi.fn();
+			const chain = judge({ onUsage, cache });
+			const request = { state: "look at this", questions: VISIBLE };
+
+			expect((await chain.judge(request)).answers.visible.noul).toBe(0.75);
+			expect((await chain.judge(request)).answers.visible.noul).toBe(0.75);
+
+			// The rejected answer was never cached: the second judgment asks the primary again.
+			expect(urls).toEqual([TYPESAFE_URL, OPENROUTER_DECISIONS_URL, TYPESAFE_URL]);
+			const rejected = onUsage.mock.calls[0][0];
+			expect(rejected).toMatchObject({ model: priced.id, stopReason: "error" });
+			expect(rejected.usage).toMatchObject({ input: 8, output: 2 });
+			expect(rejected.usage.cost.total).toBeCloseTo(0.008);
+		});
 
 		it("answers repeated questions from the cache and sends only the unanswered ones", async () => {
 			using tempDir = TempDir.createSync("omp-judgment-cache-");

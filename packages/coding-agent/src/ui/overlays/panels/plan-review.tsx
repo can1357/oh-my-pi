@@ -46,6 +46,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 	};
 
 	const sidebar = computed(() => (rev(), model.sidebarShown()));
+	const notice = computed(() => (rev(), model.notice));
 	const footerMode = computed(() => {
 		rev();
 		if (model.committed) return "committed";
@@ -290,18 +291,18 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				}
 			}}
 		>
-			{() =>
-				sidebar() ? (
-					<row key="split" gap="lg" align="start">
+			{/* The document keeps its place (split/body) whether or not the Contents shows, so commenting
+			    (which hides the Contents for the margin) never remounts it and loses its scroll. */}
+			<row key="split" gap="lg" align="start">
+				{() =>
+					sidebar() ? (
 						<col key="sidebar" max={{ w: "32ch" }} shrink={0}>
 							{toc()}
 						</col>
-						{doc()}
-					</row>
-				) : (
-					doc()
-				)
-			}
+					) : null
+				}
+				{doc()}
+			</row>
 			{() => {
 				switch (footerMode()) {
 					case "committed":
@@ -331,7 +332,16 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					case "note":
 						return [dock(), feedback()];
 					default:
-						return [dock(), <KeycapHints nodeKey="hints" hints={hints} />];
+						return [
+							dock(),
+							() => {
+								const shown = notice();
+								return shown ? (
+									<text key="notice" wrap="word" spans={[{ s: shown.tone, t: shown.text }]} />
+								) : null;
+							},
+							<KeycapHints nodeKey="hints" hints={hints} />,
+						];
 				}
 			}}
 		</col>

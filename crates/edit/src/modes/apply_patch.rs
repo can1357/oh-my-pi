@@ -59,15 +59,25 @@ fn envelope_path_start(line: &str) -> Option<&str> {
 }
 
 /// Finds authored paths in an envelope, including headers with wrapped
-/// whitespace.
+/// whitespace. Inside an update, an indented header-shaped row is a context
+/// line, as in the parser, which ends an update body only at a column-zero
+/// header.
 fn envelope_paths(mut input: &str) -> impl Iterator<Item = &str> {
+	let mut in_update = false;
 	std::iter::from_fn(move || {
 		loop {
 			let line = input.trim_start();
 			if line.is_empty() {
 				return None;
 			}
-			if let Some(path) = envelope_path_start(line) {
+			// Whitespace after the last skipped newline indents this row; blank
+			// rows do not.
+			let skipped = &input[..input.len() - line.len()];
+			let indented = !skipped.is_empty() && !skipped.ends_with('\n');
+			if let Some(path) = envelope_path_start(line)
+				&& !(indented && in_update)
+			{
+				in_update = line["***".len()..].trim_start().starts_with("Update");
 				let (path, rest) = path.split_once('\n').unwrap_or((path, ""));
 				// Any remaining whitespace is also skipped before the next header.
 				input = rest;
@@ -679,6 +689,24 @@ mod tests {
 			rename: None,
 			diff:   Some("hello\n".into()),
 		}]);
+	}
+
+	#[test]
+	fn inspect_paths_skip_update_context_rows() {
+		let (paths, ..) = inspect_entries(
+			"*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** \
+			 Add File: b.ts\n+hello\n*** End Patch",
+		);
+		assert_eq!(paths, ["a.ts", "b.ts"]);
+	}
+
+	#[test]
+	fn inspect_paths_accept_indented_entry_headers() {
+		let (paths, ..) = inspect_entries(
+			"<<EOF\n*** Begin Patch\n  *** Add File: a.ts\n+hello\n  *** Update File: \
+			 b.ts\n@@\n-old\n+new\n*** End Patch\nEOF",
+		);
+		assert_eq!(paths, ["a.ts", "b.ts"]);
 	}
 
 	#[test]

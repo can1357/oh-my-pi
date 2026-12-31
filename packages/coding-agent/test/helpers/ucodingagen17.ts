@@ -83,7 +83,7 @@ export function fakePrintSession(overrides: Record<string, unknown> = {}, reply?
 			if (reply) messages.push(reply);
 			return true;
 		},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		disableStopTimeTodoReminders: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},

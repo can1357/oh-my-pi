@@ -187,7 +187,6 @@ it("leaves out the messaging guidance when the session cannot message other agen
 		ruleCount: 0,
 		securityEnabled: false,
 		settingsApproval: false,
-		outReplies: false,
 		subagent: true,
 	};
 	expect(handler.promptDoc(host)).toContain("write = message");

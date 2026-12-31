@@ -80,8 +80,11 @@ export type FormBlock =
 	| { kind: "table"; rows: FormSpan[][][]; headerRows: number }
 	/** An `<img>`: `src` is an http(s) or `data:` URL, a `file:` URL or a local path (see `media.ts`). */
 	| { kind: "image"; src: string; alt: string }
-	/** An inline `<svg>`, serialized whole. */
-	| { kind: "svg"; markup: string; alt: string }
+	/**
+	 * An inline `<svg>`, serialized whole; `last` when nothing follows it in the input, so a streamed prefix may
+	 * still be writing it.
+	 */
+	| { kind: "svg"; markup: string; alt: string; last: boolean }
 	/** A Mermaid diagram: `<pre class="mermaid">` or `<pre><code class="language-mermaid">`. */
 	| { kind: "mermaid"; source: string }
 	/**
@@ -229,6 +232,12 @@ function svgTitle(svg: Element): string {
 	return (title?.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
+/** Whether nothing follows `node` in its document: the input ends inside or right after it. */
+function endsInput(node: Node): boolean {
+	for (let at: Node | null = node; at; at = at.parentNode) if (at.nextSibling) return false;
+	return true;
+}
+
 /** The diagram source of a Mermaid `<pre class="mermaid">` or `<pre><code class="language-mermaid">`. */
 function mermaidSource(pre: Element): string | undefined {
 	const code = pre.children.length === 1 && pre.children[0]!.localName === "code" ? pre.children[0] : undefined;
@@ -371,7 +380,12 @@ class FormBuilder {
 			}
 			case "svg":
 				this.#flush(false);
-				this.#section.blocks.push({ kind: "svg", markup: node.outerHTML, alt: svgTitle(node) });
+				this.#section.blocks.push({
+					kind: "svg",
+					markup: node.outerHTML,
+					alt: svgTitle(node),
+					last: endsInput(node),
+				});
 				return;
 		}
 		if (HEADING[tag]) {

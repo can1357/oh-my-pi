@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress; completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- Improved memory recall speed for multi-word queries that match many memories ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

@@ -91,19 +91,20 @@ describe("rebuilt transcript turn footers", () => {
 			},
 		]);
 
-		// The terminal draws the same footer text under the answer that ended each turn.
+		// The terminal draws the same footer text right under the answer that ended each turn.
 		const painted = ctx.shell.transcript
 			.blocks()
-			.map(block =>
-				createTestTerminal(() => ({ main: [block.node] }), { columns: 120, rows: 200 })
+			.map(block => {
+				const rows = createTestTerminal(() => ({ main: [block.node] }), { columns: 120, rows: 200 })
 					.screen()
-					.map(line => line.trim())
-					.filter(line => line.length > 0),
-			)
+					.map(line => line.trim());
+				return rows.slice(0, rows.findLastIndex(line => line.length > 0) + 1);
+			})
 			.filter(lines => lines.some(line => line.endsWith("this turn")));
+		const clock = currentTheme().symbols.symbol("icon.time");
 		expect(painted.map(lines => lines.slice(-2))).toEqual([
-			["One file: a.txt.", "4.0s · 3K tok this turn"],
-			["Anytime.", "2.0s · 505 tok this turn"],
+			["One file: a.txt.", `${clock} 4.0s · 3K tok this turn`],
+			["Anytime.", `${clock} 2.0s · 505 tok this turn`],
 		]);
 	});
 
@@ -180,7 +181,7 @@ describe("rebuilt transcript turn footers", () => {
 			.map(line => line.trim());
 		// Each request row carries its own call's cost; the footer sums the turn.
 		expect(screen.filter(line => line === "$0.0042" || line === "$0.450")).toEqual(["$0.0042", "$0.450"]);
-		expect(screen).toContain("$0.45 this turn");
+		expect(screen).toContain(`${currentTheme().symbols.symbol("icon.time")} $0.45 this turn`);
 	});
 
 	it("draws no request row when the selected request items have nothing to show", () => {
@@ -199,7 +200,10 @@ describe("rebuilt transcript turn footers", () => {
 		for (const [overrides, footer] of [
 			[{ "display.usage.items": ["request.input"] }, undefined],
 			[{ "display.usage.enabled": false }, undefined],
-			[{ "display.usage.items": ["turn.tokens"] }, "505 tok this turn"],
+			[
+				{ "display.usage.items": ["turn.tokens"] },
+				`${currentTheme().symbols.symbol("icon.time")} 505 tok this turn`,
+			],
 		] as const) {
 			const ctx = createInteractiveModeContext({ settings: Settings.isolated(overrides) });
 			const helpers = new UiHelpers(ctx);

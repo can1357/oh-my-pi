@@ -7,9 +7,7 @@ import "../../../src/ui/styles/tools/ask";
 import { askPresenter } from "../../../src/ui/tools/ask";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures/svg";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-toolScreenSuite({ dir: "tools/ask", name: "ask", presenter: askPresenter });
+import { plainToolRows } from "./screens";
 
 test("a streaming ask draws the form written so far, up to its last whole tag, until the call runs", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));
@@ -29,6 +27,46 @@ test("a streaming ask draws the form written so far, up to its last whole tag, u
 
 	call.setExecutionStarted();
 	expect(plainToolRows(call, env).join("").trim()).toBe("");
+});
+
+test("a streaming ask's svg fence only grows, so Tern keeps drawing it on instead of starting over", () => {
+	const svg =
+		'<svg viewBox="0 0 64 32" aria-label="Rail">\n  <g fill="currentColor">\n    <rect width="64" height="16"/>\n' +
+		'    <text x="4" y="28">tern &amp; lib</text>\n  </g>\n  <style>.a{fill:red}</style>\n</svg>';
+	const html = `<form><p>Mockup</p>${svg}<p>Pick one.</p></form>`;
+	const call = new ToolCall({ id: "ask-fence", name: "ask", presenter: askPresenter, args: { html: "" } });
+	createRoot(dispose => {
+		try {
+			const node = ToolBlock({ call });
+			if (!isUiNode(node)) throw new Error("Expected a transcript tool node");
+			const figure = (): { text: string; stream?: boolean } | undefined => {
+				const nodes = [node];
+				for (const at of nodes) nodes.push(...at.children());
+				return nodes.find(at => at.kind === "md" && at.props().role === "omp.ask.figure")?.props() as
+					| { text: string; stream?: boolean }
+					| undefined;
+			};
+			let last = "";
+			// The streamed html drops a tag still being written, so the paragraph follows the svg once `<p>` is whole.
+			const followed = html.indexOf("<p>Pick") + "<p>".length;
+			for (let end = 1; end <= html.length; end++) {
+				call.updateArgs({ html: html.slice(0, end) });
+				const shown = figure();
+				if (!shown) continue;
+				expect(shown.text.startsWith(last)).toBe(true);
+				expect(shown.stream).toBe(end < followed);
+				last = shown.text;
+			}
+			call.setArgsComplete();
+			const done = figure();
+			expect(done?.stream).toBe(false);
+			expect(done?.text.startsWith(last)).toBe(true);
+			expect(done?.text.endsWith("</style>\n</svg>\n```")).toBe(true);
+		} finally {
+			dispose();
+			call.dispose();
+		}
+	});
 });
 
 test("a streaming ask draws its svg on a terminal with images, redrawing it as it grows", async () => {

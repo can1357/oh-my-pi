@@ -8,12 +8,14 @@ import {
 	formatLimitTitle,
 	formatModelShares,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
-import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
@@ -83,18 +85,27 @@ function oneLineNote(note: string): string {
 	return sanitizeText(note.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "));
 }
 
+/** An account's label for its account-wide lines (credits, saved resets). */
+function reportLabel(report: UsageReport, peers: readonly UsageReport[]): string {
+	const identity = metadataString(report, "email") ?? metadataString(report, "accountId") ?? "account";
+	const label = accountLabel(report, peers, identity);
+	return report.provider === "openai-codex" ? label : oneLine(label);
+}
+
+/** The purchased credits an account holds or needs, when worth showing. */
+function formatCreditLine(report: UsageReport, peers: readonly UsageReport[]): string[] {
+	const credits = summarizeUsageCredits(report);
+	return credits ? [`- ${reportLabel(report, peers)}: ${credits.text}`] : [];
+}
+
 /** The saved rate-limit resets an account has banked, when it has any. */
 function formatResetLines(report: UsageReport, peers: readonly UsageReport[], nowMs: number): string[] {
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (!resets || resets.bankedCount === 0) return [];
-	const email = report.metadata?.email;
-	const accountId = report.metadata?.accountId;
-	const identity = typeof email === "string" ? email : typeof accountId === "string" ? accountId : "account";
-	const label = accountLabel(report, peers, identity);
 	const availability =
 		resets.redeemableCount === resets.bankedCount ? "available" : `${resets.redeemableCount} usable now`;
 	const lines = [
-		`- ${report.provider === "openai-codex" ? label : oneLine(label)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
+		`- ${reportLabel(report, peers)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
 	];
 	if (resets.soonestExpiry) {
 		const remaining = Date.parse(resets.soonestExpiry) - nowMs;
@@ -121,7 +132,7 @@ function renderUsageReports(
 	const grouped = Map.groupBy(displayReports, report => report.provider);
 	for (const provider of [...grouped.keys()].sort((left, right) => left.localeCompare(right))) {
 		const providerReports = grouped.get(provider)!;
-		lines.push("", formatProviderName(provider));
+		lines.push("", providerDisplayName(provider));
 		const reportingModels = usageModelSelectors.filter(selector => selector.startsWith(`${provider}/`));
 		if (reportingModels.length > 0) {
 			lines.push("  Models with usage data", ...reportingModels.map(selector => `    ${sanitizeText(selector)}`));
@@ -133,6 +144,7 @@ function renderUsageReports(
 		}
 		for (const [reportIndex, report] of providerReports.entries()) {
 			const inUse = reportMatchesActiveAccount(report, activeAccount);
+			lines.push(...formatCreditLine(report, providerReports));
 			lines.push(...formatResetLines(report, providerReports, nowMs));
 			if (report.limits.length === 0) {
 				const email = typeof report.metadata?.email === "string" ? report.metadata.email : "account";
@@ -183,7 +195,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		const currentProvider = runtime.session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
-				? `${formatProviderName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider

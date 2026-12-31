@@ -1,5 +1,4 @@
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ConversationLeaf, ConversationNode, ConversationSplit } from "../../../session/conversation-tree";
 import { layoutForkTree, type SessionFamilyShape } from "./session-families";
 

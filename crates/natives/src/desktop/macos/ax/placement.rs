@@ -32,19 +32,47 @@
 //! column is still listed. So does an answer drawn inside the element's frame
 //! that takes no click of its own (a group or text that offers none of
 //! [`CLICK_ACTIONS`]), since nothing else would act on the click. A different
-//! control that covers the element is refused, naming it; an element whose
-//! center alone is covered passes when another point of it reaches it, or when
-//! it is scrolled out of view. A hit-test does not refuse web content: an
+//! control that covers the element is refused, naming it. A mouse click uses
+//! a point that actually reached the control when its center was covered,
+//! and refuses a clipped center without such a point. A semantic press can
+//! reach an off-screen control. It does not refuse web content: an
 //! element hidden there leaves the tree, while Chromium answers a hit-test
 //! from a cache that lags behind the page (a visible dialog button hit-tested
 //! to the web area once), clips the frame of an element scrolled out of view
 //! to a one-point strip at the scroll view's edge, and `WebKit` routes a check
 //! box's label text to the text.
 
+use std::time::Duration;
+
 use crate::desktop::{
 	ax::{AxBounds, normalize_role_macos},
 	error::{CoreResult, DesktopError},
 };
+
+/// The element's action that scrolls it into its view.
+const SCROLL_TO_VISIBLE: &str = "AXScrollToVisible";
+
+/// How long a scrolled element's frame may take to settle inside its view.
+const SCROLL_SETTLE: Duration = Duration::from_millis(500);
+
+/// The same in a Chromium app, whose pages can scroll smoothly for over a
+/// second.
+const PAGE_SCROLL_SETTLE: Duration = Duration::from_millis(2_500);
+
+/// How long a frame there has to stay the same to be where a smooth scroll
+/// ended: the app reports a moving element's place about twice a second.
+const PAGE_REST: Duration = Duration::from_millis(600);
+
+/// How long a line ([`cut_to_a_line`]) has to grow once scrolled to before it
+/// may count as the element's own size.
+const LINE_SETTLE: Duration = Duration::from_millis(100);
+
+/// How often a scrolled element's frame is read again while it settles.
+const SCROLL_POLL: Duration = Duration::from_millis(25);
+
+/// Guidance shared by every refusal of a clipped click.
+const SCROLL_GUIDANCE: &str = "Scroll it into view (el.perform(\"scrolltovisible\") if \
+                               el.actions() offers it) and read the window again";
 
 /// How far up a hit's or an element's ancestry the test looks.
 const MAX_DEPTH: usize = 64;
@@ -104,8 +132,187 @@ pub(super) fn require_shown<P: Placement>(
 	element: &P::Element,
 	hit_test: bool,
 ) -> CoreResult<()> {
-	let Some(window) = app.window(element) else {
+	let Some(window) = shown_window(app, element)? else {
 		return Ok(());
+	};
+	if hit_test && let Some(bounds) = app.bounds(element) {
+		choose_point(app, element, &window, bounds, Route::Action)?;
+	}
+	Ok(())
+}
+
+/// Where a mouse event can reach an element.
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
+	/// A point that reaches it, or that is not judged.
+	At((f64, f64)),
+	/// Its center is scrolled out of its view and no sampled point reaches it.
+	Clipped,
+}
+
+/// A semantic action reaches the element itself; a mouse event must use
+/// the point that passed the hit test, which need not be its center.
+pub(super) fn click_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<(f64, f64)> {
+	match pointer_place(app, element, bounds)? {
+		Place::At(point) => Ok(point),
+		Place::Clipped => Err(clipped_error("nothing was clicked")),
+	}
+}
+
+/// [`click_point`], telling a clipped element apart from other refusals.
+pub(super) fn pointer_place<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<Place> {
+	let Some(window) = shown_window(app, element)? else {
+		return Ok(Place::At(bounds.center()));
+	};
+	choose_point(app, element, &window, bounds, Route::Pointer)
+}
+
+/// Whether a click needs `element` scrolled into its view first, which a line
+/// always does: what is left of a clipped element looks like a thin one. The
+/// frame is read again last, since a covered Chromium window can report where
+/// the element was until a request like the hit test makes it catch up.
+pub(super) fn needs_scroll<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: AxBounds,
+) -> CoreResult<bool> {
+	Ok(cut_to_a_line(app, &bounds)
+		|| pointer_place(app, element, bounds)? == Place::Clipped
+		|| app
+			.bounds(element)
+			.is_some_and(|bounds| cut_to_a_line(app, &bounds)))
+}
+
+fn clipped_error(outcome: &str) -> DesktopError {
+	DesktopError::ax_failed(format!(
+		"the element is scrolled out of view; {outcome}. {SCROLL_GUIDANCE}"
+	))
+}
+
+/// What scrolling a clipped element into view before a click reads and sends.
+pub(super) trait Scroll: Placement {
+	/// What must not change across the scroll: the element's role, label and
+	/// window. `None` when it cannot be read in full.
+	type Identity: PartialEq;
+	fn identity(&self, element: &Self::Element) -> Option<Self::Identity>;
+	/// Sends `action`, the element's own spelling of `AXScrollToVisible`,
+	/// once; an error when the app refused it or its outcome is unknown.
+	fn scroll(&mut self, element: &Self::Element, action: &str) -> CoreResult<()>;
+	/// Refuses once the user has acted since the call was admitted.
+	fn intervention(&mut self) -> CoreResult<()>;
+	/// Waits `duration`, ending early on cancellation.
+	fn wait(&mut self, duration: Duration) -> CoreResult<()>;
+}
+
+/// Brings a clipped `element` into its view for a pointer click: holds its
+/// identity, asks for one scroll, waits a bounded time for its frame
+/// to settle inside its view, then checks the identity again and chooses the
+/// click's point anew. `None` when the element needed no scroll. Only a frame
+/// that is still a line after [`LINE_SETTLE`] is asked for again, once, and
+/// every refusal after the scroll says it may have scrolled.
+pub(super) fn scroll_into_view<S: Scroll>(
+	app: &mut S,
+	element: &S::Element,
+) -> CoreResult<Option<(f64, f64)>> {
+	let Some(bounds) = app.bounds(element) else {
+		return Ok(None);
+	};
+	if !needs_scroll(app, element, bounds)? {
+		return Ok(None);
+	}
+	let Some(action) = app
+		.actions(element)
+		.into_iter()
+		.find(|action| action.eq_ignore_ascii_case(SCROLL_TO_VISIBLE))
+	else {
+		return Err(DesktopError::ax_failed(
+			"the element is scrolled out of view and offers no scroll into view, so nothing was \
+			 clicked; scroll its view with the pointer or keyboard and read the window again, or use \
+			 el.press() if el.actions() offers it",
+		));
+	};
+	let Some(held) = app.identity(element) else {
+		return Err(clipped_error(
+			"its identity could not be read before scrolling, so nothing was sent",
+		));
+	};
+	app.intervention()?;
+	let scrolled = |outcome: &str| {
+		clipped_error(&format!(
+			"it was asked to scroll into view, but {outcome}, so nothing was clicked; read the \
+			 window again before clicking"
+		))
+	};
+	let unconfirmed =
+		|error: DesktopError| scrolled(&format!("the scroll was not confirmed ({})", error.message));
+	app.scroll(element, &action).map_err(unconfirmed)?;
+	let limit = if app.chromium() {
+		PAGE_SCROLL_SETTLE
+	} else {
+		SCROLL_SETTLE
+	};
+	let mut waited = Duration::ZERO;
+	let (mut last, mut since) = (Some(bounds), waited);
+	let settled = loop {
+		let frame = app.bounds(element);
+		if frame != last {
+			(last, since) = (frame, waited);
+		}
+		let resting = !app.chromium() || since <= LINE_SETTLE || waited >= since + PAGE_REST;
+		let shown = frame.filter(|bounds| {
+			// A line is asked about at every poll: Chromium's first answer at a
+			// point comes from the frames it last sent.
+			let there = if cut_to_a_line(app, bounds) {
+				drawn_as_a_line(app, element, bounds, waited >= limit) && waited > LINE_SETTLE
+			} else {
+				!clipped(app, element, bounds.center())
+			};
+			there && resting
+		});
+		if shown.is_some() || waited >= limit {
+			break shown;
+		}
+		app.wait(SCROLL_POLL)?;
+		waited += SCROLL_POLL;
+		// A covered Chromium window can scroll and not report the new frame
+		// until the next request, which changes nothing for an element in view.
+		if waited == LINE_SETTLE
+			&& app
+				.bounds(element)
+				.is_some_and(|bounds| cut_to_a_line(app, &bounds))
+		{
+			app.intervention()?;
+			app.scroll(element, &action).map_err(unconfirmed)?;
+		}
+	};
+	let Some(bounds) = settled else {
+		return Err(scrolled("it is still outside its view"));
+	};
+	if app.identity(element).as_ref() != Some(&held) {
+		return Err(DesktopError::stale_ref(
+			"the element was asked to scroll into view, but it no longer reads as the element that \
+			 was referenced (its role, label or window changed), so nothing was clicked; read the \
+			 window again",
+		));
+	}
+	app.intervention()?;
+	match pointer_place(app, element, bounds)? {
+		Place::At(point) => Ok(Some(point)),
+		Place::Clipped => Err(scrolled("no point of it takes a click yet")),
+	}
+}
+
+fn shown_window<P: Placement>(app: &P, element: &P::Element) -> CoreResult<Option<P::Element>> {
+	let Some(window) = app.window(element) else {
+		return Ok(None);
 	};
 	if behind_sheet(app, element, &window) && !app.chromium() {
 		return Err(DesktopError::ax_failed(
@@ -114,29 +321,54 @@ pub(super) fn require_shown<P: Placement>(
 			 the sheet or close it first",
 		));
 	}
-	if !hit_test {
-		return Ok(());
-	}
-	let Some(bounds) = app.bounds(element) else {
-		return Ok(());
-	};
-	let center = (bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
-	let Some(hit) = app.hit(center.0, center.1) else {
-		return Ok(());
-	};
-	if app.window(&hit).is_none_or(|of| of != window) || reaches(app, &hit, element) {
-		return Ok(());
-	}
-	// A column's cell; something inside the element that takes no click of
-	// its own; an element scrolled out of its view, which the press may
-	// scroll to; a part of the element away from its center; or web content.
-	if ((in_column(app, &hit, element) || (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
-		&& listed_under(app, &window, element))
-		|| clipped(app, element, center)
-		|| samples(&bounds).any(|(x, y)| app.hit(x, y).is_some_and(|hit| reaches(app, &hit, element)))
-		|| app.web_content(element)
+	Ok(Some(window))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+	Action,
+	Pointer,
+}
+
+fn choose_point<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	window: &P::Element,
+	bounds: AxBounds,
+	route: Route,
+) -> CoreResult<Place> {
+	let center = bounds.center();
+	if route == Route::Pointer
+		&& cut_to_a_line(app, &bounds)
+		&& !drawn_as_a_line(app, element, &bounds, true)
 	{
-		return Ok(());
+		return Ok(Place::Clipped);
+	}
+	let Some(hit) = app.hit(center.0, center.1) else {
+		return Ok(Place::At(center));
+	};
+	if &hit == element || app.window(&hit).is_none_or(|of| &of != window) {
+		return Ok(Place::At(center));
+	}
+	// An ancestor (including the whole window) can list an off-screen
+	// control. That authorizes a semantic press but not clicking the view
+	// that happens to occupy its old position.
+	if route == Route::Pointer && clipped(app, element, center) {
+		return Ok(sample_hit(app, element, &bounds).map_or(Place::Clipped, Place::At));
+	}
+	if reaches(app, &hit, element)
+		|| ((in_column(app, &hit, element)
+			|| (inside(app, &hit, &bounds) && !takes_clicks(app, &hit)))
+			&& listed_under(app, window, element))
+		|| (route == Route::Action && clipped(app, element, center))
+	{
+		return Ok(Place::At(center));
+	}
+	if let Some(point) = sample_hit(app, element, &bounds) {
+		return Ok(Place::At(point));
+	}
+	if app.web_content(element) && (route == Route::Action || !takes_clicks(app, &hit)) {
+		return Ok(Place::At(center));
 	}
 	let role = app
 		.role(&hit)
@@ -152,6 +384,20 @@ pub(super) fn require_shown<P: Placement>(
 		 takeover: true }})",
 		center.0, center.1
 	)))
+}
+
+/// An alternate point must reach the control or one of its own parts,
+/// not just the containing window or scroll view.
+fn sample_hit<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: &AxBounds,
+) -> Option<(f64, f64)> {
+	samples(bounds).find(|&(x, y)| {
+		app.hit(x, y).is_some_and(|hit| {
+			&hit == element || ancestors(app, &hit).any(|ancestor| &ancestor == element)
+		})
+	})
 }
 
 /// Whether `window` shows a sheet that `element` is not part of: the window
@@ -296,6 +542,119 @@ fn clipped<P: Placement>(app: &P, element: &P::Element, (x, y): (f64, f64)) -> b
 		})
 }
 
+/// Whether `bounds` may be what Chromium leaves of an element scrolled out of
+/// a view: its frame clipped to the view, a line or dot at most a point thick
+/// on the view's edge, which [`clipped`] counts as inside.
+fn cut_to_a_line<P: Placement>(app: &P, bounds: &AxBounds) -> bool {
+	bounds.width.min(bounds.height) <= 1.0 && app.chromium()
+}
+
+/// Whether a line that a scroll into view did not grow is the element's own
+/// frame, one its click reaches from there: the element or a part of it takes
+/// the click, or something around it does, as a label takes one beside the
+/// input it holds. The dot pages make of the hidden input behind a drawn
+/// switch counts whatever is drawn over it. A line on the edge of something
+/// around it can also be a control the page is still scrolling to, for which
+/// Chromium may answer the hit test from the frames it last sent, so unless it
+/// is a [`hidden_input`] it counts only once the scroll has `settled`.
+fn drawn_as_a_line<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: &AxBounds,
+	settled: bool,
+) -> bool {
+	let (x, y) = bounds.center();
+	let reached = is_dot(bounds)
+		|| app.hit(x, y).is_some_and(|hit| {
+			&hit == element
+				|| ancestors(app, &hit).any(|of| &of == element)
+				|| taken_around(app, element, &hit)
+		});
+	if !reached {
+		return false;
+	}
+	if settled {
+		return true;
+	}
+	let mut around = ancestors(app, element)
+		.take_while(|around| !is_top(app, around))
+		.filter_map(|around| app.bounds(&around))
+		.filter(|around| around.width > 0.0 && around.height > 0.0);
+	let Some(nearest) = around.next() else {
+		return true;
+	};
+	hidden_input(app, element, bounds, &nearest)
+		|| !line_on_edge(bounds, &nearest) && !around.any(|around| line_on_edge(bounds, &around))
+}
+
+/// Whether a click on `hit` goes to something around `element` within its
+/// page: `hit` is that, or lies in it, takes no click of its own and is no
+/// part of another control. A group between them that listens for clicks is
+/// passed: `CodeMirror`'s does around the text its hidden input is drawn over.
+fn taken_around<P: Placement>(app: &P, element: &P::Element, hit: &P::Element) -> bool {
+	let holds = |candidate: &P::Element| {
+		ancestors(app, element)
+			.take_while(|around| {
+				!is_top(app, around)
+					&& !matches!(app.role(around).as_deref(), Some("AXWebArea" | "AXScrollArea"))
+			})
+			.any(|around| &around == candidate)
+	};
+	if holds(hit) {
+		return true;
+	}
+	if takes_clicks(app, hit) {
+		return false;
+	}
+	for step in ancestors(app, hit) {
+		if holds(&step) {
+			return true;
+		}
+		if takes_clicks(app, &step) && app.role(&step).as_deref() != Some("AXGroup") {
+			return false;
+		}
+	}
+	false
+}
+
+fn is_dot(bounds: &AxBounds) -> bool {
+	bounds.width.min(bounds.height) > 0.0 && bounds.width.max(bounds.height) <= 2.0
+}
+
+/// Whether two edges are one, frames being rounded to whole points.
+fn same_edge(a: f64, b: f64) -> bool {
+	(a - b).abs() <= 1.0
+}
+
+/// Whether `line` lies along an edge of `around`, as what is left of an
+/// element clipped to it does.
+fn line_on_edge(line: &AxBounds, around: &AxBounds) -> bool {
+	let along = |thickness: f64, at: f64, start: f64, length: f64| {
+		thickness <= 1.0 && (same_edge(at, start) || same_edge(at + thickness, start + length))
+	};
+	along(line.height, line.y, around.y, around.height)
+		|| along(line.width, line.x, around.x, around.width)
+}
+
+/// Whether `line` is where a page puts the hidden input of a drawn check box
+/// or radio button, rather than one its panel clipped: a dot at the start of
+/// `nearest`, the element around it, or the upright line Chromium makes up for
+/// an input without a size, from its place to the far corner of `nearest`.
+fn hidden_input<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	line: &AxBounds,
+	nearest: &AxBounds,
+) -> bool {
+	let right = same_edge(line.x + line.width, nearest.x + nearest.width);
+	let bottom = same_edge(line.y + line.height, nearest.y + nearest.height);
+	(if is_dot(line) {
+		!right && !bottom
+	} else {
+		right && bottom && line.height > 2.0
+	}) && matches!(app.role(element).as_deref(), Some("AXCheckBox" | "AXRadioButton"))
+}
+
 /// Four points inside the element besides its center, a quarter in from each
 /// side; none for an element without area.
 fn samples(bounds: &AxBounds) -> impl Iterator<Item = (f64, f64)> + '_ {
@@ -308,8 +667,13 @@ fn samples(bounds: &AxBounds) -> impl Iterator<Item = (f64, f64)> + '_ {
 
 #[cfg(test)]
 mod tests {
-	use super::{Placement, require_shown};
-	use crate::desktop::{ax::AxBounds, error::ErrorCode};
+	use std::time::Duration;
+
+	use super::{Placement, Scroll, require_shown};
+	use crate::desktop::{
+		ax::AxBounds,
+		error::{CoreResult, ErrorCode},
+	};
 
 	struct Node {
 		parent:  Option<usize>,
@@ -334,9 +698,16 @@ mod tests {
 	/// topmost last.
 	#[derive(Default)]
 	struct App {
-		nodes:    Vec<Node>,
-		hittable: Vec<usize>,
-		chromium: bool,
+		nodes:     Vec<Node>,
+		hittable:  Vec<usize>,
+		chromium:  bool,
+		/// Where a scroll moves a node, after how many polls, and its label
+		/// then.
+		scroll_to: Option<(usize, AxBounds, usize, &'static str)>,
+		scrolls:   usize,
+		waits:     usize,
+		/// Reports the scrolled node's new place only at the second request.
+		lags:      bool,
 	}
 
 	const fn rect(x: f64, y: f64, width: f64, height: f64) -> AxBounds {
@@ -394,6 +765,61 @@ mod tests {
 
 		fn check(&self, element: usize) -> Result<(), (ErrorCode, String)> {
 			require_shown(self, &element, true).map_err(|error| (error.code, error.message))
+		}
+	}
+
+	impl Scroll for App {
+		type Identity = (String, Option<String>);
+
+		fn identity(&self, element: &usize) -> Option<Self::Identity> {
+			Some((self.role(element)?, self.label(element)))
+		}
+
+		fn scroll(&mut self, element: &usize, action: &str) -> CoreResult<()> {
+			assert_eq!(action, "AXScrollToVisible");
+			self.scrolls += 1;
+			if self.scroll_to.is_some_and(|(node, ..)| node == *element) {
+				self.settle();
+			}
+			Ok(())
+		}
+
+		fn intervention(&mut self) -> CoreResult<()> {
+			Ok(())
+		}
+
+		fn wait(&mut self, duration: Duration) -> CoreResult<()> {
+			assert_eq!(duration, super::SCROLL_POLL);
+			self.waits += 1;
+			self.settle();
+			Ok(())
+		}
+	}
+
+	impl App {
+		/// Moves the scrolled node once its polls have run out.
+		fn settle(&mut self) {
+			let Some((node, bounds, polls, label)) = self.scroll_to else {
+				return;
+			};
+			if self.scrolls > usize::from(self.lags) && self.waits >= polls {
+				self.nodes[node].bounds = Some(bounds);
+				self.nodes[node].label = label;
+				if !self.hittable.contains(&node) {
+					self.hittable.push(node);
+				}
+			}
+		}
+
+		/// A window whose scroll area has `deep` below its visible part, where
+		/// the window's button takes the click.
+		fn clipped_button(actions: &'static [&'static str]) -> (Self, usize) {
+			let (mut app, window, _) = Self::window_with_button();
+			let scroll = app.add(Some(window), "AXScrollArea", "", rect(0.0, 150.0, 200.0, 100.0));
+			let deep = app.add(Some(scroll), "AXButton", "Deep", rect(100.0, 105.0, 80.0, 20.0));
+			app.nodes[deep].actions = actions;
+			app.hittable.push(scroll);
+			(app, deep)
 		}
 	}
 
@@ -503,6 +929,18 @@ mod tests {
 		assert_eq!(app.check(item), Ok(()));
 		app.hittable.retain(|&node| node != row && node != table);
 		assert_eq!(app.check(item), Ok(()));
+	}
+
+	#[test]
+	fn a_pointer_click_uses_the_exposed_part_not_the_button_covering_the_center() {
+		let (mut app, window, button) = App::window_with_button();
+		let cover = app.add(Some(window), "AXButton", "Delete", rect(130.0, 100.0, 20.0, 20.0));
+		app.hittable.push(cover);
+		let bounds = app.bounds(&button).unwrap();
+		let (x, y) = super::click_point(&app, &button, bounds).unwrap();
+		assert_eq!(app.hit(x, y), Some(button));
+		app.nodes[cover].bounds = Some(bounds);
+		assert!(super::click_point(&app, &button, bounds).is_err());
 	}
 
 	#[test]
@@ -721,5 +1159,122 @@ mod tests {
 		app.hittable.push(scroll);
 		assert_eq!(app.hit(140.0, 115.0), Some(button));
 		assert_eq!(app.check(deep), Ok(()));
+		let bounds = app.bounds(&deep).unwrap();
+		let error = super::click_point(&app, &deep, bounds).unwrap_err();
+		assert!(error.message.contains("scrolled out of view"));
+		// Even the containing window itself isn't a hit on a clipped child.
+		app.hittable.retain(|&node| node != button);
+		assert!(super::click_point(&app, &deep, bounds).is_err());
+	}
+
+	#[test]
+	fn a_clipped_element_is_scrolled_once_and_clicked_where_it_settled() {
+		let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+		app.scroll_to = Some((deep, rect(100.0, 170.0, 80.0, 20.0), 3, "Deep"));
+		assert_eq!(super::scroll_into_view(&mut app, &deep).unwrap(), Some((140.0, 180.0)));
+		assert_eq!((app.scrolls, app.waits), (1, 3));
+		// Shown now: no second scroll.
+		assert_eq!(super::scroll_into_view(&mut app, &deep).unwrap(), None);
+		assert_eq!(app.scrolls, 1);
+	}
+
+	#[test]
+	fn a_line_chromium_leaves_on_the_views_edge_is_scrolled_before_the_click() {
+		let line = |chromium, frame: AxBounds, scrolled: AxBounds| {
+			let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+			app.chromium = chromium;
+			app.nodes[deep].bounds = Some(frame);
+			app.scroll_to = Some((deep, scrolled, 1, "Deep"));
+			super::scroll_into_view(&mut app, &deep).unwrap()
+		};
+		let shown = rect(100.0, 170.0, 80.0, 20.0);
+		// The scroll area spans y 150 to 250: below it, above it, beside it, and
+		// past its corner.
+		for frame in [
+			rect(100.0, 250.0, 80.0, 0.0),
+			rect(100.0, 150.0, 80.0, 1.0),
+			rect(200.0, 170.0, 0.0, 20.0),
+			rect(0.0, 150.0, 1.0, 1.0),
+		] {
+			assert_eq!(line(true, frame, shown), Some((140.0, 180.0)));
+		}
+		// A covered window reports where it scrolled to at the next request.
+		let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+		(app.chromium, app.lags) = (true, true);
+		app.nodes[deep].bounds = Some(rect(100.0, 250.0, 80.0, 0.0));
+		app.scroll_to = Some((deep, shown, 1, "Deep"));
+		assert_eq!(super::scroll_into_view(&mut app, &deep).unwrap(), Some((140.0, 180.0)));
+		assert_eq!(app.scrolls, 2);
+		// A control drawn a point thick is clicked where it is.
+		let thin = rect(100.0, 170.0, 80.0, 1.0);
+		assert_eq!(line(true, thin, thin), Some((140.0, 170.5)));
+		assert_eq!(line(false, rect(100.0, 250.0, 80.0, 0.0), shown), None);
+	}
+
+	#[test]
+	fn a_thin_web_control_in_view_is_clicked_through_its_text_or_label() {
+		let (mut app, window, _) = App::window_with_button();
+		app.chromium = true;
+		let page = app.add(Some(window), "AXWebArea", "", rect(0.0, 0.0, 400.0, 300.0));
+		let link = app.add(Some(page), "AXLink", "Link", rect(100.0, 150.0, 80.0, 1.0));
+		let words = app.add(Some(link), "AXStaticText", "Link", rect(100.0, 142.0, 80.0, 16.0));
+		// The zero-size input behind a drawn switch, after the label's text.
+		let label = app.add(Some(page), "AXGroup", "", rect(100.0, 200.0, 60.0, 20.0));
+		let text = app.add(Some(label), "AXStaticText", "Wi-Fi", rect(100.0, 200.0, 61.0, 20.0));
+		let input = app.add(Some(label), "AXCheckBox", "Wi-Fi", rect(160.0, 210.0, 0.0, 10.0));
+		// The same with a box around the input, as Element UI draws it.
+		let row = app.add(Some(page), "AXGroup", "", rect(200.0, 200.0, 100.0, 20.0));
+		let drawn = app.add(Some(row), "AXGroup", "", rect(200.0, 202.0, 14.0, 16.0));
+		let beside = app.add(Some(row), "AXStaticText", "Save", rect(214.0, 200.0, 86.0, 20.0));
+		let boxed = app.add(Some(drawn), "AXCheckBox", "Save", rect(214.0, 202.0, 0.0, 16.0));
+		for control in [link, input, boxed] {
+			app.nodes[control].actions = &["AXPress", "AXScrollToVisible"];
+		}
+		app.hittable.extend([page, words, text, beside]);
+		assert_eq!(super::scroll_into_view(&mut app, &link).unwrap(), Some((140.0, 150.5)));
+		assert_eq!(super::scroll_into_view(&mut app, &input).unwrap(), Some((160.0, 215.0)));
+		assert_eq!(super::scroll_into_view(&mut app, &boxed).unwrap(), Some((214.0, 210.0)));
+		// Where only the page takes the click, it would miss the input.
+		app.hittable.retain(|&node| node != text);
+		let error = super::scroll_into_view(&mut app, &input).unwrap_err();
+		assert!(error.message.contains("still outside its view"), "{}", error.message);
+	}
+
+	#[test]
+	fn a_control_its_panel_still_scrolls_to_is_clicked_where_it_lands() {
+		let (mut app, window, _) = App::window_with_button();
+		app.chromium = true;
+		let page = app.add(Some(window), "AXWebArea", "", rect(0.0, 0.0, 400.0, 300.0));
+		let panel = app.add(Some(page), "AXGroup", "", rect(100.0, 150.0, 200.0, 100.0));
+		let row = app.add(Some(panel), "AXButton", "Row", rect(100.0, 250.0, 200.0, 0.0));
+		app.nodes[row].actions = &["AXPress", "AXScrollToVisible"];
+		app.hittable.extend([page, panel]);
+		// A smooth scroll shows it after a second, where the panel took the
+		// click.
+		app.scroll_to = Some((row, rect(100.0, 230.0, 200.0, 20.0), 40, "Row"));
+		assert_eq!(super::scroll_into_view(&mut app, &row).unwrap(), Some((200.0, 240.0)));
+	}
+
+	#[test]
+	fn a_scrolled_element_that_reads_differently_or_never_settles_is_not_clicked() {
+		let (mut app, deep) = App::clipped_button(&["AXPress", "AXScrollToVisible"]);
+		app.scroll_to = Some((deep, rect(100.0, 170.0, 80.0, 20.0), 0, "Other"));
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::StaleRef);
+		assert_eq!(app.scrolls, 1);
+		let (mut app, deep) = App::clipped_button(&["AXScrollToVisible"]);
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxFailed);
+		assert!(error.message.contains("still outside its view"), "{}", error.message);
+		assert_eq!((app.scrolls, app.waits), (1, 20));
+	}
+
+	#[test]
+	fn a_clipped_element_without_a_scroll_action_is_refused_unscrolled() {
+		let (mut app, deep) = App::clipped_button(&["AXPress"]);
+		let error = super::scroll_into_view(&mut app, &deep).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxFailed);
+		assert!(error.message.contains("offers no scroll into view"), "{}", error.message);
+		assert_eq!(app.scrolls, 0);
 	}
 }

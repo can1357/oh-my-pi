@@ -158,6 +158,9 @@ export function createInputContext<C extends object = object, S extends object =
 		working: undefined as string | undefined,
 		session,
 		viewSession: session,
+		commandSession() {
+			return this.viewSession;
+		},
 		eventController: {
 			isAwaitingAsyncWork: vi.fn(() => false),
 			stopAwaitingAsyncWork: vi.fn(async () => {}),
@@ -215,6 +218,7 @@ export function createInputContext<C extends object = object, S extends object =
 		addMessageToChat: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
 		resetDisplayAfterAppearanceRefresh: vi.fn(),
 		clearEditor: vi.fn(),
@@ -244,11 +248,13 @@ export function createInputContext<C extends object = object, S extends object =
 		handleBtwEscape: vi.fn(() => true),
 		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
+		askBtwWhileWorking: vi.fn(async () => false),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),
 		canBranchBtw: vi.fn(() => false),
 		canCopyBtw: vi.fn(() => false),
 		handleBtwCopyKey: vi.fn(async () => true),
+		handleBtwTabKey: vi.fn(() => false),
 		canFollowUpBtw: vi.fn(() => false),
 		handleBtwFollowUpKey: vi.fn(() => true),
 		hasActiveOmfg: vi.fn(() => false),

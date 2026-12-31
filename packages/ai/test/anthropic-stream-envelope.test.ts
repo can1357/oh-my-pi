@@ -782,6 +782,26 @@ describe("anthropic stream envelope handling", () => {
 		expect(contentOf(result)).toEqual([{ type: "text", text }]);
 	});
 
+	const creditBalanceError = "Your credit balance is too low to access the Anthropic API";
+
+	it("reports an HTTP 400 spent balance for recovery without replaying the rejected request", async () => {
+		const message = `${creditBalanceError}. Please go to Plans & Billing to upgrade or purchase credits.`;
+		let requests = 0;
+		const { result } = await run({
+			fetch: async () => {
+				requests++;
+				return Response.json({ type: "error", error: { type: "invalid_request_error", message } }, { status: 400 });
+			},
+			providerRetryWait: async () => {},
+		});
+
+		expect(requests).toBe(1);
+		expect(result).toMatchObject({ stopReason: "error", errorStatus: 400 });
+		expect(result.errorMessage).toContain(message);
+		expect(AIError.is(AIError.classifyMessage(result), AIError.Flag.UsageLimit)).toBe(true);
+		expect(AIError.isBillingCapUsageLimit(result.errorStatus, result.errorMessage)).toBe(true);
+	});
+
 	const rateLimitMessage = "Number of request tokens has exceeded your per-minute rate limit";
 	const prefixes = {
 		// Nothing streamed: the frame is the provider declining the request.
@@ -828,7 +848,7 @@ describe("anthropic stream envelope handling", () => {
 		["open", overloaded, truncated("type=overloaded_error"), undefined, 1, true],
 		// A rate limit is the provider refusing the request, not a dropped wire: the caller sees the 429.
 		["open", rateLimited, undefined, 429, 1, true],
-		// A documented rejection keeps its terminal verdict even inside an open envelope.
+		// A documented rejection stays a provider error even inside an open envelope.
 		[
 			"messageStart",
 			{ type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" },
@@ -838,14 +858,8 @@ describe("anthropic stream envelope handling", () => {
 			false,
 		],
 		["messageStart", { type: "authentication_error", message: "invalid x-api-key" }, undefined, undefined, 1, false],
-		[
-			"messageStart",
-			{ type: "billing_error", message: "Your credit balance is too low to access the Anthropic API" },
-			undefined,
-			undefined,
-			1,
-			false,
-		],
+		// A spent balance permits session recovery, not a provider replay.
+		["messageStart", { type: "billing_error", message: creditBalanceError }, undefined, undefined, 1, true],
 		[
 			"messageStart",
 			{ type: "permission_error", message: "You don't have permission to use this model" },

@@ -5,8 +5,9 @@ use std::{
 	time::UNIX_EPOCH,
 };
 
+use omp_vfs::testing::MemFs;
+
 use super::*;
-use crate::testing::MemFs;
 
 /// A unique temporary directory removed on drop.
 struct TempDir(PathBuf);

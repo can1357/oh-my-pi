@@ -9,24 +9,14 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import {
-	AUTH_GATEWAY_MAX_SESSION_STATES,
-	AuthGatewaySessionStateStore,
-	type AuthGatewaySessionStateRequest,
-} from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewaySessionStateStore, type AuthGatewaySessionStateRequest } from "@oh-my-pi/pi-ai/auth-gateway";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
-import {
-	anthropicChunks,
-	type CapturedRequest,
-	captureFetch,
-	completionsChunks,
-	kimiK3,
-} from "./helpers/factory-droid";
+import { anthropicChunks, type CapturedRequest, captureFetch } from "./helpers/sse-capture";
 import { type Gateway, startGateway, startMockGateway } from "./helpers/tai7";
 
 withOfficialAnthropicEndpoint();
@@ -58,86 +48,6 @@ const piTurn = (gw: Gateway, modelId: string, options: object) =>
 	turn(gw, "/v1/pi/stream", { modelId, context: CONTEXT, options, stream: false });
 const chatTurn = (gw: Gateway, model: string, messages: object[], extra: object = {}) =>
 	turn(gw, "/v1/chat/completions", { model, messages, stream: false, ...extra });
-
-const factoryTurn = (gw: Gateway, route: string, sessionId: string) =>
-	route === "/v1/pi/stream"
-		? piTurn(gw, kimiK3().id, { sessionId })
-		: chatTurn(gw, kimiK3().id, [{ role: "user", content: "Hi" }]);
-
-it.each(["/v1/pi/stream", "/v1/chat/completions"])(
-	"keeps the selected Factory identity after a concurrent token replacement through %s",
-	async route => {
-		const model = kimiK3();
-		const captured: CapturedRequest[] = [];
-		const credential = {
-			type: "oauth" as const,
-			access: "global-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 3_600_000,
-			orgId: "org-global",
-			region: "global" as const,
-			inferenceRegion: "us" as const,
-		};
-		const eu = { ...credential, orgId: "org-eu", region: "eu" as const, inferenceRegion: "global" as const };
-		await using gw = await startGateway({
-			models: [model],
-			fetch: captureFetch(captured, completionsChunks("ok", model.id)),
-		});
-		const { storage } = gw;
-		await storage.credentials.set("factory-droid", credential);
-		const getWithCredential = storage.keys.getWithCredential.bind(storage.keys);
-		let replaceToken = false;
-		const bearerSpy = spyOn(storage.keys, "getWithCredential").mockImplementation(async (...args) => {
-			const selected = await getWithCredential(...args);
-			if (replaceToken) await storage.credentials.set("factory-droid", { ...eu, access: "eu-refreshed-token" });
-			return selected;
-		});
-		try {
-			// Seed the provider's fallback cache with a different account/host.
-			expect(JSON.stringify(await factoryTurn(gw, route, "factory-race"))).toContain("ok");
-			await storage.credentials.set("factory-droid", { ...eu, access: "eu-selected-token" });
-			replaceToken = true;
-			expect(JSON.stringify(await factoryTurn(gw, route, "factory-race"))).toContain("ok");
-			expect(storage.credentials.get("factory-droid")).toMatchObject({ access: "eu-refreshed-token" });
-			expect(
-				captured.map(request => [request.url, request.headers["x-factory-org-id"], request.headers.authorization]),
-			).toEqual([
-				["https://api.factory.ai/api/llm/o/v1/chat/completions", "org-global", "Bearer global-token"],
-				["https://api.eu.factory.ai/api/llm/o/v1/chat/completions", "org-eu", "Bearer eu-selected-token"],
-			]);
-		} finally {
-			bearerSpy.mockRestore();
-		}
-	},
-);
-
-it.each(["/v1/pi/stream", "/v1/chat/completions"])(
-	"does not borrow cached Factory organization or EU routing for an unscoped OAuth row through %s",
-	async route => {
-		const model = kimiK3();
-		model.baseUrl = "https://api.eu.factory.ai/api/llm/o/v1";
-		model.factoryDroidOrgId = "stale-org";
-		const captured: CapturedRequest[] = [];
-		await using gw = await startGateway({
-			models: [model],
-			fetch: captureFetch(captured, completionsChunks("ok", model.id)),
-		});
-		await gw.storage.credentials.set("factory-droid", {
-			type: "oauth",
-			access: "unscoped-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 3_600_000,
-		});
-		expect(JSON.stringify(await factoryTurn(gw, route, "factory-unscoped"))).toContain("ok");
-		expect(captured).toMatchObject([
-			{
-				url: "https://api.factory.ai/api/llm/o/v1/chat/completions",
-				headers: { authorization: "Bearer unscoped-token" },
-			},
-		]);
-		expect(captured[0].headers).not.toHaveProperty("x-factory-org-id");
-	},
-);
 
 /** A Claude-shaped 404 or quota rejection the gateway must route around. */
 const anthropicError = (status: number, type: string, message: string, headers: Record<string, string> = {}) =>
@@ -373,15 +283,17 @@ describe("auth-gateway provider session state", () => {
 		expect(observed).toEqual([{ fastModeDisabled: false, strictToolsDisabled: true }]);
 	});
 
-	const stateRequest = (clientKey: string): AuthGatewaySessionStateRequest => ({
+	const stateRequest = (clientKey: string, text = ""): AuthGatewaySessionStateRequest => ({
 		clientKey,
 		model: ANTHROPIC_MODEL,
-		context: CONTEXT,
+		context: { messages: [{ role: "user", content: text, timestamp: 0 }] },
 		account: "key:test-account",
 	});
+	/** Room for one short conversation, not two. */
+	const ONE_SESSION = 200 * 1024;
 
-	it("closes the provider state it evicts at the session ceiling", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+	it("closes the provider state it evicts past the memory budget", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
 		const closed: string[] = [];
 		const first = store.acquire(stateRequest("session-a"));
 		first.states.set("probe", { close: () => closed.push("session-a") });
@@ -399,8 +311,52 @@ describe("auth-gateway provider session state", () => {
 		expect(store.acquire(stateRequest("session-a")).states).not.toBe(first.states);
 	});
 
+	it("makes room for a conversation that grows by dropping the least recently used one", () => {
+		const store = new AuthGatewaySessionStateStore(1024 * 1024);
+		const closed: string[] = [];
+		const turn = (key: string, text?: string) => {
+			const lease = store.acquire(stateRequest(key, text));
+			lease.states.set("probe", { close: () => closed.push(key) });
+			lease.release();
+		};
+		for (const key of ["a", "b", "c"]) turn(key);
+		turn("a");
+		expect(closed).toEqual([]);
+		turn("c", "x".repeat(300 * 1024));
+		expect(closed).toEqual(["b"]);
+		// Dropped memory is given back: shrinking again leaves room for others.
+		turn("c");
+		turn("b");
+		expect(closed).toEqual(["b"]);
+	});
+
+	it("keeps a conversation larger than the whole budget until another one needs the room", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		const big = stateRequest("big", "x".repeat(ONE_SESSION));
+		const first = store.acquire(big);
+		first.release();
+		expect(store.acquire(big).states).toBe(first.states);
+	});
+
+	it("limits open sessions however small they are", () => {
+		const store = new AuthGatewaySessionStateStore();
+		for (let index = 0; index < 300; index++) store.acquire(stateRequest(`small-${index}`)).release();
+		expect(store.size).toBe(256);
+	});
+
+	it("measures a request nested deeper than the call stack", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		let nested: unknown = "x";
+		for (let depth = 0; depth < 200_000; depth++) nested = [nested];
+		const request = stateRequest("deep");
+		request.context.tools = [{ name: "deep", description: "", parameters: { nested } }];
+		store.acquire({ ...request, toolsJson: "" }).release();
+		store.acquire(stateRequest("next")).release();
+		expect(store.size).toBe(1);
+	});
+
 	it("leaves an entry a request is still holding alone, and closes it on release", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
 		const closed: string[] = [];
 		const live = store.acquire(stateRequest("session-live"));
 		live.states.set("probe", { close: () => closed.push("live") });
@@ -415,12 +371,11 @@ describe("auth-gateway provider session state", () => {
 		expect([closed, store.size]).toEqual([["live"], 1]);
 	});
 
-	it("hands the retained state back when a request throws, so the ceiling still applies", async () => {
-		await using gw = await startMockGateway({
-			provider: "openrouter",
-			id: "gw-session-throw",
-			handler: () => ({ content: ["ok"] }),
-		});
+	it("hands the retained state back when a request throws, so the budget still applies", async () => {
+		await using gw = await startMockGateway(
+			{ provider: "openrouter", id: "gw-session-throw", handler: () => ({ content: ["ok"] }) },
+			{ sessionMemoryMb: 1 },
+		);
 		gw.mock.push(() => {
 			throw new Error("upstream transport exploded");
 		});
@@ -434,7 +389,7 @@ describe("auth-gateway provider session state", () => {
 		const closed: string[] = [];
 		gw.mock.calls[0]?.options?.providerSessionState?.set("probe", { close: () => closed.push("probe") });
 		// A claim leaked on the error path would pin this entry and evict a newer idle one instead.
-		for (let index = 0; index < AUTH_GATEWAY_MAX_SESSION_STATES; index++) {
+		for (let index = 0; index < 8; index++) {
 			const next = await session(`next-session-${index}`);
 			if (!next.ok) throw new Error(`next session ${index} failed with ${next.status}`);
 			await next.json();

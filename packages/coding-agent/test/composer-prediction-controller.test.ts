@@ -161,7 +161,7 @@ function harness(options: HarnessOptions = {}) {
 		assistantMessage.usage.output = 5;
 		assistantMessage.usage.totalTokens = 15;
 		turn.options.onUsage?.(assistantMessage);
-		turn.resolve({ replyText, assistantMessage });
+		turn.resolve({ replyText, assistantMessage, messages: [assistantMessage] });
 		await turn.promise;
 	};
 	/** A provider can report billed usage before the side turn rejects. */
@@ -555,14 +555,14 @@ describe("ComposerPredictionController resume", () => {
 		const offered = original.turns[0]!;
 		const empty = createAssistantMessage("");
 		offered.options.onUsage?.(empty);
-		offered.resolve({ replyText: "run the tests", assistantMessage: empty });
+		offered.resolve({ replyText: "run the tests", assistantMessage: empty, messages: [empty] });
 		await offered.promise;
 		original.controller.request();
 		const cancelled = original.turns[1]!;
 		const late = createAssistantMessage("cancelled prediction");
 		cancelled.options.onUsage?.(late);
 		original.controller.cancel();
-		cancelled.resolve({ replyText: "cancelled prediction", assistantMessage: late });
+		cancelled.resolve({ replyText: "cancelled prediction", assistantMessage: late, messages: [late] });
 		await cancelled.promise;
 		expect(
 			original

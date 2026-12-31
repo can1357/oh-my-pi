@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTool,
-	AppendOnlyContextManager,
 	type StreamFn,
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -69,6 +68,7 @@ function createModelRegistryStub(key = "key") {
 		resolver: vi.fn(() => async () => key),
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
+		find: vi.fn(() => undefined),
 	};
 }
 
@@ -333,6 +333,41 @@ describe("AgentSession message pipeline", () => {
 		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
 	});
 
+	it("doses only the model /dose was set on, survives a resume and stops with /dose off", async () => {
+		using tempDir = TempDir.createSync("pi-dose-");
+		const sessionDir = tempDir.join("sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		const scripted = scriptedApi();
+		const base = localModel(scripted.api);
+		const model = { ...base, supportsDoses: true };
+		const settings = isolated({});
+		const { session } = await sdkSession(model, { sessionManager: manager, cwd: tempDir.path(), settings });
+		const command = acpSlash(session);
+		const neurons = [{ layer: 43, neuron: 1087, dose: 0.2 }];
+		await command.run("/dose L43N1087+0.2");
+		await session.sendUserMessage("Dosed");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		// A list that does not parse leaves the working one in place.
+		await command.run("/dose L43N1087+0.2 nonsense");
+		await session.sendUserMessage("Still dosed");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		const reopened = await SessionManager.open(session.sessionFile!, sessionDir, undefined, { throwIfMissing: true });
+		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
+		await resumed.session.sendUserMessage("Resumed from disk");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		resumed.session.agent.setModel({ ...model, id: `${model.id}-other` });
+		expect(resumed.session.agent.conversationStreamOptions().doses).toBeUndefined();
+		resumed.session.agent.setModel(model);
+		expect(resumed.session.agent.conversationStreamOptions().doses).toEqual(neurons);
+
+		await acpSlash(resumed.session).run("/dose off");
+		await resumed.session.sendUserMessage("Sober");
+		expect(scripted.options.at(-1)?.doses).toBeUndefined();
+	});
+
 	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
 		const scripted = scriptedApi();
 		const settings = isolated({ temperature: 0.3, topP: 0.7 });
@@ -408,6 +443,43 @@ describe("AgentSession message pipeline", () => {
 		expect(result.replyText).toBe(`Echo ${placeholder}`);
 		expect(result.assistantMessage.content).toEqual([{ type: "text", text: `Echo ${placeholder}` }]);
 		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
+	});
+
+	it("keeps a half-received secret placeholder out of side-turn thinking when the turn fails, but delivers finished thinking whole", async () => {
+		const obfuscator = makeSideObfuscator();
+		const placeholder = obfuscator.obfuscate(sideSecret);
+		const thinkingOf = async (chunks: string[], fails: boolean) => {
+			const message: AssistantMessage = {
+				...createAssistantMessage(""),
+				content: [{ type: "thinking", thinking: chunks.join("") }],
+			};
+			const session = makeSession({
+				obfuscator,
+				sideStreamFn: () => {
+					const stream = new AssistantMessageEventStream();
+					for (const delta of chunks)
+						stream.push({ type: "thinking_delta", contentIndex: 0, delta, partial: message });
+					if (fails) stream.push({ type: "error", reason: "error", error: { ...message, stopReason: "error" } });
+					else stream.push({ type: "done", reason: "stop", message });
+					return stream;
+				},
+			});
+			let thinking = "";
+			const turn = session.runEphemeralTurn({
+				promptText: "Question?",
+				onThinkingDelta: delta => {
+					thinking += delta;
+				},
+			});
+			if (fails) await expect(turn).rejects.toThrow();
+			else await turn;
+			return thinking;
+		};
+		expect(await thinkingOf(["Using ", placeholder.slice(0, -3)], true)).toBe("Using ");
+		expect(await thinkingOf(["Using ", placeholder.slice(0, -3), placeholder.slice(-3)], false)).toBe(
+			`Using ${placeholder}`,
+		);
+		expect(await thinkingOf(["The pid is $"], false)).toBe("The pid is $");
 	});
 
 	/** Records an abortable side stream; abort ends it with an `aborted` error. */
@@ -1449,11 +1521,10 @@ describe("AgentSession message pipeline", () => {
 		const agent = new Agent({
 			initialState: { model: localModel(api), systemPrompt: systemPrompt(), messages: [], tools: [] },
 		});
-		agent.setAppendOnlyContext(new AppendOnlyContextManager());
 		const session = makeSession({
 			agent,
 			sessionManager,
-			settings: isolated({ "memory.backend": "mnemopi", "provider.appendOnlyContext": "on" }),
+			settings: isolated({ "memory.backend": "mnemopi" }),
 			rebuildSystemPrompt: async () => ({ systemPrompt: systemPrompt() }),
 		});
 		setMnemopiSessionState(session, {
@@ -1553,44 +1624,6 @@ describe("AgentSession message pipeline", () => {
 			.getEntries()
 			.filter(entry => entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE);
 		expect(notes).toMatchObject([{ content: notice.content, details: notice.details, display: false }]);
-	});
-
-	it("preserves append-only prefixes in subagent sessions when context handlers rewrite prior turns", async () => {
-		const { api, contexts } = scriptedApi(call => `ok-${call}`);
-		const rewritePriorAssistant: ExtensionFactory = pi => {
-			pi.on("context", async event => {
-				const hasSecondTurn = event.messages.some(
-					message => message.role === "user" && JSON.stringify(message.content).includes("second"),
-				);
-				if (!hasSecondTurn) return undefined;
-				return {
-					messages: event.messages.map(message =>
-						message.role === "assistant"
-							? { ...message, content: [{ type: "text" as const, text: "rewritten assistant" }] }
-							: message,
-					),
-				};
-			});
-		};
-		const { session } = await sdkSession(
-			localModel(api, { provider: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1" }),
-			{
-				settings: isolated({ "provider.appendOnlyContext": "auto" }),
-				extensions: [rewritePriorAssistant],
-				taskDepth: 1,
-				agentId: "SubAgent",
-			},
-		);
-		expect(session.agent.appendOnlyContext).toBeDefined();
-
-		await session.sendUserMessage("first");
-		await session.sendUserMessage("second");
-
-		expect(contexts).toHaveLength(2);
-		expect(contexts[0]!.messages).toHaveLength(1);
-		expect(contexts[1]!.messages).toHaveLength(3);
-		expect(contexts[1]!.messages[0]).toBe(contexts[0]!.messages[0]);
-		expect(contexts[1]!.messages[1]!.content).toEqual([{ type: "text", text: "rewritten assistant" }]);
 	});
 
 	/** The final assistant content as held in agent history and as persisted to the session. */

@@ -26,12 +26,12 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
-	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ModelLookupRegistry,
+	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelFromString,
 	resolveModelOverride,
@@ -282,25 +282,29 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 		pattern: string | undefined,
 	): { model: Model<Api>; selector: string; configuredEffort?: ConfiguredThinkingLevel } | undefined => {
 		if (!pattern) return undefined;
-		const selector = expandRoleAlias(pattern, session.settings);
-		const model = resolveModelFromString(selector, available, matchPreferences);
-		if (!model) return undefined;
-		const configuredEffort =
-			tier === "slow"
-				? extractExplicitThinkingSelector(selector, session.settings, {
-						isLiteralModelId: (provider, id) => {
-							const normalizedProvider = provider?.trim().toLowerCase();
-							const normalizedId = id.trim().toLowerCase();
-							return available.some(
-								candidate =>
-									(normalizedProvider === undefined ||
-										candidate.provider.trim().toLowerCase() === normalizedProvider) &&
-									candidate.id.trim().toLowerCase() === normalizedId,
-							);
-						},
-					})
-				: undefined;
-		return { model, selector, configuredEffort };
+		// A role expands to its whole chain: the first available entry wins, so an unavailable
+		// preferred default (a provider the user has no login for) falls through to the next.
+		for (const selector of resolveConfiguredModelPatterns(pattern, session.settings)) {
+			const model = resolveModelFromString(selector, available, matchPreferences);
+			if (!model) continue;
+			const configuredEffort =
+				tier === "slow"
+					? extractExplicitThinkingSelector(selector, session.settings, {
+							isLiteralModelId: (provider, id) => {
+								const normalizedProvider = provider?.trim().toLowerCase();
+								const normalizedId = id.trim().toLowerCase();
+								return available.some(
+									candidate =>
+										(normalizedProvider === undefined ||
+											candidate.provider.trim().toLowerCase() === normalizedProvider) &&
+										candidate.id.trim().toLowerCase() === normalizedId,
+								);
+							},
+						})
+					: undefined;
+			return { model, selector, configuredEffort };
+		}
+		return undefined;
 	};
 	const primary =
 		tier === "default"

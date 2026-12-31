@@ -26,8 +26,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
-import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine, formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { excerptAround, wordQuery } from "../../../session/search-query";

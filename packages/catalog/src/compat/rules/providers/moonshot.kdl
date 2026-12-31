@@ -2,6 +2,7 @@
 
 provider "moonshot" {
 	default-model "kimi-k2.7-code"
+	native-tool-calls #true
 	// MOONSHOT_API_KEY only: the Open Platform key does not authenticate the
 	// Kimi Code endpoints, so KIMI_API_KEY is owned exclusively by the
 	// `kimi-code` / `kimi-code-global` providers and is no longer accepted
@@ -10,6 +11,12 @@ provider "moonshot" {
 	// Image parts must be inline data URLs on both the OpenAI and the
 	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
 	remote-image-urls #false
+	// Moonshot serves the K2 chat template on every model; heal leaked
+	// section/tool-call markup regardless of family, as the Kimi Code providers do.
+	// The priority settles it against a class's own grammar.
+	models "*" priority=10 {
+		stream-markup-healing-pattern "kimi"
+	}
 	discovery label="Moonshot"
 	// Moonshot's China platform, selected with MOONSHOT_BASE_URL (#2883).
 	endpoint-hosts "api.moonshot.cn"
@@ -72,6 +79,16 @@ provider "moonshot" {
 			output 20.0
 			cache-read 0.2
 			cache-write 4.0
+		}
+	}
+	// Official K3.2 Flash rates (5m cache-write tier, omp's default).
+	// https://www.kimi.ai/blog/kimi-k3-2-flash
+	models "kimi-k3.2-flash" {
+		cost-patch {
+			input 0.3
+			output 1.2
+			cache-read 0.006
+			cache-write 0.3
 		}
 	}
 	// The /models roster carries no modality metadata for the named vision/vl

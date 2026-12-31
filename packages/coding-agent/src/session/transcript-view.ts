@@ -14,14 +14,15 @@
  * {@link AUTO_LADDER} from whole text toward one-line summaries until the
  * rendering fits; when the tersest rung still overflows, blocks drop from the
  * middle of the conversation outward, agent work before user prompts, and
- * each dropped run leaves a marker counting what it held.
+ * each dropped run leaves a marker counting what it held. A block no choice of
+ * drops could show is left out before any that fits.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
-import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
+import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
@@ -67,7 +68,7 @@ export interface TranscriptView {
 	turns: number;
 	/** Records of the rendered turns. */
 	records: number;
-	/** Records dropped from the middle to fit the budget. */
+	/** Records dropped to fit the budget. */
 	omitted: number;
 	/** Detail each kind rendered at. */
 	detail: TranscriptDetails;
@@ -235,7 +236,28 @@ export function renderTranscriptMessages(
 	const builder = new TurnBuilder();
 	const omitThinking =
 		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
-	for (const message of messages) {
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		if (message.role === "custom" && message.attribution === "user" && isUserCompanionNotice(message)) {
+			// A turns= cutoff must not show the next prompt's attachment in the
+			// preceding turn. Hidden provider notices can separate the pair.
+			let end = i + 1;
+			while (end < messages.length) {
+				const next = messages[end]!;
+				if (next.role !== "custom" || (next.display !== false && !next.excludeFromContext)) break;
+				end++;
+			}
+			const next = messages[end];
+			const text = next?.role === "user" ? contentToText(next.content).trim() : "";
+			if (next && text) builder.prompt(next.timestamp, text);
+			for (; i < end; i++) {
+				const note = messages[i]!;
+				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(note) : note);
+				if (line !== undefined) builder.note(note.timestamp, line);
+			}
+			if (!text) i--;
+			continue;
+		}
 		const at = message.timestamp;
 		switch (message.role) {
 			case "user": {
@@ -331,7 +353,7 @@ class TurnBuilder {
 	}
 }
 
-/** `all` rendered per `options`: the most detailed rung that fits, else the tersest with the middle dropped. */
+/** `all` rendered per `options`: the most detailed rung that fits, else the tersest with blocks dropped. */
 function renderTurns(all: readonly Turn[], options: TranscriptViewOptions): TranscriptView {
 	const prompts = all.at(-1)?.number ?? 0;
 	const turns = selectTurns(all, prompts, options);
@@ -627,7 +649,8 @@ function indent(text: string): string {
 /**
  * The lines of `blocks` within `room` characters, with how many records were
  * dropped: blocks nearest the middle go first, prompts after agent work, and
- * each dropped run becomes one marker of at most `markerChars`.
+ * each dropped run becomes one marker of at most `markerChars`. A block no
+ * choice of drops could show is left out before any of them.
  */
 function dropToFit(blocks: readonly Block[], room: number, markerChars: number): { lines: string[]; omitted: number } {
 	const count = blocks.length;
@@ -637,9 +660,18 @@ function dropToFit(blocks: readonly Block[], room: number, markerChars: number):
 	let omitted = 0;
 	if (size > room) {
 		const middle = (count - 1) / 2;
-		const distance = (index: number) =>
-			Math.abs(index - middle) / count + (blocks[index].prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
-		const order = Array.from(blocks.keys()).sort((a, b) => distance(a) - distance(b));
+		let before = 0;
+		const distance = blocks.map((block, index) => {
+			const chars = block.text.length + 1;
+			const after = size - before - chars;
+			// The least room that shows this block: each side of it whole or as one marker, whichever is shorter.
+			const least = chars + Math.min(before, markerChars) + Math.min(after, markerChars);
+			before += chars;
+			// No choice of drops shows it, so it must not cost the blocks that fit their place.
+			if (least > room) return -1;
+			return Math.abs(index - middle) / count + (block.prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
+		});
+		const order = Array.from(blocks.keys()).sort((a, b) => distance[a] - distance[b]);
 		let gaps = 0;
 		for (const index of order) {
 			if (size + gaps * markerChars <= room) break;
@@ -707,7 +739,7 @@ function headingOf(
 function captionOf(detail: TranscriptDetails, omitted: number, budget: number): string {
 	const levels = TRANSCRIPT_KINDS.map(kind => `${kind} ${detail[kind]}`).join(", ");
 	if (omitted === 0) return `Detail: ${levels}`;
-	return `Detail: ${levels} · ${formatCount("record", omitted)} dropped from the middle to fit ${budget} chars`;
+	return `Detail: ${levels} · ${formatCount("record", omitted)} dropped to fit ${budget} chars`;
 }
 
 /** First and last record times of `turns`; `undefined` when none is dated. */

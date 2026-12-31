@@ -43,8 +43,11 @@ use super::{
 	wm::{Atoms, FocusSnapshot, Wm},
 };
 use crate::desktop::{
-	backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
-	control,
+	backend::{
+		DeliveryMode, ElementInput, MAX_WHEEL_NOTCHES, Modifiers, MouseButton,
+		PIXELS_PER_WHEEL_NOTCH, PointerEvent, wheel_notches,
+	},
+	control, cursor,
 	error::{CoreResult, DesktopError, ErrorCode},
 	keys::KeyName,
 	linux::{CLICK_DELAY, pace_clicks},
@@ -71,6 +74,9 @@ const KEYBOARD_GRAB_WAIT: Duration = Duration::from_millis(500);
 /// Why background keys, typed or held, cannot reach a Qt window.
 const QT_CORE_KEYBOARD: &str =
 	"its Qt toolkit reads core keyboard events, which the XI2-MPX virtual keyboard does not send";
+
+#[path = "../../gesture/x11.rs"]
+mod gesture_route;
 
 pub struct X11Input {
 	conn:             Arc<RustConnection>,
@@ -131,6 +137,15 @@ impl Keys<'_> {
 		match self {
 			Self::Text(text) => keymap.plan_text(text),
 			Self::Chord(keys) | Self::Hold(keys, _) => keymap.plan_chord(keys),
+		}
+	}
+
+	/// The layout group [`Self::plan`] reads characters in, `None` when there
+	/// are none.
+	fn group(self, keymap: &Keymap) -> Option<u8> {
+		match self {
+			Self::Text(_) => Some(0),
+			Self::Chord(keys) | Self::Hold(keys, _) => keymap.chord_group(keys),
 		}
 	}
 }
@@ -706,7 +721,7 @@ impl X11Input {
 			self.text_mapping.hide(&mut self.keymap)?;
 		}
 		let codes = self.keymap.held_keycodes(keys)?;
-		let mut state = 0u16;
+		let mut state = group_state(self.keymap.chord_group(keys));
 		keymap::with_held_codes(
 			&codes,
 			|step| {
@@ -775,13 +790,16 @@ impl X11Input {
 					state |= mask;
 				}
 				let mut last = (root_x, root_y, event_x, event_y);
+				let mut held = cursor::Pressed::default();
 				let moved = (|| {
 					pressed?;
+					held = cursor::begin_drag((f64::from(root_x), f64::from(root_y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						control::check()?;
 						last = self.coordinates(window, x, y)?;
 						self.send_motion(window, last.0, last.1, last.2, last.3, state)?;
+						held.dragged((f64::from(last.0), f64::from(last.1)));
 						control::sent_gap_wait(DRAG_STEP_DELAY, index == final_point)?;
 					}
 					Ok(())
@@ -792,8 +810,9 @@ impl X11Input {
 				moved.and(released)?;
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let buttons = scroll_buttons(*dx, *dy)?;
 				let (root_x, root_y, event_x, event_y) = self.coordinates(window, *x, *y)?;
-				self.scroll_send_event(window, root_x, root_y, event_x, event_y, *dx, *dy)?;
+				self.scroll_send_event(window, root_x, root_y, event_x, event_y, &buttons)?;
 			},
 		}
 		self.conn.flush().map_err(input_failed)
@@ -809,7 +828,9 @@ impl X11Input {
 			},
 		};
 		let mut modifier_keycodes = self.keymap.modifier_keycodes(modifiers)?;
+		let mut group = None;
 		if let PointerEvent::Hold { keys, .. } | PointerEvent::Drag { keys, .. } = event {
+			group = self.keymap.chord_group(keys);
 			for code in self.keymap.held_keycodes(keys)? {
 				if !modifier_keycodes.contains(&code) {
 					modifier_keycodes.push(code);
@@ -817,6 +838,7 @@ impl X11Input {
 			}
 		}
 		self.check_released_keys(modifier_keycodes.iter().copied())?;
+		let neutral = self.neutral_keyboard(group)?;
 		let mut pressed = Vec::with_capacity(modifier_keycodes.len());
 		let mut result = Ok(());
 		for &keycode in &modifier_keycodes {
@@ -840,7 +862,8 @@ impl X11Input {
 			}
 		}
 		let flushed = self.conn.flush().map_err(input_failed);
-		result.and(flushed)
+		let restored = neutral.map_or(Ok(()), NeutralKeyboard::restore);
+		result.and(flushed).and(restored)
 	}
 
 	fn xtest_gesture(&self, event: &PointerEvent) -> CoreResult<()> {
@@ -869,12 +892,15 @@ impl X11Input {
 				self.xtest_motion(x, y)?;
 				let detail = button_detail(*button);
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let dragged = (|| {
 					self.xtest_button(detail, true)?;
+					held = cursor::begin_drag((f64::from(x), f64::from(y)));
 					let final_point = path.len().saturating_sub(2);
 					for (index, &(x, y)) in path.iter().skip(1).enumerate() {
 						let (x, y) = validate_xtest_point(x, y)?;
 						self.xtest_motion(x, y)?;
+						held.dragged((f64::from(x), f64::from(y)));
 						control::sent_gap_wait(DRAG_STEP_DELAY, index == final_point)?;
 					}
 					Ok(())
@@ -883,9 +909,10 @@ impl X11Input {
 				dragged.and(released)
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let buttons = scroll_buttons(*dx, *dy)?;
 				let (x, y) = validate_xtest_point(*x, *y)?;
 				self.xtest_motion(x, y)?;
-				self.scroll_xtest(*dx, *dy)
+				self.scroll_xtest(&buttons)
 			},
 		}
 	}
@@ -921,15 +948,14 @@ impl X11Input {
 	}
 
 	fn send_keys(&mut self, window: Window, keys: Keys<'_>) -> CoreResult<()> {
-		self.with_planned_keys(keys, |this, steps| {
-			this.send_key_steps(window, &steps, keys.duration())
-		})
+		self.with_planned_keys(keys, |this, steps| this.send_key_steps(window, &steps, keys))
 	}
 
-	/// Sends `steps` through `XTest`. A `text` run is typed through a
-	/// [`NeutralKeyboard`], so the user's locks, latches and layout group do not
-	/// change the characters; chords and holds keep them, so a Caps Lock or
-	/// layout-switch chord still toggles them.
+	/// Sends `steps` through `XTest`. Text, and a chord or hold with a
+	/// character, goes through a [`NeutralKeyboard`], so the user's locks,
+	/// latches and layout group do not change the characters; other chords and
+	/// holds keep them, so a Caps Lock or layout-switch chord still toggles
+	/// them.
 	fn xtest_steps(&self, steps: &[KeyStep], keys: Keys<'_>) -> CoreResult<()> {
 		self.check_released_keys(
 			steps
@@ -937,9 +963,7 @@ impl X11Input {
 				.filter(|step| step.press)
 				.map(|step| step.keycode),
 		)?;
-		let neutral = (matches!(keys, Keys::Text(_)) && self.xkb)
-			.then(|| NeutralKeyboard::clear(&self.conn, self.keymap.num_lock_mask()))
-			.transpose()?;
+		let neutral = self.neutral_keyboard(keys.group(&self.keymap))?;
 		let sent = keymap::run_steps_with_hold(steps, keys.duration(), |step| {
 			self.xtest_key(step.keycode, step.press)
 		})
@@ -950,6 +974,15 @@ impl X11Input {
 		// Put back whether or not the keys went out.
 		let restored = neutral.restore();
 		sent.and(restored)
+	}
+
+	/// The core keyboard cleared for keys planned on layout `group`; `None` for
+	/// keys no layout moves, and on a server without XKB.
+	fn neutral_keyboard(&self, group: Option<u8>) -> CoreResult<Option<NeutralKeyboard<'_>>> {
+		group
+			.filter(|_| self.xkb)
+			.map(|group| NeutralKeyboard::clear(&self.conn, self.keymap.num_lock_mask(), group))
+			.transpose()
 	}
 
 	/// Fails, with nothing sent, while a keyboard grab that is not `target`'s
@@ -1010,14 +1043,9 @@ impl X11Input {
 
 	/// Synthetic key events carrying the core modifier state each transition
 	/// would have produced, so `ctrl+a` arrives as Control-qualified `a`.
-	fn send_key_steps(
-		&self,
-		window: Window,
-		steps: &[KeyStep],
-		duration: Duration,
-	) -> CoreResult<()> {
-		let mut state = 0u16;
-		keymap::run_steps_with_hold(steps, duration, |step| {
+	fn send_key_steps(&self, window: Window, steps: &[KeyStep], keys: Keys<'_>) -> CoreResult<()> {
+		let mut state = group_state(keys.group(&self.keymap));
+		keymap::run_steps_with_hold(steps, keys.duration(), |step| {
 			self.send_key(window, step.keycode, step.press, KeyButMask::from(state))?;
 			let mask = self.keymap.modifier_mask(step.keycode);
 			if step.press {
@@ -1226,10 +1254,9 @@ impl X11Input {
 		root_y: i16,
 		event_x: i16,
 		event_y: i16,
-		dx: f64,
-		dy: f64,
+		buttons: &[(u8, u32)],
 	) -> CoreResult<()> {
-		for (detail, count) in scroll_buttons(dx, dy) {
+		for &(detail, count) in buttons {
 			for _ in 0..count {
 				control::check()?;
 				let pressed = self.send_button(
@@ -1260,8 +1287,8 @@ impl X11Input {
 		Ok(())
 	}
 
-	fn scroll_xtest(&self, dx: f64, dy: f64) -> CoreResult<()> {
-		for (detail, count) in scroll_buttons(dx, dy) {
+	fn scroll_xtest(&self, buttons: &[(u8, u32)]) -> CoreResult<()> {
+		for &(detail, count) in buttons {
 			for _ in 0..count {
 				control::check()?;
 				let pressed = self.xtest_button(detail, true);
@@ -1579,6 +1606,11 @@ const fn button_mask(detail: u8) -> Option<KeyButMask> {
 	}
 }
 
+/// Core event state for layout `group`, which XKB keeps in bits 13 and 14.
+fn group_state(group: Option<u8>) -> u16 {
+	u16::from(group.unwrap_or(0)) << 13
+}
+
 fn modifier_mask(modifiers: Modifiers) -> KeyButMask {
 	let mut mask = KeyButMask::default();
 	if modifiers.shift {
@@ -1596,17 +1628,33 @@ fn modifier_mask(modifiers: Modifiers) -> KeyButMask {
 	mask
 }
 
-fn scroll_buttons(dx: f64, dy: f64) -> Vec<(u8, u32)> {
+/// Signed wheel notches `(horizontal, vertical)` of a scroll by `(dx, dy)`
+/// pixels ([`wheel_notches`]); refuses an axis beyond [`MAX_WHEEL_NOTCHES`]
+/// before anything is sent.
+pub(super) fn scroll_notches(dx: f64, dy: f64) -> CoreResult<(i32, i32)> {
+	let notches = (wheel_notches(dx), wheel_notches(dy));
+	if notches.0.unsigned_abs().max(notches.1.unsigned_abs()) > MAX_WHEEL_NOTCHES {
+		return Err(DesktopError::input_failed(format!(
+			"scroll of ({dx}, {dy}) px exceeds {MAX_WHEEL_NOTCHES} wheel notches ({} px) per axis; \
+			 scroll in smaller steps",
+			f64::from(MAX_WHEEL_NOTCHES) * PIXELS_PER_WHEEL_NOTCH,
+		)));
+	}
+	Ok(notches)
+}
+
+/// X wheel buttons and click counts of a scroll by `(dx, dy)` pixels: 4/5
+/// up/down, 6/7 left/right.
+fn scroll_buttons(dx: f64, dy: f64) -> CoreResult<Vec<(u8, u32)>> {
+	let (horizontal, vertical) = scroll_notches(dx, dy)?;
 	let mut result = Vec::with_capacity(2);
-	let vertical = dy.abs().round() as u32;
-	if vertical > 0 {
-		result.push((if dy < 0.0 { 4 } else { 5 }, vertical));
+	if vertical != 0 {
+		result.push((if vertical < 0 { 4 } else { 5 }, vertical.unsigned_abs()));
 	}
-	let horizontal = dx.abs().round() as u32;
-	if horizontal > 0 {
-		result.push((if dx < 0.0 { 6 } else { 7 }, horizontal));
+	if horizontal != 0 {
+		result.push((if horizontal < 0 { 6 } else { 7 }, horizontal.unsigned_abs()));
 	}
-	result
+	Ok(result)
 }
 
 const fn event_kind(event: &PointerEvent) -> &'static str {
@@ -1627,6 +1675,15 @@ mod tests {
 	};
 
 	use super::*;
+
+	#[test]
+	fn scroll_pixels_become_wheel_button_clicks() {
+		// 250 px down is 3 clicks of button 5; 40 px left still clicks 6 once.
+		assert_eq!(scroll_buttons(-40.0, 250.0).unwrap(), vec![(5, 3), (6, 1)]);
+		assert_eq!(scroll_buttons(120.0, -100.0).unwrap(), vec![(4, 1), (7, 1)]);
+		assert!(scroll_buttons(0.0, 0.0).unwrap().is_empty());
+		assert_eq!(scroll_buttons(0.0, -1e9).unwrap_err().code, ErrorCode::InputFailed);
+	}
 
 	struct Server(Child);
 	impl Drop for Server {
@@ -2109,11 +2166,14 @@ mod tests {
 		// Connected first: Xvfb resets the keymap when its last client leaves,
 		// which would undo `setxkbmap` as soon as it exits.
 		let (conn, screen) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let layouts = Command::new("setxkbmap")
-			.args(["-display", &display, "-layout", "us,ru"])
-			.status()
-			.expect("setxkbmap runs");
-		assert!(layouts.success(), "setxkbmap us,ru");
+		let set_layouts = |layouts: &str| {
+			let status = Command::new("setxkbmap")
+				.args(["-display", &display, "-layout", layouts])
+				.status()
+				.expect("setxkbmap runs");
+			assert!(status.success(), "setxkbmap {layouts}");
+		};
+		set_layouts("us,ru");
 		let root = conn.setup().roots[screen].root;
 		assert!(
 			conn
@@ -2164,7 +2224,7 @@ mod tests {
 			.unwrap();
 
 		let (input_conn, _) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display)).unwrap();
+		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display.clone())).unwrap();
 		input
 			.type_text(&Target::Desktop, "AbC", DeliveryMode::Foreground)
 			.unwrap();
@@ -2195,6 +2255,22 @@ mod tests {
 		let after = state();
 		assert_eq!(after.locked_mods & user, user, "the user's locks are back");
 		assert_eq!(after.locked_group, xkb::Group::M2, "the user's layout group is back");
+
+		// A shortcut goes out in the Latin layout too: the active Russian one
+		// types `.` with the US `/` key.
+		input
+			.key_chord(
+				&Target::Desktop,
+				&[KeyName::Ctrl, KeyName::Char('/')],
+				DeliveryMode::Foreground,
+			)
+			.unwrap();
+		let states = key_states();
+		assert_eq!(states.len(), 2, "Control, slash: {states:x?}");
+		for state in states {
+			assert_eq!((state >> 13) & 3, 0, "layout group in {state:#x}");
+		}
+		assert_eq!(state().locked_group, xkb::Group::M2, "the user's layout group is back");
 
 		// A latched group (a one-shot layout switch) is cleared, not put back.
 		conn
@@ -2239,6 +2315,38 @@ mod tests {
 			.key_chord(&Target::Desktop, &[KeyName::CapsLock], DeliveryMode::Foreground)
 			.unwrap();
 		assert_eq!(state().locked_mods & ModMask::LOCK, ModMask::from(0u16), "Caps Lock is off");
+		key_states();
+
+		// With Russian first and active, a shortcut goes out in the second
+		// layout.
+		set_layouts("ru,us");
+		conn
+			.xkb_latch_lock_state(
+				xkb::ID::USE_CORE_KBD.into(),
+				ModMask::from(0u16),
+				ModMask::from(0u16),
+				true,
+				xkb::Group::M1,
+				ModMask::from(0u16),
+				false,
+				0,
+			)
+			.unwrap()
+			.check()
+			.unwrap();
+		input
+			.key_chord(
+				&Target::Desktop,
+				&[KeyName::Ctrl, KeyName::Char('c')],
+				DeliveryMode::Foreground,
+			)
+			.unwrap();
+		let states = key_states();
+		assert_eq!(states.len(), 2, "Control, c: {states:x?}");
+		for state in states {
+			assert_eq!((state >> 13) & 3, 1, "layout group in {state:#x}");
+		}
+		assert_eq!(state().locked_group, xkb::Group::M1, "the user's layout group is back");
 	}
 
 	/// Takeover keys refuse while a menu of another application grabs the

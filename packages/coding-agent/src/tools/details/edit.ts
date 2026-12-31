@@ -1,3 +1,4 @@
+import type { ToolFileTargets } from "@oh-my-pi/pi-agent-core";
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
@@ -46,6 +47,8 @@ export interface EditToolPerFileResult {
 	move?: string;
 	isError?: boolean;
 	errorText?: string;
+	/** Operations of this file the engine rejected while others applied; `diff` still landed. */
+	rejected?: string;
 	/** TUI-friendly error text. When present, rendered to the user instead of `errorText`.
 	 * Set when the underlying error carries a `displayMessage` (e.g. {@link HashlineMismatchError}). */
 	displayErrorText?: string;
@@ -61,13 +64,15 @@ export interface EditToolPerFileResult {
 }
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
-export interface EditToolDetails {
+export interface EditToolDetails extends Pick<ToolFileTargets, "editedPaths"> {
 	/** Unified diff of the changes made, if available. */
 	diff: string;
 	/** The file changed, but its diff would exceed the transcript preview budget. */
 	diffOmitted?: boolean;
 	/** Why the edit failed, as the engine classed it (`unseen_lines`, `stale_tag`, `parse`, …) */
 	errorKind?: string;
+	/** Operations the engine rejected while the payload's others applied (the result is an error, but `diff` landed). */
+	rejected?: string;
 	/** Line number of the first change in the new file (for editor navigation) */
 	firstChangedLine?: number;
 	/** Diagnostic result (if available) */

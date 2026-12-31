@@ -22,6 +22,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { APPROVE_ARM_MS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/approval-dialog";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-selector";
 import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
 import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
@@ -242,6 +243,16 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 	}
 
+	/** Press Enter after the plan review's opening arm delay has elapsed. */
+	function pressArmedEnter(): void {
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + APPROVE_ARM_MS);
+		try {
+			pressKey(mode.shell, "enter");
+		} finally {
+			now.mockRestore();
+		}
+	}
+
 	/** The open review's model, caught on the next key it takes. */
 	function catchReview(): { readonly current: PlanReviewModel | undefined } {
 		const caught: { current: PlanReviewModel | undefined } = { current: undefined };
@@ -362,7 +373,9 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 
 		expect(confirm.mock.calls).toEqual(
-			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
+			confirms
+				? [["Exit plan mode?", "This exits plan mode without approving a plan.", undefined, { kind: "user" }]]
+				: [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
 	});
@@ -505,7 +518,7 @@ describe("InteractiveMode plan review rendering", () => {
 				await peer.expect("error"); // No live or replayed request precedes the barrier.
 			}
 			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
-			pressKey(mode.shell, "enter");
+			pressArmedEnter();
 			await settled;
 			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
 		});
@@ -780,7 +793,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	it("reports a terminal pick as local and rejects a later synchronous remote refinement", async () => {
 		await planReady();
-		onOverlayShown(() => pressKey(mode.shell, "enter"));
+		onOverlayShown(() => pressArmedEnter());
 		stubClear();
 		const prompt = stubPrompt();
 		let remoteAccepted: boolean | undefined;
@@ -1078,7 +1091,9 @@ describe("InteractiveMode plan review rendering", () => {
 				},
 			);
 			// The review lays out its sections once painted.
-			await term.settle();
+			await term.waitFor(screen =>
+				["Rollout", "Verify", "Approve and execute"].every(text => screen.some(row => row.includes(text))),
+			);
 			const key = (id: string) => pressKey(mode.shell, id);
 			key("tab"); // -> toc (Rollout)
 			key("a");
@@ -1381,7 +1396,7 @@ describe("InteractiveMode plan review rendering", () => {
 		onOverlayShown(() => {
 			pressKey(mode.shell, "j");
 			pressKey(mode.shell, "j");
-			pressKey(mode.shell, "enter");
+			pressArmedEnter();
 		});
 		const gate = Promise.withResolvers<boolean>();
 		const promptEntered = Promise.withResolvers<boolean>();

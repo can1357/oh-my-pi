@@ -235,6 +235,35 @@ describe("openai-codex configuration_update", () => {
 		expect(shape(parentNext.input)).toEqual(["user", update("medium"), "user", "user"]);
 	});
 
+	it("reads the parent's updates from its own provider state when the side request keeps a separate one", async () => {
+		const model = createCodexModel("gpt-6-astra");
+		const parentState = new Map<string, ProviderSessionState>();
+		const parent = { apiKey: "token", sessionId: "astra-parent", providerSessionState: parentState };
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...parent, reasoning: "high" });
+		await buildTransformedCodexRequestBody(model, turnContext([firstUser, firstAssistant, secondUser]), {
+			...parent,
+			reasoning: "medium",
+		});
+		const sidePrompt = { role: "user" as const, content: "side", timestamp: 5 };
+		const history = [firstUser, firstAssistant, secondUser, secondAssistant, sidePrompt];
+		const side = {
+			apiKey: "token",
+			sessionId: "capture",
+			parentSessionId: "astra-parent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			reasoning: "medium" as const,
+		};
+		const detached = await buildTransformedCodexRequestBody(model, turnContext(history), side);
+		const linked = await buildTransformedCodexRequestBody(model, turnContext(history), {
+			...side,
+			parentProviderSessionState: parentState,
+		});
+		// Without the parent's state the request baselines at its own effort, diverging from the cached prefix.
+		expect(detached.reasoning?.effort).toBe("medium");
+		expect(linked.reasoning?.effort).toBe("high");
+		expect(shape(linked.input)).toEqual(["user", update("medium"), "user", "user"]);
+	});
+
 	it("keeps a minimized side request at the requested effort when the parent has no baseline", async () => {
 		// Lowering the request-level effort would forfeit the cached prefix.
 		const body = await buildTransformedCodexRequestBody(createCodexModel("gpt-6-astra"), turnContext([firstUser]), {
@@ -373,6 +402,60 @@ describe("openai-responses configuration_update", () => {
 		expect(first.reasoning).toEqual({ effort: "low", summary: "auto" });
 		expect(next.reasoning).toEqual(first.reasoning);
 		expectUpdate(next, "high");
+	});
+
+	it("syncs the pinned effort baseline after a Turn 1 reasoning-effort fallback retry", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+			bodies.push(body);
+			if (requestEffort(body) === "high") {
+				return new Response(
+					JSON.stringify({
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return sse(`resp_${bodies.length}`);
+		}) as typeof globalThis.fetch;
+
+		const run = (messages: Context["messages"], reasoning: "low" | "medium" | "high") =>
+			streamOpenAIResponses(
+				model,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "astra-fallback-session", reasoning },
+			).result();
+
+		const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+		const a1 = await run([u1], "high");
+		expect(a1.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(2);
+		expect(requestEffort(bodies[0])).toBe("high");
+		expect(requestEffort(bodies[1])).toBe("medium");
+
+		// Turn 2 with the same requested effort reuses accepted "medium" directly without 400 retry or spurious update.
+		const u2 = { role: "user" as const, content: "turn 2", timestamp: 2 };
+		const a2 = await run([u1, a1, u2], "high");
+		expect(a2.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(3);
+		expect(requestEffort(bodies[2])).toBe("medium");
+		expect(inputItems(bodies[2]).some(item => item.type === "configuration_update")).toBe(false);
+
+		// Turn 3 lowering to "low" keeps baseline "medium" and carries "low" as a configuration_update item.
+		const u3 = { role: "user" as const, content: "turn 3", timestamp: 3 };
+		const a3 = await run([u1, a1, u2, a2, u3], "low");
+		expect(a3.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(4);
+		expect(requestEffort(bodies[3])).toBe("medium");
+		expectUpdate(bodies[3], "low");
 	});
 
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };

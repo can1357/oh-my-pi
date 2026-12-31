@@ -11,6 +11,8 @@ export const PERMISSION_REQUIRED_TOOLS: Record<string, true> = {
 	move: true,
 };
 
+const URL_TARGET = /^[a-z][a-z0-9+.-]*:\/\//i;
+
 /** Permission options presented to the client on each gated tool call. */
 export const PERMISSION_OPTIONS: ClientBridgePermissionOption[] = [
 	{ optionId: "allow_once", name: "Allow once", kind: "allow_once" },
@@ -102,12 +104,13 @@ export function getPermissionIntent(
 export function extractPermissionLocations(
 	args: unknown,
 	cwd: string,
-	explicitPaths?: string[],
+	explicitPaths?: readonly string[],
 ): { path: string; line?: number }[] {
 	if (!isRecord(args)) return [];
 	const out: { path: string; line?: number }[] = [];
 	const pushPath = (value: unknown) => {
-		if (typeof value !== "string" || value.length === 0) return;
+		// URL targets (`ssh://`, `agent://`) are not files the client can open.
+		if (typeof value !== "string" || value.length === 0 || URL_TARGET.test(value)) return;
 		// ACP locations carry file paths that the editor host will open or focus;
 		// they must be absolute or the client cannot resolve them. Resolve raw
 		// tool args (often cwd-relative) against the session cwd before sending.

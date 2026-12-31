@@ -46,6 +46,17 @@ impl X11Backend {
 }
 
 impl Backend for X11Backend {
+	fn viewer_owner_pid(&mut self, id: &str) -> CoreResult<u32> {
+		crate::desktop::viewer::x11_owner_pid(&self.capture.connection(), id)
+	}
+
+	fn gesture_route(
+		&mut self,
+		window: &DesktopWindow,
+	) -> CoreResult<Box<dyn crate::desktop::gesture::Route>> {
+		self.input.gesture_route(window)
+	}
+
 	fn capabilities(&mut self) -> DesktopCapabilities {
 		let displays = self.capture.displays();
 		let watched = self
@@ -92,12 +103,59 @@ impl Backend for X11Backend {
 		}
 	}
 
+	fn validate_scoped_session(&mut self) -> CoreResult<()> {
+		crate::desktop::feed::validate_local_login()
+	}
+
+	fn window_capture_isolated(&self) -> bool {
+		self.capture.isolated_supported()
+	}
+
+	fn display_feed_supported(&self) -> bool {
+		true
+	}
+
+	fn validate_isolated_window(
+		&mut self,
+		window: &DesktopWindow,
+		frame: &FrameGeometry,
+	) -> CoreResult<()> {
+		self.capture.validate_scoped_owner(window, frame)
+	}
+
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		_caps: &CaptureCaps,
+		base: Option<&FrameGeometry>,
+		owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, crate::desktop::observation::Acquisition)> {
+		self.capture.scoped(target, base, owner, check)
+	}
+
 	fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
 		self.capture.displays()
 	}
 
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
 		self.capture.windows()
+	}
+
+	fn canvas_window(&mut self, id: &str) -> CoreResult<DesktopWindow> {
+		let window = self
+			.windows()?
+			.into_iter()
+			.find(|w| w.id == id)
+			.ok_or_else(|| {
+				DesktopError::window_not_found(format!("canvas window '{id}' was not found"))
+			})?;
+		// _NET_WM_PID is client-supplied. Verify it against the server's XRes
+		// ownership record without opening a pixmap.
+		if window.pid != Some(self.viewer_owner_pid(id)?) {
+			return Err(DesktopError::window_unavailable("canvas window owner changed"));
+		}
+		Ok(window)
 	}
 
 	fn admit_takeover(&mut self) -> CoreResult<()> {

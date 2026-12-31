@@ -11,7 +11,7 @@
 // for a missing, malformed, or unknown key (verified 2026-09-21), so a bad
 // key is rejected without spending.
 auth "singularityapi-tech" {
-	name "SingularityAPI Reserved Lanes"
+	name "SingularityAPI Lanes"
 	logo "singularityapi-dev"
 	env "SINGULARITYAPI_TECH_API_KEY"
 	login "api-key" {

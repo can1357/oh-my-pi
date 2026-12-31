@@ -1401,9 +1401,9 @@ pub enum EnvChange {
 	/// Drop every exported variable (`env -i`).
 	Clear,
 	/// Remove the named variable, exported or not (`env -u`).
-	Remove(String),
+	Remove(OsString),
 	/// Set and export the variable (`env NAME=VALUE`).
-	Set(String, String),
+	Set(OsString, OsString),
 }
 
 impl ShellCommand {
@@ -1535,14 +1535,14 @@ impl ShellCommand {
 
 	/// Removes the variable `name` for the command (`env -u`), exported or
 	/// not. See [`ShellCommand::env_clear`] for the scope of the change.
-	pub fn env_remove(mut self, name: impl Into<String>) -> Self {
+	pub fn env_remove(mut self, name: impl Into<OsString>) -> Self {
 		self.env.push(EnvChange::Remove(name.into()));
 		self
 	}
 
 	/// Sets `name` to `value` in the command's environment (`env NAME=VALUE`).
 	/// See [`ShellCommand::env_clear`] for the scope of the change.
-	pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+	pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
 		self.env.push(EnvChange::Set(name.into(), value.into()));
 		self
 	}
@@ -1888,8 +1888,9 @@ fn native_working_dir<'a>(filesystem: &BlockingFs, cwd: &'a Path) -> io::Result<
 
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
-	/// environment, stderr piped, and (unix) in a new session with no
-	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
+	/// environment, stderr piped, (unix) in a new session with no controlling
+	/// terminal, so a `/dev/tty` open fails instead of prompting, and (Linux)
+	/// the out-of-memory killer's first pick when [`crate::oom`] says so.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -1905,6 +1906,7 @@ impl ChildEnv {
 			.stderr(std::process::Stdio::piped());
 		#[cfg(unix)]
 		std::os::unix::process::CommandExt::setsid(&mut command, true);
+		crate::oom::prepare(&mut command);
 		Ok(command)
 	}
 
@@ -3743,10 +3745,13 @@ mod testing {
 					match change {
 						EnvChange::Clear => runner.env.clear(),
 						EnvChange::Remove(name) => {
-							runner.env.remove(name);
+							runner.env.remove(name.to_string_lossy().as_ref());
 						},
 						EnvChange::Set(name, value) => {
-							runner.env.insert(name.clone(), value.clone());
+							runner.env.insert(
+								name.to_string_lossy().into_owned(),
+								value.to_string_lossy().into_owned(),
+							);
 						},
 					}
 				}
@@ -3853,6 +3858,7 @@ mod testing {
 				if grouped {
 					std::os::unix::process::CommandExt::process_group(&mut child, 0);
 				}
+				crate::oom::prepare(&mut child);
 				let mut child = child.spawn()?;
 				let pid = child.id();
 				let wait = tokio::task::spawn_blocking(move || child.wait());
