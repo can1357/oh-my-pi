@@ -157,6 +157,7 @@ export function runBtwTurn(
 		replay?: readonly Message[];
 		conversationKey: string;
 		onTextDelta: (delta: string) => void;
+		onThinkingDelta?: (delta: string) => void;
 		signal: AbortSignal;
 	},
 ): Promise<EphemeralTurnResult> {
@@ -179,6 +180,7 @@ export function runBtwTurn(
 		readTools: { names: BTW_READ_TOOLS, tern: args.ternActions ? "actions" : "look" },
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
+		onThinkingDelta: args.onThinkingDelta,
 		signal: args.signal,
 	});
 }
