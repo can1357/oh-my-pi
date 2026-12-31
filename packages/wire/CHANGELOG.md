@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- `TspEvent` now includes the numeric `change` event sent when a native slider is released ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
