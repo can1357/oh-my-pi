@@ -29,13 +29,20 @@ export interface LiveSessionOptions {
 	initialItems?: readonly LiveInitialItem[];
 }
 
+/** The live instructions as the message Codex follows them from. */
+type LiveInstructionsItem = {
+	type: "message";
+	role: "developer";
+	content: [LiveInputTextContent];
+};
+
 /** Session object posted alongside the SDP when opening a live call. */
 export type LiveSessionPayload = {
 	model: typeof LIVE_MODEL;
 	instructions: string;
 	audio?: { output: { voice: string } };
 	delegation: { type: "client" };
-	initial_items?: LiveInitialItem[];
+	initial_items: [LiveInstructionsItem, ...LiveInitialItem[]];
 };
 
 /**
@@ -290,22 +297,46 @@ export function buildLiveInitialItems(
 	}));
 }
 
-function sessionSettings({ voice, initialItems }: LiveSessionOptions) {
+function voiceSettings(voice: string | undefined) {
 	return {
 		...(voice ? { audio: { output: { voice } } } : {}),
 		delegation: { type: "client" } as const,
-		...(initialItems?.length ? { initial_items: [...initialItems] } : {}),
 	};
 }
 
-/** Build the session object posted in the multipart WebRTC call request. */
-export function buildLiveSessionPayload(instructions: string, options: LiveSessionOptions = {}): LiveSessionPayload {
-	return { model: LIVE_MODEL, instructions, ...sessionSettings(options) };
+/**
+ * Build the session object posted in the multipart WebRTC call request. Codex accepts `instructions` but its
+ * voice model ignores them, so they also lead the initial items as a developer message, which it follows.
+ */
+export function buildLiveSessionPayload(
+	instructions: string,
+	{ voice, initialItems = [] }: LiveSessionOptions = {},
+): LiveSessionPayload {
+	return {
+		model: LIVE_MODEL,
+		instructions,
+		...voiceSettings(voice),
+		initial_items: [
+			{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] },
+			...initialItems,
+		],
+	};
 }
 
 /** Build the `session.update` that configures a custom endpoint's call. */
-export function buildLiveSessionUpdate(instructions: string, options: LiveSessionOptions = {}): LiveClientMessage {
-	return { type: "session.update", session: { type: "realtime", instructions, ...sessionSettings(options) } };
+export function buildLiveSessionUpdate(
+	instructions: string,
+	{ voice, initialItems }: LiveSessionOptions = {},
+): LiveClientMessage {
+	return {
+		type: "session.update",
+		session: {
+			type: "realtime",
+			instructions,
+			...voiceSettings(voice),
+			...(initialItems?.length ? { initial_items: [...initialItems] } : {}),
+		},
+	};
 }
 
 /** Build a context append associated with a server-created delegation. */
