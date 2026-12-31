@@ -202,6 +202,8 @@ export class NativeBackend {
 	#stalledSince: number | undefined;
 	/** When the surface was last described again after a lost message. */
 	#resyncAt = Number.NEGATIVE_INFINITY;
+	/** Rejections of ops before the replacement document no longer apply to it. */
+	#replacedThrough = 0;
 	#cancelResync: (() => void) | undefined;
 	#resyncPending = false;
 	#waitingForDrain = false;
@@ -432,6 +434,7 @@ export class NativeBackend {
 		if (this.#resyncPending) {
 			this.#resyncPending = false;
 			this.#resyncAt = this.#clock!.now();
+			this.#replacedThrough = this.#seq;
 			logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
 			this.#pending = undefined;
 			reconciler.resync();
@@ -544,8 +547,10 @@ export class NativeBackend {
 			this.#waitingForDrain = true;
 			return false;
 		}
-		// Let retention events from one batch reach us before continuing a split reconciliation.
-		const credits = this.#pending ? 1 : this.#connection!.credits;
+		// Tern sends retention notices before the ack. A second reconciliation that names a
+		// trimmed anchor can lose a whole chain of inserts. Live text and dock echoes still pipeline.
+		const retention = this.#pending !== undefined || this.#reconciler!.awaitsRetention;
+		const credits = retention ? 1 : this.#connection!.credits;
 		if (this.#unacked.length < credits) return true;
 		const oldest = this.#unacked[0]!;
 		const now = this.#clock!.now();
@@ -564,7 +569,7 @@ export class NativeBackend {
 		}
 		let wait = STALLED_ACK_MS - waited;
 		// A split reconciliation still waits for its retention events, input or not.
-		if (this.#inputPending && !this.#pending && !this.#resyncPending) {
+		if (this.#inputPending && !retention && !this.#resyncPending) {
 			// An echo counts only the frames younger than INPUT_STALLED_ACK_MS against
 			// `credits + INPUT_OVERDRAFT`. `#unacked` is in send order: the frame that
 			// many from the newest decides.
@@ -616,6 +621,20 @@ export class NativeBackend {
 			case "error":
 				// A message the terminal could not take whole names no surface: it may have been our frame.
 				if (event.sf === undefined) {
+					this.#resync();
+					return;
+				}
+				// After a credit reset (or eviction by another surface) a missing insertion anchor
+				// means Tern refused the insertion and possibly every row placed before it. Repair
+				// once for the whole frame, never in response to stale deletes or other op failures.
+				if (
+					event.sf === this.id &&
+					event.s !== undefined &&
+					event.op !== undefined &&
+					this.#isCurrentFrame(event.s) &&
+					event.s > this.#replacedThrough &&
+					event.msg.endsWith(" is not a child of main")
+				) {
 					this.#resync();
 					return;
 				}

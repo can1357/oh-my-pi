@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept new transcript rows from disappearing in Tern when it trimmed an older row at the same time
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

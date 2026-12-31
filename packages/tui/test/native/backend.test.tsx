@@ -797,6 +797,47 @@ describe("native reconciler", () => {
 		h.run(() => keep.set(false));
 	});
 
+	it("waits for retention before replacing rows around a settled anchor", async () => {
+		const old = <text key="old" ref={settle} text="Old" />;
+		const anchor = <text key="anchor" ref={settle} text="Anchor" />;
+		const tail = <text key="tail" text="Tail" />;
+		const rows = signal([old, anchor, tail]);
+		const h = await mount(() => ({ main: rows }), { credits: 2, autoAck: false });
+		// In response to the first frame Tern already trimmed these, but omp has not read its input yet.
+		expect(
+			h.doc().apply([
+				["del", "main/old"],
+				["del", "main/anchor"],
+			]),
+		).toEqual([]);
+		h.tern.event({ ev: "gone", sf: "s:t", ids: ["main/old", "main/anchor"] });
+		h.tern.ackAll();
+		rows.set([<text key="a" text="A" />, <text key="b" text="B" />, anchor, tail]);
+		h.backend.flush();
+		h.settle();
+		expect(h.doc().nodes.get("main")!.c).toEqual(["main/a", "main/b", "main/tail"]);
+	});
+
+	it("repairs an insertion refused after a credit reset without replaying trimmed rows", async () => {
+		const anchor = <text key="anchor" ref={settle} text="Trimmed" />;
+		const tail = <text key="tail" text="Tail" />;
+		const rows = signal([anchor, tail]);
+		const h = await mount(() => ({ main: rows }), { credits: 1, autoAck: false });
+		expect(h.doc().apply([["del", "main/anchor"]])).toEqual([]);
+		rows.set([<text key="new" text="New" />, anchor, tail]);
+		h.clock.advance(STALLED_ACK_MS);
+		const s = h.tern.frames.at(-1)!.s;
+		expect(h.tern.errors.splice(0)).toEqual([expect.stringContaining("main/anchor is not a child of main")]);
+		const error = { ev: "error", sf: "s:t", s, op: 0, msg: "main/anchor is not a child of main" } as const;
+		h.fire({ ev: "gone", sf: "s:t", ids: ["main/anchor"] }, error, { ev: "ack", sf: "s:t", s });
+		expect(h.doc().nodes.get("main")!.c).toEqual(["main/new", "main/tail"]);
+		const sent = h.frames();
+		h.tern.ackAll();
+		h.fire(error);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		expect(h.frames()).toBe(sent);
+	});
+
 	it("hoists overlays from main/dock into layer and sends focus from the surface focus", async () => {
 		const open = signal(false);
 		let field!: UiNode;
