@@ -202,6 +202,8 @@ class FakeAgentSession {
 	#models: Model[];
 	/** Models `modelRegistry.awaitBackgroundRefresh()` discovers, like a cold-start background refresh. */
 	undiscoveredModels: Model[] = [];
+	/** Keeps that refresh in flight until it resolves. */
+	discovery: Promise<void> | undefined;
 	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
 	readonly #sessionChangeCallbacks = new Set<() => void>();
 	#subagentHydration: Promise<void> | undefined;
@@ -231,6 +233,7 @@ class FakeAgentSession {
 		return {
 			getApiKey: async () => "test-key",
 			awaitBackgroundRefresh: async () => {
+				await this.discovery;
 				this.#models = [...this.#models, ...this.undiscoveredModels.splice(0)];
 			},
 			getAvailable: () => this.#models,
@@ -513,6 +516,10 @@ interface HarnessOptions {
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
 	undiscoveredModels?: Model[];
+	/** Keeps each created session's background model refresh in flight until it resolves. */
+	discovery?: Promise<void>;
+	/** Model each created session starts on, listed or not. */
+	startModel?: Model;
 }
 
 interface AgentHarness {
@@ -625,6 +632,8 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
 		const session = new FakeAgentSession(cwd);
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
+		session.discovery = options.discovery;
+		if (options.startModel) session.model = options.startModel;
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
 			session.extensionRunner = new ExtensionRunner(
@@ -1609,6 +1618,21 @@ describe("ACP agent", () => {
 		expect(configValue(loaded, "model")).toBe(`${late.provider}/${late.id}`);
 	});
 
+	it("reopens a planned session without waiting for model discovery when its pre-plan model is listed", async () => {
+		const discovery = Promise.withResolvers<void>();
+		const harness = await createHarness({ discovery: discovery.promise });
+		const stored = await storeSession(harness, [userMessage("plan this")]);
+		stored.sessionManager.appendModeChange("plan", {
+			planFilePath: "local://PLAN.md",
+			prePlanModelIdentity: MODEL_B,
+		});
+		await stored.sessionManager.flush();
+
+		const loaded = await loadSession(harness, stored.sessionId);
+		expect(configValue(loaded, "model")).toBe(MODEL_B);
+		discovery.resolve();
+	});
+
 	it("restores the pre-plan model on reload when the session closed before a deferred exit landed", async () => {
 		const { harness, sessionId, session } = await openSession({}, () => {
 			cfgPlanEnabled.set(Settings.instance, true);
@@ -1911,6 +1935,72 @@ describe("ACP agent", () => {
 		const afterChange = harness.updates.length;
 		await change(session);
 		expect(harness.updates.length).toBe(afterChange);
+	});
+
+	describe("while model discovery is in flight (#25220)", () => {
+		const late = testModel("claude-late", "Claude Late", "anthropic-messages", "anthropic");
+		const lateId = `${late.provider}/${late.id}`;
+		type Opened = { configOptions?: unknown };
+
+		it.each<[string, (harness: AgentHarness, request: { sessionId: string; cwd: string }) => Promise<Opened>]>([
+			["session/new", (harness, { cwd }) => harness.agent.newSession({ cwd, mcpServers: [] })],
+			["session/load", (harness, request) => harness.agent.loadSession({ ...request, mcpServers: [] })],
+			["session/resume", (harness, request) => harness.agent.resumeSession({ ...request, mcpServers: [] })],
+			["session/fork", (harness, request) => harness.agent.unstable_forkSession({ ...request, mcpServers: [] })],
+		])("%s answers with the known models and sends the discovered ones later", async (_method, open) => {
+			const discovery = Promise.withResolvers<void>();
+			const sent = Promise.withResolvers<UpdateOf<"config_option_update">>();
+			const harness = await createHarness({
+				undiscoveredModels: [late],
+				discovery: discovery.promise,
+				sessionUpdateHook: ({ update }) => {
+					if (update.sessionUpdate === "config_option_update") sent.resolve(update);
+				},
+			});
+			const stored = await storeSession(harness, [userMessage("hello")]);
+
+			const opened = await open(harness, { sessionId: stored.sessionId, cwd: harness.cwdA });
+			expect(JSON.stringify(opened.configOptions)).toContain(MODEL_A);
+			expect(JSON.stringify(opened.configOptions)).not.toContain(lateId);
+
+			discovery.resolve();
+			const update = await sent.promise;
+			expect(JSON.stringify(update.configOptions)).toContain(lateId);
+			expect(configValue(update, "model")).toBe(MODEL_A);
+		});
+
+		it("holds session/new until the session's own model is listed", async () => {
+			// Only the awaited refresh lists `late`, so finding it in the response proves the wait.
+			const { created } = await openSession({ undiscoveredModels: [late], startModel: late });
+			expect(configValue(created, "model")).toBe(lateId);
+			expect(created.configOptions?.find(option => option.id === "model")).toMatchObject({
+				options: expect.arrayContaining([expect.objectContaining({ value: lateId })]),
+			});
+		});
+
+		it("sends no config update when discovery changes nothing", async () => {
+			const discovery = Promise.withResolvers<void>();
+			const { harness, sessionId } = await openWithFakeTimers({ discovery: discovery.promise });
+			vi.useRealTimers();
+			discovery.resolve();
+			// One macrotask turn runs every reaction to the settled refresh.
+			await Bun.sleep(0);
+			expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
+		});
+
+		it("selects a listed model at once and an undiscovered one after discovery", async () => {
+			const discovery = Promise.withResolvers<void>();
+			const { harness, sessionId, session } = await openSession({
+				undiscoveredModels: [late],
+				discovery: discovery.promise,
+			});
+			await harness.agent.setSessionConfigOption({ sessionId, configId: "model", value: MODEL_B });
+			expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
+
+			const selected = harness.agent.setSessionConfigOption({ sessionId, configId: "model", value: lateId });
+			discovery.resolve();
+			expect(configValue(await selected, "model")).toBe(lateId);
+		});
 	});
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
