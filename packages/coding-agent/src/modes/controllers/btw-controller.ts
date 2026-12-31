@@ -1302,11 +1302,10 @@ export class BtwController {
 	}
 
 	/**
-	 * Watches an aside turn's queued steer in its agent's session until that records it (`message_end`) or the user
+	 * Watches an aside turn's queued steer in `session` until that records it (`message_end`) or the user
 	 * takes it back (`queue_update` while neither queued nor recorded).
 	 */
-	#watchAsideDelivery(span: BtwSpan, turnIndex: number, message: AgentMessage): void {
-		const { session } = span;
+	#watchAsideDelivery(session: AgentViewSession, span: BtwSpan, turnIndex: number, message: AgentMessage): void {
 		// A worker's messages are copies here: neither its queue nor its events can be matched to this one.
 		if (!isLocalAgentSession(session)) return;
 		const finish = (taken: boolean): void => {
@@ -1339,28 +1338,22 @@ export class BtwController {
 	}
 
 	/**
-	 * Delivers an `<inject>` steer block: a mid-turn aside's to the agent it was sent to, a `/btw` card's to main.
+	 * Delivers an `<inject>` steer block to `options.target` (`span` only tracks delivery metadata).
 	 * A dropped or refused send rolls back to `"ready"` so the user can retry.
-	 * A subagent aside never falls back to main when its live span is gone.
 	 */
 	async #deliverInject(
 		record: BtwHistoryRecord,
 		key: string,
 		text: string,
-		options?: {
+		options: {
 			readonly images?: readonly ImageContent[];
 			readonly span?: BtwSpan;
-			readonly target?: SteerTarget;
+			readonly target: SteerTarget;
 			readonly turnIndex?: number;
 			readonly waitKey?: string;
 		},
 	): Promise<void> {
-		const span = options?.span;
-		const turnIndex = options?.turnIndex;
-		const target = span ?? options?.target;
-		// Without a span or explicit target, only a main-session `/btw` may steer main.
-		if (!target && this.ctx.focusedAgentId !== undefined) return;
-		const dest = target ?? this.#mainTarget;
+		const { span, turnIndex, target: dest } = options;
 		const setDelivery = (delivery: BtwAsideDelivery) => {
 			if (!span || turnIndex === undefined) return;
 			const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
@@ -1400,9 +1393,9 @@ export class BtwController {
 				setDelivery("failed");
 			},
 			undefined,
-			span || options?.images?.length
+			span || options.images?.length
 				? {
-						images: options?.images,
+						images: options.images,
 						span,
 						turnIndex,
 						onQueued: message => (queuedMessage = message),
@@ -1414,10 +1407,13 @@ export class BtwController {
 
 	/** Steers the span's agent with the block a turn holds, as soon as it closes; a failed send stays ready for retry. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
+		const span = request.span;
+		if (!span) return Promise.resolve();
 		this.#autoSteerTurns.add(key);
 		return this.#deliverInject(request.record, key, text, {
 			images: request.images,
-			span: request.span,
+			span,
+			target: span,
 			turnIndex: request.spanTurnIndex,
 			waitKey: `held:${key}`,
 		});
@@ -1432,25 +1428,25 @@ export class BtwController {
 		return true;
 	}
 
-	/** Where a card's inject goes: main for a main card, otherwise that subagent. */
+	/** Where a card's inject goes: main for a main card, otherwise that subagent's current session. */
 	#targetOfCard(card: SideCardView): SteerTarget {
-		if (card.focusedAgentId === undefined) return this.#mainTarget;
-		return {
-			session: card.session,
-			sessionManager: card.session.sessionManager,
-			agentId: card.focusedAgentId,
-		};
+		const agentId = card.focusedAgentId;
+		if (agentId === undefined) return this.#mainTarget;
+		const session = agentId === this.ctx.focusedAgentId ? this.#viewSession : card.session;
+		return { session, sessionManager: session.sessionManager, agentId };
 	}
 
-	/** Where a request's inject goes: main for a main request, otherwise that subagent. */
+	/** Where a request's inject goes: main for a main request, otherwise that subagent's current session. */
 	#targetOfRequest(request: BtwRequest): SteerTarget {
-		if (request.agentId === undefined) return this.#mainTarget;
-		return { session: request.session, sessionManager: request.sessionManager, agentId: request.agentId };
+		const agentId = request.agentId;
+		if (agentId === undefined) return this.#mainTarget;
+		const session = agentId === this.ctx.focusedAgentId ? this.#viewSession : request.session;
+		return { session, sessionManager: session.sessionManager, agentId };
 	}
 
 	/**
-	 * Steers main, or an aside's agent, with the topic's prompt. A send dropped or refused turns back to ready
-	 * (the inject key retries it). A subagent aside never falls back to main.
+	 * Steers the card's or request's agent (main for a main `/btw` or main's history sheet) with the topic's prompt;
+	 * `span` only tracks delivery. A send dropped or refused turns back to ready (the inject key retries it).
 	 */
 	async #inject(record: BtwHistoryRecord, card?: SideCardView): Promise<void> {
 		const text = getBtwRecordInject(record);
@@ -1463,16 +1459,9 @@ export class BtwController {
 		const owner = card ?? this.#cards.get(record.id) ?? this.#cardOrder.peek().find(other => other.id === record.id);
 		const request = this.#requestFor(record.id);
 		const target =
-			span ??
 			(owner ? this.#targetOfCard(owner) : undefined) ??
 			(request ? this.#targetOfRequest(request) : undefined) ??
-			(this.ctx.focusedAgentId !== undefined
-				? {
-						session: this.#viewSession,
-						sessionManager: this.#sessionManager,
-						agentId: this.ctx.focusedAgentId,
-					}
-				: this.#mainTarget);
+			this.#mainTarget;
 		const key = getBtwTurnKey(record);
 		await this.#deliverInject(record, key, text, {
 			images: this.#autoSteerTurns.has(key) ? getBtwLatestTurn(record).images : undefined,
@@ -1602,7 +1591,7 @@ export class BtwController {
 				if (!span || turnIndex === undefined) return;
 				const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
-				this.#watchAsideDelivery(span, turnIndex, message);
+				this.#watchAsideDelivery(session, span, turnIndex, message);
 				const card = span.turnCards.get(turnIndex);
 				if (card) showInAsideCard(message, () => this.#cardShown(card) || this.#returns(card));
 			},
