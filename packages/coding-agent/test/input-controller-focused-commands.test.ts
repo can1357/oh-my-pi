@@ -496,6 +496,42 @@ describe("focused subagent view slash commands", () => {
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		["plain extension command", {}, {}],
+		[
+			"extension command overriding a side file command",
+			{ fileSlashCommands: new Set(["ext"]) },
+			{
+				slashCommands: [{ name: "ext", description: "", content: "Side", side: true, source: "via OMP User" }],
+			},
+		],
+	] as const)(
+		"waits for deferred extensions before classifying a focused /ext draft (%s)",
+		async (_label, ctx, extraSession) => {
+			let pending = true;
+			let registered = false;
+			const loadDeferredExtensions = vi.fn(async () => {
+				await Promise.resolve();
+				registered = true;
+				pending = false;
+			});
+			const t = createFocused({}, ctx, {
+				...extraSession,
+				get hasPendingDeferredExtensions() {
+					return pending;
+				},
+				loadDeferredExtensions,
+				extensionRunner: { getCommand: (name: string) => (registered && name === "ext" ? {} : undefined) },
+			});
+			await t.submit("/ext run");
+			expect(loadDeferredExtensions).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("/ext run");
+			expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+			expect(t.mocks.handleBtwCommand).not.toHaveBeenCalled();
+			expect(t.view.prompt).not.toHaveBeenCalled();
+		},
+	);
+
 	it("exports the viewed (focused) session rather than the main session", async () => {
 		const ctx = {
 			session: { exportToHtml: vi.fn(async () => "main.html") },

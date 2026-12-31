@@ -2407,6 +2407,12 @@ export class InputController {
 			}
 		}
 		const matchesBuiltin = Boolean(text) && this.#matchesBuiltinSlashCommand(text);
+		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
+		// Startup-deferred extensions may register commands (including ones overriding
+		// side file commands); wait before classifying or running a `/` draft.
+		if (fileInvocation && !matchesBuiltin && this.ctx.session.hasPendingDeferredExtensions) {
+			await this.ctx.session.loadDeferredExtensions();
+		}
 		// Builtins keep precedence over side file commands, matching the main
 		// dispatch; non-viewer builtins fall through to the "return first" gate.
 		if (
@@ -2419,12 +2425,11 @@ export class InputController {
 		) {
 			return;
 		}
-		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
 		const isKnownSlashDraft =
 			fileInvocation !== undefined &&
 			(matchesBuiltin ||
 				isKnownSkillCommand(this.ctx, text, richText) ||
-				(fileInvocation.name.length > 0 && this.#isKnownNonBuiltinSlashCommandToken(fileInvocation.name)));
+				this.#isKnownNonBuiltinSlashCommandToken(fileInvocation.name));
 		if (text && (isKnownSlashDraft || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
