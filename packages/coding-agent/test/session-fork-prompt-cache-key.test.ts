@@ -1,19 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { credentialPinHash } from "@oh-my-pi/pi-coding-agent/session/credential-pin";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockResponsesWire, mockSessionStream } from "./helpers/Ucodingagen10";
+import { isolateAnthropicEnv, mintOAuthCredential } from "../../ai/test/helpers/tai9";
+import { useSessionHarness } from "./helpers/agent-session-9";
 import { codexResponseEvents, createCodexTestModel, createCodexTestToken } from "../../ai/test/helpers/tai5";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -42,6 +49,21 @@ async function forkFixture(tempDir: TempDir) {
 	const manager = await SessionManager.forkFrom(sourceFile, cwd, forkSessionDir);
 	expect(manager.getHeader()?.parentSession).toBe(PARENT_ID);
 	return { cwd, manager };
+}
+
+/** Reopen a journal whose first write must move to a sibling file. */
+async function openContended(seed: SessionManager) {
+	await seed.ensureOnDisk();
+	const original = seed.getSessionId();
+	const file = seed.getSessionFile()!;
+	const cwd = seed.getCwd();
+	await seed.close();
+	const storage = new FileSessionStorage();
+	const claim = storage.claimSession.bind(storage);
+	vi.spyOn(storage, "claimSession").mockImplementation((id, path, options) =>
+		id === original ? null : claim(id, path, options),
+	);
+	return SessionManager.open(file, cwd, storage, { suppressBreadcrumb: true });
 }
 
 async function withSession(
@@ -77,6 +99,95 @@ async function withSession(
 		authStorage.close();
 	}
 }
+
+describe("account affinity on a session file move", () => {
+	isolateAnthropicEnv();
+
+	it.each([true, false])("keeps the chosen account over the journal pin (startup move: %p)", async early => {
+		await using kit = new LeanSessionKit("omp-moved-account-");
+		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const auth = kit.authStorage;
+		const expires = Date.now() + 3_600_000;
+		const a = mintOAuthCredential("a", expires);
+		await auth.credentials.set("anthropic", [a, mintOAuthCredential("b", expires)]);
+		const seed = SessionManager.create(kit.dir.path(), kit.dir.path());
+		const original = seed.getSessionId();
+		seed.appendModelChange(`anthropic/${model.id}`);
+		seed.appendCredentialPin("anthropic", credentialPinHash("anthropic", a)!);
+		const manager = await openContended(seed);
+		const b = auth.oauth.accounts("anthropic", original).find(account => account.accountId === "account-b")!;
+		const requests: [string | undefined, string | undefined][] = [];
+		mockSessionStream("ok", async (_model, _context, options) => {
+			requests.push([options?.sessionId, await resolveApiKeyOnce(options?.apiKey)]);
+		});
+		if (early) expect(auth.sessions.pin("anthropic", original, b.credentialId)).toBe(true);
+		const session = await kit.start({
+			model,
+			sessionManager: manager,
+			additionalDirectories: early ? [kit.dir.join("extra")] : undefined,
+		});
+		if (early) {
+			expect(manager.getSessionId()).not.toBe(original);
+		} else {
+			expect(manager.getSessionId()).toBe(original);
+			expect(session.pinCurrentProviderOAuthAccount(b.credentialId)).toBe(true);
+		}
+		await session.prompt("First request");
+		await session.prompt("Next request");
+		const sibling = manager.getSessionId();
+		expect(sibling).not.toBe(original);
+		expect(requests).toEqual([
+			[sibling, "access-b"],
+			[sibling, "access-b"],
+		]);
+		expect(session.unpinCurrentProviderOAuthAccount()).toBe(true);
+	});
+});
+
+describe("Mnemopi retention on a session file move", () => {
+	const harness = useSessionHarness();
+
+	it.each(["loaded", "unread", "in flight", "late start"])("retains only new turns (cursor: %s)", async phase => {
+		await Promise.all([loadMnemopi(), loadMnemopiCore()]);
+		const dir = harness.dir.path();
+		const seed = SessionManager.create(dir, dir);
+		const original = seed.getSessionId();
+		seed.appendMessage({ role: "user", content: "turn 1", timestamp: Date.now() });
+		const manager = await openContended(seed);
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.dbPath": harness.dir.join("bank.db"),
+			"mnemopi.scoping": "global",
+			"mnemopi.noEmbeddings": true,
+			"mnemopi.llmMode": "none",
+			"mnemopi.retainEveryNTurns": 1,
+		});
+		const { session } = harness.create({ sessionManager: manager, settings });
+		if (phase === "late start") manager.appendCustomEntry("session_activation");
+		const state = new MnemopiSessionState({
+			sessionId: session.sessionId,
+			session,
+			config: loadMnemopiConfig(settings, dir),
+		});
+		setMnemopiSessionState(session, state);
+		await state.memory.remember("[role: user]\nturn 1", {
+			source: "coding-agent-transcript",
+			metadata: { session_id: original, retained_through_user_turn: 1 },
+			extract: false,
+		});
+		if (phase === "loaded") await state.maybeRetainOnAgentEnd([]);
+		const pending = phase === "in flight" ? state.maybeRetainOnAgentEnd([]) : undefined;
+		manager.appendMessage({ role: "user", content: "turn 2", timestamp: Date.now() });
+		await pending;
+		await state.maybeRetainOnAgentEnd([]);
+		await state.forceRetainCurrentSession({ extract: false });
+		const sibling = manager.getSessionId();
+		expect(sibling).not.toBe(original);
+		const rows = await state.memory.retentionCursorRows(sibling);
+		expect(rows.map(row => row.content.match(/turn \d+/g))).toEqual([["turn 2"]]);
+	});
+});
 
 describe("provider prompt-cache key session affinity", () => {
 	it("parses --prompt-cache-key separately from provider session id and prompt text", () => {
@@ -226,14 +337,7 @@ describe("provider prompt-cache key session affinity", () => {
 		const { cwd, manager: seed } = await forkFixture(kit.dir);
 		seed.appendModelChange("openai/gpt-4o-mini");
 		const fork = seed.getSessionId();
-		const file = seed.getSessionFile()!;
-		await seed.close();
-		const storage = new FileSessionStorage();
-		const claim = storage.claimSession.bind(storage);
-		vi.spyOn(storage, "claimSession").mockImplementation((id, path, options) =>
-			id === fork ? null : claim(id, path, options),
-		);
-		const manager = await SessionManager.open(file, cwd, storage, { suppressBreadcrumb: true });
+		const manager = await openContended(seed);
 		const requests: [unknown, string | undefined][] = [];
 		mockResponsesWire("ok", ({ key, options }) => requests.push([key, options?.sessionId]));
 		// The explicit model opts out of the ancestor's key. A tier write moves the file before subscription.

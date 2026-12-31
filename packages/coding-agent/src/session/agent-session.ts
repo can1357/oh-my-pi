@@ -4100,6 +4100,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (to !== this.sessionFile) return;
 				if (this.#providerSessionId === undefined && this.#freshProviderSessionId === undefined) {
 					if (this.agent.promptCacheKey === undefined) this.#adoptInheritedProviderPromptCacheKey();
+					// On startup the agent may already have the sibling id. The header still names the old one.
+					const previous = this.sessionManager.getHeader()?.continuationOf;
+					if (previous) {
+						const sibling = this.sessionManager.getSessionId();
+						this.#accountPoolScope?.restrict(sibling);
+						this.#modelRegistry.authStorage.sessions.inherit(previous, sibling);
+					}
 					// This is still the same conversation: don't run session-switch cleanup.
 					this.#syncAgentSessionId(undefined, false);
 					this.#memory.rekeyForCurrentSessionId();

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- If an SDK host changes the session ID or metadata during a run, the next model request now uses the updated values ([#25230](https://github.com/can1357/oh-my-pi/pull/25230) by [@MinaseSuzune](https://github.com/MinaseSuzune)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
