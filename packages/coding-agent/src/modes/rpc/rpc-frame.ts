@@ -132,6 +132,22 @@ function shrinkValue(value: unknown, pass: ShrinkPass): unknown {
 	return value;
 }
 
+/**
+ * The mildest shrink of `record` whose JSON fits `maxBytes`, with the `keep` fields intact.
+ * Falls back to `keep` alone when no pass fits.
+ */
+export function shrinkRecordToFit(
+	record: object,
+	keep: Record<string, unknown>,
+	maxBytes: number,
+): Record<string, unknown> {
+	for (const pass of SHRINK_PASSES) {
+		const shrunk = { ...(shrinkValue(record, pass) as Record<string, unknown>), ...keep };
+		if (Buffer.byteLength(stringifyJsonLine(shrunk), "utf8") <= maxBytes) return shrunk;
+	}
+	return keep;
+}
+
 function jsonSnapshot(value: unknown): unknown {
 	const json = JSON.stringify(value);
 	return json === undefined ? undefined : JSON.parse(json);

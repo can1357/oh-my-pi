@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

@@ -920,6 +920,10 @@ export interface AvailableSlashCommand {
 export interface SessionEntries {
 	entries: Record<string, unknown>[];
 	leafId: string | null;
+	/** Older entries remain before this page; set only on paged reads. */
+	hasMore?: boolean;
+	/** The page's only entry was too large for one response, so its content was cut. */
+	truncated?: boolean;
 }
 
 /** Raw session tree roots. */
@@ -1935,6 +1939,8 @@ export interface GetAvailableCommandsResult {
 
 export interface GetEntriesParams {
 	since?: string;
+	before?: string;
+	limit?: number;
 }
 
 export interface SetTodosParams {

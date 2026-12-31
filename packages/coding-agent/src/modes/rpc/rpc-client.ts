@@ -20,10 +20,12 @@ import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import type { RpcEntriesOptions, RpcEntriesResult } from "./rpc-compat";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import {
+	DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
 	RPC_MESSAGES_PAGE_BUSY_ERROR,
 	RPC_MESSAGES_PAGE_STALE_ERROR,
 	type RpcMessagesPage,
@@ -1118,6 +1120,19 @@ export class RpcClient {
 	async getEntries(since?: string): Promise<{ entries: SessionEntry[]; leafId: string | null }> {
 		const response = await this.#send({ type: "get_entries", since });
 		return this.#getData<{ entries: SessionEntry[]; leafId: string | null }>(response);
+	}
+
+	/**
+	 * One page of the append-history, newest page first. For the page before it, pass the first
+	 * entry's id as `before` while `hasMore` is true, and keep the first page's `leafId`.
+	 */
+	async getEntriesPage(options: RpcEntriesOptions = {}): Promise<RpcEntriesResult> {
+		const response = await this.#send({
+			type: "get_entries",
+			...options,
+			limit: options.limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
+		});
+		return this.#getData<RpcEntriesResult>(response);
 	}
 
 	/**

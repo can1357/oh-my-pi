@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import {
+	type RpcEntriesOptions,
+	type RpcEntriesResult,
+	selectRpcEntries,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -17,6 +23,14 @@ const chain = (count: number): SessionEntry[] =>
 		timestamp: new Date().toISOString(),
 		customType: "probe",
 	}));
+
+/** `selectRpcEntries` with room for any entry these tests do not mean to cut. */
+const select = (
+	entries: readonly SessionEntry[],
+	leafId: string | null,
+	options: RpcEntriesOptions,
+	maxEntryBytes = MAX_RPC_FRAME_BYTES,
+): RpcEntriesResult => selectRpcEntries(entries, leafId, options, maxEntryBytes);
 
 describe("RPC Pi-compatible get_entries slice", () => {
 	test.each([
@@ -37,14 +51,139 @@ describe("RPC Pi-compatible get_entries slice", () => {
 		{ label: "since at the tail returns an empty append", count: 2, leaf: "e2", since: "e2", ids: [] },
 		{ label: "a null leaf passes through for empty history", count: 0, leaf: null, since: undefined, ids: [] },
 	])("$label with the current leaf", ({ count, leaf, since, ids }) => {
-		const result = selectRpcEntries(chain(count), leaf, since);
+		const result = select(chain(count), leaf, { since });
 		expect(result.entries.map(entry => entry.id)).toEqual([...ids]);
 		expect(result.leafId).toBe(leaf);
 	});
 
 	test("unknown since fails explicitly", () => {
-		expect(() => selectRpcEntries(chain(1), "e1", "missing")).toThrow("Unknown entries cursor: missing");
+		expect(() => select(chain(1), "e1", { since: "missing" })).toThrow("Unknown entries cursor: missing");
 	});
+});
+
+describe("RPC get_entries pages", () => {
+	const ids = (page: RpcEntriesResult) => page.entries.map(entry => entry.id);
+
+	test("walking backwards while entries are appended yields every earlier entry exactly once", () => {
+		const entries = chain(7);
+		const first = select(entries, "e7", { limit: 3 });
+		expect(ids(first)).toEqual(["e5", "e6", "e7"]);
+
+		// Each later page is read after another append moved the live leaf.
+		const collected = [...first.entries];
+		let page = first;
+		while (page.hasMore) {
+			const next = `e${entries.length + 1}`;
+			entries.push({ ...entries[0], id: next, parentId: `e${entries.length}` });
+			page = select(entries, next, { before: page.entries[0].id, limit: 3 });
+			collected.unshift(...page.entries);
+		}
+		expect(collected.map(entry => entry.id)).toEqual(["e1", "e2", "e3", "e4", "e5", "e6", "e7"]);
+		expect(ids(select(entries, "e9", { since: "e7", limit: 3 }))).toEqual(["e8", "e9"]);
+	});
+
+	test("since bounds a page and hasMore stops there", () => {
+		expect(select(chain(5), "e5", { since: "e2", before: "e5", limit: 1 })).toMatchObject({
+			entries: [{ id: "e4" }],
+			hasMore: true,
+		});
+		expect(select(chain(5), "e5", { since: "e2", before: "e4" })).toMatchObject({
+			entries: [{ id: "e3" }],
+			hasMore: false,
+		});
+		expect(select(chain(5), "e5", { since: "e4", before: "e2" })).toMatchObject({ entries: [], hasMore: false });
+	});
+
+	test("pages split by bytes, and an entry above the page budget comes alone and whole", () => {
+		const big = (entry: SessionEntry, bytes: number) => ({ ...entry, data: "x".repeat(bytes) }) as SessionEntry;
+		const [a, b, c, d] = chain(4);
+		const entries = [a, big(b, 900 * 1024), big(c, 500 * 1024), big(d, 500 * 1024)];
+		expect(ids(select(entries, "e4", { limit: 256 }))).toEqual(["e4"]);
+		expect(ids(select(entries, "e4", { before: "e4" }))).toEqual(["e3"]);
+		expect(select(entries, "e4", { before: "e3" })).toEqual({ entries: [entries[1]], leafId: "e4", hasMore: true });
+		expect(ids(select(entries, "e4", { before: "e2" }))).toEqual(["e1"]);
+	});
+
+	test("an entry larger than a response is cut to fit, keeps its place in the tree, and does not block paging", () => {
+		const [a, b] = chain(2);
+		// Tree fields last: a cut that only keeps leading keys would lose them.
+		const filler = Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, "é".repeat(4096)]));
+		const huge = { ...filler, ...b } as SessionEntry;
+		for (const maxBytes of [1024 * 1024, 300]) {
+			const page = select([a, huge], "e2", { limit: 10 }, maxBytes);
+			expect(page).toMatchObject({ truncated: true, hasMore: true });
+			expect(page.entries).toHaveLength(1);
+			expect(page.entries[0]).toMatchObject({
+				type: b.type,
+				id: "e2",
+				parentId: "e1",
+				timestamp: b.timestamp,
+			});
+			expect(Buffer.byteLength(JSON.stringify(page.entries[0]))).toBeLessThanOrEqual(maxBytes);
+		}
+		expect(select([a, huge], "e2", { before: "e2" })).toEqual({ entries: [a], leafId: "e2", hasMore: false });
+	});
+
+	test("entries that fit a response only one at a time are all read, uncut", () => {
+		const entries = chain(3);
+		const maxBytes = Buffer.byteLength(JSON.stringify(entries[2])) + 10;
+		const pages = [select(entries, "e3", { limit: 3 }, maxBytes)];
+		while (pages[0].hasMore)
+			pages.unshift(select(entries, "e3", { before: pages[0].entries[0].id, limit: 3 }, maxBytes));
+		expect(pages.flatMap(page => page.entries)).toEqual(entries);
+		expect(pages.some(page => page.truncated)).toBe(false);
+	});
+
+	test.each([0, 257, 1.5])("rejects limit %p", limit => {
+		expect(() => select(chain(1), "e1", { limit })).toThrow("between 1 and 256");
+	});
+});
+
+describe("RPC get_entries pages (live server)", () => {
+	test("a history over the v2 transport limit opens in pages, including an entry that exceeds it alone", async () => {
+		using dir = TempDir.createSync("rpc-entries-pages-");
+		const seed = SessionManager.create(dir.path(), dir.join("sessions"));
+		seed.appendMessage(userMessage("first"));
+		// The shape that broke a real session: many large status events in one entry, over 64 MiB.
+		const statusEvents = Array.from({ length: 140 }, () => ({ op: "browser", detail: "x".repeat(500 * 1024) }));
+		const hugeId = seed.appendCustomEntry("huge", { statusEvents });
+		const lastId = seed.appendMessage(userMessage("last"));
+		const expected = seed.getEntries().map(entry => entry.id);
+		await seed.ensureOnDisk();
+		const sessionFile = seed.getSessionFile()!;
+		await seed.close();
+
+		const client = new RpcClient({
+			cliPath: path.join(import.meta.dir, "..", "src", "cli.ts"),
+			cwd: dir.path(),
+			env: {
+				HOME: dir.join("home"),
+				PI_CODING_AGENT_DIR: dir.join("agent"),
+				PI_NO_TITLE: "1",
+				PI_TEST_RUNTIME: "1",
+			},
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			args: ["--no-extensions", "--no-skills", "--no-tools", "--session", sessionFile],
+		});
+		try {
+			await client.start();
+			await expect(client.getEntries()).rejects.toThrow("exceeded the transport limit");
+
+			const pages = [await client.getEntriesPage()];
+			while (pages[0].hasMore) pages.unshift(await client.getEntriesPage({ before: pages[0].entries[0].id }));
+			const read = pages.flatMap(page => page.entries.map(entry => entry.id));
+			// Opening a session may append entries of its own after the seeded ones.
+			expect(read.slice(0, expected.length)).toEqual(expected);
+			expect(read).toContain(lastId);
+			expect(pages.filter(page => page.truncated).map(page => page.entries.map(entry => entry.id))).toEqual([
+				[hugeId],
+			]);
+			await expect(client.getEntriesPage({ before: "missing" })).rejects.toMatchObject({ code: "unknown_before" });
+		} finally {
+			await client.stop();
+		}
+	}, 60000);
 });
 
 describe("RPC durable history (persisted SessionManager)", () => {
@@ -92,7 +231,7 @@ describe("RPC durable history (persisted SessionManager)", () => {
 			expect(shape(second.getTree())).toEqual(treeShape);
 			expect(second.getLeafId()).toBe(d);
 			// The exact algorithm Orca runs: delta since a durable cursor on reloaded state.
-			const delta = selectRpcEntries(second.getEntries(), second.getLeafId(), b);
+			const delta = select(second.getEntries(), second.getLeafId(), { since: b });
 			expect(delta.entries.map(entry => entry.id)).toEqual([c, d]);
 			expect(delta.leafId).toBe(d);
 		} finally {

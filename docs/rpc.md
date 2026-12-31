@@ -157,7 +157,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
-- `{ id?, type: "get_entries", since?: string }`
+- `{ id?, type: "get_entries", since?: string, before?: string, limit?: number }`
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
 - `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`
@@ -1164,6 +1164,23 @@ append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
 `{ tree, leafId }` straight from `SessionManager`, not a UI projection.
+
+A full `get_entries` read fails when the history exceeds the transport limit.
+Pass `before` or `limit` to read it in pages, newest page first:
+
+- A page holds the newest entries strictly before the `before` entry id, or the
+  end of the history without it, still in append order. `limit` is 1 through 256
+  (default 100), and pages also stop at 768 KiB. `since` can bound the read.
+- `hasMore` tells whether older entries remain. For the next page, pass the id of
+  the first entry received as `before`. An unknown id fails with
+  `code: "unknown_before"`.
+- Paging works while the session is streaming, and new entries never shift older
+  pages. `leafId` is the live leaf on every page, so keep the one from the first
+  page: a later one can name an entry you have not read. Read newer entries with
+  `since` afterwards.
+- An entry above 768 KiB comes alone in its page. If it does not fit in one
+  response either, its long strings, arrays and objects are cut and the page has
+  `truncated: true`; `type`, `id`, `parentId` and `timestamp` are always intact.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by

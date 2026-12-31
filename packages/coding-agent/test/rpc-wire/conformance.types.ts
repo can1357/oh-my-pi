@@ -23,6 +23,7 @@ import type {
 	LoopConditionConfig,
 	LoopLimitRuntime,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/loop";
+import type { RpcEntriesResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -301,6 +302,7 @@ export type State = Assert<
 		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
 		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
+		sessionEntriesFlags: Outbound<Omit<RpcEntriesResult, "entries">, Omit<Wire.SessionEntries, "entries">>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;
 		restoredQueuedMessage: Outbound<RestoredQueuedMessage, Wire.RestoredQueuedMessage>;

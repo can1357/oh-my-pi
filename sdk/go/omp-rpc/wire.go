@@ -3868,6 +3868,10 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 type SessionEntries struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
 	LeafID  *string                      `json:"leafId"`
+	// Older entries remain before this page; set only on paged reads.
+	HasMore *bool `json:"hasMore,omitempty"`
+	// The page's only entry was too large for one response, so its content was cut.
+	Truncated *bool `json:"truncated,omitempty"`
 }
 
 func (v *SessionEntries) UnmarshalJSON(data []byte) error {
@@ -3879,6 +3883,8 @@ func (v *SessionEntries) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "SessionEntries"}
 	d.required("entries", &out.Entries)
 	d.nullable("leafId", &out.LeafID)
+	d.optional("hasMore", &out.HasMore)
+	d.optional("truncated", &out.Truncated)
 	if d.err != nil {
 		return d.err
 	}
@@ -9036,10 +9042,12 @@ func (c Commands) GetAvailableCommands(ctx context.Context) ([]AvailableSlashCom
 
 // GetEntriesCommand holds the parameters of "get_entries".
 type GetEntriesCommand struct {
-	Since *string `json:"since,omitempty"`
+	Since  *string `json:"since,omitempty"`
+	Before *string `json:"before,omitempty"`
+	Limit  *int64  `json:"limit,omitempty"`
 }
 
-// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id.
+// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.
 func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionEntries, error) {
 	var out SessionEntries
 	err := c.call(ctx, "get_entries", p, 0, &out)
