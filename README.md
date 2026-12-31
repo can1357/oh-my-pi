@@ -354,6 +354,7 @@ Slash commands shift how a whole session runs:
 
 - `/vibe` — enter [Vibe mode](docs/vibe-mode.md): act as a director driving persistent `fast`/`good` worker sessions with a `read`-only toolset.
 - `/fresh` — reset the provider stream state (stale prompt cache, wedged stream) without changing the local transcript. See [Session operations](docs/session-operations-export-share-fork-resume.md#fresh).
+- `/skills context off` / `on` — hide every skill from the model's context (they stay callable with `/skill:<name>`) or list them again; the choice persists in `skills.manualSkills`.
 
 ## Sixty-plus providers, a thousand models, _one /model away_.
 

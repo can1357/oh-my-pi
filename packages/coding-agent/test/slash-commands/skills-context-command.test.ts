@@ -4,7 +4,7 @@ import { cfgSkillsManualSkills } from "@oh-my-pi/pi-coding-agent/extensibility/s
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-skills";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 
-describe("/skills manual command", () => {
+describe("/skills context command", () => {
 	async function harness() {
 		const settings = Settings.isolated({});
 		const calls: string[] = [];
@@ -39,35 +39,41 @@ describe("/skills manual command", () => {
 		return { settings, calls, statuses, run };
 	}
 
-	it("persists '*' and folds the prompt head when turning on, and removes it on off", async () => {
+	it("hides skills on 'off', lists them again on 'on', and persists '*'", async () => {
 		const { settings, calls, statuses, run } = await harness();
 
-		await run("manual on");
+		await run("context off");
 		expect(cfgSkillsManualSkills.get(settings)).toEqual(["*"]);
 		// The listing lives in the system prompt; refreshSkills alone holds the head fold while the
 		// prompt cache is warm, so the fold must run right after redisovery in the same command.
 		expect(calls).toEqual(["refreshSkillState", "forceHeadFold"]);
-		expect(statuses.at(-1)).toContain("Manual-only skills: on");
+		expect(statuses.at(-1)).toContain("Skills in context: off");
 
 		calls.length = 0;
-		await run("manual off");
+		await run("context on");
 		expect(cfgSkillsManualSkills.get(settings)).toEqual([]);
 		expect(calls).toEqual(["refreshSkillState", "forceHeadFold"]);
-		expect(statuses.at(-1)).toContain("Manual-only skills: off");
+		expect(statuses.at(-1)).toContain("Skills in context: on");
 	});
 
-	it("keeps user-written manualSkills patterns and status does not mutate anything", async () => {
+	it("accepts hide/show aliases, keeps user-written patterns, and status mutates nothing", async () => {
 		const { settings, calls, statuses, run } = await harness();
 		cfgSkillsManualSkills.set(settings, ["legacy-*"]);
 
-		await run("manual status");
-		expect(statuses.at(-1)).toContain("Manual-only skills: off");
+		await run("context status");
+		expect(statuses.at(-1)).toContain("Skills in context: on");
 		expect(calls).toEqual([]);
 		expect(cfgSkillsManualSkills.get(settings)).toEqual(["legacy-*"]);
 
-		await run("manual on");
+		await run("context hide");
 		expect(cfgSkillsManualSkills.get(settings)).toEqual(["legacy-*", "*"]);
-		await run("manual off");
+		await run("context show");
 		expect(cfgSkillsManualSkills.get(settings)).toEqual(["legacy-*"]);
+	});
+
+	it("rejects unknown modes", async () => {
+		const { statuses, run } = await harness();
+		await run("context sideways");
+		expect(statuses.at(-1)).toContain("Usage: /skills context [on|off|status]");
 	});
 });

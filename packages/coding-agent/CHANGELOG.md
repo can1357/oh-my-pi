@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/skills manual [on|off|status]` hides every skill from the model's context while skills stay callable with `/skill:<name>`, and persists the mode in `skills.manualSkills`.
+- `/skills context [on|off|status]` turns skills in the model's context off (hidden, still callable with `/skill:<name>`) or on again, and persists the choice in `skills.manualSkills`.
 
 ### Changed
 

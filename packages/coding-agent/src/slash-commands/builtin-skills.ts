@@ -22,7 +22,7 @@ import {
 } from "../skillshare/installer";
 import { shortenPath } from "../utils/render-utils";
 import { clearSubmittedText } from "./helpers/draft";
-import { formatManualSkillsStatus, manualSkillsAllEnabled, withManualSkillsAll } from "./helpers/manual-skills";
+import { formatSkillsContextStatus, skillsContextHidden, withSkillsContextHidden } from "./helpers/skills-context";
 import { parseSubcommand } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
@@ -34,7 +34,7 @@ const USAGE = [
 	"  /skills update [@scope/name…] [-g]            Update within the ranges in skills.json",
 	"",
 	"Model context:",
-	"  /skills manual [on|off|status]                Hide every skill from the model's context; skills stay callable with /skill:<name>",
+	"  /skills context [on|off|status]               Hide skills from the model's context (off) or list them again (on)",
 	"",
 	"Learned (auto-learn managed) skills:",
 	"  /skills learned                               Review learned skills and their provenance",
@@ -42,35 +42,36 @@ const USAGE = [
 ].join("\n");
 
 /**
- * `/skills manual [on|off|status]`: hide every skill from the model's `<skills>` listing for this
- * session and persist the mode as the `*` entry of `skills.manualSkills`, so new sessions start
- * with skills hidden too. `off` removes that entry and rediscovers, listing skills again.
+ * `/skills context [on|off|status]`: `off` hides every skill from the model's `<skills>` listing
+ * (and so from its context) and persists the `*` entry of `skills.manualSkills`, so new sessions
+ * start hidden too; `/skill:<name>` still loads a skill on demand. `on` removes that entry and
+ * rediscovers, listing skills again.
  */
-async function handleManualSkills(ctx: InteractiveModeContext, arg: string): Promise<void> {
+async function handleSkillsContext(ctx: InteractiveModeContext, arg: string): Promise<void> {
 	const mode = arg.trim().toLowerCase();
 	const current = cfgSkillsManualSkills.get(ctx.settings);
-	const enabled = manualSkillsAllEnabled(current);
+	const hidden = skillsContextHidden(current);
 	const report = (state: boolean): void => {
-		const hidden = ctx.session.hiddenSkillNames;
-		const listed = ctx.session.skills.filter(skill => skill.hide !== true && !hidden.has(skill.name)).length;
-		ctx.showStatus(formatManualSkillsStatus(state, listed, ctx.session.skills.length));
+		const sessionHidden = ctx.session.hiddenSkillNames;
+		const listed = ctx.session.skills.filter(skill => skill.hide !== true && !sessionHidden.has(skill.name)).length;
+		ctx.showStatus(formatSkillsContextStatus(state, listed, ctx.session.skills.length));
 	};
 	if (mode === "" || mode === "status") {
-		report(enabled);
+		report(hidden);
 		return;
 	}
 	let next: boolean;
-	if (mode === "on") next = true;
-	else if (mode === "off") next = false;
+	if (mode === "off" || mode === "hide" || mode === "disable") next = true;
+	else if (mode === "on" || mode === "show" || mode === "enable") next = false;
 	else {
-		ctx.showError(`Usage: /skills manual [on|off|status]\n\n${USAGE}`);
+		ctx.showError(`Usage: /skills context [on|off|status]\n\n${USAGE}`);
 		return;
 	}
-	if (next === enabled) {
-		report(enabled);
+	if (next === hidden) {
+		report(hidden);
 		return;
 	}
-	const nextPatterns = withManualSkillsAll(current, next);
+	const nextPatterns = withSkillsContextHidden(current, next);
 	if (nextPatterns.length === 0) cfgSkillsManualSkills.unset(ctx.settings);
 	else cfgSkillsManualSkills.set(ctx.settings, nextPatterns);
 	// Re-discover so the skills list matches the persisted setting, then fold the head now:
@@ -155,10 +156,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
 			installed: "List installed registry skills",
 			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
-			manual: [
-				"Hide every skill from the model's context; skills stay callable with /skill:<name>",
-				"[on|off|status]",
-			],
+			context: ["Hide every skill from the model's context (off) or list them again (on)", "[on|off|status]"],
 			learned: "Review learned (auto-learn) skills and their provenance",
 			forget: ["Delete a learned skill", "<name>"],
 		}),
@@ -217,8 +215,8 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						await reportChanges(ctx, changes);
 						return;
 					}
-					case "manual": {
-						await handleManualSkills(ctx, rest);
+					case "context": {
+						await handleSkillsContext(ctx, rest);
 						return;
 					}
 					case "learned": {
