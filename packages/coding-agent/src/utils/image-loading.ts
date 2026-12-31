@@ -173,6 +173,8 @@ export interface LoadedImageInput {
 	resolvedPath: string;
 	mimeType: string;
 	data: string;
+	/** The picture's bytes before `data` was shrunk or re-encoded from them; absent when it was not. */
+	original?: Uint8Array;
 	textNote: string;
 	dimensionNote?: string;
 	bytes: number;
@@ -241,6 +243,9 @@ async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): P
 		resolvedPath: options.resolvedPath,
 		mimeType: outputMimeType,
 		data: outputData,
+		...(outputData === options.image.data
+			? {}
+			: { original: options.bytes ?? Buffer.from(options.image.data, "base64") }),
 		textNote,
 		dimensionNote,
 		bytes: outputBytes,
