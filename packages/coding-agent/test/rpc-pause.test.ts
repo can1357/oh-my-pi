@@ -111,9 +111,14 @@ describe("RPC set_paused", () => {
 		expect((await client.getState()).paused).toBe(false);
 	}, 30_000);
 
-	test.each(["model call", "tool"])(
-		"exits when the client disconnects with a %s held",
-		async held => {
+	test.each([
+		{ end: "the client disconnects", held: "model call", reload: false },
+		{ end: "the client disconnects", held: "tool", reload: false },
+		{ end: "the client disconnects", held: "tool", reload: true },
+		{ end: "an extension shuts omp down", held: "tool", reload: true },
+	])(
+		"exits when $end with a $held held (/reload waiting: $reload)",
+		async ({ end, held, reload }) => {
 			const child = Bun.spawn([process.execPath, FIXTURE], {
 				cwd: temp.path(),
 				env: { ...process.env, ...env() },
@@ -154,12 +159,24 @@ describe("RPC set_paused", () => {
 					await until('"type":"agent_start"');
 				}
 
-				child.stdin.end();
+				if (reload) {
+					send({ type: "prompt", message: "/reload" });
+					await until("Reload queued");
+					send({ id: "owed", type: "bash", command: "sleep 1; echo finished" });
+				}
+				if (end === "the client disconnects") child.stdin.end();
+				else send({ type: "prompt", message: "/pausetest-shutdown" });
 				// Dispose needs the output read to the end.
-				void (async () => {
-					while (!(await lines.read()).done);
+				const rest = (async () => {
+					for (let read = await lines.read(); !read.done; read = await lines.read()) text += read.value;
 				})();
-				expect(await withTimeout(child.exited, 15_000, "omp stayed alive after the disconnect")).toBe(0);
+				expect(await withTimeout(child.exited, 15_000, "omp stayed alive")).toBe(0);
+				await rest;
+				if (reload) {
+					// Work that does not depend on the held turn still finishes and answers.
+					const owed = text.split("\n").find(line => line.includes('"id":"owed"'));
+					expect(JSON.parse(owed!)).toMatchObject({ success: true, data: { output: "finished\n", exitCode: 0 } });
+				}
 			} finally {
 				child.kill("SIGKILL");
 			}

@@ -12,6 +12,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // "work" announces its model call with a notice, waits for `/pausetest-answer`, then calls `read`
 // on note.txt; every other request answers "Done.".
 // `/pausetest-hold` and `/pausetest-release`: a host hold, as a project move takes.
+// `/pausetest-shutdown`: an extension asks omp to exit.
 const cwd = process.cwd();
 await Bun.write(path.join(cwd, "note.txt"), "note");
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -63,6 +64,10 @@ const { session } = await createAgentSession({
 				handler: async () => {
 					releaseHold = agentPauseGate.hold();
 				},
+			});
+			pi.registerCommand("pausetest-shutdown", {
+				description: "ask omp to exit",
+				handler: async (_args, ctx) => ctx.shutdown(),
 			});
 			pi.registerCommand("pausetest-release", {
 				description: "release the host hold",

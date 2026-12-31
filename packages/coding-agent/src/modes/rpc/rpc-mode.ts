@@ -742,10 +742,17 @@ export class RpcShutdownCoordinator {
 	#tasks = new Set<Promise<void>>();
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
+	readonly #beforeDrain: () => void;
 	readonly #performShutdown: () => Promise<void>;
 
-	constructor(options: { isShutdownRequested: () => boolean; performShutdown: () => Promise<void> }) {
+	/** `beforeDrain` must end whatever would keep a tracked task from settling by itself. */
+	constructor(options: {
+		isShutdownRequested: () => boolean;
+		beforeDrain: () => void;
+		performShutdown: () => Promise<void>;
+	}) {
 		this.#isShutdownRequested = options.isShutdownRequested;
+		this.#beforeDrain = options.beforeDrain;
 		this.#performShutdown = options.performShutdown;
 	}
 
@@ -767,6 +774,7 @@ export class RpcShutdownCoordinator {
 
 	/** Await every tracked task, including tasks tracked while draining. */
 	async drain(): Promise<void> {
+		this.#beforeDrain();
 		while (this.#tasks.size > 0) {
 			await Promise.allSettled(Array.from(this.#tasks));
 		}
@@ -3558,6 +3566,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// re-checks the request as each task settles.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
+		beforeDrain: () => {
+			if (!agentPauseGate.userPaused) return;
+			// Nothing resumes a held turn any more, and a tracked task may wait for it (`/reload`). End it
+			// instead of resuming, so no agent works against the user's pause. Disposal stops queued turns;
+			// a prompt already admitted can still start one.
+			session.beginDispose();
+			session.subscribe(event => {
+				if (event.type === "agent_start") session.agent.abort();
+			});
+			session.agent.abort();
+		},
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before

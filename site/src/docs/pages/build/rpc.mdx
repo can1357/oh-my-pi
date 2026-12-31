@@ -389,7 +389,7 @@ Success: { "id"?, "type": "response", "command": "<type>", "success": true, "dat
 Failure: { "id"?, "type": "response", "command": "<type>", "success": false, "error": "<text>", "code"? }
 ```
 
-Commands run one at a time in the order received, with three exceptions that run alongside the rest: `bash`, replies to requests from omp, and the admission of `prompt` and `steer_subagent`.
+Commands run one at a time in the order received, with four exceptions that run alongside the rest: `bash`, `set_paused`, replies to requests from omp, and the admission of `prompt` and `steer_subagent`.
 
 ### Commands
 
@@ -407,6 +407,7 @@ Commands run one at a time in the order received, with three exceptions that run
 | `abort_and_restore_queue` | None | `steering`, `followUp`: the withdrawn messages |
 | `abort_and_deliver_queue` | None | `aborted` |
 | `resume` | None | None |
+| `set_paused` | `paused` | `paused` |
 | `remove_queued_message` | `message`, `queue` | `removed` |
 | `promote_queued_message` | `message` | `promoted` |
 | `set_steering_mode`, `set_follow_up_mode` | `mode`: `"all"` or `"one-at-a-time"` | None |
@@ -504,6 +505,7 @@ Subagent frames are off by default. With `"progress"`, omp sends `subagent_lifec
 | `auto_retry_start`, `auto_retry_end` | Around a retry | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
 | `retry_fallback_applied`, `retry_fallback_succeeded` | A retry switched models | `from`, `to`, `role` |
 | `model_changed`, `thinking_level_changed` | The model or thinking level changed | Read the new values with `get_state` |
+| `paused_changed` | All agents were paused or resumed with `set_paused` | `paused` |
 | `queue_update` | The waiting messages changed | `steering`, `followUp` |
 | `goal_updated` | Goal state changed | `goal`, `state?` |
 | `notice` | The session has something to say | `level`, `message`, `source?` |

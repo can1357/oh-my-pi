@@ -739,6 +739,7 @@ Prompting `/loop` runs loop mode as in the interactive TUI: after every yield th
 - A held turn still counts as streaming. `abort` ends it and leaves the pause on.
 - A prompt sent while paused is accepted, but its message enters the transcript only once its turn starts.
 - The command overtakes queued commands, so the resume always gets through. The pause ends with the process.
+- When the client disconnects or an extension shuts omp down while paused, omp ends the held turn instead of resuming it, then exits as usual: a running `bash` still finishes and answers first.
 - `resume` is something else: it continues an interrupted turn.
 
 ### `set_slow_mode` payload
@@ -1368,6 +1369,7 @@ Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
 while its command handler is waiting. `bash` also bypasses the serial queue and
 is tracked as background command work; its response may arrive out of order.
+`set_paused` bypasses it too, so a resume never waits behind a queued command.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
 
