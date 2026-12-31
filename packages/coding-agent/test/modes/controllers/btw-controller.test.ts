@@ -52,6 +52,7 @@ interface TurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
 	onTextDelta?: (delta: string) => void;
+	onThinkingDelta?: (delta: string) => void;
 	signal?: AbortSignal;
 }
 interface TurnResult {
@@ -521,6 +522,20 @@ describe("BtwController", () => {
 			expect(text).not.toContain("paste.png");
 		}
 	});
+
+	for (const native of [true, false]) {
+		it(`streams thinking ${native ? "into the Tern note" : "into the inline panel"} and keeps it above the answer`, async () => {
+			const { pending, turn } = held();
+			const { ctx } = await ask({ turn, native });
+			const shown = () => (native ? noteIn(ctx.shell).text() : inlineText(ctx.shell, 120));
+			turn.mock.calls[0]?.[0].onThinkingDelta?.("Weighing ");
+			turn.mock.calls[0]?.[0].onThinkingDelta?.("options.");
+			expect(shown()).toContain("Weighing options.");
+			pending.resolve(reply("Because."));
+			await drain();
+			expect(shown()).toMatch(/Weighing options\.[^]*Because\./);
+		});
+	}
 
 	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {
 		const { pending, turn } = held();
@@ -1191,6 +1206,24 @@ describe("BtwController while working", () => {
 		await drain();
 		// The status answer stays on the side; the block went exactly once.
 		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("shows every thinking delta in an aside card, also those of one millisecond", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		const args = turn.mock.calls[0]![0] as TurnArgs;
+		args.onThinkingDelta?.("Weighing ");
+		args.onThinkingDelta?.("options.");
+		expect(noteIn(ctx.shell).text()).toContain("Weighing options.");
+		pending.resolve(reply("Fine."));
+		await drain();
 	});
 
 	it("carries the run's earlier side turns whole, lookups included, at the tail of the next one's context", async () => {
