@@ -1085,6 +1085,8 @@ interface BranchPromptCacheScan {
 
 /** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
 const SIDE_TURN_MIN_PROMPT_SHARE = 0.8;
+/** Keep enough idle provider state for quick follow-ups on two topics (e.g. `/btw` and an aside). */
+const MAX_IDLE_SIDE_CONVERSATIONS = 2;
 
 /** Whether `entry` is a side turn that read all `reply` cached. */
 function readsCachedPrompt(entry: ModelUsageEntry, reply: AssistantMessage): boolean {
@@ -2042,6 +2044,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#yieldTerminationPending = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
+	/**
+	 * Keyed side conversations by side session id, least recently used first: turns in flight, and whether the
+	 * lineage ended (a turn failed or was cancelled), so no later turn uses it.
+	 */
+	readonly #sideConversations = new Map<string, { running: number; ended: boolean }>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
 	/**
@@ -9551,6 +9558,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.#providerSessionState.clear();
+		for (const [sideSessionId, { running }] of this.#sideConversations) {
+			if (running === 0) this.#sideConversations.delete(sideSessionId);
+		}
 	}
 
 	freshSession(): FreshSessionResult | undefined {
@@ -17935,11 +17945,61 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop the provider state a side request kept under its own session id. */
 	releaseSideSession(sessionId: string): void {
-		for (const [providerKey, state] of this.#providerSessionState) {
+		const release = (providerKey: string, state: ProviderSessionState): void => {
 			try {
 				state.releaseSession?.(sessionId);
 			} catch (error) {
 				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		};
+		for (const [key, state] of this.#providerSessionState) release(key, state);
+		// A provider parked by a model switch may come back with its old request chains.
+		for (const [state, key] of this.#retiredProviderSessions) release(key, state);
+	}
+
+	/** Runs a keyed side turn, tracking its conversation from preparation until the turn settles. */
+	async #runSideConversationTurn(args: EphemeralTurnOptions, conversationKey: string): Promise<EphemeralTurnResult> {
+		const { sessionId } = this;
+		const sideSessionId = `${sessionId}:side:conversation:${conversationKey}`;
+		const conversation = this.#sideConversations.get(sideSessionId);
+		if (conversation) conversation.running++;
+		else this.#sideConversations.set(sideSessionId, { running: 1, ended: false });
+		let reusable = false;
+		try {
+			const result = await this.#runEphemeralTurn(args, sideSessionId);
+			// A cancel can land after the reply's last event, and a new session id gives follow-ups another lineage.
+			reusable = !args.signal?.aborted && this.sessionId === sessionId;
+			return result;
+		} finally {
+			this.#leaveSideConversation(sideSessionId, reusable);
+		}
+	}
+
+	/**
+	 * Ends a keyed side turn. Its provider state may hold a copy of the whole request, so only the most
+	 * recently used idle conversations keep theirs; a follow-up on an older one sends its context in full.
+	 * One that is not `reusable` keeps nothing once its last turn ends.
+	 */
+	#leaveSideConversation(sideSessionId: string, reusable: boolean): void {
+		const conversation = this.#sideConversations.get(sideSessionId)!;
+		conversation.running--;
+		if (!reusable) conversation.ended = true;
+		this.#sideConversations.delete(sideSessionId);
+		if (conversation.running === 0 && conversation.ended) {
+			this.releaseSideSession(sideSessionId);
+			return;
+		}
+		this.#sideConversations.set(sideSessionId, conversation);
+		if (conversation.running !== 0) return;
+		let oldest: string | undefined;
+		let idle = 0;
+		for (const [id, { running }] of this.#sideConversations) {
+			if (running !== 0) continue;
+			oldest ??= id;
+			if (++idle > MAX_IDLE_SIDE_CONVERSATIONS) {
+				this.#sideConversations.delete(oldest);
+				this.releaseSideSession(oldest);
+				break;
 			}
 		}
 	}
@@ -17992,10 +18052,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.conversationKey
+				? this.#runSideConversationTurn(args, args.conversationKey)
+				: this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** `conversationSessionId`: the keyed conversation's side session; absent, the turn is one-shot. */
+	async #runEphemeralTurn(args: EphemeralTurnOptions, conversationSessionId?: string): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
@@ -18089,11 +18154,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
+		const sideSessionId = conversationSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 		const { context: sideContext, options } = this.prepareConversationRequest(
 			model,
 			builtContext,
@@ -18254,7 +18317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (!conversationSessionId) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {

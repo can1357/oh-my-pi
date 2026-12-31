@@ -355,6 +355,138 @@ describe("one-shot side request state", () => {
 		expect(bodies[4].previous_response_id).toBe("resp_1");
 	});
 
+	it("keeps provider state for only the two most recently used side conversations", async () => {
+		const { session, bodies, chains } = rig();
+		const ask = (topic: string) =>
+			session.runEphemeralTurn({ promptText: `Question ${topic}`, conversationKey: topic });
+		const followUp = (topic: string, reply: Message) =>
+			session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: topic,
+				history: [{ ...userMessage(`Question ${topic}`), attribution: "agent" }, reply],
+			});
+		const oldest = await ask("a");
+		await ask("b");
+		await ask("c");
+		const newest = await ask("d");
+		expect(chains()).toBe(2);
+
+		await followUp("d", newest.assistantMessage);
+		expect(bodies[4]!.previous_response_id).toBe("resp_4");
+		// A released conversation still works: its context goes out whole.
+		expect((await followUp("a", oldest.assistantMessage)).replyText).toBe("Answer");
+		expect(bodies[5]!.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(bodies[5]!.input)).toContain("Question a");
+		expect(chains()).toBe(2);
+	});
+
+	it("never releases a side conversation whose turn is still in flight", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, bodies, chains } = rig(async n => {
+			if (n > 1) return undefined;
+			entered.resolve();
+			await finish.promise;
+			return response("resp_slow");
+		});
+		const pending = session.runEphemeralTurn({ promptText: "Slow question", conversationKey: "slow" });
+		await entered.promise;
+		for (const topic of ["a", "b", "c"]) {
+			await session.runEphemeralTurn({ promptText: `Question ${topic}`, conversationKey: topic });
+		}
+		finish.resolve();
+		expect(chains()).toBe(3);
+		const reply = await pending;
+		expect(chains()).toBe(2);
+
+		await session.runEphemeralTurn({
+			promptText: "Follow-up",
+			conversationKey: "slow",
+			history: [{ ...userMessage("Slow question"), attribution: "agent" }, reply.assistantMessage],
+		});
+		expect(bodies[4]!.previous_response_id).toBe("resp_slow");
+	});
+
+	it.each(["transport error", "abort while streaming", "abort before sending"] as const)(
+		"gives no idle slot to a side conversation that ended in: %s",
+		async failure => {
+			const abort = new AbortController();
+			const { session, bodies, chains } = rig((n, init) => {
+				if (n !== 3 || failure === "abort before sending") return undefined;
+				if (failure === "transport error") {
+					return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+				}
+				const pending = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+				abort.abort();
+				return pending.promise;
+			});
+			const recent = await session.runEphemeralTurn({ promptText: "Question b", conversationKey: "b" });
+			await session.runEphemeralTurn({ promptText: "Question a", conversationKey: "a:0" });
+			const failed = session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "a:0",
+				signal: abort.signal,
+			});
+			if (failure === "abort before sending") abort.abort();
+			await expect(failed).rejects.toThrow(failure === "transport error" ? "Invalid side request" : /abort/i);
+			// The failed turn's key is never used again; the retry comes under a new one.
+			await session.runEphemeralTurn({ promptText: "Retry", conversationKey: "a:1" });
+			expect(chains()).toBe(2);
+
+			await session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "b",
+				history: [{ ...userMessage("Question b"), attribution: "agent" }, recent.assistantMessage],
+			});
+			expect(bodies.at(-1)!.previous_response_id).toBe("resp_1");
+		},
+	);
+
+	it("gives no idle slot to a side conversation whose session id was replaced while it ran", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, bodies } = rig(async n => {
+			if (n > 1) return undefined;
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({ promptText: "Slow question", conversationKey: "slow" });
+		await entered.promise;
+		session.freshSession();
+		const recent = await session.runEphemeralTurn({ promptText: "Question b", conversationKey: "b" });
+		finish.resolve();
+		await pending;
+		await session.runEphemeralTurn({ promptText: "Question c", conversationKey: "c" });
+		await session.runEphemeralTurn({
+			promptText: "Follow-up",
+			conversationKey: "b",
+			history: [{ ...userMessage("Question b"), attribution: "agent" }, recent.assistantMessage],
+		});
+		expect(bodies.at(-1)!.previous_response_id).toBe("resp_2");
+	});
+
+	it("releases a failed side conversation only after its other turn finishes", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, chains } = rig(async n => {
+			if (n > 1) return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({ promptText: "Slow question", conversationKey: "topic" });
+		await entered.promise;
+		await expect(session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic" })).rejects.toThrow(
+			"Invalid side request",
+		);
+		expect(chains()).toBe(1);
+		finish.resolve();
+		expect((await pending).replyText).toBe("Answer");
+		expect(chains()).toBe(0);
+	});
+
 	it("keeps an overlapping one-shot request alive when another finishes", async () => {
 		const entered = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
