@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- ACP clients now receive extension status text and notifications (`ctx.ui.setStatus`, `ctx.ui.notify`) as `_omp/extension/status` and `_omp/extension/notify` ([#24427](https://github.com/can1357/oh-my-pi/pull/24427) by [@Kairose-master](https://github.com/Kairose-master))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

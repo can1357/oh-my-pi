@@ -163,6 +163,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				connection,
 				() => session.sessionId,
 				form ? { elicitation: { form: {} } } : {},
+				() => {},
 			),
 		});
 		return elicitations;
