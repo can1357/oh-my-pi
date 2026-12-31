@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- In a focused subagent view, a message that merely starts with `/` — an absolute path like `/path/to/file.c:77-120`, say — is now sent to the subagent as a message, as in the main session; only drafts that actually name a command (or a `!` / `$` local-exec draft) still ask you to return to the main session first ([#25138](https://github.com/can1357/oh-my-pi/issues/25138)).
+- In a focused subagent view, a message that merely starts with `/` — an absolute path like `/path/to/file.c:77-120`, say — is now sent to the subagent as a message, as in the main session; only drafts that actually name a command (or a `!` / `$` local-exec draft) still ask you to return to the main session first ([#25284](https://github.com/can1357/oh-my-pi/pull/25284) by [@VeigaPunk](https://github.com/VeigaPunk)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
