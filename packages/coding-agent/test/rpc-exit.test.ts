@@ -94,6 +94,56 @@ describe("RPC exit", () => {
 		30_000,
 	);
 
+	test("exits when an extension asks for it while only a waiting reload is left", async () => {
+		const rpc = await start();
+		try {
+			rpc.send(TURN);
+			await rpc.frame("the turn", f => f.type === "turn_start");
+			rpc.send({ type: "prompt", message: "/goaltest-shutdown later" }, RELOAD);
+			await rpc.frame("the queued reload", f => String(f.text).startsWith("Reload queued"));
+			// No further frame: nothing but the request itself can start the exit.
+			expect(await rpc.exit()).toBe(0);
+		} finally {
+			rpc.child.kill("SIGKILL");
+		}
+	}, 30_000);
+
+	test("finishes a reload of an idle session sent right before the client disconnects", async () => {
+		const rpc = await start("idle");
+		try {
+			rpc.send(RELOAD);
+			rpc.child.stdin.end();
+			expect(await rpc.exit()).toBe(0);
+			expect(rpc.frames.map(f => f.text)).toContainEqual(expect.stringMatching(/^Reloaded/));
+		} finally {
+			rpc.child.kill("SIGKILL");
+		}
+	}, 30_000);
+
+	test.each(["the client disconnects", "an extension shuts omp down"])(
+		"gives up on a stuck project move when %s with a command waiting for it",
+		async end => {
+			const rpc = await start("idle");
+			try {
+				if (end === "an extension shuts omp down")
+					rpc.send({ type: "prompt", message: "/goaltest-shutdown later" });
+				rpc.send({ type: "prompt", message: "/goaltest-move stuck" });
+				await rpc.frame("the freeze", f => f.message === "session frozen");
+				rpc.send({ id: "stuck", type: "bash", command: "echo never" });
+				if (end === "the client disconnects") rpc.child.stdin.end();
+				else {
+					await Bun.sleep(600);
+					rpc.send({ type: "get_state" });
+				}
+				expect(await rpc.exit()).toBe(1);
+				expect(rpc.frames).toContainEqual(expect.objectContaining({ type: "notice", source: "project-move" }));
+			} finally {
+				rpc.child.kill("SIGKILL");
+			}
+		},
+		30_000,
+	);
+
 	test("waits for a project move before it closes the session", async () => {
 		const rpc = await start("idle");
 		try {
@@ -101,9 +151,11 @@ describe("RPC exit", () => {
 			await rpc.frame("the turn's end", f => f.type === "session_settled");
 			rpc.send({ type: "prompt", message: "/goaltest-move" });
 			await rpc.frame("the freeze", f => f.message === "session frozen");
+			rpc.send({ id: "owed", type: "bash", command: "echo finished" });
 			rpc.child.stdin.end();
 
 			expect(await rpc.exit()).toBe(0);
+			expect(rpc.frames.find(f => f.id === "owed")).toMatchObject({ success: true, data: { output: "finished\n" } });
 			const moved = path.join(temp.path(), "moved");
 			const file = (await fs.readdir(moved)).find(name => name.endsWith(".jsonl"));
 			expect(await Bun.file(path.join(moved, file!)).text()).toContain("hello");

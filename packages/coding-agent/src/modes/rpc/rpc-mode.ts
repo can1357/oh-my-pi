@@ -740,13 +740,13 @@ export class RpcShutdownCoordinator {
 	#tasks = new Set<Promise<void>>();
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
-	readonly #beforeDrain: () => void;
+	readonly #beforeDrain: () => Promise<void>;
 	readonly #performShutdown: () => Promise<void>;
 
 	/** `beforeDrain` must release every tracked task that waits for something only `performShutdown` ends. */
 	constructor(options: {
 		isShutdownRequested: () => boolean;
-		beforeDrain: () => void;
+		beforeDrain: () => Promise<void>;
 		performShutdown: () => Promise<void>;
 	}) {
 		this.#isShutdownRequested = options.isShutdownRequested;
@@ -772,7 +772,7 @@ export class RpcShutdownCoordinator {
 
 	/** Await every tracked task, including tasks tracked while draining. */
 	async drain(): Promise<void> {
-		this.#beforeDrain();
+		await this.#beforeDrain();
 		while (this.#tasks.size > 0) {
 			await Promise.allSettled(Array.from(this.#tasks));
 		}
@@ -2239,6 +2239,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			// Settles the tracked `/reload`, which starts the shutdown when no other frame or task does.
+			session.dropQueuedReload();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2311,6 +2313,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// queued here, so the success path drains the same queue before it exits.
 		await outputWriter.close();
 		process.exit(0);
+	};
+
+	/**
+	 * Accepted commands wait for a project move without a limit of their own, so an exit waits here before it
+	 * drains them. A move that never lets go leaves nothing that could still finish: report it and end the process.
+	 */
+	const waitForProjectMoveOrExit = async (): Promise<void> => {
+		try {
+			await session.waitForProjectMove();
+		} catch (error) {
+			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
+			await outputWriter.close();
+			process.exit(1);
+		}
 	};
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
@@ -3552,8 +3568,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// re-checks the request as each task settles.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
-		// `/reload` waits for the turn, which only the dispose below ends.
-		beforeDrain: () => session.dropQueuedReload(),
+		beforeDrain: async () => {
+			// `/reload` waits for the turn, which only the dispose below ends.
+			session.dropQueuedReload();
+			await waitForProjectMoveOrExit();
+		},
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
@@ -3598,6 +3617,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
 	await liveBridge.stop();
+	await waitForProjectMoveOrExit();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
 	// the drain: tear it down now that the client is gone.
