@@ -4,8 +4,10 @@
  * body lays provider cards out in columns (bars inline beside the labels, or
  * stacked under them when the bars would be too short), names untouched
  * providers on one line, then draws the activity calendar to the width;
- * Details shows the classic report. The wheel scrolls two rows a notch.
+ * Details shows the classic report and local model totals. The wheel scrolls
+ * two rows a notch.
  */
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -23,6 +25,7 @@ import {
 	buildCalendar,
 	CARD_MAX_WINDOWS,
 	cardStatus,
+	observedTokenCount,
 	type LimitStatus,
 	type ProviderCard,
 	pressureTone,
@@ -74,6 +77,7 @@ function cardLines(
 	const pad = Math.max(0, width - 2 - visibleWidth(name) - visibleWidth(accounts));
 	const lines = [`${statusIcon(theme, cardStatus(card))} ${name}${" ".repeat(pad)}${accounts}`];
 	const indented = (color: string, text: string) => `  ${theme.fg(color, truncate(text, width - 2))}`;
+	for (const plan of card.subscriptionPlans ?? []) lines.push(indented("muted", sanitizeDisplayLine(plan)));
 	for (const { account, summary } of card.credits ?? []) {
 		const owner = card.accounts > 1 ? ` · ${sanitizeDisplayLine(account)}` : "";
 		for (const line of wrap(`${summary.short}${owner}`, content))
@@ -266,6 +270,34 @@ function calendarLines(theme: Theme, model: UsageDashboardModel, inner: number):
 	return lines;
 }
 
+/** Local request/token consumption in the terminal's Details view. */
+function observedModelLines(theme: Theme, model: UsageDashboardModel, inner: number): string[] {
+	const rows = model.observedModels ?? [];
+	if (rows.length === 0) return [];
+	const lines = [
+		theme.style("strong", theme.fg("accent", "Observed by model")),
+		theme.fg("dim", "Local history · last 30 days"),
+	];
+	for (const row of rows) {
+		const name = sanitizeDisplayLine(`${row.model} · ${providerDisplayName(row.provider)}`);
+		lines.push(theme.fg("text", truncate(name, inner)));
+		const requests = row.requests.toLocaleString("en-US");
+		const tokens = observedTokenCount(row).toLocaleString("en-US");
+		const consumption = `30 days: ${requests} requests · ${tokens} tokens`;
+		for (const line of wrap(consumption, Math.max(1, inner - 2))) lines.push(`  ${theme.fg("dim", line)}`);
+	}
+	lines.push(
+		theme.fg(
+			"dim",
+			truncate(
+				"Requests and input + output + cache tokens on this machine; not plan allowance, quota shares, or list-price cost.",
+				inner,
+			),
+		),
+	);
+	return lines;
+}
+
 const DIVIDER = "\u0000";
 
 defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
@@ -275,8 +307,10 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const height = Math.max(14, model.options.terminalRows());
 	const inner = Math.max(20, cx.width - 4);
 	const detail = model.view === "detail";
+	const observed = detail ? observedModelLines(theme, model, inner) : [];
+	const observedBlock = observed.length > 0 ? ["", ...observed] : [];
 	const body = detail
-		? model.detailLines(inner)
+		? [...model.detailLines(inner), ...observedBlock]
 		: [...cardsGrid(theme, model, inner), "", ...calendarLines(theme, model, inner)];
 	const bodyRows = Math.max(5, height - 5);
 	model.viewportRows = bodyRows;

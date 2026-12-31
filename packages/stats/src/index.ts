@@ -19,8 +19,8 @@ export {
 	smokeTestSyncWorker,
 	syncAllSessions,
 } from "./aggregator";
-export { closeDb } from "./db";
-export { refreshRollups } from "./rollup";
+export { closeDb, getDailyActivity, readDailyActivity } from "./db";
+export { getStatsByModel, refreshRollups } from "./rollup";
 export type { StatsJudge, StatsJudgeProvider } from "./frustration";
 export { getGainDashboardStats } from "./gain-aggregator";
 export { formatStatsDashboardUrl, type StartServerOptions, setStatsCloseHandler, startServer } from "./server";
@@ -40,6 +40,7 @@ export {
 } from "./spotlight-aggregator";
 export type {
 	AggregatedStats,
+	DailyActivityPoint,
 	DashboardStats,
 	FolderStats,
 	MessageStats,

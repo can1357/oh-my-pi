@@ -25,6 +25,7 @@ import {
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
 import { listKeyId } from "../../../config/keybindings/matchers";
+import type { ObservedModelUsage, ObservedModelUsageRow } from "../../../stats/activity-protocol";
 
 export type { UnavailableUsageAccount };
 
@@ -74,6 +75,8 @@ export interface ProviderCard {
 	/** No account reports any limit (and none is unavailable). */
 	readonly unlimited: boolean;
 	readonly notes: readonly string[];
+	/** Provider-reported subscription plan names, when the account endpoint supplies them. */
+	readonly subscriptionPlans?: readonly string[];
 	/** Nothing used anywhere: collapses into the "untouched" line. */
 	readonly idle: boolean;
 	readonly resetCredits?: ResetCredits;
@@ -259,6 +262,14 @@ export function buildProviderCards(
 		const daybreak = providerReports.flatMap((report, index) =>
 			report.metadata?.daybreak === true ? [accountIdentity(report, index)] : [],
 		);
+		const subscriptionPlans = [
+			...new Set(
+				providerReports.flatMap(report => {
+					const plan = report.metadata?.subscriptionPlan;
+					return typeof plan === "string" && plan ? [plan] : [];
+				}),
+			),
+		];
 		const credits = providerReports.flatMap((report, index) => {
 			const summary = summarizeUsageCredits(report);
 			return summary?.tone ? [{ account: creditAccountLabel(report, providerReports, index), summary }] : [];
@@ -271,6 +282,7 @@ export function buildProviderCards(
 			windows,
 			unlimited: windows.length === 0 && missing.length === 0,
 			notes: [...new Set(providerReports.flatMap(report => report.notes ?? []))],
+			...(subscriptionPlans.length > 0 ? { subscriptionPlans } : {}),
 			idle:
 				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
@@ -366,6 +378,10 @@ export function buildCalendar(points: readonly DailyActivityPoint[], weeks: numb
 		start,
 		today,
 	};
+}
+
+export function observedTokenCount(row: ObservedModelUsageRow): number {
+	return row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
 }
 
 export interface ActivityDay {
@@ -492,7 +508,10 @@ export interface UsageDashboardOptions extends UsageDashboardData {
 	 * Rejecting before any push shows the history as unavailable; after one,
 	 * keeps the rows marked not synced. `signal` aborts on close.
 	 */
-	readonly loadActivity: (push: (points: DailyActivityPoint[]) => void, signal: AbortSignal) => Promise<void>;
+	readonly loadActivity: (
+		push: (points: DailyActivityPoint[], models?: ObservedModelUsage) => void,
+		signal: AbortSignal,
+	) => Promise<void>;
 	/** Re-fetch the reports (`r`); null when nothing came back. */
 	readonly refresh?: () => Promise<UsageDashboardData | null>;
 	readonly onClose: () => void;
@@ -514,6 +533,7 @@ export class UsageDashboardModel {
 	/** Body rows of the last paint (paging). */
 	viewportRows = 10;
 	activity: DailyActivityPoint[] | null = null;
+	observedModels: ObservedModelUsage | null = null;
 	activityError: string | null = null;
 	/** Why the sync after painted rows failed (they stay, marked stale). */
 	syncError: string | null = null;
@@ -552,9 +572,10 @@ export class UsageDashboardModel {
 
 	async #load(): Promise<void> {
 		try {
-			await this.options.loadActivity(points => {
+			await this.options.loadActivity((points, models) => {
 				if (this.#closed) return;
 				this.activity = points;
+				if (models) this.observedModels = models;
 				this.touch();
 			}, this.#abort.signal);
 		} catch (error) {

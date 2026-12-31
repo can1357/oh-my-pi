@@ -32,7 +32,9 @@ import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-
 import { resetLockPath } from "@oh-my-pi/pi-coding-agent/session/reset-fence";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
 import {
+	collectStoredAccounts,
 	collectUnreportedAccounts,
+	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -346,6 +348,40 @@ describe("computeProviderWindowStats", () => {
 		expect(actual).toEqual(rows);
 		const rendered = breakdown(reports);
 		for (const line of text) expect(rendered).toContain(line);
+	});
+});
+
+describe("reportable stored accounts", () => {
+	it("limits only Mistral usage rows to browser-login API keys", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			await authStorage.credentials.set("mistral", [
+				{ type: "api_key", key: "pasted-test-key" },
+				{ type: "api_key", key: "login-test-key", source: "login" },
+			]);
+			await authStorage.credentials.set("other", { type: "api_key", key: "other-test-key" });
+
+			const accounts = collectStoredAccounts(authStorage);
+			const pasted = accounts.find(account => account.provider === "mistral" && account.source === undefined);
+			const login = accounts.find(account => account.source === "login");
+			const other = accounts.find(account => account.provider === "other");
+			if (!pasted || !login || !other) throw new Error("Expected stored account fixtures");
+			expect(pasted).toMatchObject({ provider: "mistral", type: "api_key" });
+			expect(login).toMatchObject({ provider: "mistral", type: "api_key", source: "login" });
+			for (const selected of [
+				selectReportableAccounts(accounts, () => true),
+				selectReportableAccounts(accounts, () => true, "mistral"),
+			]) {
+				expect(selected).toContain(login);
+				expect(selected).toContain(other);
+				expect(selected).not.toContain(pasted);
+				expect(selected).toHaveLength(2);
+			}
+			expect(selectReportableAccounts([other], () => false)).toEqual([]);
+			expect(selectReportableAccounts([other], () => false, "other")).toEqual([other]);
+		} finally {
+			authStorage.close();
+		}
 	});
 });
 

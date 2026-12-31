@@ -8,6 +8,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspTableColumn } from "@oh-my-pi/pi-wire";
 import { UsageDashboard } from "../../../../src/ui/overlays/panels/usage-dashboard";
 import { UsageDashboardModel } from "../../../../src/ui/overlays/panels/usage-dashboard-model";
+import type { ObservedModelUsageRow } from "../../../../src/stats/activity-protocol";
 
 const NOW = CORPUS_NOW;
 
@@ -32,6 +33,16 @@ const report = (
 	limits: UsageLimit[],
 	extra: Partial<UsageReport> = {},
 ): UsageReport => ({ provider, fetchedAt: NOW - 90_000, limits, metadata: { email }, ...extra });
+
+const observed = (model: string, requests: number, tokens: number): ObservedModelUsageRow => ({
+	provider: "mistral",
+	model,
+	requests,
+	inputTokens: tokens - 20,
+	outputTokens: 20,
+	cacheReadTokens: 0,
+	cacheWriteTokens: 0,
+});
 
 // Anthropic names a personal account's organization `<email>'s Organization`.
 it("names an account's organization in Details only when it adds to the email", () => {
@@ -95,6 +106,61 @@ it("lets Tern keep the 30-day figure whole and shorten long account names instea
 			const table = walk(nodes()[0]!).find(node => node.kind === "table")!;
 			const { cols } = table.props() as { cols: TspTableColumn[] };
 			expect(cols.find(column => column.id === "account")).toMatchObject({ truncate: "middle", grow: 1 });
+		} finally {
+			dispose();
+		}
+	});
+});
+
+it("keeps Mistral plan windows separate from Details-only local model requests and tokens", async () => {
+	const models = Array.from({ length: 5 }, (_, index) =>
+		observed(`mistral-model-${index + 1}`, 5 - index, (5 - index) * 100),
+	);
+	const model = new UsageDashboardModel({
+		reports: [
+			report(
+				"mistral",
+				"vibe@example.test",
+				[
+					limit("mistral", "7d", "Vibe Code weekly allowance", 0.2, "ok"),
+					limit("mistral", "monthly", "Vibe Code monthly allowance", 0.4, "ok"),
+				],
+				{ metadata: { email: "vibe@example.test", subscriptionPlan: "Pro" } },
+			),
+		],
+		renderDetail: () => "",
+		loadActivity: async push => push([], models),
+		onClose: () => {},
+		terminalRows: () => 40,
+		now: () => NOW,
+	});
+	await model.loaded;
+	createRoot(dispose => {
+		try {
+			const nodes = resolveChildren(() => <UsageDashboard model={model} />);
+			const env = corpusEnvironment("dark");
+			const overview = JSON.stringify(describeTree(nodes()[0]!, env, 160));
+			expect(overview).toContain("Vibe Code weekly allowance");
+			expect(overview).toContain("Vibe Code monthly allowance");
+			expect(overview).toContain("Pro");
+			expect(overview).not.toContain("Observed by model");
+			expect(overview).not.toContain("mistral-model-1");
+			expect(overview).not.toContain("Share of monthly usage by model");
+
+			model.setView("detail");
+			const details = JSON.stringify(describeTree(nodes()[0]!, env, 160));
+			expect(details).toContain("Observed by model");
+			expect(details).toContain("Local history · last 30 days");
+			expect(details).toContain("Requests");
+			expect(details).toContain("Tokens");
+			expect(details).toContain("mistral-model-1");
+			expect(details).toContain("mistral-model-5");
+			expect(details).toContain("not plan allowance, quota shares, or list-price cost");
+			expect(details).toContain("omp.usage.observed-model-table");
+
+			const terminal = paintNode(env, nodes()[0]!, 160).rows.map(stripEscapes).join("\n");
+			expect(terminal).toContain("Observed by model");
+			expect(terminal).toContain("30 days: 5 requests · 500 tokens");
 		} finally {
 			dispose();
 		}

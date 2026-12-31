@@ -6,11 +6,18 @@ import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { type } from "@oh-my-pi/omptype";
-import { $which, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { $which, getAgentDbPath, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
 const element = type({ "text?": "string", "title?": "string", rect: ["number", "number", "number", "number"] });
-const reply = type({ ok: "boolean", "error?": "string", "nodes?": element.array() });
+const reply = type({
+	ok: "boolean",
+	"error?": "string",
+	"nodes?": element.array(),
+	"png?": "string",
+	"layout?": "string",
+});
 type Element = typeof element.infer;
 
 const tern = $which("tern");
@@ -41,9 +48,22 @@ async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: 
 	}
 }
 
+interface TernLaunchFixture {
+	readonly cliArgs?: readonly string[];
+	readonly bunArgs?: readonly string[];
+}
+
+interface TernLaunchOptions {
+	/** Put the resumed transcript where the local stats sync discovers it too. */
+	readonly statsSession?: boolean;
+	/** Prepare isolated fixtures and return additional Bun and CLI arguments. */
+	readonly setup?: (paths: { dir: string; agent: string; home: string }) => Promise<TernLaunchFixture>;
+}
+
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
 	session?: (cwd: string) => readonly unknown[],
+	options: TernLaunchOptions = {},
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
 	await using dir = await TempDir.create("omp-tern-");
@@ -80,9 +100,14 @@ async function withTern(
 			},
 		}),
 	);
-	const sessionPath = dir.join("fixture.jsonl");
+	const sessionPath = options.statsSession
+		? path.join(agent, "sessions", "fixture", "usage.jsonl")
+		: dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+	const fixture = (await options.setup?.({ dir: dir.path(), agent, home })) ?? {};
+	const extraArgs = fixture.cliArgs ?? [];
+	const bunArgs = fixture.bunArgs ?? [];
 	const log = Bun.file(dir.join("server.log"));
 	const server = Bun.spawn([tern, "serve", "--control", socket, "--out", dir.path()], {
 		cwd: dir.path(),
@@ -131,13 +156,24 @@ async function withTern(
 	const enterText = (text: string) => ctl("type", JSON.stringify(text));
 
 	try {
-		const deadline = performance.now() + 10_000;
+		const started = performance.now();
+		const deadline = started + 30_000;
+		// An external process creates the socket, so deterministic timers cannot drive its startup.
 		for (;;) {
 			try {
 				await fs.access(socket);
 				break;
 			} catch (error) {
-				if (!isEnoent(error) || performance.now() >= deadline || server.exitCode !== null) throw error;
+				if (!isEnoent(error)) throw error;
+				if (performance.now() >= deadline || server.exitCode !== null) {
+					const stderr = (await log.exists()) ? (await log.text()).trim().slice(-4000) : "";
+					const elapsed = Math.round(performance.now() - started);
+					const status = server.exitCode === null ? "still running" : `exited with code ${server.exitCode}`;
+					throw new Error(
+						`Tern control socket was not ready after ${elapsed}ms (30s limit; server ${status}).${stderr ? `\nTern stderr:\n${stderr}` : "\nTern stderr was empty."}`,
+						{ cause: error },
+					);
+				}
 				await Bun.sleep(25);
 			}
 		}
@@ -162,7 +198,9 @@ async function withTern(
 				// Test runtime: keeps omp off the OS keychain.
 				"PI_TEST_RUNTIME=1",
 				process.execPath,
+				...bunArgs,
 				path.resolve(import.meta.dir, "../src/cli.ts"),
+				...extraArgs,
 				"--no-skills",
 				"--no-rules",
 				"--no-lsp",
@@ -177,7 +215,38 @@ async function withTern(
 		await visible(".sf-row.sf-act", node => node.text === "Smoke alpha", "launched session");
 		await run({ ctl, visible, click, enterText });
 	} catch (error) {
-		if (await log.exists()) console.error((await log.text()).slice(-1600));
+		if (Bun.env.OMP_TERN_DEBUG) {
+			if (client) {
+				try {
+					const live = await ctl("tree");
+					console.error("Live Tern tree:", JSON.stringify(live.nodes?.slice(0, 200) ?? []));
+				} catch (diagnosticError) {
+					console.error("Live Tern tree unavailable:", diagnosticError);
+				}
+			}
+			try {
+				const auth = await AuthStorage.create(getAgentDbPath(agent));
+				try {
+					console.error(
+						"Stored auth rows:",
+						auth.credentials.snapshot().credentials.map(({ provider, credential }) => ({
+							provider,
+							type: credential.type,
+							source: credential.type === "api_key" ? credential.source : undefined,
+						})),
+					);
+				} finally {
+					auth.close();
+				}
+			} catch (diagnosticError) {
+				console.error("Stored auth unavailable:", diagnosticError);
+			}
+			console.error("Fixture files:", await fs.readdir(dir.path(), { recursive: true }));
+		}
+		if (await log.exists()) {
+			const stderr = (await log.text()).trim().slice(-4000);
+			if (stderr && !String(error).includes(stderr)) console.error(stderr);
+		}
 		throw error;
 	} finally {
 		if (server.exitCode === null) {
@@ -386,6 +455,182 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				}
 			}, annotationSession);
 		}
+	},
+	100_000,
+);
+
+const USAGE_FETCH_FIXTURE = `globalThis.fetch = async (input, init) => {
+		const url = String(input);
+		const now = Date.now();
+		const monthReset = new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString();
+		const weekReset = new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
+		if (url === "https://api.mistral.ai/v1/billing/subscription" || url === "https://api.mistral.ai/v1/billing/budget") {
+			const headers = new Headers(init?.headers);
+			if (init?.method !== "GET" || init.redirect !== "error" || headers.get("authorization") !== "Bearer synthetic-login-key") {
+				throw new Error("Unexpected billing request in the offline Tern fixture");
+			}
+			if (url.endsWith("/subscription")) {
+				return Response.json({ plan_name: "INDIVIDUAL", vibe_payg_enabled: null });
+			}
+			return Response.json({ vibe_budget: {
+				usage_percentage: 50,
+				included: true,
+				initial_budget: 300,
+				reset_at: monthReset,
+				payg_enabled: false,
+				windows: [
+					{ name: "month", usage_percentage: 50, resets_at: monthReset },
+					{ name: "week", usage_percentage: 25, resets_at: weekReset },
+				],
+			}, api_budget: { usage_percentage: 99, initial_budget: 50 } });
+		}
+		if (url.startsWith("https://api.mistral.ai/v1/models")) return Response.json({ data: [] });
+		throw new Error("Unexpected network request in the offline Tern fixture: " + url);
+	};
+`;
+
+function usageSession(cwd: string): readonly unknown[] {
+	const now = Date.now();
+	const old = now - 10 * 24 * 60 * 60_000;
+	const user = (id: string, parentId: string | null, at: number) => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: new Date(at).toISOString(),
+		message: { role: "user", content: [{ type: "text", text: "synthetic" }], timestamp: at },
+	});
+	const assistant = (id: string, parentId: string, at: number, input: number) => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: new Date(at).toISOString(),
+		message: {
+			role: "assistant",
+			content: [{ type: "text", text: "synthetic" }],
+			api: "openai-completions",
+			provider: "mistral",
+			model: "mistral-large-test",
+			stopReason: "stop",
+			timestamp: at,
+			usage: {
+				input,
+				output: 40,
+				cacheRead: 10,
+				cacheWrite: 0,
+				totalTokens: input + 50,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		},
+	});
+	return [
+		{
+			type: "session",
+			version: 3,
+			id: crypto.randomUUID(),
+			timestamp: new Date(now).toISOString(),
+			cwd,
+		},
+		user("user-old", null, old),
+		assistant("assistant-old", "user-old", old, 450),
+		user("user-recent", "assistant-old", now),
+		assistant("assistant-recent", "user-recent", now, 250),
+	];
+}
+
+test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
+	"real Tern /usage renders synthetic Vibe quotas and local observed model consumption",
+	async () => {
+		await withTern(
+			async ({ ctl, visible, click, enterText }) => {
+				const capture = async (name: string): Promise<void> => {
+					const out = Bun.env.OMP_TERN_USAGE_SHOTS;
+					if (!out) return;
+					const shot = await ctl("shot", name);
+					if (!shot.png || !shot.layout) throw new Error(`Tern shot ${name} returned no paths`);
+					await fs.mkdir(out, { recursive: true });
+					await Promise.all([
+						fs.copyFile(shot.png, path.join(out, `${name}.png`)),
+						fs.copyFile(shot.layout, path.join(out, `${name}.layout.json`)),
+					]);
+				};
+				await enterText("/usage");
+				await ctl("key", "Enter");
+				for (const label of ["Vibe Code monthly allowance", "Vibe Code weekly allowance"]) {
+					await visible('[data-role="omp.usage.label"]', node => node.text?.includes(label) === true, label);
+				}
+				const resets = await ctl("tree", '[data-role="omp.usage.reset"]');
+				expect(resets.nodes?.filter(node => node.text?.includes("resets in"))).toHaveLength(2);
+				await visible(
+					'[data-role="omp.usage.provider.meta"]',
+					node => node.text === "Pro",
+					"Vibe subscription plan",
+				);
+				const observed = '[data-role="omp.usage.observed-model-table"]';
+				expect((await ctl("tree", observed)).nodes ?? []).toHaveLength(0);
+				await click(
+					await visible('[data-role="omp.btn"]', node => node.text?.includes("Refresh") === true, "Refresh"),
+				);
+				await visible(
+					'[data-role="omp.usage.head"]',
+					node => !node.text?.includes("Refreshing"),
+					"completed usage refresh",
+				);
+				await capture("usage-overview");
+
+				// Use the panel's Details key binding; sheet motion can move pointer targets between frames.
+				await ctl("key", "d");
+				await visible(".sf-tab.on", node => node.text === "Details", "active Usage Details tab");
+				await visible(
+					'[data-role="omp.usage.facts"]',
+					node => node.text?.includes("Pro") === true,
+					"subscription plan in Usage Details",
+				);
+				await ctl("move", "600", "400");
+				await ctl("wheel", "0", "2000");
+				await visible(
+					observed,
+					node => node.text?.includes("mistral-large-test") === true && node.text.includes("800") === true,
+					"local 30-day model consumption in Usage Details",
+					[1200, 800],
+				);
+				await capture("usage-details");
+				await ctl("size", "640", "800", "2");
+				await ctl("move", "320", "400");
+				await ctl("wheel", "0", "2000");
+				await visible(
+					observed,
+					node =>
+						node.text?.includes("mistral-large-test") === true &&
+						node.text.includes("Requests") === true &&
+						node.text.includes("Tokens") === true &&
+						node.text.includes("800") === true,
+					"readable model, request, and token columns at narrow width",
+					[640, 800],
+				);
+				await capture("usage-details-narrow");
+				await click(await visible('[data-role="omp.btn"]', node => node.text?.includes("Close") === true, "Close"));
+				await waitForClose(ctl, '[data-role="omp.overlay.usage"]', 2_000);
+			},
+			usageSession,
+			{
+				statsSession: true,
+				setup: async ({ dir, agent }) => {
+					const extension = path.join(dir, "usage-extension.ts");
+					await Bun.write(extension, USAGE_FETCH_FIXTURE);
+					const auth = await AuthStorage.create(getAgentDbPath(agent));
+					try {
+						await auth.credentials.set("mistral", {
+							type: "api_key",
+							key: "synthetic-login-key",
+							source: "login",
+						});
+					} finally {
+						auth.close();
+					}
+					return { bunArgs: ["--preload", extension] };
+				},
+			},
+		);
 	},
 	100_000,
 );

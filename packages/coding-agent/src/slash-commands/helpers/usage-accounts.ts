@@ -4,6 +4,8 @@ import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
 export interface UsageAccountIdentity {
 	provider: string;
 	type: "api_key" | "oauth";
+	/** Set when an interactive login minted the stored API key. */
+	source?: "login";
 	email?: string;
 	accountId?: string;
 	projectId?: string;
@@ -36,6 +38,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 		return {
 			provider,
 			type: credential.type,
+			...(credential.type === "api_key" && credential.source ? { source: credential.source } : {}),
 			...(credential.type === "oauth" && {
 				email: credential.email,
 				accountId: credential.accountId,
@@ -62,17 +65,19 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
  *
  * `hasUsageProvider` is injected (in practice {@link AuthStorage.usage.providerFor})
  * so custom/broker resolvers stay authoritative — no provider list is duplicated
- * here. An explicit `--provider` request bypasses the cull, so
- * `omp usage --provider xai` can still confirm the stored credential has no
- * usage endpoint.
+ * here. An explicit `--provider` request bypasses registry visibility, but not
+ * credential provenance: Mistral billing reports only Vibe browser-login keys.
  */
 export function selectReportableAccounts(
 	accounts: UsageAccountIdentity[],
 	hasUsageProvider: (provider: string) => boolean,
 	explicitProvider?: string,
 ): UsageAccountIdentity[] {
-	if (explicitProvider) return accounts;
-	return accounts.filter(account => hasUsageProvider(account.provider));
+	const eligible = accounts.filter(
+		account => account.provider !== "mistral" || account.type !== "api_key" || account.source === "login",
+	);
+	if (explicitProvider) return eligible;
+	return eligible.filter(account => hasUsageProvider(account.provider));
 }
 
 /** Lowercased identity strings a report can be attributed to. */

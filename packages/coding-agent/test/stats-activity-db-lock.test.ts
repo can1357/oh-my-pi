@@ -15,13 +15,13 @@ beforeEach(async () => {
 	closeDb();
 });
 
-function request(timestamp: number): MessageStats {
+function request(timestamp: number, entryId = "activity-lock"): MessageStats {
 	return {
 		sessionFile: "/tmp/activity-lock.jsonl",
-		entryId: "activity-lock",
+		entryId,
 		folder: "/work/a",
-		model: "model-x",
-		provider: "prov",
+		model: "mistral-test",
+		provider: "mistral",
 		api: "openai-responses",
 		timestamp,
 		duration: 2000,
@@ -45,7 +45,9 @@ async function load(): Promise<StatsActivityWorkerOutbound[]> {
 	const id = "load";
 	const events: StatsActivityWorkerOutbound[] = [];
 	try {
-		await loadDailyActivity(points => events.push({ type: "activity", id, points }));
+		await loadDailyActivity((points, models) =>
+			events.push({ type: "activity", id, points, ...(models ? { models } : {}) }),
+		);
 		events.push({ type: "done", id });
 	} catch (error) {
 		events.push({ type: "error", id, error: error instanceof Error ? error.message : String(error) });
@@ -59,6 +61,26 @@ function requests(event: StatsActivityWorkerOutbound | undefined): number {
 }
 
 describe("/usage activity load", () => {
+	it("reports local Mistral model requests and tokens for the trailing 30 days", async () => {
+		await initDb();
+		insertMessageStats([request(Date.now() - 10 * 24 * 60 * 60_000, "activity-old")]);
+		closeDb();
+
+		const events = await load();
+		const models = events.flatMap(event => (event.type === "activity" && event.models ? [event.models] : [])).at(-1);
+		expect(models).toMatchObject([
+			{
+				provider: "mistral",
+				model: "mistral-test",
+				requests: 2,
+				inputTokens: 200,
+				outputTokens: 80,
+				cacheReadTokens: 120,
+				cacheWriteTokens: 0,
+			},
+		]);
+	}, 30_000);
+
 	it("paints the stored history while another process holds the write lock", async () => {
 		// The sync's connection would otherwise wait out the production 5s busy
 		// timeout before failing; the worker inherits this from the environment.

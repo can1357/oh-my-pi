@@ -4,14 +4,19 @@
  * `__omp_worker_stats_activity` selector, or loaded directly outside a CLI
  * host). Owns the stats DB handle for the `/usage` heatmap load so the
  * synchronous SQLite work never runs on the TUI thread; the parent terminates
- * the worker once `done` arrives.
+ * the worker once `done` arrives. The same store supplies Details' local
+ * trailing-30-day model request/token totals.
  */
 import { parentPort } from "node:worker_threads";
-import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { getDailyActivity, readDailyActivity } from "@oh-my-pi/omp-stats/db";
-import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
+import {
+	getDailyActivity,
+	getStatsByModel,
+	readDailyActivity,
+	syncAllSessions,
+	type DailyActivityPoint,
+} from "@oh-my-pi/omp-stats";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import type { StatsActivityWorkerInbound, StatsActivityWorkerOutbound } from "./activity-protocol";
+import type { ObservedModelUsage, StatsActivityWorkerInbound, StatsActivityWorkerOutbound } from "./activity-protocol";
 
 if (!parentPort) throw new Error("stats activity worker: missing parentPort");
 
@@ -41,6 +46,21 @@ function readStoredActivity(): DailyActivityPoint[] | null {
 	}
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Observed request/token totals from the same local stats store as the heatmap. */
+function readObservedModelUsage(): ObservedModelUsage {
+	return getStatsByModel(Date.now() - 30 * DAY_MS).map(stat => ({
+		provider: stat.provider,
+		model: stat.model,
+		requests: stat.totalRequests,
+		inputTokens: stat.totalInputTokens,
+		outputTokens: stat.totalOutputTokens,
+		cacheReadTokens: stat.totalCacheReadTokens,
+		cacheWriteTokens: stat.totalCacheWriteTokens,
+	}));
+}
+
 async function handleLoad(id: string): Promise<void> {
 	try {
 		// The stored rows paint first; the incremental sync then converges the
@@ -48,7 +68,12 @@ async function handleLoad(id: string): Promise<void> {
 		const cached = readStoredActivity();
 		if (cached) send({ type: "activity", id, points: cached });
 		await syncAllSessions();
-		send({ type: "activity", id, points: await getDailyActivity() });
+		send({
+			type: "activity",
+			id,
+			points: await getDailyActivity(),
+			models: readObservedModelUsage(),
+		});
 		send({ type: "done", id });
 	} catch (error) {
 		send({ type: "error", id, error: error instanceof Error ? error.message : String(error) });
