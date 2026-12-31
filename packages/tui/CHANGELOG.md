@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Restored the focused composer before replaying a long transcript when a Tern surface is lost ([#25205](https://github.com/can1357/oh-my-pi/pull/25205) by [@Xytronix](https://github.com/Xytronix))
+- Sent the focused composer before a long transcript when a Tern surface is opened or described again after a loss ([#25205](https://github.com/can1357/oh-my-pi/pull/25205) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.1] - 2026-12-30
 

@@ -408,6 +408,13 @@ export class Reconciler {
 		return rec.id;
 	}
 
+	/** Whether `node` is described below `dock` itself, not hoisted from it into `layer`. */
+	#inDock(node: UiNode): boolean {
+		let rec = this.#byNode.get(node);
+		while (rec?.parent) rec = rec.parent;
+		return rec === this.#dock;
+	}
+
 	/** Compute the ops that bring the terminal's document to the surface's current state. */
 	reconcile(): NativeFrame {
 		this.#frame++;
@@ -452,7 +459,8 @@ export class Reconciler {
 			const id = field ? (this.idOf(field) ?? null) : null;
 			if (id !== this.#sentFocus) {
 				this.#sentFocus = id;
-				if (fresh && id?.startsWith("dock/")) this.#ops.splice(dockEnd, 0, ["focus", id]);
+				// A sheet declared in the dock hangs off `layer`, described last: its focus must follow it.
+				if (fresh && field && this.#inDock(field)) this.#ops.splice(dockEnd, 0, ["focus", id]);
 				else this.#late.push(["focus", id]);
 			}
 		});

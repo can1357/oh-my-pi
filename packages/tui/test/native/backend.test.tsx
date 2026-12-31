@@ -1420,6 +1420,30 @@ describe("native pacing and transport", () => {
 			h.settle();
 			expect(h.doc().nodes.get("dock/0")?.p.text).toBe("ab");
 		});
+
+		it(`focuses a sheet hoisted from the dock after adding it on a ${recovery}`, async () => {
+			let field!: UiNode;
+			const h = await mount(() => ({
+				main: <text>transcript</text>,
+				dock: (
+					<col>
+						<editor text="" />
+						<overlay key="sheet" modal={true}>
+							<input ref={n => (field = n)} text="" />
+						</overlay>
+					</col>
+				),
+			}));
+			h.run(() => h.surface.focus(field));
+			if (recovery === "reopen") {
+				h.tern.docs.delete("s:t");
+				h.fire({ ev: "gone", ids: ["s:t"] });
+			} else h.fire({ ev: "error", msg: "malformed f body" });
+			expect(h.doc().shape("layer")).toEqual([
+				{ k: "overlay", p: { modal: true }, c: [{ k: "input", p: { text: "" } }] },
+			]);
+			expect(h.doc().focus).toBe(h.backend.idOf(field)!);
+		});
 	}
 
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
