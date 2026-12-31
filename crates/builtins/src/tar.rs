@@ -1259,6 +1259,8 @@ struct Creator<'c> {
 	archive_id: Option<FileId>,
 	/// First member name of each multiply-linked file archived so far.
 	hard_links: HashMap<FileId, Vec<u8>>,
+	/// Identities of directories currently being archived, outermost first.
+	ancestors:  Vec<FileId>,
 	cancel:     Arc<AtomicBool>,
 }
 
@@ -1305,6 +1307,7 @@ fn create(host: &mut Host, config: &Config) -> i32 {
 		owners: Owners::default(),
 		archive_id,
 		hard_links: HashMap::new(),
+		ancestors: Vec::new(),
 		cancel: host.cancel_flag(),
 	};
 	let mut base: Option<PathBuf> = None;
@@ -1430,6 +1433,11 @@ impl Creator<'_> {
 		display: &[u8],
 		metadata: &Metadata,
 	) -> io::Result<()> {
+		let dir_id = metadata.file_id();
+		if dir_id.is_some_and(|id| self.ancestors.contains(&id)) {
+			host.error(format_args!("{}: file system loop detected", quote(display)), 2);
+			return Ok(());
+		}
 		let mut header = self.header(metadata, EntryType::Directory, 0);
 		let dir_name = join_member(member, b"");
 		self.append(host, &mut header, &dir_name, None, io::empty(), 0)?;
@@ -1448,10 +1456,22 @@ impl Creator<'_> {
 			}
 		}
 		children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-		for (child, child_path) in children {
-			self.add(host, &child_path, join_member(member, &child), join_member(display, &child))?;
+		if let Some(id) = dir_id {
+			self.ancestors.push(id);
 		}
-		Ok(())
+		let mut result = Ok(());
+		for (child, child_path) in children {
+			if let Err(err) =
+				self.add(host, &child_path, join_member(member, &child), join_member(display, &child))
+			{
+				result = Err(err);
+				break;
+			}
+		}
+		if dir_id.is_some() {
+			self.ancestors.pop();
+		}
+		result
 	}
 
 	fn add_file(
@@ -2458,6 +2478,114 @@ mod tests {
 		assert!(capture.out().starts_with('-'), "{}", capture.out());
 		let (_, capture) = run(&["-xOf", "arch"], "", tree.path());
 		assert_eq!(capture.out(), "hello\n");
+	}
+
+	/// Runs `tar argv` in `cwd` with `TZ=UTC`, cancelling it after `timeout`.
+	fn run_with_timeout(argv: &[&str], cwd: &Path, timeout: Duration) -> (i32, Capture) {
+		let (mut host, capture) = Host::for_test("tar", "", cwd);
+		host.set_test_var("TZ", "UTC");
+		let cancel = host.cancel_flag();
+		let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+		let watchdog = std::thread::spawn(move || {
+			if matches!(done_rx.recv_timeout(timeout), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+				cancel.store(true, Ordering::Relaxed);
+			}
+		});
+		let argv: Vec<OsString> = std::iter::once("tar").chain(argv.iter().copied()).map(OsString::from).collect();
+		let argv = Tar::rewrite_argv(argv).expect("old-style options expand");
+		let parsed = Tar::try_parse_from(argv).expect("arguments parse");
+		let code = run_caught::<Tar>(parsed, &mut host);
+		drop(done_tx);
+		let _ = watchdog.join();
+		(code, capture)
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn dereference_skips_ancestor_directory_loops() {
+		let tree = tempfile::tempdir().unwrap();
+		fs::create_dir_all(tree.path().join("lk/src")).unwrap();
+		fs::write(tree.path().join("lk/src/f"), "data\n").unwrap();
+		std::os::unix::fs::symlink(".", tree.path().join("lk/src/self")).unwrap();
+		std::os::unix::fs::symlink("..", tree.path().join("lk/src/up1")).unwrap();
+		std::os::unix::fs::symlink("..", tree.path().join("lk/src/up2")).unwrap();
+
+		let (code, capture) = run_with_timeout(&["-chf", "o.tar", "lk"], tree.path(), Duration::from_secs(2));
+		let size = fs::metadata(tree.path().join("o.tar")).unwrap().len();
+		assert_eq!(code, 2, "exit code {code}, archive size {size} bytes, stderr:\n{}", capture.err());
+		assert_eq!(size, RECORD_SIZE);
+		assert_eq!(
+			capture.err(),
+			format!(
+				"tar: lk/src/self: file system loop detected\ntar: lk/src/up1: file system loop detected\ntar: \
+				 lk/src/up2: file system loop detected\n{FAILURE}"
+			)
+		);
+		let (list_code, listed) = run(&["-tf", "o.tar"], "", tree.path());
+		assert_eq!((list_code, listed.out(), listed.err()), (0, "lk/\nlk/src/\nlk/src/f\n".to_owned(), String::new()));
+
+		let mutual = tempfile::tempdir().unwrap();
+		fs::create_dir_all(mutual.path().join("lk/a")).unwrap();
+		fs::create_dir_all(mutual.path().join("lk/b")).unwrap();
+		fs::write(mutual.path().join("lk/a/fa"), "a\n").unwrap();
+		fs::write(mutual.path().join("lk/b/fb"), "b\n").unwrap();
+		std::os::unix::fs::symlink("../b", mutual.path().join("lk/a/to_b")).unwrap();
+		std::os::unix::fs::symlink("../a", mutual.path().join("lk/b/to_a")).unwrap();
+
+		let (code, capture) = run_with_timeout(&["-chf", "o.tar", "lk"], mutual.path(), Duration::from_secs(2));
+		assert_eq!(code, 2, "stderr:\n{}", capture.err());
+		assert_eq!(
+			capture.err(),
+			format!(
+				"tar: lk/a/to_b/to_a: file system loop detected\ntar: lk/b/to_a/to_b: file system loop \
+				 detected\n{FAILURE}"
+			)
+		);
+		let (list_code, listed) = run(&["-tf", "o.tar"], "", mutual.path());
+		assert_eq!(
+			(list_code, listed.out(), listed.err()),
+			(
+				0,
+				"lk/\nlk/a/\nlk/a/fa\nlk/a/to_b/\nlk/a/to_b/fb\nlk/b/\nlk/b/fb\nlk/b/to_a/\nlk/b/to_a/fa\n".to_owned(),
+				String::new()
+			)
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn dereference_follows_repeated_non_ancestor_dir_symlinks() {
+		let tree = tempfile::tempdir().unwrap();
+		fs::create_dir_all(tree.path().join("lk/src")).unwrap();
+		fs::create_dir_all(tree.path().join("lk/other")).unwrap();
+		fs::write(tree.path().join("lk/other/g"), "other\n").unwrap();
+		std::os::unix::fs::symlink("../other", tree.path().join("lk/src/to_other1")).unwrap();
+		std::os::unix::fs::symlink("../other", tree.path().join("lk/src/to_other2")).unwrap();
+
+		let (code, capture) = run(&["-chf", "o.tar", "lk"], "", tree.path());
+		assert_eq!((code, capture.err()), (0, String::new()));
+		let (list_code, listed) = run(&["-tf", "o.tar"], "", tree.path());
+		assert_eq!(list_code, 0);
+		assert!(listed.out().contains("lk/other/g\n"), "{}", listed.out());
+		assert!(listed.out().contains("lk/src/to_other1/g\n"), "{}", listed.out());
+		assert!(listed.out().contains("lk/src/to_other2/g\n"), "{}", listed.out());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn create_without_dereference_archives_circular_symlinks() {
+		let tree = tempfile::tempdir().unwrap();
+		fs::create_dir_all(tree.path().join("lk/src")).unwrap();
+		fs::write(tree.path().join("lk/src/f"), "data\n").unwrap();
+		std::os::unix::fs::symlink("..", tree.path().join("lk/src/up1")).unwrap();
+		std::os::unix::fs::symlink("..", tree.path().join("lk/src/up2")).unwrap();
+
+		let (code, capture) = run(&["-cf", "no_deref.tar", "lk"], "", tree.path());
+		assert_eq!((code, capture.err()), (0, String::new()));
+		let (list_code, listed) = run(&["-tvf", "no_deref.tar"], "", tree.path());
+		assert_eq!(list_code, 0);
+		assert!(listed.out().contains("lk/src/up1 -> ..\n"), "{}", listed.out());
+		assert!(listed.out().contains("lk/src/up2 -> ..\n"), "{}", listed.out());
 	}
 
 	#[test]
