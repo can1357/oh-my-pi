@@ -1,7 +1,7 @@
 /** In-memory cache of hosted model schemas with parsing, summary rendering and request deduplication. */
 import { stencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import type { MediaClient, MediaModelDetail } from "../../stencil/media-client";
+import type { MediaJobClient, MediaModelDetail } from "../../stencil/media-client";
 import { extractRootSchema, isNullable, leaves, type RootSchema, type SchemaNode } from "./heal";
 import { normalizeHostedModelId } from "./types";
 
@@ -199,7 +199,7 @@ export class SchemaCache {
 	}
 
 	/** Cached schema entry for `modelId`, fetching through `client` when missing or stale. */
-	async get(client: MediaClient, modelId: string, signal?: AbortSignal): Promise<ModelSchemaEntry> {
+	async get(client: MediaJobClient, modelId: string, signal?: AbortSignal): Promise<ModelSchemaEntry> {
 		const key = cacheKey(modelId);
 		const hit = this.#entries.get(key);
 		if (hit) {
@@ -230,7 +230,7 @@ export class SchemaCache {
 		this.#entries.delete(cacheKey(modelId));
 	}
 
-	async #load(client: MediaClient, modelId: string): Promise<ModelSchemaEntry> {
+	async #load(client: MediaJobClient, modelId: string): Promise<ModelSchemaEntry> {
 		const normalized = normalizeHostedModelId(modelId);
 		const detail = await client.modelDetail(normalized);
 		const rawSchema = detail.inputSchema;
@@ -259,10 +259,14 @@ export class SchemaCache {
 	}
 }
 
-/** Shared schema cache used by every media namespace and `media.job`. */
+/** Shared schema cache of the hosted models every media namespace runs. */
 export const mediaSchemaCache = new SchemaCache();
 
-/** Fetch or reuse the parsed schema entry for hosted model `modelId`. */
-export function getModelSchema(client: MediaClient, modelId: string, signal?: AbortSignal): Promise<ModelSchemaEntry> {
-	return mediaSchemaCache.get(client, modelId, signal);
+/** Fetch or reuse the parsed schema entry for `client`'s model `modelId`. */
+export function getModelSchema(
+	client: MediaJobClient,
+	modelId: string,
+	signal?: AbortSignal,
+): Promise<ModelSchemaEntry> {
+	return (client.schemas ?? mediaSchemaCache).get(client, modelId, signal);
 }

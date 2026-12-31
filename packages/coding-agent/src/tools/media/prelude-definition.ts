@@ -9,6 +9,7 @@ import meshGuide from "../../prompts/tools/media-mesh.md" with { type: "text" };
 import speechGuide from "../../prompts/tools/media-speech.md" with { type: "text" };
 import videoGuide from "../../prompts/tools/media-video.md" with { type: "text" };
 import indexGuide from "../../prompts/tools/media.md" with { type: "text" };
+import { MEDIA_KINDS } from "../../stencil/media-roster";
 import { ternShowsMedia } from "../tern-media";
 import { ToolError } from "../tool-errors";
 import { MEDIA_AUDIO_ACTIONS, runMediaAudioAction } from "./audio";
@@ -142,14 +143,14 @@ register(
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
-function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaAvailability) {
-	const hostedImage = kinds.includes("image");
-	const hostedVideo = kinds.includes("video");
-	const audio = kinds.includes("audio");
-	const hostedTts = kinds.includes("tts") || audio;
+function surface({ image, speechTts, speechStt, openrouterVideo, kinds, extensionJobs }: MediaAvailability) {
+	const hostedImage = kinds.includes("image") || extensionJobs?.includes("image") === true;
+	const hostedVideo = kinds.includes("video") || extensionJobs?.includes("video") === true;
+	const audio = kinds.includes("audio") || extensionJobs?.includes("audio") === true;
+	const hostedTts = kinds.includes("tts") || kinds.includes("audio");
 	const hostedStt = kinds.includes("stt");
-	const tts = speechTts.length > 0 || hostedTts;
-	const stt = speechStt.length > 0 || hostedStt;
+	const tts = speechTts.length > 0 || hostedTts || extensionJobs?.includes("tts") === true;
+	const stt = speechStt.length > 0 || hostedStt || extensionJobs?.includes("stt") === true;
 	const groups = {
 		image: hostedImage ? MEDIA_IMAGE_ACTIONS : image ? ["gen", "edit"] : [],
 		speech: MEDIA_SPEECH_ACTIONS.filter(action => {
@@ -161,13 +162,13 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 				case "dialogue":
 					return hostedTts;
 				case "convert":
-					return audio;
+					return kinds.includes("audio");
 			}
 		}),
 		audio: audio ? MEDIA_AUDIO_ACTIONS : [],
-		mesh: kinds.includes("3d") ? MEDIA_MESH_ACTIONS : [],
+		mesh: kinds.includes("3d") || extensionJobs?.includes("3d") ? MEDIA_MESH_ACTIONS : [],
 		video: hostedVideo ? MEDIA_VIDEO_ACTIONS : openrouterVideo ? ["gen"] : [],
-		job: kinds.length ? MEDIA_JOB_ACTIONS : [],
+		job: kinds.length || extensionJobs?.length ? MEDIA_JOB_ACTIONS : [],
 	};
 	return {
 		groups,
@@ -180,10 +181,11 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 			stt,
 			hosted_tts: hostedTts,
 			hosted_stt: hostedStt,
-			hosted_audio: audio,
+			hosted_audio: kinds.includes("audio"),
 			speech_local: speechTts.includes("local-inference"),
 			stt_local: speechStt.includes("local-inference"),
-			kinds: kinds.join(", "),
+			kinds: MEDIA_KINDS.filter(kind => kinds.includes(kind) || extensionJobs?.includes(kind)).join(", "),
+			extension_jobs: !!extensionJobs?.length,
 		},
 	};
 }

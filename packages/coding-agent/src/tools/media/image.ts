@@ -7,13 +7,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { isRecord, parseImageMetadata, readImageMetadata } from "@oh-my-pi/pi-utils";
-import { MediaClient } from "../../stencil/media-client";
+import { MediaClient, type MediaJobClient } from "../../stencil/media-client";
 import { inlineImages } from "../media-files";
 import { assemblePrompt, generateImageMedia, type ImageInput, type ImageParams } from "../media-image";
 import { resolveReadPath } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { type HealResult, leaves, type RootSchema, type SchemaNode } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
+import { resolveMediaRoute } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -2391,14 +2392,14 @@ async function runHostedImage(
 	callId: string,
 	ctx: MediaContext,
 	signal: AbortSignal | undefined,
-): Promise<MediaActionOutcome> {
-	throwIfAborted(signal);
-	const cwd = ctx.sessionManager.getCwd();
-	const client = new MediaClient({
+	client: MediaJobClient = new MediaClient({
 		authStorage: ctx.modelRegistry.authStorage,
 		sessionId: ctx.sessionManager.getSessionId(),
 		fetch: ctx.fetch,
-	});
+	}),
+): Promise<MediaActionOutcome> {
+	throwIfAborted(signal);
+	const cwd = ctx.sessionManager.getCwd();
 	const entry = await getModelSchema(client, model, signal);
 	validateHostedCapability(action, request, entry.parsed, model);
 	validateCustomWeights(model, request);
@@ -2476,7 +2477,7 @@ async function finalizeHostedOutcome(
 
 /**
  * Run one `media.image` action: canonical options are healed against the chosen model's schema, then
- * dispatched to a role-based provider or a hosted fal model.
+ * dispatched to a role-based provider, a hosted fal model or an extension's provider.
  */
 export async function runMediaImageAction(
 	action: MediaImageAction,
@@ -2494,6 +2495,13 @@ export async function runMediaImageAction(
 		activeRequest = routeEditWithMask(request);
 	}
 	validateCoreInputs(activeAction, activeRequest);
+
+	// By the routed action: the image role names a generation model, so an edit with a mask does not use it.
+	const route = resolveMediaRoute(`image.${activeAction}`, { model: activeRequest.model }, available, ctx);
+	if (route?.kind === "extension") {
+		return runHostedImage(activeAction, activeRequest, route.model, callId, ctx, signal, route.client);
+	}
+	if (route) activeRequest = { ...activeRequest, model: route.model };
 
 	const hostedImage = available.kinds.includes("image");
 	const specialized = activeAction !== "gen" && activeAction !== "edit";
@@ -2533,12 +2541,16 @@ export async function runMediaImageAction(
 	if (available.image === "default") {
 		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
 	}
+	// The user chose a model: a hosted default would send the request to another company.
+	if (ctx.settings?.getModelRole("image")?.trim()) {
+		throw new ToolError("No model of modelRoles.image can run now; log in to its provider or pass `model`.");
+	}
 	if (hostedImage) {
 		const model = pickDefaultModel(activeRequest, activeAction);
 		return runHostedImage(activeAction, activeRequest, model, callId, ctx, signal);
 	}
-	if (available.image === "explicit") {
-		throw new ToolError("No default image model is configured; pass `model` (a catalog selector).");
+	if (available.image === "explicit" || available.extensionJobs?.includes("image")) {
+		throw new ToolError("No default image model is configured; pass `model`.");
 	}
 	throw new ToolError("No image model can run; log in to a provider that has one.");
 }

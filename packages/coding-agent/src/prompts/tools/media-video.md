@@ -10,12 +10,12 @@ File inputs take a local path (`os.PathLike` in Python), a `{ path }` result ite
   - Anchors: `image` (alias `firstFrame`), `lastFrame`, `references` (one or more images), `referenceVideos`, `audio` (boolean toggles generated audio; a file path/URL is driving audio — use `generateAudio` when passing both).
   - Controls: `duration` (`6` or `"6s"`), `resolution` (`"480p"`, `"720p"`, `"1080p"`, `"2K"`, `"4K"`), `aspectRatio` (`"16:9"`, `"9:16"`, `"1:1"`, `"auto"`), `fps`, `negativePrompt`, `promptExpansion`, `seed`.
 {% if hosted_video %}
-  - Omit `model` to auto-route: text → `fal/veo3.1/fast`; `image` → `fal/veo3.1/fast/image-to-video`; `firstFrame`+`lastFrame` → `fal/veo3.1/fast/first-last-frame-to-video`; `references` → `fal/veo3.1/fast/reference-to-video` (`referenceVideos` → `fal/wan/v2.7/reference-to-video`); driving `audio` → `fal/ltx-2.3/audio-to-video` (with image + prompt → `fal/wan/v2.7/image-to-video`).
+  - Omit `model` to use the user's `video` role model. Without one it auto-routes: text → `fal/veo3.1/fast`; `image` → `fal/veo3.1/fast/image-to-video`; `firstFrame`+`lastFrame` → `fal/veo3.1/fast/first-last-frame-to-video`; `references` → `fal/veo3.1/fast/reference-to-video` (`referenceVideos` → `fal/wan/v2.7/reference-to-video`); driving `audio` → `fal/ltx-2.3/audio-to-video` (with image + prompt → `fal/wan/v2.7/image-to-video`).
 {% if openrouter_video %}
-  - Pass an OpenRouter video model id (e.g. `google/veo-3.1`) to run `gen` on OpenRouter instead.
+  - Pass an OpenRouter video model id (e.g. `google/veo-3.1`), or `provider/id` for another provider, to run `gen` there instead.
 {% endif %}
 {% elif openrouter_video %}
-  - Runs on OpenRouter (`google/veo-3.1` default; also supports `alibaba/wan-2.7`, `minimax/hailuo-3`); every anchor maps onto `/v1/videos`.
+  - Runs on the user's `video` role model, or else on OpenRouter (`google/veo-3.1` default; also supports `alibaba/wan-2.7`, `minimax/hailuo-3`); every anchor maps onto `/v1/videos`.
 {% endif %}
 {% if hosted_video %}
 

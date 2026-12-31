@@ -49,6 +49,8 @@ export interface ProviderValidationConfig {
 	guardrailIdentifier?: string;
 	requestMetadata?: Record<string, string>;
 	modelOverrides?: Record<string, { api?: Api; kind?: ModelKind }>;
+	/** An extension registered `speech` for the provider. */
+	synthesizesSpeech?: boolean;
 	models: ProviderValidationModel[];
 }
 
@@ -292,7 +294,9 @@ function validateDeclaredModel(
 		throw new Error(`Provider ${providerName}: model missing "id"`);
 	}
 	const api = modelDef.api ?? providerApi;
-	if (modelDef.kind !== undefined && api !== undefined) {
+	// An extension's `speech` hook synthesizes for the provider's speech models, whatever their api serves.
+	const hooked = modelDef.kind === "tts" && config.synthesizesSpeech;
+	if (modelDef.kind !== undefined && api !== undefined && !hooked) {
 		checkKind(providerName, `model ${modelDef.id}`, modelDef.kind, api);
 	}
 	if (mode === "models-config") {

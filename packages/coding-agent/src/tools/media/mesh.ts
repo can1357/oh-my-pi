@@ -6,8 +6,16 @@ import { MediaClient } from "../../stencil/media-client";
 import { mediaDestination } from "../media-files";
 import { formatPathRelativeToCwd, resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
-import { type HealResult, type RootSchema, type SchemaNode, healAgainstSchema, leaves } from "./heal";
+import {
+	adaptSeconds,
+	assertHostedModel,
+	type ExtensionOption,
+	fitExtensionInput,
+	locateFields,
+} from "./extension-form";
+import { type HealResult, type RootSchema, type SchemaNode, healAgainstSchema, isArrayNode, leaves } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
+import { type MediaRoute, resolveMediaRoute } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
 import {
 	type MediaActionDetails,
@@ -317,7 +325,7 @@ interface MotionResolved {
 	adjustments: string[];
 }
 
-/** Run one `media.mesh` action. */
+/** Run one `media.mesh` action on the model the call or its role names, else on the hosted default for its inputs. */
 export async function runMediaMeshAction(
 	action: MediaMeshAction,
 	params: Record<string, unknown>,
@@ -329,25 +337,250 @@ export async function runMediaMeshAction(
 	if (!MEDIA_MESH_ACTIONS.includes(action)) {
 		throw new ToolError(`Unknown media.mesh action ${JSON.stringify(action)}.`);
 	}
+	const cwd = ctx.sessionManager.getCwd();
+	const requested = readModelOption(requestedModel(params));
+	const route = resolveMediaRoute(`mesh.${action}`, { ...params, model: requested }, available, ctx);
+	if (route?.kind === "extension") return runExtensionMesh(action, params, route, cwd, signal);
+	assertHostedModel(route?.model ?? requested);
 	if (!available.kinds.includes("3d")) {
-		throw new ToolError("3D model generation needs a Stencil login with 3D models enabled (/login).");
+		const hint = available.extensionJobs?.includes("3d")
+			? ' Or pass a model from media.job.models({ kind: "3d" }).'
+			: "";
+		throw new ToolError(`3D model generation needs a Stencil login with 3D models enabled (/login).${hint}`);
 	}
+	const hostedParams = route ? { ...params, model: route.model } : params;
 	const client = new MediaClient({
 		authStorage: ctx.modelRegistry.authStorage,
 		sessionId: ctx.sessionManager.getSessionId(),
 		fetch: ctx.fetch,
 	});
-	const cwd = ctx.sessionManager.getCwd();
 	switch (action) {
 		case "gen":
-			return runGen(params, client, cwd, signal);
+			return runGen(hostedParams, client, cwd, signal);
 		case "retexture":
-			return runRetexture(params, client, cwd, signal);
+			return runRetexture(hostedParams, client, cwd, signal);
 		case "rig":
-			return runRig(params, client, cwd, signal);
+			return runRig(hostedParams, client, cwd, signal);
 		case "motion":
-			return runMotion(params, client, cwd, signal);
+			return runMotion(hostedParams, client, cwd, signal);
 	}
+}
+
+/** The call's `model`, which may also sit in an options object passed as input. */
+function requestedModel(params: Record<string, unknown>): unknown {
+	const args: unknown[] = Array.isArray(params.args) ? params.args : [];
+	for (const source of [params, params.input, ...args]) {
+		if (!isRecord(source)) continue;
+		for (const key in source) {
+			const value = source[key];
+			if (KEY_TO_OPTION[keyOf(key)] === "model" && value !== undefined && value !== null) return value;
+		}
+	}
+	return undefined;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Models of extension providers
+ * ---------------------------------------------------------------------------------------------- */
+
+interface ExtensionOptionSpec extends Pick<ExtensionOption, "fields" | "file" | "adapt"> {
+	parse?(value: unknown, label: string): unknown;
+}
+
+const PROMPT_FIELDS = ["prompt", "text_prompt", "text", "description"] as const;
+const FORMAT_FIELDS = ["output_format", "geometry_file_format", "file_format", "mesh_format", "format"] as const;
+const IMAGE_FIELDS = [
+	"image_url",
+	"image_urls",
+	"image",
+	"images",
+	"input_image_url",
+	"input_image_urls",
+	"input_image",
+	"reference_image_url",
+	"reference_image_urls",
+	"reference_image",
+] as const;
+const MESH_FIELDS = [
+	"mesh_url",
+	"model_url",
+	"mesh",
+	"input_mesh_url",
+	"input_mesh",
+	"input_model_url",
+	"glb_url",
+	"model_file",
+	"file_url",
+	"file",
+] as const;
+
+/** Pixels, or a named size as the model spells it. */
+function parseSizeOrName(value: unknown, label: string): unknown {
+	return typeof value === "string" && !/^\s*[+-]?\d/.test(value) ? value : parsePixelSizeOption(value, label);
+}
+
+function adaptBbox(value: unknown, _field: string, node: SchemaNode): unknown {
+	return isRecord(value) && isArrayNode(node) ? [value.width, value.height, value.length] : value;
+}
+
+/** Where the options that are neither prompt, format, mesh nor source image go in an extension's schema. */
+const EXTENSION_OPTIONS: Readonly<Record<string, ExtensionOptionSpec>> = {
+	textured: { fields: ["textured", "should_texture", "enable_texture", "textured_mesh"], parse: parseBoolOption },
+	pbr: { fields: ["enable_pbr", "pbr"], parse: parseBoolOption },
+	material: { fields: ["material"] },
+	textureSize: { fields: ["texture_size", "texture_resolution"], parse: parseSizeOrName },
+	hdTexture: { fields: ["hd_texture"], parse: parseBoolOption },
+	texturePrompt: { fields: ["texture_prompt"] },
+	textureImage: { fields: ["texture_image_url", "texture_image"], file: true },
+	topology: { fields: ["topology"] },
+	polycount: {
+		fields: ["target_polycount", "polycount", "target_face_count", "face_count", "face_limit", "max_faces"],
+		parse: parseCountOption,
+	},
+	resolution: { fields: ["resolution", "octree_resolution"], parse: parseSizeOrName },
+	remesh: { fields: ["remesh", "should_remesh", "enable_remesh"], parse: parseBoolOption },
+	simplify: { fields: ["mesh_simplify", "simplify"], parse: parseSimplifyOption },
+	pose: { fields: ["pose_mode", "pose"] },
+	rig: { fields: ["enable_rigging", "rig"] },
+	tier: { fields: ["tier"] },
+	quality: { fields: ["quality"] },
+	conditionMode: { fields: ["condition_mode", "multiimage_algo"] },
+	bbox: { fields: ["bbox_condition", "bbox"], parse: parseBboxOption, adapt: adaptBbox },
+	steps: { fields: ["num_inference_steps", "inference_steps", "num_steps", "steps"], parse: parseNumberOption },
+	guidanceScale: { fields: ["guidance_scale", "cfg_scale", "guidance"], parse: parseNumberOption },
+	seed: { fields: ["seed"] },
+	safetyChecker: { fields: ["enable_safety_checker", "safety_checker"], parse: parseBoolOption },
+	height: { fields: ["height_meters", "rigging_height_meters", "height"], parse: parseHeightOption },
+	fingers: { fields: ["include_fingers", "fingers"], parse: parseBoolOption },
+	skeleton: { fields: ["skeleton_template", "skeleton"] },
+	animation: { fields: ["animation_action_id", "animation_id", "animation"] },
+	animations: { fields: ["animation_action_ids", "animation_ids", "animations"] },
+	fast: { fields: ["fast"], parse: parseBoolOption },
+	duration: {
+		fields: ["duration", "duration_seconds", "seconds", "duration_ms"],
+		parse: parseDurationOption,
+		adapt: adaptSeconds,
+	},
+};
+
+/**
+ * Runs an action on an extension's model, by its schema alone: the hosted builders know the fields, limits and quirks
+ * of fal's models.
+ */
+async function runExtensionMesh(
+	action: MediaMeshAction,
+	params: Record<string, unknown>,
+	{ model, client }: Extract<MediaRoute, { kind: "extension" }>,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<MediaActionOutcome> {
+	const raw: Record<string, unknown> = { ...params };
+	let positional: readonly unknown[] = [];
+	if (raw.input !== undefined) {
+		positional = action === "retexture" && Array.isArray(raw.input) ? raw.input : [raw.input];
+	} else if (Array.isArray(raw.args)) {
+		positional = raw.args;
+	}
+	let positionalPrompt: string | undefined;
+	let positionalMesh: string | undefined;
+	const positionalImages: string[] = [];
+	for (const [index, value] of positional.entries()) {
+		if (value === undefined || value === null) continue;
+		if (isRecord(value) && !Array.isArray(value) && !isFileRefLike(value)) {
+			for (const key in value) if (raw[key] === undefined) raw[key] = value[key];
+		} else if (action === "motion" || (action === "gen" && (await classifyGenPositional(value, cwd)) === "prompt")) {
+			positionalPrompt ??= readTextOption(value, "prompt");
+		} else if (action === "gen" || index > 0) {
+			positionalImages.push(...unwrapFileInputList(value));
+		} else {
+			positionalMesh = unwrapFileInput(value);
+		}
+	}
+	const { options, loose } = canonicalizeRecord(raw);
+	const extra = collectExtra(raw.extra, loose);
+	const outputPath =
+		mediaOutputOption(raw) ??
+		(typeof options.outputPath === "string" && options.outputPath !== "" ? options.outputPath : undefined);
+
+	const promptOption = readTextOption(options.prompt, "prompt");
+	const prompt = promptOption?.trim() ? promptOption : positionalPrompt?.trim() ? positionalPrompt : undefined;
+	const mesh = unwrapFileInput(options.mesh) ?? positionalMesh;
+	const namedImages = [...unwrapFileInputList(options.image), ...unwrapFileInputList(options.images)];
+	const images =
+		action === "retexture" && namedImages.length > 0 ? namedImages : [...positionalImages, ...namedImages];
+	const views: Record<string, string> = {};
+	if (action === "gen" && options.views !== undefined && options.views !== null) {
+		if (!isRecord(options.views)) throw new ToolError("views must be an object like { front, back, left }.");
+		for (const key in options.views) {
+			const value = options.views[key];
+			if (value === undefined || value === null) continue;
+			const file = unwrapFileInput(value);
+			if (file === undefined) throw new ToolError(`views.${key} must be an image path, URL, or { path } file.`);
+			views[key.trim().toLowerCase()] = file;
+		}
+	}
+	const viewNames = Object.keys(views);
+	const pictured = images.length > 0 || viewNames.length > 0;
+	if (action === "gen" && !prompt && !pictured) {
+		throw new ToolError("media.mesh.gen needs a prompt, an image, an image list, or views { front, back, left }.");
+	}
+	if (action === "motion" && !prompt) {
+		throw new ToolError("media.mesh.motion needs a text prompt describing the motion.");
+	}
+	if ((action === "retexture" || action === "rig") && !mesh) {
+		throw new ToolError(`media.mesh.${action} needs an existing mesh (mesh).`);
+	}
+	if (action === "retexture" && !pictured) {
+		throw new ToolError("media.mesh.retexture needs a reference image (image).");
+	}
+
+	const bound: ExtensionOption[] = [];
+	if (prompt) {
+		const required = action === "motion" || (action === "gen" && !pictured);
+		bound.push({ name: "prompt", value: prompt, fields: PROMPT_FIELDS, required });
+	}
+	if (mesh) bound.push({ name: "mesh", value: mesh, fields: MESH_FIELDS, file: true, required: true });
+	const format = readTextOption(options.format, "format")?.trim().replace(/^\./, "");
+	if (format) {
+		// A model without a choice of format most likely returns GLB.
+		const required = action === "gen" && !/^gl(?:b|tf)$/i.test(format);
+		bound.push({ name: "format", value: format, fields: FORMAT_FIELDS, required });
+	}
+	for (const name in options) {
+		const value = options[name];
+		if (!Object.hasOwn(EXTENSION_OPTIONS, name) || value === undefined || value === null || value === "") continue;
+		const { parse, ...spec } = EXTENSION_OPTIONS[name]!;
+		const required = name === "rig" && isRigRequested(value);
+		bound.push({ name, value: parse ? parse(value, name) : value, required, ...spec });
+	}
+	const extension = outputPath && !/[\\/]$/.test(outputPath) ? path.extname(outputPath).slice(1).toLowerCase() : "";
+
+	const build = (entry: ModelSchemaEntry): HealResult => {
+		const schema = entry.parsed;
+		const viewFields = (name: string): string[] => [`${name}_image_url`, `${name}_image`, `${name}_view`, name];
+		const separateViews = viewNames.every(name => locateFields(schema, viewFields(name)).length > 0);
+		const sources = separateViews ? images : [...flattenViews(views), ...images];
+		const pictures: ExtensionOption[] = separateViews
+			? viewNames.map(name => ({
+					name: `views.${name}`,
+					value: views[name],
+					fields: viewFields(name),
+					file: true,
+					required: true,
+				}))
+			: [];
+		if (sources.length > 0) {
+			const required = action === "gen" || action === "retexture";
+			pictures.push({ name: "image", value: sources, fields: IMAGE_FIELDS, file: true, required });
+		}
+		if (!format && extension && locateFields(schema, FORMAT_FIELDS).length > 0) {
+			pictures.push({ name: "outputPath format", value: extension, fields: FORMAT_FIELDS, lenient: true });
+		}
+		return fitExtensionInput(entry, [...bound, ...pictures], extra);
+	};
+	const outcome = await runBoundHostedJob(client, model, build, { outputPath, cwd, signal });
+	const json = extension === "json" || (format !== undefined && /^(?:dict|json)$/i.test(format));
+	return action === "motion" && json ? writeMotionJson(outcome, outputPath, cwd) : outcome;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -740,7 +973,7 @@ function boundsOf(schema: RootSchema, name: string, fallbackMin: number, fallbac
  * Option canonicalization and positional argument helpers
  * ---------------------------------------------------------------------------------------------- */
 
-function isFileRefLike(value: unknown): value is Record<string, unknown> {
+function isFileRefLike(value: unknown): value is Record<string, unknown> & ({ path: string } | { url: string }) {
 	if (!isRecord(value)) return false;
 	let count = 0;
 	let hasLocation = false;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pick a provider with `modelRoles.music` for music, `audio` for sound effects, `mesh` for 3D generation, `video` for video generation and `videoEdit` for video editing. Extensions can register media jobs and speech synthesis through `pi.registerProvider()`.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

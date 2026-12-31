@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import {
 	downloadVideo,
 	pollVideo,
@@ -29,7 +30,7 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { settings as globalSettings, type Settings } from "../../config/settings";
-import { MediaClient, type MediaJob } from "../../stencil/media-client";
+import { MediaClient, type MediaJob, type MediaJobClient } from "../../stencil/media-client";
 import { generatedMediaExtension, MEDIA_SNIFF_BYTES, mediaInputMime } from "../../utils/media-mime";
 import { mediaDestination } from "../media-files";
 import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
@@ -53,6 +54,7 @@ import {
 	type SchemaNode,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
+import { resolveMediaRoute } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
 import { bindForm, bindMediaFiles, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -612,14 +614,33 @@ export function openrouterVideoAvailable(
 	);
 }
 
+/** Name of the provider that runs a model; other providers than OpenRouter speak its video wire too. */
+function providerLabel(provider: string): string {
+	return getProviderDefinition(provider)?.name ?? provider;
+}
+
+/** Models on OpenRouter's video wire this session may use. */
+function usableVideoModels(ctx: MediaContext, settingsInstance: Settings): Model[] {
+	const pool = openRouterVideoPool(ctx.modelRegistry);
+	return cfgOffline.get(settingsInstance) ? pool.filter(model => model.provider === ctx.model?.provider) : pool;
+}
+
+/** The model `selector` names: `provider/id` before a bare id, which another provider may list too. */
+function findVideoModel(selector: string, pool: Model[], settingsInstance: Settings): Model | undefined {
+	return (
+		pool.find(entry => `${entry.provider}/${entry.id}` === selector) ??
+		pool.find(entry => entry.id === selector) ??
+		resolveModelRoleValue(selector, pool, { settings: settingsInstance }).model
+	);
+}
+
 function resolveOpenRouterVideoModel(
 	requested: string | undefined,
 	ctx: MediaContext,
 	settingsInstance: Settings,
 ): Model {
 	const registry = ctx.modelRegistry;
-	const offline = cfgOffline.get(settingsInstance);
-	const pool = openRouterVideoPool(registry).filter(model => !offline || model.provider === ctx.model?.provider);
+	const pool = usableVideoModels(ctx, settingsInstance);
 	if (pool.length === 0) {
 		throw new ToolError(
 			"OpenRouter has no available video models in this session; log in to OpenRouter (/login openrouter) or pass a fal/* model on Stencil Cloud.",
@@ -627,25 +648,21 @@ function resolveOpenRouterVideoModel(
 	}
 	let model: Model | undefined;
 	if (requested !== undefined) {
-		const raw = requested.trim();
-		const stripped = raw.startsWith("openrouter/") ? raw.slice("openrouter/".length) : raw;
-		model = pool.find(entry => entry.id === stripped || `${entry.provider}/${entry.id}` === raw);
-		if (!model) model = resolveModelRoleValue(raw, pool, { settings: settingsInstance }).model;
+		model = findVideoModel(requested.trim(), pool, settingsInstance);
 		if (!model) {
 			throw new ToolError(
-				`Unknown OpenRouter video model "${requested}". Available: ${pool.map(entry => entry.id).join(", ")}.`,
+				`Unknown video model "${requested}". Available: ${pool.map(entry => `${entry.provider}/${entry.id}`).join(", ")}.`,
 			);
 		}
 	} else {
-		const configured = settingsInstance.getModelRole("video")?.trim();
-		if (configured) model = resolveModelRoleValue(configured, pool, { settings: settingsInstance }).model;
-		if (!model) model = pool.find(entry => entry.id === DEFAULT_OPENROUTER_VIDEO_MODEL);
-		if (!model) model = pool.find(entry => registry.hasConfiguredAuth(entry)) ?? pool[0];
+		model =
+			pool.find(entry => entry.id === DEFAULT_OPENROUTER_VIDEO_MODEL) ??
+			pool.find(entry => registry.hasConfiguredAuth(entry)) ??
+			pool[0]!;
 	}
-	if (!model) throw new ToolError("No OpenRouter video model could be resolved.");
 	if (!registry.hasConfiguredAuth(model)) {
 		throw new ToolError(
-			`No OpenRouter credentials are configured for ${model.id}; log in to OpenRouter (/login openrouter) or set OPENROUTER_API_KEY.`,
+			`No credentials are configured for ${model.provider}/${model.id}; log in to ${providerLabel(model.provider)} (/login ${model.provider}) or set its API key.`,
 		);
 	}
 	return model;
@@ -672,7 +689,7 @@ async function encodeOpenRouterMedia(value: unknown, cwd: string, label: string)
 	if (!stat || !stat.isFile()) throw new ToolError(`${label} "${trimmed}" is not a readable file.`);
 	if (stat.size > MAX_OPENROUTER_INLINE_BYTES) {
 		throw new ToolError(
-			`${label} "${trimmed}" is ${formatBytes(stat.size)}; OpenRouter inline inputs are capped at ${formatBytes(MAX_OPENROUTER_INLINE_BYTES)}.`,
+			`${label} "${trimmed}" is ${formatBytes(stat.size)}; inline inputs are capped at ${formatBytes(MAX_OPENROUTER_INLINE_BYTES)}.`,
 		);
 	}
 	const bytes = await fs.readFile(resolved);
@@ -967,7 +984,9 @@ async function waitForOpenRouterVideo(model: Model, initial: VideoJob, options: 
 	}
 	if (job.status !== "completed") {
 		const reason = job.error ?? (job.status === "cancelled" ? "it was cancelled" : "no reason given");
-		throw new ToolError(`OpenRouter video job ${job.id} ${job.status} (${model.id}): ${reason}`);
+		throw new ToolError(
+			`${providerLabel(model.provider)} video job ${job.id} ${job.status} (${model.id}): ${reason}`,
+		);
 	}
 	return job;
 }
@@ -1003,14 +1022,12 @@ async function downloadOpenRouterVideoFile(
 
 async function runOpenRouterGen(
 	params: Params,
-	requestedModel: string | undefined,
+	model: Model,
 	outputPath: string | undefined,
 	callId: string,
 	ctx: MediaContext,
-	settingsInstance: Settings,
 	signal: AbortSignal | undefined,
 ): Promise<MediaActionOutcome> {
-	const model = resolveOpenRouterVideoModel(requestedModel, ctx, settingsInstance);
 	const cwd = ctx.sessionManager.getCwd();
 	const sessionId = ctx.sessionManager.getSessionId();
 	const { request, adjustments } = await buildOpenRouterRequest(params, cwd, sessionId);
@@ -1030,7 +1047,7 @@ async function runOpenRouterGen(
 
 	const facts = [file.contentType, formatBytes(file.size), file.field].filter(Boolean).join(", ");
 	const lines = [
-		`Model: ${model.id} (OpenRouter)`,
+		`Model: ${model.id} (${providerLabel(model.provider)})`,
 		`Job: ${job.id}`,
 		"Saved 1 file(s):",
 		`  ${formatPathRelativeToCwd(file.path, cwd)} (${facts})`,
@@ -1060,7 +1077,7 @@ async function runOpenRouterGen(
 	const details: MediaActionDetails = {
 		files: [file],
 		model: model.id,
-		provider: "openrouter",
+		provider: model.provider,
 		jobId: job.id,
 		status: mediaJobStatusOf(job.status),
 		text,
@@ -1944,7 +1961,8 @@ function assertLoraRequirement(entry: ModelSchemaEntry, extra: Record<string, un
 
 function applySyncModeBridge(entry: ModelSchemaEntry, result: HealResult): HealResult {
 	const syncMode = result.input.sync_mode;
-	if (typeof syncMode !== "string") return result;
+	// Only Stencil Cloud drops the root field; an extension's provider gets it as its schema declares it.
+	if (typeof syncMode !== "string" || !entry.id.startsWith("fal/")) return result;
 	if (lookupSchemaPath(entry.parsed, "options.sync_mode")) {
 		const existing = isRecord(result.input.options) ? { ...result.input.options } : {};
 		existing.sync_mode = syncMode;
@@ -2398,8 +2416,8 @@ function buildInterpolateInput(entry: ModelSchemaEntry, params: Params): HealRes
 // ---------------------------------------------------------------------------
 
 /**
- * Run one `media.video` action: normalize arguments, validate the core media inputs, route an omitted
- * model by anchors, then run the Stencil Cloud hosted binder or OpenRouter video flow.
+ * Run one `media.video` action: normalize arguments, validate the core media inputs, take the model from `model`, the
+ * action's role (`video` for `gen`, `videoEdit` for `edit`) or the anchors, then run it on its provider.
  */
 export async function runMediaVideoAction(
 	action: MediaVideoAction,
@@ -2474,18 +2492,22 @@ export async function runMediaVideoAction(
 		throw new ToolError("model must be a non-empty string.");
 	}
 
-	let provider: "stencil" | "openrouter";
-	let modelId = "";
-	if (explicitModel !== undefined) {
-		const hosted = normalizeHostedModelId(explicitModel);
-		if (hosted.startsWith("fal/")) {
+	const route = resolveMediaRoute(`video.${action}`, params, available, { ...ctx, settings: settingsInstance });
+
+	let modelId: string;
+	let client: MediaJobClient | undefined;
+	const selected = route?.model ?? explicitModel;
+	if (route?.kind === "extension") {
+		modelId = route.model;
+		client = route.client;
+	} else if (selected !== undefined) {
+		modelId = normalizeHostedModelId(selected);
+		if (modelId.startsWith("fal/")) {
 			if (!stencilAvailable) {
 				throw new ToolError(
 					"Stencil Cloud video models are not available in this session; log in to Stencil Cloud (/login) or omit model to use OpenRouter.",
 				);
 			}
-			provider = "stencil";
-			modelId = hosted;
 		} else {
 			if (action !== "gen") {
 				throw new ToolError(
@@ -2497,11 +2519,10 @@ export async function runMediaVideoAction(
 					"OpenRouter video is not available in this session; log in to OpenRouter (/login) or pass a fal/* model for Stencil Cloud.",
 				);
 			}
-			provider = "openrouter";
-			modelId = explicitModel;
+			const model = resolveOpenRouterVideoModel(selected, ctx, settingsInstance);
+			return runOpenRouterGen(params, model, outputPath, callId, ctx, signal);
 		}
 	} else if (stencilAvailable) {
-		provider = "stencil";
 		modelId = routeStencilModel(action, params, lipsyncIsImage);
 	} else if (openrouterAvailable) {
 		if (action !== "gen") {
@@ -2509,16 +2530,17 @@ export async function runMediaVideoAction(
 				`media.video.${action} needs a Stencil Cloud login (/login); OpenRouter video supports gen only.`,
 			);
 		}
-		return runOpenRouterGen(params, undefined, outputPath, callId, ctx, settingsInstance, signal);
+		const model = resolveOpenRouterVideoModel(undefined, ctx, settingsInstance);
+		return runOpenRouterGen(params, model, outputPath, callId, ctx, signal);
 	} else {
-		throw new ToolError("No video model can run; log in to Stencil Cloud (/login) or OpenRouter.");
+		throw new ToolError(
+			available.extensionJobs?.includes("video")
+				? "No default video model is configured; pass `model`."
+				: "No video model can run; log in to Stencil Cloud (/login) or OpenRouter.",
+		);
 	}
 
-	if (provider === "openrouter") {
-		return runOpenRouterGen(params, modelId, outputPath, callId, ctx, settingsInstance, signal);
-	}
-
-	const client = new MediaClient({
+	client ??= new MediaClient({
 		authStorage: ctx.modelRegistry.authStorage,
 		sessionId: ctx.sessionManager.getSessionId(),
 		fetch: ctx.fetch,

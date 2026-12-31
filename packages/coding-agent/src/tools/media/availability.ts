@@ -7,6 +7,7 @@ import type { Settings } from "../../config/settings";
 import type { MediaKind } from "../../stencil/media-roster";
 import { imageAvailability } from "../media-image";
 import { speechAvailability } from "../media-speech";
+import { extensionJobKinds } from "./extension-client";
 import { sttAvailability } from "./speech";
 import type { MediaAvailability } from "./types";
 import { openrouterVideoAvailable } from "./video";
@@ -18,11 +19,13 @@ export function mediaAvailability(
 	model: Model | undefined,
 	kinds: readonly MediaKind[],
 ): MediaAvailability {
+	const extensionJobs = extensionJobKinds(settings, registry, model);
 	return {
 		image: imageAvailability(settings, registry, model),
 		speechTts: speechAvailability(settings, registry, model),
 		speechStt: sttAvailability(settings, registry, model),
 		openrouterVideo: openrouterVideoAvailable(settings, registry, model),
 		kinds: cfgOffline.get(settings) && model?.provider !== STENCIL_PROVIDER ? [] : kinds,
+		...(extensionJobs.length > 0 && { extensionJobs }),
 	};
 }

@@ -38,7 +38,21 @@ print(transcript["text"])
 
 ## Selecting models
 
-`model` pins a catalog selector (`provider/model-id`) or a hosted `fal/<slug>` model. Otherwise:
+Set `modelRoles` in `config.yml` to choose providers independently. Replace these example IDs with models your providers offer. A job provider registers the model and its kind; a URL alone does not teach omp a new wire format.
+
+```yaml
+modelRoles:
+  image: studio/illustration
+  video: studio/video
+  videoEdit: studio/video-edit
+  music: sound/music
+  audio: sound/effects
+  mesh: studio/mesh
+  speech: local/phonon-31m
+  dictation: studio/transcribe
+```
+
+An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Job routing skips unavailable entries before submission, not after a provider may have billed a job. `music` applies only to `media.audio.music`, `audio` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`. With no role, the existing input-based defaults apply:
 
 - `media.image.gen(prompt)` and `media.image.edit(images, prompt)` use the image role, the active provider's image candidates and configured fallbacks. For multiple references, identify `Image 1`, `Image 2`, etc. in the prompt. Dedicated operations like `removeBg(image)` use hosted models. `edit` with a `mask` uses inpainting.
 - `media.speech.speak(text)` uses the speech role, including local Phonon (English WAV), xAI, Xiaomi and OpenAI-compatible voices. `voice` and `speed` override local settings. For hosted speech, both `tts` and `audio` catalog entries can speak, including `fal/gemini-tts` and `fal/elevenlabs/tts/eleven-v3`. `transcribe(audio)` supports on-device dictation, compatible transcription providers and hosted recognizers. It returns `text` and available timing data. Spoken replies and `omp say` do not require eval.
@@ -47,7 +61,7 @@ print(transcript["text"])
 
 ## Hosted jobs
 
-Hosted actions need a Stencil login and a model available on the omp pass. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other methods use write approval under `media`.
+`fal/<slug>` and `stencil/fal/<slug>` use the Stencil login and omp pass. Extension jobs use the named provider's own credentials and billing. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other methods use write approval under `media`.
 
 ```js
 const page = await media.job.models("flux", { category: "text-to-image" });

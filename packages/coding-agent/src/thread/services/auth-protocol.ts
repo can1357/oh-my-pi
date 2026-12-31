@@ -96,6 +96,14 @@ import type {
 	AnthropicSlowModeLane,
 } from "../../session/anthropic-slow-mode";
 import type { UsageLimitState } from "../../session/usage-limit";
+import type {
+	ExtensionMediaJob,
+	ExtensionSpeechRequest,
+	ExtensionSpeechResult,
+	MediaHookOptions,
+	MediaJobsDefinition,
+	SpeechCapabilities,
+} from "../../tools/media/extension-definition";
 import type { SearchParams } from "../../web/search/providers/base";
 import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
@@ -327,13 +335,23 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
+	| "streamSimple"
+	| "stream"
+	| "generateImage"
+	| "speech"
+	| "mediaJobs"
+	| "webSearch"
+	| "discoverModels"
+	| "usage"
+	| "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
 	streamHookOnMain?: MainStreamSimple;
 	/** The provider `generateImage` hook, run on main with the worker's `fetch` bridged. */
 	generateImageOnMain?: MainGenerateImage;
+	speechOnMain?: MainSpeech;
+	mediaJobsOnMain?: MainMediaJobs;
 	/** The provider `webSearch` hook, run on main against main's `AuthStorage` and registry. */
 	webSearchOnMain?: MainWebSearch;
 }
@@ -349,6 +367,33 @@ export type MainGenerateImage = (
 	request: ImageGenerationRequest,
 	options: WireImageOptions,
 ) => Promise<ImageGenerationResult>;
+
+/** Media options as a main-side `speech` or `mediaJobs` hook receives them; `fetch` crosses as {@link WorkerFetch}. */
+export interface WireMediaOptions extends Omit<MediaHookOptions, "fetch"> {
+	fetchOnWorker: WorkerFetch;
+}
+
+/** A provider's `speech` whose synthesis runs on main for a worker. */
+export interface MainSpeech {
+	capabilities: SpeechCapabilities;
+	synthesize: (
+		model: Model<Api>,
+		request: ExtensionSpeechRequest,
+		options: WireMediaOptions,
+	) => Promise<ExtensionSpeechResult>;
+}
+
+/** A provider's `mediaJobs` whose hooks run on main for a worker. */
+export interface MainMediaJobs extends Pick<MediaJobsDefinition, "models" | "keyless"> {
+	schema?: (model: string, options: WireMediaOptions) => Promise<Record<string, unknown>>;
+	submit: (
+		request: { model: string; input: Record<string, unknown> },
+		options: WireMediaOptions,
+	) => Promise<ExtensionMediaJob>;
+	get: (id: string, options: WireMediaOptions) => Promise<ExtensionMediaJob>;
+	cancel?: (id: string, options: WireMediaOptions) => Promise<ExtensionMediaJob>;
+	upload?: (file: { path: string; contentType: string; size: number }, options: WireMediaOptions) => Promise<string>;
+}
 
 /**
  * Search parameters as a main-side `webSearch` hook receives them: main

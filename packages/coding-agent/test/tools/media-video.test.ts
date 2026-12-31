@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import type {
 	MediaActionDetails,
 	MediaActionOutcome,
@@ -522,6 +523,8 @@ interface CloudEnv {
 			settings?: Settings;
 			credentials?: Record<string, string | undefined>;
 			fetch?: FetchImpl;
+			mediaJobs?: MediaJobsDefinition;
+			extensionKey?: string;
 		},
 	) => Promise<MediaActionOutcome & { details: MediaActionDetails }>;
 }
@@ -549,6 +552,8 @@ async function makeContext(
 		settings?: Settings;
 		credentials?: Record<string, string | undefined>;
 		fetch?: FetchImpl;
+		mediaJobs?: MediaJobsDefinition;
+		extensionKey?: string;
 	} = {},
 ): Promise<MediaContext> {
 	const auth = createInMemoryAuthStorage();
@@ -563,6 +568,9 @@ async function makeContext(
 		}
 	}
 	const registry = new ModelRegistry(auth);
+	if (options.mediaJobs) {
+		registry.registerProvider("acme", { apiKey: options.extensionKey, mediaJobs: options.mediaJobs });
+	}
 	registry.getAvailable = (kind = "chat") =>
 		kind === "all" ? [...models] : models.filter(model => modelKind(model) === kind);
 	registry.getAll = () => [...models];
@@ -1559,7 +1567,7 @@ describe("media.video", () => {
 						fetch: fetchImpl,
 					},
 				),
-			).rejects.toThrow(/Unknown OpenRouter video model "fake\/missing".*google\/veo-3\.1/);
+			).rejects.toThrow(/Unknown video model "fake\/missing".*openrouter\/google\/veo-3\.1/);
 			expect(calls).toHaveLength(0);
 		});
 
@@ -1586,6 +1594,120 @@ describe("media.video", () => {
 			expect(calls[0]?.body).toMatchObject({ model: "google/veo-3.1", prompt: "openrouter clip" });
 		});
 
+		describe("video role", () => {
+			const acme = catalogModel("acme", "google/veo-3.1", "openrouter-video");
+			const role = (video: string) => Settings.isolated({ modelRoles: { video } });
+			const completed = { id: "vid_1", status: "completed" };
+
+			it("runs the configured model instead of the Stencil default and names its provider", async () => {
+				const calls: OpenRouterCall[] = [];
+				const outcome = await env.run(
+					"gen",
+					{ prompt: "waves" },
+					{
+						available: BOTH,
+						models: [veo, acme],
+						settings: role("acme/google/veo-3.1"),
+						fetch: openRouterFetch({ calls, submit: completed }),
+					},
+				);
+				expect(env.submitted).toHaveLength(0);
+				expect(calls[0]?.authorization).toBe("Bearer key-acme");
+				expect(outcome.details.provider).toBe("acme");
+				const text = outcome.content[0]?.type === "text" ? outcome.content[0].text : "";
+				expect(text).toContain("(acme)");
+				expect(text).not.toContain("OpenRouter");
+			});
+
+			it("lets an explicit model win over the role", async () => {
+				await env.run(
+					"gen",
+					{ model: "fal/veo3.1/fast", prompt: "waves" },
+					{ available: BOTH, models: [veo], settings: role("google/veo-3.1") },
+				);
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
+			});
+
+			it("skips entries that cannot run, down to a hosted one", async () => {
+				await env.run(
+					"gen",
+					{ prompt: "a talking bird" },
+					{
+						available: BOTH,
+						models: [veo, acme],
+						credentials: { acme: undefined },
+						settings: role("acme/google/veo-3.1, stencil/fal-ai/ovi, google/veo-3.1"),
+					},
+				);
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/ovi"]);
+			});
+
+			it("refuses instead of using the Stencil default when no entry can run, and leaves other actions alone", async () => {
+				const options = {
+					available: BOTH,
+					models: [veo, acme],
+					credentials: { acme: undefined },
+					settings: role("acme/google/veo-3.1"),
+				};
+				await expect(env.run("gen", { prompt: "waves" }, options)).rejects.toThrow(/modelRoles\.video/);
+				expect(env.submitted).toHaveLength(0);
+				await env.run("upscale", { video: "https://example.com/a.mp4" }, options);
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/seedvr/upscale/video"]);
+			});
+
+			it("passes over an unknown provider only for another listed model", async () => {
+				const calls: OpenRouterCall[] = [];
+				const options = {
+					available: BOTH,
+					models: [veo],
+					fetch: openRouterFetch({ calls, submit: completed }),
+				};
+				const outcome = await env.run(
+					"gen",
+					{ prompt: "waves" },
+					{ ...options, settings: role("gone/x, openrouter/google/veo-3.1") },
+				);
+				expect(outcome.details.provider).toBe("openrouter");
+				expect(env.submitted).toHaveLength(0);
+				await expect(
+					env.run("gen", { prompt: "waves" }, { available: BOTH, models: [veo], settings: role("gone/x") }),
+				).rejects.toThrow(/modelRoles\.video/);
+				expect(env.submitted).toHaveLength(0);
+			});
+
+			it("runs provider/id on that provider when an earlier one lists the same id", async () => {
+				const calls: OpenRouterCall[] = [];
+				const options = {
+					available: OPENROUTER_ONLY,
+					models: [acme, veo],
+					fetch: openRouterFetch({ calls, submit: completed }),
+				};
+				const model = "openrouter/google/veo-3.1";
+				const explicit = await env.run("gen", { model, prompt: "waves" }, options);
+				const configured = await env.run("gen", { prompt: "waves" }, { ...options, settings: role(model) });
+				expect([explicit.details.provider, configured.details.provider]).toEqual(["openrouter", "openrouter"]);
+				expect(calls.length).toBeGreaterThan(0);
+				expect(calls.filter(call => call.authorization !== "Bearer key-openrouter")).toEqual([]);
+			});
+
+			it("names the custom provider when its job fails", async () => {
+				await expect(
+					env.run(
+						"gen",
+						{ model: "acme/google/veo-3.1", prompt: "waves" },
+						{
+							available: BOTH,
+							models: [veo, acme],
+							fetch: openRouterFetch({
+								calls: [],
+								submit: { id: "vid_1", status: "failed", error: "quota" },
+							}),
+						},
+					),
+				).rejects.toThrow(/^acme video job vid_1 failed.*quota/);
+			});
+		});
+
 		it("rejects non-gen actions when only OpenRouter video is available", async () => {
 			await expect(
 				env.run(
@@ -1598,6 +1720,176 @@ describe("media.video", () => {
 					},
 				),
 			).rejects.toThrow(/Stencil Cloud login.*gen only/i);
+		});
+	});
+
+	describe("extension providers", () => {
+		const EXTENSION_ONLY: MediaAvailability = { ...NO_VIDEO, extensionJobs: ["video"] };
+		const role = (video: string) => Settings.isolated({ modelRoles: { video } });
+
+		/** Jobs of the model `clip` that finish at once; `jobs` records what the provider was sent. */
+		function clipJobs(inputSchema: Record<string, unknown>) {
+			const jobs: SubmittedJob[] = [];
+			const mediaJobs: MediaJobsDefinition = {
+				models: [{ id: "clip", name: "Clip", kind: "video", inputSchema }],
+				submit: async ({ model, input }) => {
+					jobs.push({ model, input });
+					return {
+						id: "7",
+						model,
+						status: "succeeded",
+						outputs: [{ data: new TextEncoder().encode("acme-bytes"), contentType: "video/mp4", field: "video" }],
+					};
+				},
+				get: async () => {
+					throw new Error("the job had already finished");
+				},
+			};
+			return { jobs, options: { mediaJobs, extensionKey: "sk-acme" } };
+		}
+
+		it("runs the role's model without a Stencil login, healed against its own schema", async () => {
+			const { jobs, options } = clipJobs(SCHEMAS["fal/veo3.1/fast"]!);
+			const outcome = await env.run(
+				"gen",
+				{ prompt: "waves", duration: 5, resolution: 2160 },
+				{ ...options, available: EXTENSION_ONLY, settings: role("acme/clip") },
+			);
+			expect(jobs).toEqual([{ model: "clip", input: { prompt: "waves", duration: "6s", resolution: "4k" } }]);
+			expect(env.submitted).toHaveLength(0);
+			expect(outcome.details).toMatchObject({ provider: "acme", model: "acme/clip", jobId: "acme/7" });
+			expect(await Bun.file(outcome.details.files[0]!.path).text()).toBe("acme-bytes");
+		});
+
+		describe("videoEdit role", () => {
+			const veo = catalogModel("openrouter", "google/veo-3.1", "openrouter-video");
+			const EDIT_SCHEMA = {
+				type: "object",
+				properties: { video_url: { type: "string" }, prompt: { type: "string" } },
+				required: ["video_url", "prompt"],
+			};
+			const video = "https://example.com/clip.mp4";
+
+			it("edits with its own model, past a listed model that only generates", async () => {
+				const { jobs, options } = clipJobs(EDIT_SCHEMA);
+				await env.run(
+					"edit",
+					{ video, prompt: "blue glaze" },
+					{
+						...options,
+						available: { ...BOTH, extensionJobs: ["video"] },
+						models: [veo],
+						credentials: { openrouter: "sk-or-test" },
+						settings: Settings.isolated({
+							modelRoles: { video: "fal/ovi", videoEdit: [`${veo.provider}/${veo.id}`, "acme/clip"] },
+						}),
+					},
+				);
+				expect(jobs).toEqual([{ model: "clip", input: { video_url: video, prompt: "blue glaze" } }]);
+				expect(env.submitted).toHaveLength(0);
+			});
+
+			it("leaves an edit on the input-based default when only the video role is set", async () => {
+				const { jobs, options } = clipJobs(EDIT_SCHEMA);
+				await env.run("edit", { video, prompt: "blue glaze" }, { ...options, settings: role("acme/clip") });
+				expect(jobs).toHaveLength(0);
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/wan/v2.7/edit-video"]);
+			});
+
+			it("fails before submitting when the configured edit model cannot run", async () => {
+				await expect(
+					env.run(
+						"edit",
+						{ video, prompt: "blue glaze" },
+						{ settings: Settings.isolated({ modelRoles: { videoEdit: "gone/x" } }) },
+					),
+				).rejects.toThrow(/modelRoles\.videoEdit/);
+				expect(env.submitted).toHaveLength(0);
+			});
+		});
+
+		it("lets an explicit model win over the role in both directions", async () => {
+			const { jobs, options } = clipJobs(SCHEMAS["fal/veo3.1/fast"]!);
+			await env.run(
+				"gen",
+				{ model: "fal/veo3.1/fast", prompt: "waves" },
+				{ ...options, settings: role("acme/clip") },
+			);
+			expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
+			expect(jobs).toHaveLength(0);
+
+			await env.run("gen", { model: "acme/clip", prompt: "waves" }, { ...options, settings: role("fal/ovi") });
+			expect(jobs).toHaveLength(1);
+			expect(env.submitted).toHaveLength(1);
+		});
+
+		it("runs other actions on an explicit extension model only", async () => {
+			const { jobs, options } = clipJobs(SCHEMAS["fal/seedvr/upscale/video"]!);
+			const video = "https://example.com/a.mp4";
+			const settings = role("acme/clip");
+			await env.run("upscale", { video }, { ...options, settings });
+			expect(env.submitted.map(job => job.model)).toEqual(["fal/seedvr/upscale/video"]);
+			expect(jobs).toHaveLength(0);
+
+			await env.run("upscale", { video, model: "acme/clip" }, { ...options, available: EXTENSION_ONLY, settings });
+			expect(jobs[0]?.input).toMatchObject({ video_url: video });
+			await expect(
+				env.run("upscale", { video }, { ...options, available: EXTENSION_ONLY, settings }),
+			).rejects.toThrow(/pass `model`/);
+			expect(jobs).toHaveLength(1);
+		});
+
+		it("sends sync_mode only where the extension's schema has it", async () => {
+			const { jobs, options } = clipJobs(SCHEMAS["fal/sync-lipsync/v3"]!);
+			await env.run(
+				"lipsync",
+				{
+					model: "acme/clip",
+					video: "https://example.com/actor.mp4",
+					audio: "https://example.com/line.wav",
+					sync_mode: "loop",
+				},
+				{ ...options, available: EXTENSION_ONLY },
+			);
+			expect(jobs[0]?.input).toEqual({
+				video_url: "https://example.com/actor.mp4",
+				audio_url: "https://example.com/line.wav",
+				sync_mode: "loop",
+			});
+		});
+
+		it("does not use Stencil when the role's provider has no credential", async () => {
+			const { jobs, options } = clipJobs(SCHEMAS["fal/veo3.1/fast"]!);
+			await expect(
+				env.run(
+					"gen",
+					{ prompt: "waves" },
+					{ mediaJobs: options.mediaJobs, available: STENCIL_ONLY, settings: role("acme/clip") },
+				),
+			).rejects.toThrow(/acme has no credential/);
+			expect(jobs).toHaveLength(0);
+			expect(env.submitted).toHaveLength(0);
+		});
+
+		it("does not try the role's next model once a job was sent", async () => {
+			let attempts = 0;
+			const { options } = clipJobs(SCHEMAS["fal/veo3.1/fast"]!);
+			const mediaJobs: MediaJobsDefinition = {
+				...options.mediaJobs,
+				submit: async () => {
+					attempts++;
+					throw Object.assign(new Error("bad gateway"), { status: 502 });
+				},
+			};
+			await expect(
+				env.run(
+					"gen",
+					{ prompt: "waves" },
+					{ ...options, mediaJobs, available: STENCIL_ONLY, settings: role("acme/clip, fal/ovi") },
+				),
+			).rejects.toThrow(/acme did not confirm the job/);
+			expect(attempts).toBe(1);
+			expect(env.submitted).toHaveLength(0);
 		});
 	});
 

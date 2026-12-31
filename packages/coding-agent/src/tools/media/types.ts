@@ -50,6 +50,8 @@ export interface MediaAvailability {
 	readonly openrouterVideo: boolean;
 	/** Hosted Stencil fal kinds reachable by the session's login. */
 	readonly kinds: readonly MediaKind[];
+	/** Kinds `media.job` runs on the providers of extensions; absent when there are none. */
+	readonly extensionJobs?: readonly MediaKind[];
 }
 
 /** Whether any media namespace can run in this session. */
@@ -59,7 +61,8 @@ export function offersMedia(available: MediaAvailability): boolean {
 		available.speechTts.length > 0 ||
 		available.speechStt.length > 0 ||
 		available.openrouterVideo ||
-		available.kinds.length > 0
+		available.kinds.length > 0 ||
+		!!available.extensionJobs?.length
 	);
 }
 

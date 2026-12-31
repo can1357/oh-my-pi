@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import { type MediaImageAction, runMediaImageAction } from "@oh-my-pi/pi-coding-agent/tools/media/image";
 import type {
 	MediaActionDetails,
@@ -1289,6 +1290,103 @@ describe("media.image schema edge cases", () => {
 				model: "fal/flux-2-pro/edit",
 			}),
 		).rejects.toThrow(/no mask field/);
+	});
+});
+
+describe("media.image extension providers", () => {
+	const EXTENSION_ONLY: MediaAvailability = { ...NONE, extensionJobs: ["image"] };
+	const STILL_SCHEMA = obj([], { prompt: STR, image_url: STR });
+	let jobs: Array<{ model: string; input: Record<string, unknown> }>;
+
+	beforeEach(() => {
+		jobs = [];
+	});
+
+	/** A session with a Stencil login and the extension provider `acme`, whose jobs finish at once. */
+	async function extensionContext(settings: Settings, apiKey: string | undefined = "sk-acme"): Promise<MediaContext> {
+		const ctx = await hostedContext();
+		const mediaJobs: MediaJobsDefinition = {
+			models: [{ id: "still", name: "Still", kind: "image", inputSchema: STILL_SCHEMA }],
+			submit: async ({ model, input }) => {
+				jobs.push({ model, input });
+				return {
+					id: "7",
+					model,
+					status: "succeeded",
+					outputs: [{ data: PNG_BYTES, contentType: "image/png", field: "images[0]" }],
+				};
+			},
+			get: async () => {
+				throw new Error("the job had already finished");
+			},
+		};
+		ctx.modelRegistry.registerProvider("acme", { ...(apiKey && { apiKey }), mediaJobs });
+		return { ...ctx, settings };
+	}
+
+	const outputPath = () => path.join(dir.path(), "still.png");
+
+	it("generates and edits with the role's model without a Stencil login", async () => {
+		const ctx = await extensionContext(imageRole("acme", "still"));
+		const result = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, EXTENSION_ONLY, ctx);
+		expect(result.details).toMatchObject({ provider: "acme", model: "acme/still", jobId: "acme/7" });
+		expect(result.details.files[0]).toMatchObject({ path: outputPath(), width: 4, height: 4 });
+		await runImage(
+			"edit",
+			{ images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() },
+			EXTENSION_ONLY,
+			ctx,
+		);
+		expect(jobs).toEqual([
+			{ model: "still", input: { prompt: "a fox" } },
+			{ model: "still", input: { prompt: "make it blue", image_url: URL_IMAGE } },
+		]);
+		expect(seen).toHaveLength(0);
+	});
+
+	it("lets an explicit model win over the role in both directions", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+		const params = { prompt: "a fox", outputPath: outputPath() };
+		const extensionRole = await extensionContext(imageRole("acme", "still"));
+		await runImage("gen", { ...params, model: "fal/flux-2-pro" }, HOSTED_ONLY, extensionRole);
+		expect(submitted()?.model).toBe("fal/flux-2-pro");
+		expect(jobs).toHaveLength(0);
+
+		seen = [];
+		const hostedRole = await extensionContext(imageRole("stencil", "fal/flux-2-pro"));
+		await runImage("gen", { ...params, model: "acme/still" }, HOSTED_ONLY, hostedRole);
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+	});
+
+	it("keeps the role away from masked edits and other actions, which take an explicit extension model", async () => {
+		useSchema(
+			"fal/flux-pro/v1/fill",
+			obj(["prompt", "image_url", "mask_url"], { prompt: STR, image_url: STR, mask_url: STR }),
+		);
+		const ctx = await extensionContext(imageRole("acme", "still"));
+		await runImage(
+			"edit",
+			{ images: [URL_IMAGE], mask: MASK_URL, prompt: "grass", outputPath: outputPath() },
+			HOSTED_ONLY,
+			ctx,
+		);
+		expect(submitted()?.model).toBe("fal/flux-pro/v1/fill");
+		expect(jobs).toHaveLength(0);
+
+		const removeBg = { image: URL_IMAGE, outputPath: outputPath() };
+		await expect(runImage("removeBg", removeBg, EXTENSION_ONLY, ctx)).rejects.toThrow(/Stencil Cloud/);
+		await runImage("removeBg", { ...removeBg, model: "acme/still" }, EXTENSION_ONLY, ctx);
+		expect(jobs.map(job => job.input.image_url)).toEqual([URL_IMAGE]);
+	});
+
+	it("does not use a hosted default when the configured role cannot run", async () => {
+		const noKey = await extensionContext(imageRole("acme", "still"), "");
+		await expect(runImage("gen", { prompt: "a fox" }, HOSTED_ONLY, noKey)).rejects.toThrow(/acme has no credential/);
+		const catalogRole = { ...(await hostedContext()), settings: imageRole("deepinfra", "first-image") };
+		await expect(runImage("gen", { prompt: "a fox" }, HOSTED_ONLY, catalogRole)).rejects.toThrow(/modelRoles\.image/);
+		expect(jobs).toHaveLength(0);
+		expect(seen).toHaveLength(0);
 	});
 });
 

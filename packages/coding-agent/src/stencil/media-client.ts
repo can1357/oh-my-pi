@@ -9,6 +9,7 @@ import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import type { AuthStorage } from "../session/auth-storage";
+import type { SchemaCache } from "../tools/media/schema-cache";
 import { ToolError } from "../tools/tool-errors";
 import { StencilCredential } from "./credential";
 import { ternStencilToken } from "./tern";
@@ -70,10 +71,26 @@ export type MediaModel = typeof mediaModelSchema.infer;
 export interface MediaModelDetail extends MediaModel {
 	inputSchema: Record<string, unknown>;
 }
-/** One file a finished job made. */
-export type MediaOutput = typeof mediaOutputSchema.infer;
+/** One file a finished job made: at `url`, or `data` itself from an extension's provider. */
+export type MediaOutput = typeof mediaOutputSchema.infer & { data?: Uint8Array };
 /** A generation job as Cloud reports it. */
-export type MediaJob = typeof mediaJobSchema.infer;
+export type MediaJob = Omit<typeof mediaJobSchema.infer, "outputs"> & { outputs?: MediaOutput[] | null };
+
+/** A service that runs media jobs: Stencil Cloud, or the provider of an extension. */
+export interface MediaJobClient {
+	/** The caller's fetch, for downloading outputs. */
+	readonly fetch: FetchImpl;
+	/** Named in results as what ran the model. */
+	readonly provider: string;
+	/** Schemas of this service's models; absent: the cache hosted models share. */
+	readonly schemas?: SchemaCache;
+	modelDetail(model: string, signal?: AbortSignal): Promise<MediaModelDetail>;
+	upload(file: string, contentType: string, size: number, signal?: AbortSignal): Promise<string>;
+	submit(model: string, input: Record<string, unknown>): Promise<MediaJob>;
+	findJob(id: string, signal?: AbortSignal): Promise<MediaJob>;
+	wait(job: MediaJob, signal: AbortSignal | undefined): Promise<MediaJob>;
+	cancel(id: string, signal?: AbortSignal): Promise<MediaJob>;
+}
 
 /** What to do about a refusal, by Cloud's error type; the message itself says what happened. */
 const REFUSAL_HINTS: Record<string, string> = {
@@ -140,6 +157,37 @@ interface MediaRequest {
 	timeoutMs?: number;
 }
 
+/** Poll `job` until it ends; gives up after a refusal or too many failures in a row. */
+export async function followJob(
+	job: MediaJob,
+	poll: () => Promise<MediaJob>,
+	signal: AbortSignal | undefined,
+): Promise<MediaJob> {
+	let current = job;
+	let delay = POLL_FIRST_MS;
+	let failures = 0;
+	while (current.status === "queued" || current.status === "running") {
+		await scheduler.wait(delay, { signal });
+		delay = Math.min(delay * POLL_GROWTH, POLL_MAX_MS);
+		try {
+			current = await poll();
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			const permanent =
+				error instanceof MediaRefusal && error.status >= 400 && error.status < 500 && error.status !== 429;
+			if (permanent || ++failures === POLL_FAILURES_MAX) {
+				throw new ToolError(
+					`Lost track of job ${job.id}, which may still run and be billed: ${errorText(error)} ${jobFollowUp(job.id)}`,
+				);
+			}
+			logger.debug("media job poll failed", { job: job.id, failures, error: errorText(error) });
+			continue;
+		}
+		failures = 0;
+	}
+	return current;
+}
+
 /** What a {@link MediaClient} needs of the session it runs in. */
 export interface MediaClientOptions {
 	authStorage: AuthStorage;
@@ -148,9 +196,10 @@ export interface MediaClientOptions {
 }
 
 /** Talks to Cloud's media routes. One bearer serves a client until Cloud rejects it, so a job is polled by its owner. */
-export class MediaClient {
+export class MediaClient implements MediaJobClient {
 	/** The caller's fetch, for the uploads and downloads that go to file hosts instead of Cloud. */
 	readonly fetch: FetchImpl;
+	readonly provider = "fal";
 	readonly #authStorage: AuthStorage;
 	readonly #sessionId: string | undefined;
 	readonly #resolveKey: ApiKeyResolver;
@@ -260,30 +309,12 @@ export class MediaClient {
 	}
 
 	/** Poll `job` until it ends. */
-	async wait(job: MediaJob, signal: AbortSignal | undefined): Promise<MediaJob> {
-		let current = job;
-		let delay = POLL_FIRST_MS;
-		let failures = 0;
-		while (current.status === "queued" || current.status === "running") {
-			await scheduler.wait(delay, { signal });
-			delay = Math.min(delay * POLL_GROWTH, POLL_MAX_MS);
-			try {
-				current = parseJob(await this.#request(`/v1/media/jobs/${encodeURIComponent(job.id)}`, { signal }));
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				const permanent =
-					error instanceof MediaRefusal && error.status >= 400 && error.status < 500 && error.status !== 429;
-				if (permanent || ++failures === POLL_FAILURES_MAX) {
-					throw new ToolError(
-						`Lost track of job ${job.id}, which may still run and be billed: ${errorText(error)} ${jobFollowUp(job.id)}`,
-					);
-				}
-				logger.debug("media job poll failed", { job: job.id, failures, error: errorText(error) });
-				continue;
-			}
-			failures = 0;
-		}
-		return current;
+	wait(job: MediaJob, signal: AbortSignal | undefined): Promise<MediaJob> {
+		return followJob(
+			job,
+			async () => parseJob(await this.#request(`/v1/media/jobs/${encodeURIComponent(job.id)}`, { signal })),
+			signal,
+		);
 	}
 
 	/** Ask Cloud to stop job `id`; a finished job is left as it is. */
