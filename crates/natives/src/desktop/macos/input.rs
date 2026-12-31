@@ -1051,6 +1051,7 @@ fn element_keys(
 		send()?;
 		return Ok(ElementDelivery::Delivered);
 	};
+	control::check()?;
 	control::intervention::check_press()?;
 	let deadline = Instant::now() + ELEMENT_FOCUS_TIMEOUT;
 	keys_after_focus(

@@ -557,6 +557,8 @@ export interface AgentSessionConfig {
 	reloadOwnedMcpServers?: () => Promise<MCPLoadResult | undefined>;
 	/** System prompt used by automatic session-title generation. */
 	titleSystemPrompt?: string;
+	/** A one-shot print host cannot carry speculative summaries across invocations. */
+	printMode?: boolean;
 	/**
 	 * Name the unnamed session from the operator's messages, once each reply
 	 * begins (see `title.generator`). Only the interactive TUI sets this; print,
@@ -651,6 +653,17 @@ export interface PromptOptions {
 	followUps?: readonly PromptFollowUp[];
 }
 
+/** Options of `promptCustomMessage()`. */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
+
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
  *  setup), so it was never persisted to the session. A prompt carrying
@@ -741,6 +754,8 @@ export interface RoleModelCycle {
 export interface ContextUsageBreakdown {
 	contextWindow: number;
 	anchored: boolean;
+	/** The reply whose billed usage `usedTokens` rests on, also through an in-flight snapshot; absent for a local count. */
+	anchor?: AssistantMessage;
 	usedTokens: number;
 	systemPromptTokens: number;
 	systemToolsTokens: number;
@@ -852,6 +867,8 @@ export interface EphemeralTurnOptions {
 	maxContextBytes?: number;
 	/** Awaited in order; a delivery failure rejects the side turn and aborts the request. */
 	onTextDelta?: (delta: string) => void | Promise<void>;
+	/** Thinking as it streams, a blank line between blocks. Awaited like `onTextDelta`. */
+	onThinkingDelta?: (delta: string) => void | Promise<void>;
 	/**
 	 * Receives the provider's message for every side turn it billed, as soon as the
 	 * provider settles it (including an error event that never returns a reply), so

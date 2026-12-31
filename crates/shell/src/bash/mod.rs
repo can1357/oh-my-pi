@@ -67,7 +67,7 @@ pub mod pattern;
 pub mod syntax;
 
 pub(crate) use self::vm::{
-	death_signal, decode_zsh_dollar_quote, exported_function_name, path_separator,
+	LiveJob, death_signal, decode_zsh_dollar_quote, exported_function_name, path_separator,
 };
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.

@@ -16,7 +16,7 @@ use std::{
 
 use clap::{ArgAction, Parser};
 use jiff::{Timestamp, tz::TimeZone};
-use omp_diff::{Run, diff_line_tokens};
+use stencil_diff::{Run, diff_line_tokens};
 
 use crate::{
 	host::{Host, Utility, forward_slash_display, strip_errno},

@@ -117,7 +117,7 @@ describe("swipe deck in Tern", () => {
 	it("lets the pointer throw the top card and flies a button's card off with its verdict's tone", async () => {
 		await using ui = await nativeShell();
 		const { model, onSubmit } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		ui.shell.dock.slot("composer").set(() => SwipeDeckDialog({ model }));
 		const top = ui.node("col", "k0");
 		expect(top.p).toMatchObject({
 			role: "omp.swipe.card",
@@ -141,7 +141,7 @@ describe("swipe deck in Tern", () => {
 	it("writes a note in the editor the note button opens, and a button deciding the card saves it", async () => {
 		await using ui = await nativeShell();
 		const { model, onSubmit } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		ui.shell.dock.slot("composer").set(() => SwipeDeckDialog({ model }));
 		ui.click("button", "note");
 		const editor = ui.node("editor", "input");
 		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text: "ship it", cursor: 7 });
@@ -159,7 +159,7 @@ describe("swipe deck in Tern", () => {
 	it("previews a card on its pip's hover and brings it on top on a click", async () => {
 		await using ui = await nativeShell();
 		const { model, press } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		ui.shell.dock.slot("composer").set(() => SwipeDeckDialog({ model }));
 		press("up");
 		model.paste("list only");
 		press("enter", "right");

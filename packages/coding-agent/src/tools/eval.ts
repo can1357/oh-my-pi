@@ -47,6 +47,7 @@ import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { storeOriginalImage } from "../session/blob-store";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
@@ -467,6 +468,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				const showJobFrame = (text: string, details: EvalToolDetails | undefined, state: JobFrameState) => {
 					if (backgrounded) emitToolUpdate?.(text, { ...details, async: asyncState(state) });
 				};
+				// The delivery attaches these; the cell's card frames, which are persisted too, never carry them.
+				let images: ImageContent[] | undefined;
 				try {
 					const result = await run(
 						runSignal,
@@ -484,12 +487,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						formatOutputNotice(result.details?.meta);
 					latestText = finalText;
 					latestDetails = result.details;
+					images = result.content.filter(block => block.type === "image");
 					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
 					// An errored cell re-enters the failure path so the job manager records it as failed.
 					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
 					showJobFrame(finalText, result.details, "completed");
-					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
+					await reportProgress(finalText, { ...result.details, images, async: asyncState("completed") });
 					return finalText;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
@@ -506,7 +510,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
 					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
+					await reportProgress(message, { ...failedDetails, images, async: asyncState("failed") });
 					throw error;
 				} finally {
 					journal.end();
@@ -576,6 +580,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const shellNotices: string[] = [];
 		let backgroundJobIds: Set<string> | undefined;
+		let mediaPaths: Set<string> | undefined;
 		const images: ImageContent[] = [];
 		const cellResult: EvalCellResult = {
 			index: 0,
@@ -612,6 +617,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				if (backgroundJobs) details.backgroundJobs = backgroundJobs;
 			}
 			if (live && images.length > 0) details.images = images;
+			if (mediaPaths) details.mediaPaths = [...mediaPaths];
 			if (notice) details.notice = notice;
 			return details;
 		};
@@ -673,6 +679,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					environment: cell.environment,
 					onChunk: chunk => outputSink.push(chunk),
 					onFileChange: change => changes.add(change),
+					onMedia: path => {
+						(mediaPaths ??= new Set()).add(path);
+						pushUpdate();
+					},
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
@@ -710,11 +720,17 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						continue;
 					}
 					const resized = await resizeImage(output, { excludeWebP });
+					const original =
+						output.original ??
+						(resized.data === output.data
+							? undefined
+							: await storeOriginalImage(Buffer.from(output.data, "base64")));
 					images.push({
 						type: "image",
 						data: resized.data,
 						mimeType: resized.mimeType,
 						...(output.detail === undefined ? {} : { detail: output.detail }),
+						...(original ? { original } : {}),
 						// Remote references are valid only while the bytes remain unchanged.
 						...(resized.data === output.data && resized.mimeType === output.mimeType
 							? { url: output.url, providerFile: output.providerFile }

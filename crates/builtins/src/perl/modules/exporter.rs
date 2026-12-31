@@ -67,12 +67,14 @@ fn export_ok_tags(interp: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret>
 	add_tags(interp, args, "EXPORT_OK")
 }
 
+/// `Exporter::export_tags(TAGS)`: a plain function that adds the symbols of the
+/// calling package's tags (all of them without arguments) to its export list.
 fn add_tags(interp: &mut Interp<'_>, args: Vec<Sv>, array: &str) -> PResult<Ret> {
-	let module = text(&args, 0);
+	let module = interp.package();
 	let tags = interp.hv(&format!("{module}::EXPORT_TAGS"));
-	let requested: Vec<_> = if args.len() <= 1 {
+	let requested: Vec<_> = if args.is_empty() {
 		tags.entries().keys().map(HKey::to_pstr).collect()
-	} else { args.iter().skip(1).map(|s| s.get().to_pstr()).collect() };
+	} else { args.iter().map(|s| s.get().to_pstr()).collect() };
 	let out = interp.av(&format!("{module}::{array}"));
 	for tag in requested {
 		if let Some(items) = tag_values(interp, &module, &tag) {
