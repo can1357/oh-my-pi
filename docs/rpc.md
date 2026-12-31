@@ -517,6 +517,17 @@ Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
 switched, forked or reopened session starts outside it.
 
+Prompting `/plan-review` asks again for the approval of the newest plan of the
+session, with the same [approval select](#extension-ui-sub-protocol) as the
+agent's `propose`. Approving it leaves plan mode and starts a turn that carries
+out the plan; any other answer keeps plan mode on and starts nothing. If that
+turn cannot start, a `notice` with `source: "plan"` says why, and the next prompt
+carries the plan. The `/plan-review` prompt
+returns at once. A turn that starts meanwhile, `abort`, `/plan off` or a session
+change closes the review without approving. It is refused, with the reason as
+`command_output`, while plan mode is off, without a plan, while the agent is
+working, and for a `--no-ui` host.
+
 Prompting `/goal <objective>` creates a goal and runs the objective as the
 goal's first turn; `/goal set <objective>` replaces the active goal the same
 way. `/goal show`, `pause`, `resume`, `drop` and `budget <N|off>` manage the

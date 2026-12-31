@@ -11118,8 +11118,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#goalRuntime;
 	}
 
-	markPlanReferenceSent(): void {
-		this.#planReferenceSent = true;
+	/** Records whether the approved plan reached the agent; while it has not, the next prompt carries it. */
+	markPlanReferenceSent(sent = true): void {
+		this.#planReferenceSent = sent;
 	}
 
 	/** Marks a reviewed plan as approved so later prompts may reference it. */

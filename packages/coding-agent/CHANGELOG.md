@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
