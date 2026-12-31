@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+
 ### Fixed
 
 - `omp models PROVIDER --kind` now lists LiteLLM speech, transcription, embedding, image, and rerank models under their own kinds instead of dropping them ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
