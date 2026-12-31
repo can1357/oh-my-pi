@@ -140,7 +140,8 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 		emojiBare: "fits",
 		styledUnderlines: true,
 	}),
-	// Motty: Kitty graphics, U+10EEEE placeholders since v0.5.17; OSC 99 notifications reach the desktop.
+	// Motty: Kitty graphics, U+10EEEE placeholders since v0.5.17. OSC 99 rather than OSC 9: Motty
+	// answers the `p=?` query and honors `o=unfocused`, which OSC 9 cannot carry.
 	motty: profile("motty", "kitty", true, true, true, "osc99"),
 	// A local Windows Terminal session (see `isWindowsTerminal`): images come from its DA1 SIXEL bit.
 	windowsTerminal: profile("windowsTerminal", null, true, false, true, "bell", { emojiVs16: "wide" }),
