@@ -10,6 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- Reading an Excel workbook now keeps each value under its own column when a row has blank cells ([#23855](https://github.com/can1357/oh-my-pi/pull/23855) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.1] - 2026-12-30
 
