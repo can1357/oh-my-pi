@@ -37,7 +37,7 @@ import {
 } from "../utils/changelog";
 import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
-import { buildSessionPromptView } from "./helpers/prompt-view";
+import { buildSessionPromptView, type PromptViewStyle } from "./helpers/prompt-view";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import { shortenEmbeddedPaths } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
@@ -762,12 +762,21 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Show what the model reads on its next request (system prompt, tools, history, input)",
 		acpDescription: "Show what the model receives",
 		handle: async (_command, runtime) => {
-			await runtime.output(buildSessionPromptView(runtime.session));
+			// Text hosts get plain text (no ANSI escapes).
+			await runtime.output(await buildSessionPromptView(runtime.session));
 		},
-		handleTui: thenClear(ctx => {
+		handleTui: thenClear(async ctx => {
 			const session = ctx.commandSession();
 			if (!session) return;
-			const text = buildSessionPromptView(session);
+			// Only the framing this view adds is colored; the prompt text the model actually
+			// reads stays in the terminal's default foreground.
+			const theme = currentTheme();
+			const style: PromptViewStyle = {
+				heading: text => theme.fg("accent", text),
+				note: text => theme.fg("dim", text),
+				hidden: text => theme.fg("warning", text),
+			};
+			const text = await buildSessionPromptView(session, style);
 			ctx.showCommandReport({ title: "Prompt — what the model reads", body: () => reportTextView(text) });
 		}),
 	},
