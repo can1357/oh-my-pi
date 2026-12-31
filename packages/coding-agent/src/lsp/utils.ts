@@ -648,6 +648,24 @@ function findNearestSymbolLines(lines: readonly string[], line: number, symbol: 
 	return nearest;
 }
 
+/** Longer words are data (a hash, minified code), not names to suggest. */
+const MAX_SUGGESTED_NAME_LENGTH = 100;
+
+/** For a name the file has only inside longer ones: the longer one nearest to `line`. */
+function describePartialName(lines: readonly string[], symbol: string, line = 1): string | undefined {
+	const part = symbol.toLowerCase();
+	let nearest: { name: string; line: number } | undefined;
+	for (const [index, text] of lines.entries()) {
+		if (nearest && Math.abs(index + 1 - line) >= Math.abs(nearest.line - line)) continue;
+		if (!text.toLowerCase().includes(part)) continue;
+		const name = text
+			.match(/[\p{ID_Continue}$]+/gu)
+			?.find(word => word.length <= MAX_SUGGESTED_NAME_LENGTH && word.toLowerCase().includes(part));
+		if (name) nearest = { name, line: index + 1 };
+	}
+	return nearest && `only part of "${nearest.name}" on line ${nearest.line}`;
+}
+
 /**
  * Parses a symbol spec of the form `name` or `name#N` where N is the 1-indexed
  * occurrence on the target line. Returns `name` and `occurrence` (default 1).
@@ -679,7 +697,7 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 			const nearest = findNearestSymbolLines(lines, lineNumber, symbol);
 			const hint =
 				nearest.length === 0
-					? "occurs nowhere in the file"
+					? (describePartialName(lines, symbol, lineNumber) ?? "occurs nowhere in the file")
 					: `nearest: ${nearest.length === 1 ? "line" : "lines"} ${nearest.join(", ")}`;
 			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}; ${hint}`);
 		}
@@ -726,7 +744,8 @@ export async function findSymbolInFile(
 			throw new Error(`Symbol "${symbol}" occurrence ${occurrence} is out of bounds in ${filePath} (found ${seen})`);
 		}
 	}
-	throw new Error(`Symbol "${symbol}" not found in ${filePath}`);
+	const hint = describePartialName(lines, symbol);
+	throw new Error(`Symbol "${symbol}" not found in ${filePath}${hint ? `; ${hint}` : ""}`);
 }
 
 export async function readLocationContext(filePath: string, line: number, contextLines = 1): Promise<string[]> {
