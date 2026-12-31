@@ -34,6 +34,8 @@ export interface ImageContent {
 	detail?: "auto" | "low" | "high" | "original";
 	url?: string;
 	providerFile?: Record<string, unknown>;
+	/** Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store. */
+	original?: string;
 }
 
 /** Inline audio attachment carried in user or tool-result messages. */

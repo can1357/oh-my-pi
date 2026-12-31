@@ -8,8 +8,10 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
+import { nativeRendering } from "@oh-my-pi/pi-tui/host";
 import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+import { loadOriginalImage, parseBlobRef } from "../../../session/blob-store";
 import { resolveBlob, type BlobUse } from "../../blob";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -18,6 +20,8 @@ export interface ImagePart {
 	readonly type?: "image";
 	readonly data: string;
 	readonly mimeType: string;
+	/** Blob ref of the picture `data` was shrunk from (`ImageContent.original`). */
+	readonly original?: string;
 }
 
 const blobIds = new Map<string, string>();
@@ -26,7 +30,23 @@ function imageCacheKey(image: ImagePart): string {
 	return `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 }
 
+/** Resolve the full-quality picture behind `original`, holding or caching it as requested. */
+function originalBlob(original: string, use: BlobUse): string | undefined {
+	const id = parseBlobRef(original);
+	if (!id) return undefined;
+	const cached = getBlob(id);
+	if (cached) return resolveBlob(id, () => cached.bytes, cached.mime, use);
+	const bytes = loadOriginalImage(original);
+	if (!bytes) return undefined;
+	const header = readImageHeaderDimensions(bytes);
+	if (!header) return undefined;
+	return resolveBlob(id, () => bytes, header.mimeType, use);
+}
+
+/** Resolve the picture an image displays: its original on a native host, else its base64 payload. */
 function ensureImageBlob(image: ImagePart, use: BlobUse): string {
+	const original = image.original && nativeRendering() ? originalBlob(image.original, use) : undefined;
+	if (original) return original;
 	const cacheKey = imageCacheKey(image);
 	const id = resolveBlob(blobIds.get(cacheKey), () => Buffer.from(image.data, "base64"), image.mimeType, use);
 	blobIds.set(cacheKey, id);
@@ -43,14 +63,14 @@ export function imageBlobId(image: ImagePart): string {
 	return id;
 }
 
-/** The blob id of a base64 payload (cached without holding a reference). */
+/** The blob id of the picture an image displays (cached without holding a reference). */
 export function imageBlob(image: ImagePart): string {
 	return ensureImageBlob(image, "cache");
 }
 
 /**
- * Hold a base64 payload's blob for the current reactive owner until it reruns or is disposed, or
- * cache it as an evictable blob when called outside any owner.
+ * Hold the picture an image displays for the current reactive owner until it reruns or is disposed,
+ * or cache it as an evictable blob when called outside any owner.
  */
 export function holdImageBlob(image: ImagePart): string {
 	return ensureImageBlob(image, "hold");
@@ -67,6 +87,7 @@ export function holdImageBytes(bytes: Uint8Array, mime: string): string {
 interface ImageSource extends ImagePart {
 	readonly blob: string;
 	readonly size: ImageHeaderDimensions | undefined;
+	readonly native: boolean;
 }
 
 // Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
@@ -172,18 +193,27 @@ export function ImageNode(props: {
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
 	const { image } = props;
+	const native = nativeRendering();
 	let source = imageSources.get(image);
+	const matches =
+		source !== undefined &&
+		source.data === image.data &&
+		source.mimeType === image.mimeType &&
+		source.original === image.original &&
+		source.native === native;
+	const cached = source && matches ? getBlob(source.blob) : undefined;
 	let blob: string;
-	if (source && source.data === image.data && source.mimeType === image.mimeType) {
-		blob = resolveBlob(source.blob, () => Buffer.from(image.data, "base64"), image.mimeType, "hold");
+	if (source && cached) {
+		blob = resolveBlob(source.blob, () => cached.bytes, cached.mime, "hold");
 		if (blob !== source.blob) {
-			source = { data: image.data, mimeType: image.mimeType, blob, size: source.size };
+			const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
+			source = { ...source, blob, size };
 			imageSources.set(image, source);
 		}
 	} else {
 		blob = holdImageBlob(image);
 		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
-		source = { data: image.data, mimeType: image.mimeType, blob, size };
+		source = { data: image.data, mimeType: image.mimeType, original: image.original, native, blob, size };
 		imageSources.set(image, source);
 	}
 	const { size } = source;

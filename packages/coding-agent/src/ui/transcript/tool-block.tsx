@@ -42,6 +42,7 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
@@ -60,7 +61,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { holdImageBytes, imageBlobId, type ImagePart, inlineImageTerm } from "./messages/image";
+import { holdImageBlob, imageBlobId, type ImagePart, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -101,6 +102,7 @@ export interface ToolCallResult extends ToolResult {
 		readonly text?: string;
 		readonly data?: string;
 		readonly mimeType?: string;
+		readonly original?: string;
 	}[];
 }
 
@@ -943,6 +945,8 @@ export interface ImagePlaceholderLink {
 interface ResultImage {
 	readonly data: string;
 	readonly mimeType?: string;
+	/** Blob ref of the picture `data` was shrunk from (`ImageContent.original`). */
+	readonly original?: string;
 }
 
 /**
@@ -953,7 +957,8 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 	if (!result) return [];
 	const images: ResultImage[] = [];
 	for (const block of result.content) {
-		if (block.type === "image" && block.data) images.push({ data: block.data, mimeType: block.mimeType });
+		if (block.type === "image" && block.data)
+			images.push({ data: block.data, mimeType: block.mimeType, original: block.original });
 	}
 	const details = result.details;
 	if (typeof details !== "object" || details === null || !("images" in details) || !Array.isArray(details.images))
@@ -962,9 +967,15 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 		if (typeof image !== "object" || image === null || !("data" in image)) continue;
 		if (typeof image.data !== "string" || !image.data) continue;
 		const mimeType = "mimeType" in image && typeof image.mimeType === "string" ? image.mimeType : undefined;
-		images.push({ data: image.data, mimeType });
+		const original = "original" in image && typeof image.original === "string" ? image.original : undefined;
+		images.push({ data: image.data, mimeType, original });
 	}
 	return images;
+}
+
+/** The image payload a result image draws from. */
+function resultImagePart(image: ResultImage): ImagePart {
+	return { data: image.data, mimeType: image.mimeType ?? "image/png", original: image.original };
 }
 
 /** The placeholders of a result's images, in order, with the images they link to. */
@@ -972,7 +983,7 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 	if (!result) return undefined;
 	const source = readMediaPath(result.details);
 	const links = resultImages(result).map(image => {
-		const part: ImagePart = { data: image.data, mimeType: image.mimeType ?? "image/png" };
+		const part = resultImagePart(image);
 		return {
 			text: imagePlaceholder(image),
 			blob: imageBlobId(part),
@@ -1071,14 +1082,15 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const bytes = Buffer.from(image.data, "base64");
+		const blob = holdImageBlob(resultImagePart(image));
+		const { bytes, mime } = getBlob(blob)!;
 		const size = imageSize(bytes);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={holdImageBytes(bytes, image.mimeType ?? "image/png")}
-				alt={image.mimeType}
+				blob={blob}
+				alt={mime}
 				w={size?.w}
 				h={size?.h}
 			/>
