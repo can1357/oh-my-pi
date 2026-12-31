@@ -102,6 +102,7 @@ describe("async speculative compaction", () => {
 			| "generateHandoffDocument"
 			| "extensionRunner"
 			| "nonMessageTokenSource"
+			| "printMode"
 		>
 	>;
 
@@ -358,6 +359,63 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		expect(events).not.toContain("notes-reminder");
 	});
+
+	it.each([THRESHOLD - 1_000, THRESHOLD + 1_000])(
+		"does not start a summary after a final print answer at %i tokens",
+		async input => {
+			maintenance = createMaintenance({ printMode: true });
+			const compact = stubCompact();
+			const answer = assistantMessage("Done.", model);
+			answer.usage.totalTokens = input;
+			await maintenance.checkCompaction(answer);
+			await maintenance.speculationCompletion();
+			expect(compact).not.toHaveBeenCalled();
+
+			// A later threshold pass still commits a summary.
+			await runThreshold();
+			expect(lastCompaction()?.summary).toBe("summary 1");
+			expect(compact).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("commits an already prepared summary when a print answer crosses the threshold", async () => {
+		maintenance = createMaintenance({ printMode: true });
+		const compact = stubCompact();
+		await arm();
+		const answer = assistantMessage("Done.", model);
+		answer.usage.totalTokens = THRESHOLD + 1_000;
+		await maintenance.checkCompaction(answer);
+		expect(lastCompaction()?.summary).toBe("summary 1");
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it("still runs blocking compaction past the grace cap in print mode", async () => {
+		maintenance = createMaintenance({ printMode: true });
+		const compact = stubCompact();
+		const answer = assistantMessage("Done.", model);
+		answer.usage.totalTokens = THRESHOLD + 8_192;
+		await maintenance.checkCompaction(answer);
+		expect(lastCompaction()?.summary).toBe("summary 1");
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["long-lived session", "print run with a queued follow-up"])(
+		"prepares a summary for the next prompt in a %s",
+		async host => {
+			if (host === "print run with a queued follow-up") {
+				maintenance = createMaintenance({ printMode: true });
+				agent.followUp(userMessage("Continue."));
+			}
+			const compact = stubCompact();
+			const answer = assistantMessage("Done.", model);
+			answer.usage.totalTokens = THRESHOLD - 1_000;
+			await maintenance.checkCompaction(answer);
+			await waitForState("armed");
+			await runThreshold();
+			expect(lastCompaction()?.summary).toBe("summary 1");
+			expect(compact).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("does not call the summarizer below the speculative band, then arms inside it", async () => {
 		const compactSpy = stubCompact();
