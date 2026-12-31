@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude Team seats in the same organization are skipped until reset when Anthropic reports that their shared daily limit is spent ([#25226](https://github.com/can1357/oh-my-pi/issues/25226)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

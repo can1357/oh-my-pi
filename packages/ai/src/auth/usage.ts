@@ -54,6 +54,7 @@ import {
 	isBlockDerivedReport,
 	isCurrentUsageLimit,
 	isUsageLimitExhausted,
+	matchesUsageAccount,
 	scopedUsageLimits,
 	usageReportMetadataValue,
 	usageReportScopeAccountId,
@@ -1199,9 +1200,63 @@ export class UsageService implements UsageApi {
 	 * blocks say ({@link blockUsageReports}).
 	 */
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
+		const withTeamDaily = options?.provider === undefined || options.provider === "anthropic";
+		if (withTeamDaily) await this.#deps.pool.adoptExternalChanges();
 		const reports = await this.#fetchReports(options);
 		const derived = this.#blockReports(reports, options?.provider);
-		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+		const combined = derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+		return withTeamDaily ? this.#withTeamDailyLimits(combined) : combined;
+	}
+
+	/** Overlay Team quota evidence without treating it as a personal usage probe. */
+	#withTeamDailyLimits(reports: UsageReport[] | null): UsageReport[] | null {
+		const provider = "anthropic";
+		const windowId = "team-daily";
+		const limitId = `${provider}:${windowId}`;
+		const now = Date.now();
+		let groups: Map<string, number> | undefined;
+		let result: UsageReport[] | undefined;
+		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			if (credential.type !== "oauth") continue;
+			const resetsAt = this.#deps.blocks.organizationDailyBlockedUntil(provider, id, credential.orgId);
+			if (resetsAt === undefined) continue;
+			const org = credential.orgId?.trim().toLowerCase();
+			const groupId = org ? (groups?.get(org) ?? id) : id;
+			if (org) (groups ??= new Map()).set(org, groupId);
+			const limit: UsageLimit = {
+				id: limitId,
+				label: "Team shared daily limit",
+				scope: { provider, orgId: credential.orgId, windowId, sharedGroup: `${windowId}:${groupId}` },
+				window: { id: windowId, label: "Team daily", resetsAt },
+				amount: { usedFraction: 1, unit: "unknown" },
+				status: "exhausted",
+			};
+			result ??= [...(reports ?? [])];
+			const index = result.findIndex(
+				report =>
+					report.provider === provider &&
+					(report.metadata?.credentialId === id ||
+						matchesUsageAccount(report, credential, { allowOrgOnly: true })),
+			);
+			const report = result[index];
+			if (!report) {
+				result.push({
+					provider,
+					fetchedAt: now,
+					limits: [limit],
+					metadata: {
+						credentialId: id,
+						accountId: credential.accountId,
+						email: credential.email,
+						orgId: credential.orgId,
+						orgName: credential.orgName,
+					},
+				});
+			} else if (!report.limits.some(existing => existing.id === limitId)) {
+				result[index] = { ...report, limits: [...report.limits, limit] };
+			}
+		}
+		return result ?? reports;
 	}
 
 	/**

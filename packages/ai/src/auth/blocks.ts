@@ -37,12 +37,15 @@ export const OAUTH_REFRESH_FAILURE_BLOCK_SCOPE = "oauth-refresh-failure";
 export const ACCOUNT_POLICY_BLOCK_SCOPE = "account-policy";
 /** An organization refused OAuth for this login; even last-resort routing must skip it. */
 export const OAUTH_ORG_POLICY_BLOCK_SCOPE = "oauth-org-policy";
+/** Team-wide daily quota; personal usage reports and re-login cannot lift it. */
+export const ORG_DAILY_BLOCK_SCOPE = "org-daily";
 const PROTECTED_BLOCK_SCOPES = [
 	AUTH_BLOCK_SCOPE,
 	OAUTH_REFRESH_FAILURE_BLOCK_SCOPE,
 	ACCOUNT_POLICY_BLOCK_SCOPE,
 	OAUTH_ORG_POLICY_BLOCK_SCOPE,
 ] as const;
+const NON_HEALABLE_BLOCK_SCOPES = [...PROTECTED_BLOCK_SCOPES, ORG_DAILY_BLOCK_SCOPE];
 
 const MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX = "model-policy:";
 
@@ -181,6 +184,8 @@ export class CredentialBlocks implements BlocksApi {
 	readonly #deps: CredentialBlocksDeps;
 	/** Backoff key (provider:type, optionally scoped) -> credential row id -> live in-memory block. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoff>> = new Map();
+	/** Organization resets indexed once per pool revision, including seats added after the refusal. */
+	#organizationDaily = new Map<string, { generation: number; resets: Map<string, number> }>();
 	/** `provider\0serviceTierBlockScope` -> deadline of a tier refusal against a key with no stored row. */
 	#unstoredKeyRefusals: Map<string, number> = new Map();
 
@@ -330,14 +335,19 @@ export class CredentialBlocks implements BlocksApi {
 		credentialIndex: number,
 		blockScopeOrScopes: string | readonly string[] | undefined = undefined,
 	): number | undefined {
-		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
-		if (credentialId === undefined) return undefined;
-		return this.#blockedUntilById(
-			credentialId,
+		const entry = this.#deps.pool.entries(provider)[credentialIndex];
+		if (!entry) return undefined;
+		const blockedUntil = this.#blockedUntilById(
+			entry.id,
 			providerKey,
 			blockScopeOrScopes,
-			this.#readPersistedCredentialBlockScopes(credentialId, providerKey),
+			this.#readPersistedCredentialBlockScopes(entry.id, providerKey),
 		);
+		const orgReset =
+			entry.credential.type === "oauth" && entry.credential.orgId
+				? this.organizationDailyBlockedUntil(provider, entry.id, entry.credential.orgId)
+				: undefined;
+		return orgReset === undefined ? blockedUntil : Math.max(orgReset, blockedUntil ?? 0);
 	}
 
 	#blockedUntilById(
@@ -350,7 +360,7 @@ export class CredentialBlocks implements BlocksApi {
 		// A request honours its own scope plus any legacy catch-all scope, so a
 		// block written before backoff was scoped still applies to everything.
 		const scopes = [
-			...PROTECTED_BLOCK_SCOPES,
+			...NON_HEALABLE_BLOCK_SCOPES,
 			...(typeof blockScopeOrScopes === "string" ? [blockScopeOrScopes] : (blockScopeOrScopes ?? [])),
 		].filter(scope => scope.length > 0);
 		let blockedUntil = this.#getCredentialBlockedUntilForKey(providerKey, credentialId, nowMs, persistedScopes);
@@ -412,6 +422,53 @@ export class CredentialBlocks implements BlocksApi {
 	isScopeBlocked(provider: string, providerKey: string, credentialIndex: number, blockScope: string): boolean {
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		return credentialId !== undefined && this.#exactBlockedUntil(credentialId, providerKey, blockScope) !== undefined;
+	}
+
+	/** The active team-wide reset, independent of any concurrent personal block. */
+	organizationDailyBlockedUntil(
+		provider: string,
+		credentialId: number,
+		orgId: string | undefined,
+	): number | undefined {
+		const org = orgId?.trim().toLowerCase();
+		if (!org) return this.#exactBlockedUntil(credentialId, providerTypeKey(provider, "oauth"), ORG_DAILY_BLOCK_SCOPE);
+
+		const { pool } = this.#deps;
+		const generation = pool.generation;
+		let indexed = this.#organizationDaily.get(provider);
+		if (indexed?.generation !== generation) {
+			const resets = new Map<string, number>();
+			const providerKey = providerTypeKey(provider, "oauth");
+			for (const { id, credential } of pool.entries(provider)) {
+				const key = credential.type === "oauth" && credential.orgId?.trim().toLowerCase();
+				if (!key) continue;
+				const deadline = this.#exactBlockedUntil(id, providerKey, ORG_DAILY_BLOCK_SCOPE);
+				if (deadline !== undefined && deadline > (resets.get(key) ?? 0)) resets.set(key, deadline);
+			}
+			indexed = { generation, resets };
+			this.#organizationDaily.set(provider, indexed);
+		}
+		const deadline = indexed.resets.get(org);
+		return deadline !== undefined && deadline > Date.now() ? deadline : undefined;
+	}
+
+	/** Persist the daily refusal on the serving row and every known seat of the same organization. */
+	markOrganizationDaily(provider: string, targetIndex: number, blockedUntilMs: number): void {
+		const entries = this.#deps.pool.entries(provider);
+		const target = entries[targetIndex]?.credential;
+		if (target?.type !== "oauth") return;
+
+		this.#organizationDaily.delete(provider);
+		const orgId = target.orgId?.trim().toLowerCase();
+		const providerKey = providerTypeKey(provider, "oauth");
+		for (const [index, { credential }] of entries.entries()) {
+			if (
+				index === targetIndex ||
+				(orgId && credential.type === "oauth" && credential.orgId?.trim().toLowerCase() === orgId)
+			) {
+				this.mark(provider, providerKey, index, blockedUntilMs, ORG_DAILY_BLOCK_SCOPE, true);
+			}
+		}
 	}
 
 	/**
@@ -501,7 +558,7 @@ export class CredentialBlocks implements BlocksApi {
 		deadline: number,
 	): boolean {
 		const scopes = [
-			...PROTECTED_BLOCK_SCOPES,
+			...NON_HEALABLE_BLOCK_SCOPES,
 			...(typeof blockScopeOrScopes === "string" ? [blockScopeOrScopes] : (blockScopeOrScopes ?? [])),
 		].filter(scope => scope.length > 0);
 		for (const key of [providerKey, ...scopes.map(scope => scopedBackoffKey(providerKey, scope))]) {
@@ -697,12 +754,20 @@ export class CredentialBlocks implements BlocksApi {
 		blockScopeOrScopes: string | readonly string[] | undefined,
 	): boolean {
 		if (!this.supportsHealing(provider)) return false;
-		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
-		if (credentialId === undefined) return false;
+		const entry = this.#deps.pool.entries(provider)[credentialIndex];
+		if (!entry) return false;
+		const { id: credentialId, credential } = entry;
+		if (
+			credential.type === "oauth" &&
+			credential.orgId &&
+			this.organizationDailyBlockedUntil(provider, credentialId, credential.orgId) !== undefined
+		) {
+			return false;
+		}
 		// One persisted read serves the protected-scope, global, and requested checks.
 		const persistedScopes = this.#readPersistedCredentialBlockScopes(credentialId, providerKey);
 		if (
-			PROTECTED_BLOCK_SCOPES.some(
+			NON_HEALABLE_BLOCK_SCOPES.some(
 				scope => this.#exactBlockedUntil(credentialId, providerKey, scope, persistedScopes) !== undefined,
 			)
 		)

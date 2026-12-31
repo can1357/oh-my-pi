@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import {
@@ -25,6 +26,7 @@ import {
 	runUsageCommand,
 	type UsagePolicyDiagnosticsOptions,
 } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
@@ -1255,6 +1257,51 @@ describe("omp usage account policy", () => {
 		expect(codex?.provider).toBe("openai-codex");
 		expect(codex).not.toHaveProperty("policy");
 		expect(out.stdout.includes("main@example.test")).toBe(!redact);
+	});
+
+	it.each([false, true])("shows the Team daily reset when personal usage is unavailable (json: %p)", async json => {
+		const authStorage = memoryAuthStorage({ usageFetch: fakeFetch(async () => new Response(null, { status: 404 })) });
+		await authStorage.credentials.set("anthropic", [
+			oauth("team-first", { email: "first@example.test", orgId: "team-org" }),
+			oauth("team-second", { email: "second@example.test", orgId: "team-org" }),
+		]);
+		const [first] = authStorage.credentials.list("anthropic");
+		const response = new ProviderHttpError("You've reached your team's shared daily usage limit.", 429, {
+			headers: new Headers({ "retry-after": "21600" }),
+		});
+		const before = Date.now();
+		await authStorage.limits.rotate("anthropic", undefined, { error: response, credentialId: first.id });
+		if (!json) {
+			const reports = (await authStorage.usage.reports({ provider: "anthropic" })) ?? [];
+			const terminalText = stripVTControlCharacters(renderUsageReports(reports, currentTheme(), Date.now(), 120));
+			expect(terminalText).toContain("Team shared daily limit");
+			expect(terminalText).toMatch(/[56]h/);
+		}
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+
+		await runUsageCommand({ provider: "anthropic", json, redact: true, noExtensions: true });
+		expect(out.stdout).not.toContain("team-org");
+		if (json) {
+			const payload: {
+				reports: UsageReport[];
+				capacity: Record<string, Array<{ accounts: number; remainingAccounts: number }>>;
+			} = JSON.parse(out.stdout);
+			const limits = payload.reports.flatMap(report => report.limits);
+			expect(limits.map(limit => [limit.label, limit.status])).toEqual([
+				["Team shared daily limit", "exhausted"],
+				["Team shared daily limit", "exhausted"],
+			]);
+			for (const limit of limits) {
+				expect(limit.window?.resetsAt).toBeGreaterThanOrEqual(before + 6 * HOUR);
+				expect(limit.window?.resetsAt).toBeLessThanOrEqual(Date.now() + 6 * HOUR);
+			}
+			expect(payload.capacity.anthropic).toEqual([expect.objectContaining({ accounts: 1, remainingAccounts: 0 })]);
+		} else {
+			const text = stripVTControlCharacters(out.stdout);
+			expect(text).toContain("Team shared daily limit");
+			expect(text).toMatch(/resets in [56]h/);
+		}
 	});
 
 	it.each([

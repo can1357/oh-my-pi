@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
 import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, OAuthCredential, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -461,6 +461,43 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
+		});
+
+		it("blocks the Team that sent a delayed daily limit, not the current session pin", async () => {
+			const auth = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
+			try {
+				const login = (accountId: string, orgId: string): OAuthCredential => ({
+					type: "oauth",
+					accountId,
+					orgId,
+					access: `access-${accountId}`,
+					refresh: `refresh-${accountId}`,
+					expires: Date.now() + 3_600_000,
+				});
+				await auth.credentials.set(model.provider, [
+					login("a", "team"),
+					login("b", "team"),
+					login("other", "other"),
+				]);
+				const [failedSeat, sibling, unrelated] = auth.credentials.list(model.provider);
+				const host = createHost(model);
+				host.modelRegistry = new ModelRegistry(auth, tempDir.join("models.yml"), { settings: host.settings });
+				auth.sessions.pin(model.provider, host.sessionId(), unrelated.id);
+				const failed = msg([], {
+					credentialId: failedSeat.id,
+					errorStatus: 429,
+					errorMessage: "You've reached your team's shared daily usage limit. retry-after-ms=22011000",
+				});
+				await new TurnRecovery(host).recordUsageLimitOutcome(failed);
+
+				auth.sessions.pin(model.provider, "child", sibling.id);
+				expect(await auth.keys.get(model.provider, "child", { modelId: model.id })).toBe("access-other");
+				expect(
+					(await auth.usage.reports({ provider: model.provider }))?.map(report => report.metadata?.accountId),
+				).toEqual(["a", "b"]);
+			} finally {
+				auth.close();
+			}
 		});
 
 		it("ignores old-provider quota policy when the model changes during marking", async () => {

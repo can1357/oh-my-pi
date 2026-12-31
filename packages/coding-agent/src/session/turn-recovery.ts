@@ -502,6 +502,7 @@ type RetryPolicyOptions = {
 };
 
 type UsageLimitOutcome = {
+	organizationDailyResetAtMs?: number;
 	switchedCredential: boolean;
 	retryAfterMs: number;
 	retryAtMs: number | undefined;
@@ -1188,7 +1189,11 @@ export class TurnRecovery {
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
 			const errorMessage = message.errorMessage || "Unknown error";
-			const parsedRetryAfterMs = this.#parseRetryAfterMsFromError(errorMessage);
+			const organizationDailyResetAtMs = AIError.anthropicTeamDailyResetAt(activeModel.provider, message);
+			const parsedRetryAfterMs =
+				organizationDailyResetAtMs === undefined
+					? this.#parseRetryAfterMsFromError(errorMessage)
+					: Math.max(0, organizationDailyResetAtMs - Date.now());
 			const retryAfterMs = parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage));
 			recorded = (async (): Promise<UsageLimitOutcome> => {
 				// This runs on the agent_end path: a stalled usage report or
@@ -1206,12 +1211,16 @@ export class TurnRecovery {
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
 							modelScoped: AIError.isModelScopedLimit(message),
+							...(organizationDailyResetAtMs === undefined
+								? {}
+								: { organizationDailyResetAtMs, credentialId: message.credentialId }),
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
 						},
 					);
 					const recordedOutcome: UsageLimitOutcome = {
+						organizationDailyResetAtMs,
 						switchedCredential: outcome.switched,
 						retryAfterMs,
 						retryAtMs: outcome.retryAtMs,
@@ -1225,6 +1234,7 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
 					const recordedOutcome: UsageLimitOutcome = {
+						organizationDailyResetAtMs,
 						switchedCredential: false,
 						retryAfterMs,
 						retryAtMs: undefined,
@@ -3723,7 +3733,12 @@ export class TurnRecovery {
 						sessionId: this.#host.sessionId(),
 					})
 				: undefined;
-		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		let parsedRetryAfterMs =
+			recordedUsageLimitOutcome?.organizationDailyResetAtMs !== undefined
+				? Math.max(0, recordedUsageLimitOutcome.organizationDailyResetAtMs - Date.now())
+				: staleUsageLimit
+					? undefined
+					: this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
 			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
@@ -3770,7 +3785,7 @@ export class TurnRecovery {
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
-			if (!rotated) {
+			if (!rotated && recordedUsageLimitOutcome.organizationDailyResetAtMs === undefined) {
 				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;

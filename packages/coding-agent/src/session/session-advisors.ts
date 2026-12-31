@@ -2367,7 +2367,14 @@ export class SessionAdvisors {
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
 
-		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		const organizationDailyResetAtMs = AIError.anthropicTeamDailyResetAt(
+			currentModel.provider,
+			assistantFailure ?? error,
+		);
+		const retryAfterMs =
+			organizationDailyResetAtMs === undefined
+				? extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl)
+				: Math.max(0, organizationDailyResetAtMs - Date.now());
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
 			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
@@ -2385,6 +2392,8 @@ export class SessionAdvisors {
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
 					modelScoped: AIError.isModelScopedLimit(assistantFailure ?? error),
+					organizationDailyResetAtMs,
+					credentialId: assistantFailure?.credentialId,
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,

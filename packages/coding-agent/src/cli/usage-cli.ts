@@ -543,6 +543,7 @@ function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefin
  */
 export function computeProviderWindowStats(reports: UsageReport[]): ProviderWindowStat[] {
 	const buckets = new Map<string, { window: string; durationMs?: number; meter?: string; fractions: number[] }>();
+	let countedOrganizations: Set<string> | undefined;
 	for (const report of reports) {
 		const accountMax = new Map<string, number>();
 		for (const limit of report.limits) {
@@ -553,6 +554,12 @@ export function computeProviderWindowStats(reports: UsageReport[]): ProviderWind
 				durationMs !== undefined ? `d:${durationMs}` : (limit.scope.windowId ?? limit.window?.label ?? limit.label);
 			const meter = meterForLimit(report, limit);
 			const key = meter === undefined ? windowKey : `m:${meter}\0${windowKey}`;
+			if (limit.scope.orgId && limit.scope.sharedGroup) {
+				const orgKey = `${key}\0${limit.scope.orgId.toLowerCase()}\0${limit.scope.sharedGroup}`;
+				countedOrganizations ??= new Set();
+				if (countedOrganizations.has(orgKey)) continue;
+				countedOrganizations.add(orgKey);
+			}
 			const previous = accountMax.get(key);
 			if (previous === undefined || fraction > previous) accountMax.set(key, fraction);
 			if (!buckets.has(key)) {

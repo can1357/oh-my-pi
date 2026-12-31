@@ -1410,17 +1410,20 @@ export class CredentialSelector {
 		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
 			return undefined;
 		}
-		if (
-			allowBlocked &&
-			this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, OAUTH_ORG_POLICY_BLOCK_SCOPE)
-		) {
-			return undefined;
-		}
 		// Capture the row id once, immediately after #prepareOAuthCredentialForRequest
 		// resynced selection.index from the store. A concurrent disable during the
 		// usage/refresh awaits below can shift positional indices, so every later
 		// refresh / persist / CAS-disable addresses the row by this stable id.
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
+		if (
+			allowBlocked &&
+			(this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, OAUTH_ORG_POLICY_BLOCK_SCOPE) ||
+				(credentialId !== undefined &&
+					this.#deps.blocks.organizationDailyBlockedUntil(provider, credentialId, selection.credential.orgId) !==
+						undefined))
+		) {
+			return undefined;
+		}
 
 		const planGate = providedPlanGate ?? this.#deps.strategies(provider)?.planGate?.({ modelId: options?.modelId });
 		const hasPlanRequirement = planGate !== undefined;
@@ -1492,6 +1495,14 @@ export class CredentialSelector {
 					usageChecked = true;
 				}
 				if (rejectsUsage(usage)) return undefined;
+			}
+			// Another session can observe the shared refusal during this request's token lookup.
+			if (
+				credentialId !== undefined &&
+				this.#deps.blocks.organizationDailyBlockedUntil(provider, credentialId, updated.orgId) !== undefined
+			) {
+				usageOptions.onRefused?.("blocked");
+				return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {

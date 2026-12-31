@@ -1,11 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import {
-	type AuthCredentialStore,
-	AuthStorage,
-	REMOTE_REFRESH_SENTINEL,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage, REMOTE_REFRESH_SENTINEL, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { diskAuthFixture, oauthCredential, seededAuthStore } from "./helpers/uai1";
@@ -109,13 +104,6 @@ describe("anthropic org-scoped credential identity", () => {
 	});
 });
 
-function makeStore(
-	rows: StoredAuthCredential[],
-	getCredentialBlock?: AuthCredentialStore["getCredentialBlock"],
-	updateAuthCredential?: AuthCredentialStore["updateAuthCredential"],
-) {
-	return seededAuthStore(rows, { getCredentialBlock, ...(updateAuthCredential ? { updateAuthCredential } : {}) });
-}
 function oauthRow(
 	id: number,
 	orgId?: string,
@@ -169,7 +157,7 @@ describe("anthropic usage report dedupe partitions by org", () => {
 
 	it("keeps reports from two orgs on one email separate and attributes each to its org", async () => {
 		storage = new AuthStorage(
-			makeStore([oauthRow(1, TEAM_ORG, "Team Workspace"), oauthRow(2, MAX_ORG, "Personal Max")]),
+			seededAuthStore([oauthRow(1, TEAM_ORG, "Team Workspace"), oauthRow(2, MAX_ORG, "Personal Max")]),
 			{
 				usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
 			},
@@ -191,7 +179,7 @@ describe("anthropic usage report dedupe partitions by org", () => {
 		// account fallback these two reports would either merge or lose their
 		// dedupe identity entirely when the email cannot be recovered.
 		storage = new AuthStorage(
-			makeStore([
+			seededAuthStore([
 				oauthRow(1, TEAM_ORG, "Team Workspace", { omitEmail: true }),
 				oauthRow(2, MAX_ORG, "Personal Max", { omitEmail: true }),
 			]),
@@ -216,7 +204,7 @@ describe("anthropic usage report dedupe partitions by org", () => {
 		// Regression: the real Claude usage path stamps orgId from the
 		// `anthropic-organization-id` response header, so the orgName fallback
 		// must apply independently of the orgId fallback.
-		storage = new AuthStorage(makeStore([oauthRow(1, TEAM_ORG, "Team Workspace")]), {
+		storage = new AuthStorage(seededAuthStore([oauthRow(1, TEAM_ORG, "Team Workspace")]), {
 			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
 		});
 		await storage.credentials.reload();
@@ -233,7 +221,7 @@ describe("anthropic usage report dedupe partitions by org", () => {
 	});
 
 	it("still merges org-less reports with the same email into one row", async () => {
-		storage = new AuthStorage(makeStore([oauthRow(1), oauthRow(2)]), {
+		storage = new AuthStorage(seededAuthStore([oauthRow(1), oauthRow(2)]), {
 			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
 		});
 		await storage.credentials.reload();
@@ -266,8 +254,10 @@ describe("broker-backed refresh row addressing", () => {
 		});
 		const updates: number[] = [];
 		storage = new AuthStorage(
-			makeStore([teamRow, maxRow], id => {
-				updates.push(id);
+			seededAuthStore([teamRow, maxRow], {
+				updateAuthCredential(id) {
+					updates.push(id);
+				},
 			}),
 			{
 				usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),

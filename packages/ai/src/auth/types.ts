@@ -841,6 +841,8 @@ export type MarkUsageLimitOptions = {
 	 * usage-report window.
 	 */
 	modelScoped?: boolean;
+	/** An explicit organization-wide daily refusal, with its provider-stated reset (epoch ms). */
+	organizationDailyResetAtMs?: number;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;

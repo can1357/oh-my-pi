@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { extractProviderRetryHint, getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { ProviderHttpError } from "./classes";
 import {
 	classify,
@@ -76,6 +77,32 @@ export function isInvalidatedOAuthTokenError(error: unknown): boolean {
 	}
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
 	return message !== undefined && INVALIDATED_OAUTH_TOKEN_PATTERN.test(message);
+}
+
+const ANTHROPIC_TEAM_DAILY_LIMIT = /\byou(?:'|’)ve reached your team(?:'|’)s shared daily usage limit\b/i;
+const ANTHROPIC_TEAM_RESET = /\bit resets on ([a-z]+ \d{1,2}) at (\d{2}:\d{2}) UTC\b/i;
+const DAY_MS = 24 * 60 * 60_000;
+
+/** Read the reset from Anthropic's explicit team-wide daily 429, never a personal or transient throttle. */
+export function anthropicTeamDailyResetAt(provider: string, error: unknown): number | undefined {
+	if (provider !== "anthropic") return undefined;
+	const { status, message } = upstreamFailure(error);
+	if (status !== 429 || !message || !ANTHROPIC_TEAM_DAILY_LIMIT.test(message)) return undefined;
+
+	const now = Date.now();
+	const retryAfterMs =
+		getRetryAfterMsFromHeaders(getHeadersFromError(error)) ?? extractProviderRetryHint(provider, message);
+	if (retryAfterMs !== undefined) return retryAfterMs > 0 ? now + retryAfterMs : undefined;
+
+	// Anthropic also states the UTC reset without a year. A daily cap can
+	// cross New Year's Eve, but a date more than one day away is not its reset.
+	const reset = ANTHROPIC_TEAM_RESET.exec(message);
+	if (!reset) return undefined;
+	const year = new Date(now).getUTCFullYear();
+	const parse = (y: number) => Date.parse(`${reset[1]} ${y} ${reset[2]}:00 UTC`);
+	let at = parse(year);
+	if (at <= now) at = parse(year + 1);
+	return at > now && at - now <= DAY_MS ? at : undefined;
 }
 
 /** Whether Anthropic explicitly refused OAuth for the account's organization, not just this request. */

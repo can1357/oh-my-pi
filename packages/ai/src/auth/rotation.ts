@@ -16,6 +16,7 @@ import {
 	modelAccountPolicyBlockScope,
 	modelUsageLimitBlockScope,
 	OAUTH_ORG_POLICY_BLOCK_SCOPE,
+	ORG_DAILY_BLOCK_SCOPE,
 	providerTypeKey,
 	serviceTierBlockScope,
 } from "./blocks";
@@ -243,7 +244,9 @@ export class RateLimits implements LimitsApi {
 			targetId !== undefined && priorBlockedUntilMs !== undefined
 				? this.#deps.blocks.isTimed(routing.providerKey, routing.blockScope, targetId, priorBlockedUntilMs)
 				: false;
-		if (targetIndex >= 0) {
+		if (routing.blockScope === ORG_DAILY_BLOCK_SCOPE) {
+			this.#deps.blocks.markOrganizationDaily(provider, targetIndex, blockedUntil);
+		} else if (targetIndex >= 0) {
 			this.#deps.blocks.mark(
 				provider,
 				routing.providerKey,
@@ -405,9 +408,14 @@ export class RateLimits implements LimitsApi {
 		// A limit stated for the requested model alone blocks only that model; the
 		// account keeps serving its other models and must not read as depleted.
 		const modelLimitScope = options?.modelScoped ? modelUsageLimitBlockScope(options.modelId) : undefined;
-		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId, modelLimitScope);
-		const now = Date.now();
-		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
+		const orgReset = credentialType === "oauth" ? options?.organizationDailyResetAtMs : undefined;
+		const routing = this.#credentialBlockRouting(
+			provider,
+			credentialType,
+			options?.modelId,
+			orgReset === undefined ? modelLimitScope : ORG_DAILY_BLOCK_SCOPE,
+		);
+		const requestedBlockedUntilMs = orgReset ?? Date.now() + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
 		let blockedUntil = requestedBlockedUntilMs;
 		// Heuristic/default fallbacks are guesses; provider-stated hints and
 		// report-derived extensions are timed.
@@ -420,9 +428,8 @@ export class RateLimits implements LimitsApi {
 		// independently of whether the report extends the hint so a shorter
 		// authoritative window still counts as provider timing.
 		let reportResetAtMs: number | undefined;
-		// The account's usage report cannot extend a model-only limit: its windows
-		// measure the whole account, which this refusal says still has quota.
-		if (target && routing.strategy && modelLimitScope === undefined) {
+		// Personal windows cannot revise a model-only or organization-wide deadline.
+		if (routing.strategy && modelLimitScope === undefined && orgReset === undefined) {
 			const report = await raceSignal(
 				this.#deps.usage.known(provider, target.credential, options),
 				options?.signal,
@@ -611,6 +618,7 @@ export class RateLimits implements LimitsApi {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,
 				modelScoped: AIError.isModelScopedLimit(error),
+				organizationDailyResetAtMs: AIError.anthropicTeamDailyResetAt(provider, error),
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
 				apiKey: options?.apiKey,
