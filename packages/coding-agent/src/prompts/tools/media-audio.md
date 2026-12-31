@@ -2,6 +2,10 @@ Generate, separate, isolate, and edit non-speech audio (SFX, music, stems, foley
 
 All methods return `{ files: [{ path, size, contentType?, field? }], model, provider?, jobId?, adjustments?, raw? }`; `separate` also returns `stems` keyed by output field (`vocals`, `drums`, `target`, `residual`, …). File inputs accept a local path, `{ path }` (e.g. `res.files[0]`), or an `https://` URL. Shared options on every method: `outputPath` (file or `dir/`; extension infers `format`), `format`, `bitrate`, `model` (`fal/<slug>`), `silent`, `extra` (raw model-specific fields).
 
+{% if not hosted_audio %}
+**Stencil Cloud audio is not available here, so the `fal/` models and defaults below do not apply.** Always pass a `model` from `media.job.models("", { kind: "audio" })`. Only `music` and `sfx` may omit it, when the user set the `music` or `audio` role.
+{% endif %}
+
 - `media.audio.sfx(prompt, opts?)` — sound effects and foley. Default `fal/elevenlabs/sound-effects/v2` (0.5–22s, `loop`, `promptInfluence`); `duration` > 22s auto-routes to `fal/stable-audio-3/small/sfx/text-to-audio` (≤120s).
   - Options: `duration` (seconds or `"8s"`/`"500ms"`), `loop`, `promptInfluence` (0–1), `negativePrompt`, `expandPrompt`, `seed`, `guidance`, `steps`, `fps`, `loras` (`[{ path, scale? }]`).
 - `media.audio.music(prompt, opts?)` — generate music. Default `fal/elevenlabs/music` (3–600s, `force_instrumental`; no lyrics field); `lyrics` → `fal/minimax-music/v2.6`; `image` → `fal/lyria3`; `referenceAudio` → `fal/minimax-music` (reference song >15s `.wav`/`.mp3`).

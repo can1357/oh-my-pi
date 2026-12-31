@@ -1965,12 +1965,17 @@ describe("media.video", () => {
 
 	describe("help template", () => {
 		it("shows all six actions for hosted video and only gen for OpenRouter-only sessions", () => {
-			const hosted = prompt.render(mediaVideoDocumentation, { hosted_video: true, openrouter_video: false });
+			const hosted = prompt.render(mediaVideoDocumentation, {
+				hosted_video: true,
+				extension_video: false,
+				openrouter_video: false,
+			});
 			for (const method of ["gen", "edit", "extend", "upscale", "lipsync", "interpolate"]) {
 				expect(hosted).toContain(`media.video.${method}(`);
 			}
 			const openrouter = prompt.render(mediaVideoDocumentation, {
 				hosted_video: false,
+				extension_video: false,
 				openrouter_video: true,
 			});
 			expect(openrouter).toContain("media.video.gen(");
