@@ -639,6 +639,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_local_files",
+				"doc": "The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.",
+				"params": null,
+				"result": "GetLocalFilesResult",
+				"nullable": false,
+				"unwrap": "files",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "resolve_local_file",
+				"doc": "The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.",
+				"params": "ResolveLocalFileParams",
+				"result": "ResolveLocalFileResult",
+				"nullable": false,
+				"unwrap": "path",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "export_html",
 				"doc": "Export the session as HTML; returns the written path.",
 				"params": "ExportHtmlParams",
@@ -3910,6 +3932,34 @@
 				"categories"
 			],
 			"description": "Context usage by the categories of the `/context` panel."
+		},
+		"LocalFile": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"description": "Path inside the session's `local://` folder, separated by `/`."
+				},
+				"url": {
+					"type": "string",
+					"description": "Its `local://` address, encoded for `resolve_local_file`."
+				},
+				"size": {
+					"type": "integer",
+					"description": "Bytes."
+				},
+				"mtimeMs": {
+					"type": "number",
+					"description": "Last change, in epoch milliseconds."
+				}
+			},
+			"required": [
+				"name",
+				"url",
+				"size",
+				"mtimeMs"
+			],
+			"description": "A file in the session's `local://` folder."
 		},
 		"MessagesPage": {
 			"type": "object",
@@ -7858,6 +7908,43 @@
 			"required": [
 				"held",
 				"unknown"
+			]
+		},
+		"GetLocalFilesResult": {
+			"type": "object",
+			"properties": {
+				"files": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/LocalFile"
+					}
+				}
+			},
+			"required": [
+				"files"
+			]
+		},
+		"ResolveLocalFileParams": {
+			"type": "object",
+			"properties": {
+				"target": {
+					"type": "string",
+					"description": "A `local://` address, or a file name as the user typed it."
+				}
+			},
+			"required": [
+				"target"
+			]
+		},
+		"ResolveLocalFileResult": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"path"
 			]
 		},
 		"ExportHtmlParams": {

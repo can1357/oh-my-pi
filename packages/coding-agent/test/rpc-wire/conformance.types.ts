@@ -54,6 +54,7 @@ import type {
 	RpcLivePhaseFrame,
 	RpcLiveTranscriptFrame,
 	RpcLoopUpdatedFrame,
+	RpcLocalFile,
 	RpcOpenSessionResult,
 	RpcPromptError,
 	RpcPromptResultFrame,
@@ -300,6 +301,7 @@ export type State = Assert<
 		contextBreakdown: Outbound<ContextCategoryBreakdown, Wire.ContextCategoryBreakdown>;
 		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
 		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
+		localFile: Outbound<RpcLocalFile, Wire.LocalFile>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;

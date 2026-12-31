@@ -1086,6 +1086,19 @@ class ContextCategoryBreakdown:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class LocalFile:
+    """A file in the session's `local://` folder."""
+    name: str
+    """Path inside the session's `local://` folder, separated by `/`."""
+    url: str
+    """Its `local://` address, encoded for `resolve_local_file`."""
+    size: int
+    """Bytes."""
+    mtime_ms: float
+    """Last change, in epoch milliseconds."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class MessagesPage:
     messages: tuple[AgentMessage, ...]
     total_messages: int
@@ -2780,6 +2793,16 @@ def parse_context_category_breakdown(value: object, path: str = "ContextCategory
     )
 
 
+def parse_local_file(value: object, path: str = "LocalFile") -> LocalFile:
+    payload = expect_object(value, path)
+    return LocalFile(
+        name=required(payload, "name", decode_str, path),
+        url=required(payload, "url", decode_str, path),
+        size=required(payload, "size", decode_int, path),
+        mtime_ms=required(payload, "mtimeMs", decode_float, path),
+    )
+
+
 def parse_messages_page(value: object, path: str = "MessagesPage") -> MessagesPage:
     payload = expect_object(value, path)
     return MessagesPage(
@@ -4320,6 +4343,17 @@ class WireClient:
         params["sessionIds"] = list(session_ids)
         return parse_get_session_lease_result(self._command("get_session_lease", params), "get_session_lease")
 
+    def get_local_files(self) -> tuple[LocalFile, ...]:
+        """The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("get_local_files", params), "get_local_files"), "files", array(parse_local_file), "get_local_files")
+
+    def resolve_local_file(self, target: str) -> str:
+        """The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything."""
+        params: dict[str, object] = {}
+        params["target"] = target
+        return required(expect_object(self._command("resolve_local_file", params), "resolve_local_file"), "path", decode_str, "resolve_local_file")
+
     def export_html(self, output_path: str | Path | None = None) -> Path:
         """Export the session as HTML; returns the written path."""
         params: dict[str, object] = {}
@@ -4829,6 +4863,7 @@ __all__ = [
     "LivePhaseEvent",
     "LiveRole",
     "LiveTranscriptEvent",
+    "LocalFile",
     "LoginProvider",
     "LogoutAccount",
     "LogoutAccountConnection",
@@ -5043,6 +5078,7 @@ __all__ = [
     "parse_live_levels_event",
     "parse_live_phase_event",
     "parse_live_transcript_event",
+    "parse_local_file",
     "parse_login_provider",
     "parse_logout_account",
     "parse_logout_account_connection",

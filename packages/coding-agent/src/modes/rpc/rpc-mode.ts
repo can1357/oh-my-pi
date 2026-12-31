@@ -60,6 +60,9 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
+import { listLocalFiles } from "../../internal-urls";
+import { sessionLocalProtocolOptions } from "../../internal-urls/context";
+import { encodeLocalPath, resolveLocalEditorTarget } from "../local-file-editor";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import { computeSessionContextCategories } from "../../session/context-view";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
@@ -3290,6 +3293,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "get_session_lease", "sessionIds must be an array of strings");
 				}
 				return success(id, "get_session_lease", probeSessionLeases(sessionIds));
+			}
+
+			case "get_local_files": {
+				const files = await listLocalFiles(sessionLocalProtocolOptions(session.sessionManager));
+				return success(id, "get_local_files", {
+					files: files.map(({ name, size, mtimeMs }) => ({
+						name,
+						url: `local://${encodeLocalPath(name)}`,
+						size,
+						mtimeMs,
+					})),
+				});
+			}
+
+			case "resolve_local_file": {
+				if (typeof command.target !== "string") {
+					return error(id, "resolve_local_file", "`target` must be a string.");
+				}
+				const { path } = await resolveLocalEditorTarget(
+					command.target,
+					sessionLocalProtocolOptions(session.sessionManager),
+				);
+				return success(id, "resolve_local_file", { path });
 			}
 
 			case "export_html": {

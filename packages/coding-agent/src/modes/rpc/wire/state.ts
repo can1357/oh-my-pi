@@ -474,6 +474,15 @@ export const stateDefs = {
 		},
 		"Context usage by the categories of the `/context` panel.",
 	),
+	LocalFile: doc(
+		{
+			name: doc("string", "Path inside the session's `local://` folder, separated by `/`."),
+			url: doc("string", "Its `local://` address, encoded for `resolve_local_file`."),
+			size: doc("number.integer", "Bytes."),
+			mtimeMs: doc("number", "Last change, in epoch milliseconds."),
+		},
+		"A file in the session's `local://` folder.",
+	),
 	MessagesPage: {
 		messages: "AgentMessage[]",
 		totalMessages: "number.integer",

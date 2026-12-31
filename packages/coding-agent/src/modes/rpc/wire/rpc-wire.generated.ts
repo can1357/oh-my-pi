@@ -890,6 +890,18 @@ export interface ContextCategoryBreakdown {
 	thresholdTokens?: number;
 }
 
+/** A file in the session's `local://` folder. */
+export interface LocalFile {
+	/** Path inside the session's `local://` folder, separated by `/`. */
+	name: string;
+	/** Its `local://` address, encoded for `resolve_local_file`. */
+	url: string;
+	/** Bytes. */
+	size: number;
+	/** Last change, in epoch milliseconds. */
+	mtimeMs: number;
+}
+
 export interface MessagesPage {
 	messages: AgentMessage[];
 	totalMessages: number;
@@ -2113,6 +2125,19 @@ export interface GetSessionLeaseResult {
 	unknown: string[];
 }
 
+export interface GetLocalFilesResult {
+	files: LocalFile[];
+}
+
+export interface ResolveLocalFileParams {
+	/** A `local://` address, or a file name as the user typed it. */
+	target: string;
+}
+
+export interface ResolveLocalFileResult {
+	path: string;
+}
+
 export interface ExportHtmlParams {
 	outputPath?: string;
 }
@@ -2303,6 +2328,8 @@ export interface RpcWireCommands {
 	get_session_stats: { params: undefined; result: SessionStats };
 	get_context_breakdown: { params: undefined; result: ContextCategoryBreakdown };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
+	get_local_files: { params: undefined; result: GetLocalFilesResult };
+	resolve_local_file: { params: ResolveLocalFileParams; result: ResolveLocalFileResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };
 	branch: { params: BranchParams; result: BranchResult };
