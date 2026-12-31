@@ -6033,7 +6033,6 @@ dependencies = [
  "tempfile",
  "tiktoken-rs",
  "tiny-skia",
- "tokenizers",
  "tokio",
  "tokio-util",
  "ttf-parser",

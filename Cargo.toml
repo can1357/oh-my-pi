@@ -440,7 +440,6 @@ xutf = "2.4.1"
 zstd = "0.14"
 fancy-regex = "0.19"
 tiktoken-rs = "0.12"
-tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Version Control (in-process git + jujutsu)

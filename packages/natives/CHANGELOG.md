@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The first `countTokens(..., Encoding.Gemma4)` call (Gemini 3.1 and 3.5) no longer blocks the JS thread for hundreds of milliseconds: the tokenizer loads more than 10 times faster and takes about 110 MB less memory.
+
 ### Fixed
 
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
