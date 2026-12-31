@@ -128,6 +128,33 @@ describe("browsing predicted follow-ups", () => {
 		expect(sent).toEqual([]);
 	});
 
+	test("Vim Normal keeps pending commands and history ahead of browsing", () => {
+		const { composer, type, sent } = make({ vim: true, history: ["previous request"] });
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\x1b", "d", down);
+		expect(composer.completing()).toBe(false);
+		type("k");
+		expect(composer.text()).toBe("previous request");
+		type(down);
+		expect(composer.text()).toBe("");
+		expect(composer.completing()).toBe(false);
+		type(down, down, "\r");
+		expect(composer.text()).toBe(choices[1]!);
+		expect(sent).toEqual([]);
+	});
+
+	test("a narrow composer keeps the ghost instead of a clipped count or an invisible hit", () => {
+		const { composer, type } = make();
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		for (const width of [16, 24]) {
+			const frame = paintNode(corpusEnvironment("dark"), composer.node, width);
+			expect(plainRows([...frame.rows]).join("")).toContain("run the");
+			expect(frame.hits?.some(hit => hit.act === "composer.predictions")).not.toBe(true);
+		}
+		type(down, down, "\t");
+		expect(composer.text()).toBe(choices[1]!);
+	});
+
 	test("a narrow picker keeps the selected ending visible when suggestions share a prefix", () => {
 		const { composer, type, sent } = make();
 		const offers = ["staging", "production", "development", "the backup"].map(

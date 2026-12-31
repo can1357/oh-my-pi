@@ -4,7 +4,7 @@
 
 ### Added
 
-- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer or click the suggestion count to compare follow-ups before inserting one.
+- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer to compare follow-ups before inserting one. With mouse support, you can also click the count.
 
 ### Changed
 

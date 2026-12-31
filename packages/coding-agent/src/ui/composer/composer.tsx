@@ -2658,7 +2658,18 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			// Let the advertised Down key open the list before Vim translates it to j.
+			// A pending operator or a step back through history still belongs to Vim.
+			if (
+				!open &&
+				vim.mode() === "normal" &&
+				!vim.pendingText() &&
+				this.#historyIndex === -1 &&
+				bindings.matches(key, "tui.editor.cursorDown") &&
+				this.#historyDown()
+			)
+				return true;
+			// An open menu owns its navigation keys before Vim treats them as motions.
 			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;

@@ -1658,7 +1658,8 @@ export const cfgComposerPredictionAlternatives = register({
 		label: "Prediction Alternatives",
 		get description() {
 			const down = actionKey("tui.editor.cursorDown");
-			return `Ask for up to four distinct predictions in the same request, most likely first. With an empty draft, ${down ? `press ${down} or ` : ""}click the count to browse. Picking a suggestion inserts it without sending`;
+			const browse = down ? `Press ${down} in the empty composer to browse. ` : "";
+			return `Ask for up to four predictions in one request, most likely first. ${browse}With mouse support, click the count to browse. Picking a suggestion inserts it without sending`;
 		},
 		condition: "composerPredictionsEnabled",
 	},

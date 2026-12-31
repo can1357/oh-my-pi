@@ -80,9 +80,11 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		.find(child => child.key() === "line")
 		?.children()
 		.find(child => child.key() === "predictions");
-	const button = count ? cx.paint(count, Math.max(0, contentWidth - 3)) : EMPTY_BLOCK;
+	// A clipped count is less useful than the suggestion it would displace.
+	const button = count ? cx.paint(count, contentWidth) : EMPTY_BLOCK;
 	const badge = button.rows[0] ?? "";
-	const badgeWidth = badge ? visibleWidth(badge) : 0;
+	const measured = badge ? visibleWidth(badge) : 0;
+	const badgeWidth = measured + 1 <= contentWidth / 2 ? measured : 0;
 	const fieldWidth = badgeWidth ? contentWidth - badgeWidth - 1 : wrapWidth + caretOverflow(shape, paddingX);
 	const block = field ? cx.paint(field, fieldWidth) : EMPTY_BLOCK;
 	let hits: Hit[] | undefined;
