@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again.
+- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again. ([#25253](https://github.com/can1357/oh-my-pi/pull/25253) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
