@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- Auto-learn captures on OpenAI Responses and OpenRouter Responses hosts that replay native history now keep inherited reasoning items so prompt caches stay reusable across captures ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

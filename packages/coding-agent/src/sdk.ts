@@ -40,6 +40,7 @@ import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
@@ -2008,20 +2009,27 @@ export function createAutoLearnCaptureRunner(
 
 		const captureSessionId = options.createSessionId?.() ?? Bun.randomUUIDv7();
 		const captureProviderSessionState = new Map<string, ProviderSessionState>();
-		const stripInheritedReasoning =
+		const usesResponsesWire =
 			captureModel.api === "openai-responses" ||
 			(captureModel.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0");
+		const replaysResponsesHistory =
+			usesResponsesWire &&
+			openAIResponsesReplaysNativeHistory(captureModel, captureProviderSessionState) &&
+			openAIResponsesReplaysNativeHistory(captureModel, options.sourceAgent.providerSessionState);
+		const stripInheritedReasoning = usesResponsesWire && !replaysResponsesHistory;
 		const captureMessages = sourceMessages.map((message): AgentMessage => {
 			if (message.role === "assistant") {
+				const sameModel =
+					message.provider === captureModel.provider &&
+					message.api === captureModel.api &&
+					message.model === captureModel.id;
 				let content = message.content;
 				if (
 					stripInheritedReasoning &&
-					message.provider === captureModel.provider &&
-					message.api === captureModel.api &&
-					message.model === captureModel.id &&
+					sameModel &&
 					content.some(block => block.type === "thinking" && block.thinkingSignature !== undefined)
 				) {
-					// Fresh capture transport skips inherited native reasoning on its first request.
+					// Cold capture transport skips inherited native reasoning on its first request.
 					// Keep that history stable when the transport warms; new capture reasoning is untouched.
 					content = content.map(block =>
 						block.type === "thinking" && block.thinkingSignature !== undefined
@@ -2029,10 +2037,20 @@ export function createAutoLearnCaptureRunner(
 							: block,
 					);
 				}
-				return { ...message, content, responseId: undefined, providerPayload: undefined };
+				const providerPayload =
+					replaysResponsesHistory &&
+					message.providerPayload?.type === "openaiResponsesHistory" &&
+					(sameModel || message.providerPayload.encryptedReasoningFloor === true)
+						? message.providerPayload
+						: undefined;
+				return { ...message, content, responseId: undefined, providerPayload };
 			}
 			if (message.role === "user" || message.role === "developer") {
-				return { ...message, providerPayload: undefined };
+				const providerPayload =
+					replaysResponsesHistory && message.providerPayload?.type === "openaiResponsesHistory"
+						? message.providerPayload
+						: undefined;
+				return { ...message, providerPayload };
 			}
 			return message;
 		});
