@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/skills manual [on|off|status]` hides every skill from the model's context while skills stay callable with `/skill:<name>`, and persists the mode in `skills.manualSkills`.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
