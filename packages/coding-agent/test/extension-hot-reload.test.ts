@@ -231,14 +231,9 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		const { session } = host;
 		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 		let asking = false;
-		const applied = Promise.withResolvers<void>();
 		await listenForSessionReload(
 			session,
-			async () => {
-				const result = await session.reloadSources(true);
-				if (session.getAllToolNames().includes("extension_answered")) applied.resolve();
-				return result;
-			},
+			() => session.reloadSources(true),
 			() => false,
 			() => asking,
 		);
@@ -247,10 +242,13 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		expect(session.getAllToolNames()).toContain("extension_idle");
 		asking = true;
 		await Bun.write(file, extensionSource("answered"));
+		const requests = vi.spyOn(session, "reloadAll");
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
 		expect(session.getAllToolNames()).toContain("extension_idle");
 		asking = false;
-		await applied.promise;
+		// The next request must arrive after the queued reload releases its gate.
+		await requests.mock.results[0].value;
+		expect(session.getAllToolNames()).toContain("extension_answered");
 		const warnings: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
