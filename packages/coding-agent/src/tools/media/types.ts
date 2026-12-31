@@ -48,6 +48,8 @@ export interface MediaAvailability {
 	readonly speechStt: readonly string[];
 	/** Whether OpenRouter's `openrouter-video` model is available. */
 	readonly openrouterVideo: boolean;
+	/** Whether OpenAI Sound is turned on and reachable through a ChatGPT login. */
+	readonly sound?: boolean;
 	/** Hosted Stencil fal kinds reachable by the session's login. */
 	readonly kinds: readonly MediaKind[];
 }
@@ -59,6 +61,7 @@ export function offersMedia(available: MediaAvailability): boolean {
 		available.speechTts.length > 0 ||
 		available.speechStt.length > 0 ||
 		available.openrouterVideo ||
+		available.sound === true ||
 		available.kinds.length > 0
 	);
 }

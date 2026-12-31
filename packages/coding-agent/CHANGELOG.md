@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `media.sound` to eval, which makes sound effects, ambience, music and speech with OpenAI Sound on a paid ChatGPT login. It can also extend clips, fetch past ones, and find or preview voices; turn it on with `media.sound.enabled` ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
@@ -14,6 +18,10 @@
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
+
+### Fixed
+
+- `tools.restrictedFolders` now also asks before a `media` call saves into a restricted folder from a session elsewhere ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ## [19.9.1] - 2026-12-30
 

@@ -235,7 +235,8 @@ function readModel(params: Params): string | undefined {
 	return normalizeHostedModelId(value);
 }
 
-function readOutputPath(params: Params): string | undefined {
+/** Where a `media.audio` call saves its output, under any accepted option name. */
+export function audioOutputPath(params: Params): string | undefined {
 	const shared = mediaOutputOption(params);
 	if (typeof shared === "string" && shared !== "") return shared;
 	const dest = readParam(params, ...OUTPUT_ALIASES, "filePath", "file_path");
@@ -2154,7 +2155,7 @@ export async function runMediaAudioAction(
 
 	const explicitModel = readModel(params);
 	const userExtra = readExtra(params);
-	const outputPath = readOutputPath(params);
+	const outputPath = audioOutputPath(params);
 	const encoding: EncodingRequest = {
 		format: readFormatRequest(params, outputPath),
 		bitrateRaw: readParam(params, ...BITRATE_ALIASES),

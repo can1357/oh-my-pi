@@ -5,6 +5,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { invokeEvalPrelude } from "@oh-my-pi/pi-coding-agent/eval";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MEDIA_KINDS } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
 import type { SavedMedia } from "@oh-my-pi/pi-coding-agent/tools/media-files";
@@ -149,6 +150,84 @@ describe("hosted media models", () => {
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		return { result, text };
 	}
+
+	it.each<[string, unknown[], Record<string, unknown>]>([
+		["audio.sfx", ["boom", { outputPath: "private/boom.wav" }], {}],
+		["image.gen", ["rain"], { output_path: " private/rain.png " }],
+		["job.get", [{ jobId: "job_1" }, { saveTo: "private/" }], {}],
+		["job.run", [MODEL, { prompt: "rain" }], { out: "private" }],
+		["speech.speak", ["hello", { model: "fal/gemini-tts" }], { file_path: "private/voice.wav" }],
+		["mesh.gen", ["kettle"], { output: "private/kettle.glb" }],
+		["video.gen", ["rain"], { save_to: "private/rain.mp4" }],
+	])("%s requests approval before sending work with restricted output", async (op, args, kwargs) => {
+		const cwd = dir.path();
+		await fs.mkdir(dir.join("private"));
+		const settings = Settings.isolated({
+			"tools.approvalMode": "yolo",
+			"tools.restrictedFolders": [dir.join("private")],
+		});
+		const auth = createInMemoryAuthStorage();
+		await auth.credentials.set("stencil", [{ type: "api_key", key: TOKEN }]);
+		const ctx: MediaContext = {
+			settings,
+			model: undefined,
+			sessionManager: SessionManager.inMemory(cwd),
+			modelRegistry: new ModelRegistry(auth),
+		};
+		const media = createMediaPrelude({ available: () => HOSTED, context: () => ctx });
+		const session = {
+			cwd,
+			settings,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalPreludes: () => [media],
+		};
+		const invoke = (op: string, args: unknown[], kwargs = {}) =>
+			invokeEvalPrelude("media", { op, args, kwargs }, { session, toolCallId: "media-test" });
+		answer = () => refusal(400, "invalid", "unexpected submission");
+		await expect(invoke(op, args, kwargs)).rejects.toThrow("requires approval");
+		answer = () => Response.json(job("running"));
+		expect(seen).toHaveLength(0);
+		const allowed = await invoke("job.get", ["job_1", { outputPath: "public/", wait: false }]);
+		expect(allowed.details).toMatchObject({ status: "running" });
+	});
+
+	it.each<[string, unknown[]]>([
+		["job.submit", [MODEL, { prompt: "rain" }]],
+		["job.cancel", ["job_1"]],
+	])("%s saves nothing, so a restricted outputPath does not hold it up", async (op, args) => {
+		const settings = Settings.isolated({
+			"tools.approvalMode": "yolo",
+			"tools.restrictedFolders": [dir.join("private")],
+		});
+		const auth = createInMemoryAuthStorage();
+		await auth.credentials.set("stencil", [{ type: "api_key", key: TOKEN }]);
+		const ctx: MediaContext = {
+			settings,
+			model: undefined,
+			sessionManager: SessionManager.inMemory(dir.path()),
+			modelRegistry: new ModelRegistry(auth),
+		};
+		const media = createMediaPrelude({ available: () => HOSTED, context: () => ctx });
+		answer = () => Response.json(job("queued"));
+		const { details } = await invokeEvalPrelude(
+			"media",
+			{ op, args: [...args, { outputPath: "private/a.mp4" }] },
+			{
+				session: {
+					cwd: dir.path(),
+					settings,
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					getEvalPreludes: () => [media],
+				},
+				toolCallId: "media-test",
+			},
+		);
+		expect(details).toMatchObject({ jobId: "job_1" });
+	});
 
 	it("refuses a missing input before making a billed request", async () => {
 		await expect(call({ op: "run", model: MODEL })).rejects.toThrow("input");

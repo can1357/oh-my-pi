@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `sound` model kind and the OpenAI Sound model for ChatGPT logins ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

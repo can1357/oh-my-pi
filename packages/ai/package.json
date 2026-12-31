@@ -57,6 +57,10 @@
 			"types": "./src/rerank/index.ts",
 			"import": "./src/rerank/index.ts"
 		},
+		"./sound": {
+			"types": "./src/sound/index.ts",
+			"import": "./src/sound/index.ts"
+		},
 		"./speech": {
 			"types": "./src/speech/index.ts",
 			"import": "./src/speech/index.ts"
