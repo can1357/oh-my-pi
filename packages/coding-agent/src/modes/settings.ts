@@ -613,7 +613,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes",
+			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes. Also reports when the next /schedule prompt is due, so Tern keeps the session awake for it",
 	},
 });
 

@@ -10,6 +10,9 @@
  * `msg` while `working`; each background job is a `working` child record under
  * `jobs/`. Teardown and opting out send `state=clear` so no stale record
  * outlives the session.
+ *
+ * Next to it goes the time of the next scheduled prompt (OSC 7578), so a terminal
+ * that puts idle programs to sleep, as Tern does, waits for it.
  */
 import { truncateLineBytes } from "../tools/streaming-output";
 import { APP_NAME, isTerminalHeadless, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -53,6 +56,8 @@ const OSC_7501 = "\x1b]7501;";
 const ST = "\x1b\\";
 /** Removes every record on the terminal: the protocol has no id for the root alone. */
 const CLEAR_REPORT = `${OSC_7501}state=clear${ST}`;
+/** `<unix-ms>`: keep this program running until then, whatever its status; `0` withdraws it. */
+const OSC_7578 = "\x1b]7578;";
 /** The protocol's decoded `msg` limit; its base64 form stays within the 2732-byte encoded limit. */
 const MSG_MAX_BYTES = 2048;
 /** The protocol's decoded `title` limit (256 bytes encoded). */
@@ -102,6 +107,10 @@ const runtime: {
 	jobs: readonly ProgramStatusJob[];
 	/** The job records the terminal holds, by record id, so an unchanged job writes nothing. */
 	reportedJobs: Map<string, string>;
+	/** When the next scheduled work is due (epoch ms), from {@link setScheduledWorkDue}. */
+	dueAt: number | undefined;
+	/** The due time the terminal holds, so an unchanged one writes nothing. */
+	reportedDueAt: number | undefined;
 	/** The `working` status a command-line prompt holds from startup until its run reports. */
 	startup: RunFlowStatus | undefined;
 } = {
@@ -114,6 +123,8 @@ const runtime: {
 	activity: undefined,
 	jobs: [],
 	reportedJobs: new Map(),
+	dueAt: undefined,
+	reportedDueAt: undefined,
 	startup: undefined,
 };
 
@@ -173,15 +184,26 @@ function formatJobReport(job: ProgramStatusJob): string {
 	return `${OSC_7501}${body}${ST}`;
 }
 
+function canReport(): boolean {
+	return !runtime.disposed && runtime.enabled && !!process.stdout.isTTY && !isTerminalHeadless();
+}
+
 function report(): void {
-	if (runtime.disposed || !runtime.enabled) return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if (!canReport()) return;
 	const next = formatReport(shownStatus());
 	if (next !== runtime.reported) {
 		writeTerminalSequence(next);
 		runtime.reported = next;
 	}
 	reportJobs();
+	reportDue();
+}
+
+function reportDue(): void {
+	const { dueAt } = runtime;
+	if (dueAt === runtime.reportedDueAt) return;
+	writeTerminalSequence(`${OSC_7578}${dueAt ?? 0}${ST}`);
+	runtime.reportedDueAt = dueAt;
 }
 
 /** Write the job records that changed and clear the ones whose job ended. */
@@ -207,6 +229,10 @@ function publish(): void {
 }
 
 function clear(): void {
+	if (runtime.reportedDueAt !== undefined) {
+		runtime.reportedDueAt = undefined;
+		writeTerminalSequence(`${OSC_7578}0${ST}`);
+	}
 	if (runtime.reported === undefined && runtime.reportedJobs.size === 0) return;
 	runtime.reported = undefined;
 	runtime.reportedJobs = new Map();
@@ -298,6 +324,12 @@ export function holdBlockedStatus(status: BlockedStatus): () => void {
 	};
 }
 
+/** Report when the next scheduled work is due (epoch ms), or `undefined` once nothing is pending. */
+export function setScheduledWorkDue(dueAt: number | undefined): void {
+	runtime.dueAt = dueAt === undefined ? undefined : Math.ceil(dueAt);
+	if (canReport()) reportDue();
+}
+
 /** Turn OSC 7501 reporting on or off (`terminal.programStatus`); off removes the record. */
 export function setProgramStatusEnabled(enabled: boolean): void {
 	runtime.enabled = enabled;
@@ -323,11 +355,13 @@ function syncTitleState(): void {
  * Re-send the record after resuming from a suspend: the shell prompt shown
  * meanwhile made the terminal drop `working` and `blocked` records. `done` and
  * `error` survive a prompt, so they are left alone rather than reported twice.
+ * The `fg` that resumed omp also dropped its due time.
  */
 export function resendProgramStatus(): void {
 	const { state } = shownStatus();
 	if (state !== "done" && state !== "error") runtime.reported = undefined;
 	runtime.reportedJobs = new Map();
+	runtime.reportedDueAt = undefined;
 	report();
 }
 
@@ -348,6 +382,7 @@ export function initProgramStatus(options?: { startupRun?: boolean }): void {
 	runtime.supported = false;
 	runtime.activity = undefined;
 	runtime.jobs = [];
+	runtime.dueAt = undefined;
 	syncTitleState();
 	if (options?.startupRun) {
 		runtime.startup = { state: "working" };

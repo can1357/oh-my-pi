@@ -216,6 +216,7 @@ import {
 	setProgramStatusEnabled,
 	setProgramStatusJobs,
 	setProgramStatusSupported,
+	setScheduledWorkDue,
 	settleStartupRun,
 } from "../utils/run-status";
 import {
@@ -8547,8 +8548,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Send `/schedule`d prompts when due and keep their countdown on the status line; the
-	 * returned function stops both.
+	 * Send `/schedule`d prompts when due, keep their countdown on the status line and tell the
+	 * terminal when the next one is due; the returned function stops all three.
 	 */
 	#runScheduledPrompts(): () => void {
 		const scheduler = this.session.scheduledPrompts;
@@ -8557,6 +8558,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearTimeout(refresh);
 			const now = Date.now();
 			this.setHookStatus(SCHEDULED_PROMPTS_STATUS_KEY, formatScheduledStatus(scheduler.prompts, now));
+			setScheduledWorkDue(scheduler.prompts[0]?.dueAt);
 			const delay = scheduledStatusRefreshMs(scheduler.prompts, now);
 			if (delay === undefined) return;
 			refresh = setTimeout(render, delay);
@@ -8569,6 +8571,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			unsubscribe();
 			clearTimeout(refresh);
 			scheduler.stop();
+			setScheduledWorkDue(undefined);
 		};
 	}
 

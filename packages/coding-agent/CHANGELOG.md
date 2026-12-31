@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tern no longer puts a session to sleep while a `/schedule` prompt waits for its time. Needs Tern 1.0.8.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
