@@ -2,16 +2,15 @@
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
 import { type Accessor, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { sanitizeMcpStatusText } from "../../mcp/startup-events";
-import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
 
 const MANUAL_LOGIN_TIP = "Headless? Paste the redirect URL or code with /login <value>.";
 
-/** One styled line one cell in. */
+/** Native text with a terminal-only inset. */
 function Line(props: { readonly color: string; readonly text: string }): JSXNode {
-	return <AnsiText text={currentTheme().fg(props.color, props.text)} padX={1} />;
+	return <text role="omp.mcp.line" spans={[{ t: props.text, s: props.color }]} />;
 }
 
 /** The OAuth authorization prompt: what happens next, then the link to open or copy. */
@@ -38,7 +37,7 @@ export function mcpOAuthBlock(props: { url: string; launchUrl?: string; interrup
 	);
 }
 
-/** A blank row, then one styled line one cell in (OAuth progress notes). */
+/** An OAuth progress note after a blank row. */
 export function mcpNoteBlock(color: string, text: string): JSXNode {
 	return (
 		<col>
@@ -49,10 +48,10 @@ export function mcpNoteBlock(color: string, text: string): JSXNode {
 }
 
 /**
- * "Connecting to …" with a spinner until `status` holds the outcome line (already styled). The
- * spinner's timer lives as long as the block's root.
+ * Spins beside the sanitized server name until `status` supplies the outcome text and tone.
+ * The spinner's timer lives as long as the block's root.
  */
-export function mcpConnectingBlock(name: string, status: Accessor<string | undefined>): JSXNode {
+export function mcpConnectingBlock(safeName: string, status: Accessor<TspSpan | undefined>): JSXNode {
 	const frame = signal(0);
 	const timer = setInterval(() => {
 		if (status() === undefined) frame.set(frame() + 1);
@@ -60,17 +59,16 @@ export function mcpConnectingBlock(name: string, status: Accessor<string | undef
 	}, 80);
 	timer.unref?.();
 	onCleanup(() => clearInterval(timer));
-	const text = (): string => {
+	const line = (): TspSpan => {
 		const done = status();
 		if (done !== undefined) return done;
 		const frames = currentTheme().symbols.spinnerFrames;
-		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
-		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`);
+		return { t: `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`, s: "muted" };
 	};
 	return (
 		<col>
 			<spacer />
-			{() => <AnsiText text={text()} padX={1} />}
+			<text role="omp.mcp.line" spans={() => [line()]} />
 		</col>
 	);
 }
