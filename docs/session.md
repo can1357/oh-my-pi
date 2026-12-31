@@ -735,6 +735,16 @@ Journal payload I/O is streamed during blob-reference scans, archive history/sta
 
 Streaming avoids materializing a whole journal; it does not make GC constant-memory. A single long record, reference sets, and history/stats identity collections still consume memory. Original files and temporary compressed output also coexist during archive publication.
 
+## Reload running sessions
+
+`omp session reload --all` asks local TUI and RPC sessions in the current profile to run `/reload keep` in place. Receiving requests is off by default. Before starting the sessions, enable **Allow Cross-Instance Reload** in settings or set `session.allowCrossInstanceReload: true` in your user configuration. Project settings cannot grant this permission. Disabling `task.crossInstance` also blocks reload requests.
+
+The command never types into the editor, submits a prompt, or restarts the application. Changes that would invalidate a warm prompt cache are held just like `/reload keep`. Run `/reload` in an individual session to apply those changes immediately. Older builds without a listener cannot participate. A binary update still requires a restart.
+
+Use `--json` for a `sessions` array of process IDs (`pid`) and statuses. `applied` means the import and swap finished without returning errors. The host reports `session_start` and tool-registration errors separately, so `applied` does not guarantee that every extension started, every tool registered or every MCP server connected. `queued` means the host will wait for the turn, compaction, session switch or dialog to finish. The request follows that host across `/new`. A queued result does not guarantee eventual success. Check the host's notices and log for failures.
+
+`failed`, `unsupported`, and `unconfirmed` set a nonzero exit status. The CLI allows 10 seconds for acknowledgement and another minute for an accepted reload to finish. An unconfirmed request may still complete; check the session before retrying.
+
 ## Session Discovery Utilities
 
 Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project-scoped wrappers:

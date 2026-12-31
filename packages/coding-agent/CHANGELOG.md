@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp session reload --all` runs `/reload keep` in local TUI and RPC sessions started with `session.allowCrossInstanceReload` enabled in the current profile. It waits for turns, compaction, session switches and dialogs to finish ([#24765](https://github.com/can1357/oh-my-pi/pull/24765) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

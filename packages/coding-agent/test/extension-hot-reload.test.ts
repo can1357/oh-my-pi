@@ -7,13 +7,17 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadCustomTools } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/loader";
+import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agent/session/reload-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSessionAllowCrossInstanceReload } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -216,6 +220,239 @@ test("the slash command reports a broken extension and keeps its running version
 	expect(session.getAllToolNames()).toContain("extension_recovered");
 }, 30_000);
 
+test("profile reload updates idle hosts, preserves an open question and reports broken extensions", async () => {
+	await using dir = await TempDir.create("@omp-profile-reload-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		const file = dir.join("control.ts");
+		await Bun.write(file, extensionSource("before"));
+		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+		const { session } = host;
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
+		let asking = false;
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => asking,
+		);
+		await Bun.write(file, extensionSource("idle"));
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
+		expect(session.getAllToolNames()).toContain("extension_idle");
+		asking = true;
+		await Bun.write(file, extensionSource("answered"));
+		const requests = vi.spyOn(session, "reloadAll");
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(session.getAllToolNames()).toContain("extension_idle");
+		asking = false;
+		// The next request must arrive after the queued reload releases its gate.
+		await requests.mock.results[0].value;
+		expect(session.getAllToolNames()).toContain("extension_answered");
+		const warnings: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
+		});
+		await Bun.write(file, "export default () => { throw new Error('broken\\nextension\\t' + 'x'.repeat(5000)); }");
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "failed" }]);
+		const warning = warnings.find(message => message.includes("control.ts"));
+		expect(warning).toContain("broken extension");
+		expect(warning).not.toMatch(/[\r\n\t]|x{5000}/);
+		expect(session.getAllToolNames()).toContain("extension_answered");
+		expect(session.messages).toEqual([]);
+		setAgentDir(dir.join("unrelated"));
+		expect(await reloadSessions()).toEqual([]);
+	} finally {
+		restore();
+	}
+}, 30_000);
+
+test("a profile reload follows the host through /new and waits for a late dialog before a joined manual reload", async () => {
+	await using dir = await TempDir.create("@omp-reload-switch-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session } = host;
+		const original = session.sessionManager.getSessionId();
+		const swaps: string[] = [];
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
+		const sawDialog = Promise.withResolvers<void>();
+		let switching = true;
+		let dialog = false;
+		await listenForSessionReload(
+			session,
+			async () => {
+				swaps.push(session.sessionManager.getSessionId());
+				return null;
+			},
+			() => false,
+			() => {
+				if (dialog) sawDialog.resolve();
+				return switching || dialog;
+			},
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(await session.newSession()).toBe(true);
+		const current = session.sessionManager.getSessionId();
+		expect(current).not.toBe(original);
+		dialog = true;
+		switching = false;
+		await sawDialog.promise;
+		const manual = session.reloadAll(async () => {
+			swaps.push(session.sessionManager.getSessionId());
+		});
+		expect(swaps).toEqual([]);
+		dialog = false;
+		expect((await manual).errors).toEqual([]);
+		expect(swaps).toEqual([current]);
+	} finally {
+		restore();
+	}
+});
+
+test("a session switch waits for a paused swap without blocking a switch from its own hook", async () => {
+	await using dir = await TempDir.create("@omp-reload-transition-");
+	const events: string[] = [];
+	await using host = await createTestSession(dir.path(), {
+		extensions: [
+			pi =>
+				pi.on("session_before_switch", () => {
+					events.push("switch");
+				}),
+		],
+	});
+	const { session } = host;
+	const started = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const swap = session.reloadAll(async () => {
+		started.resolve();
+		await resume.promise;
+		events.push("nested");
+		await session.newSession();
+		events.push("swapped");
+	}, true);
+	await started.promise;
+	const outside = handleRpcSessionChange(session, { type: "new_session" });
+	resume.resolve();
+	await swap;
+	expect(await outside).toEqual({ type: "new_session", data: { cancelled: false } });
+	expect(events).toEqual(["nested", "switch", "swapped", "switch"]);
+});
+
+test("revoking a queued host reload leaves the prompt head untouched", async () => {
+	await using dir = await TempDir.create("@omp-reload-revoked-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session, settings } = host;
+		cfgSessionAllowCrossInstanceReload.set(settings, true);
+		const requests = vi.spyOn(session, "reloadAll");
+		const fold = vi.spyOn(session, "foldHead");
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => true,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		cfgSessionAllowCrossInstanceReload.set(settings, false);
+		await requests.mock.results[0].value;
+		expect(fold).not.toHaveBeenCalled();
+	} finally {
+		restore();
+	}
+});
+
+test("applied reports a successful swap even when the host reports a startup hook error", async () => {
+	await using dir = await TempDir.create("@omp-reload-start-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		const file = dir.join("start.ts");
+		await Bun.write(file, extensionSource("before"));
+		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+		const { session, errors } = host;
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => false,
+		);
+		await Bun.write(
+			file,
+			`export default pi => pi.on("session_start", () => { throw new Error("startup failed"); });`,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
+		expect(session.getAllToolNames()).not.toContain("extension_before");
+		expect(errors).toContainEqual(expect.objectContaining({ event: "session_start" }));
+	} finally {
+		restore();
+	}
+});
+
+test("a project cannot opt its host into reloads", async () => {
+	await using dir = await TempDir.create("@omp-reload-project-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.join("agent"));
+		await Bun.write(dir.join(".omp", "config.yml"), "session: { allowCrossInstanceReload: true }\n");
+		const settings = await Settings.loadReadOnly({ cwd: dir.path(), agentDir: dir.join("agent") });
+		expect(cfgSessionAllowCrossInstanceReload.provenance(settings)).toBe("project");
+		await using host = await createTestSession(dir.path(), { settings });
+		const { session } = host;
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => false,
+		);
+		expect(await reloadSessions()).toEqual([]);
+	} finally {
+		restore();
+	}
+});
+
+test("turning off cross-instance requests cannot cancel a joined local reload", async () => {
+	await using dir = await TempDir.create("@omp-reload-disabled-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session, settings } = host;
+		const swaps: string[] = [];
+		const listen = () =>
+			listenForSessionReload(
+				session,
+				async () => {
+					swaps.push("remote");
+					return null;
+				},
+				() => false,
+				() => true,
+			);
+		cfgTaskCrossInstance.set(settings, true);
+		await listen();
+		expect(await reloadSessions()).toEqual([]);
+		cfgSessionAllowCrossInstanceReload.set(settings, true);
+		cfgTaskCrossInstance.set(settings, false);
+		await listen();
+		expect(await reloadSessions()).toEqual([]);
+		cfgTaskCrossInstance.set(settings, true);
+		await listen();
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		cfgTaskCrossInstance.set(settings, false);
+		await session.reloadAll(async () => {
+			swaps.push("manual");
+		});
+		expect(swaps).toEqual(["manual"]);
+	} finally {
+		restore();
+	}
+});
+
 test("a reload during a reply waits for the agent to yield and holds new prompts until it is done", async () => {
 	await using dir = await TempDir.create("@omp-queued-reload-");
 	const file = dir.join("queued.ts");
@@ -246,14 +483,45 @@ test("a reload during a reply waits for the agent to yield and holds new prompts
 		events.push(`${name} done`);
 		return result;
 	};
-	const queued = session.reloadAll(reload("first"), true);
-	// A second request joins the one still waiting.
-	const joined = session.reloadAll(reload("second"));
-	reply.resolve();
-	await first;
-	const outcome = await queued;
-	expect(outcome.errors).toEqual([]);
-	expect(await joined).toBe(outcome);
+	const restore = __saveDirsForTests();
+	const sawCompaction = Promise.withResolvers<void>();
+	let compacting = false;
+	Object.defineProperty(session, "isCompacting", {
+		configurable: true,
+		get() {
+			if (compacting) sawCompaction.resolve();
+			return compacting;
+		},
+	});
+	try {
+		setAgentDir(dir.path());
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
+		await listenForSessionReload(
+			session,
+			reload("first"),
+			() => false,
+			() => false,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(session.getAllToolNames()).toContain("extension_v1");
+		// Compaction takes over just as the agent yields. Neither caller may
+		// lose its reload, hold up the compaction, or run the swap twice.
+		const queued = session.reloadAll(reload("first"), true);
+		const joined = session.reloadAll(reload("second"));
+		compacting = true;
+		reply.resolve();
+		await first;
+		await sawCompaction.promise;
+		expect(events).toEqual(["reply"]);
+		compacting = false;
+		const outcome = await queued;
+		expect(outcome.errors).toEqual([]);
+		expect(await joined).toBe(outcome);
+	} finally {
+		compacting = false;
+		restore();
+		reply.resolve();
+	}
 
 	const swapping = Promise.withResolvers<void>();
 	session.yieldQueue.register<string>("reload-probe", {

@@ -1529,7 +1529,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
-	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	#queuedReload:
+		| {
+				keepCache: boolean;
+				outcome: Promise<ReloadOutcome>;
+				local?: () => Promise<ExtensionReloadResult | null | void>;
+		  }
+		| undefined;
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -8529,34 +8535,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * `/reload` on a main session: once the agent yields, runs `reload` (which may restart extensions)
 	 * and applies the result ({@link foldHead}). New submissions wait until it is done. A call made
-	 * while one is still queued joins it, and folds if either asked to.
+	 * while one is still queued joins it, and folds if either asked to. A host may defer the
+	 * swap for a dialog or transition without holding the gate needed to finish that work.
+	 * A cancelled host request leaves the prompt head alone unless a local reload joined it.
 	 */
-	reloadAll(reload: () => Promise<ExtensionReloadResult | null | void>, keepCache = false): Promise<ReloadOutcome> {
+	reloadAll(
+		reload: () => Promise<ExtensionReloadResult | null | void>,
+		keepCache = false,
+		defer?: () => Promise<void> | "cancel" | undefined,
+	): Promise<ReloadOutcome> {
 		const joined = this.#queuedReload;
 		if (joined) {
 			joined.keepCache &&= keepCache;
+			// A local /reload must still run if a queued cross-instance request
+			// loses permission. Keep the first local caller and the same gate.
+			if (!defer) joined.local ??= reload;
 			return joined.outcome;
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<ReloadOutcome>();
-		const queued = { keepCache, outcome: promise };
+		const queued = { keepCache, outcome: promise, local: defer ? undefined : reload };
 		this.#queuedReload = queued;
-		this.#runQueuedReload(queued, reload).then(resolve, reject);
+		this.#runQueuedReload(queued, reload, defer).then(resolve, reject);
 		return promise;
 	}
 
 	async #runQueuedReload(
-		queued: { keepCache: boolean },
+		queued: { keepCache: boolean; local?: () => Promise<ExtensionReloadResult | null | void> },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
+		defer?: () => Promise<void> | "cancel" | undefined,
 	): Promise<ReloadOutcome> {
 		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
-			do {
+			while (true) {
 				await this.#reloadGate;
 				await this.waitForAdmittedSubmissions();
 				await this.waitForIdle();
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				if (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming) continue;
+				// No await between the last readiness check and claiming the gate.
+				const delay = !this.#isDisposed && defer?.();
+				if (delay === "cancel") {
+					if (!queued.local) return { head: "unchanged", errors: [] };
+					break;
+				}
+				if (!delay) break;
+				await delay;
+			}
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -8566,7 +8591,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#isDisposed) return { head: "unchanged", errors };
 			const head = await this.#reloadScope.run(gate, () =>
 				this.foldHead(async () => {
-					errors.push(...((await reload())?.errors ?? []));
+					errors.push(...((await (queued.local ?? reload)())?.errors ?? []));
 				}, queued.keepCache),
 			);
 			return { head, errors };
@@ -8779,7 +8804,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
 	 */
 	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
-		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(rerun);
+		// Wait outside the transition queue: a reload hook may itself need a
+		// transition, and must not queue behind a caller waiting for that hook.
+		const blocked = this.#inputBlocked;
+		if (blocked) {
+			const disposedWhenRequested = this.#isDisposed;
+			return blocked.then(() => {
+				this.#checkTransitionDisposal(disposedWhenRequested);
+				return rerun();
+			});
+		}
 		const store = sessionTransitionTurnScope.getStore();
 		const body = store?.body;
 		if (body && body.session === this && !body.entered) {
@@ -8791,6 +8825,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let parent = store?.turns.get(this);
 		while (parent?.released) parent = parent.parent;
 		return this.#runSessionTransition(rerun, parent ?? this.#sessionTransitionRoot, store?.turns);
+	}
+
+	#checkTransitionDisposal(disposedWhenRequested: boolean): void {
+		if (this.#isDisposed && !disposedWhenRequested) {
+			throw new Error("The session was disposed before this session transition could run.");
+		}
 	}
 
 	/**
@@ -8815,9 +8855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = (async () => {
 			try {
 				await previous;
-				if (this.#isDisposed && !disposedWhenRequested) {
-					throw new Error("The session was disposed before this session transition could run.");
-				}
+				this.#checkTransitionDisposal(disposedWhenRequested);
 				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
 			} finally {
 				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
