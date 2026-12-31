@@ -61,7 +61,7 @@ import {
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
 import { resolveMediaRoute, roleProviders } from "./role-routing";
-import type { ModelSchemaEntry } from "./schema-cache";
+import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
 	type MediaActionDetails,
@@ -85,6 +85,8 @@ const MODEL_TEXT_CAPS: Readonly<Record<string, number>> = {
 };
 const HOSTED_TTS_FALLBACK = ["fal/elevenlabs/tts/eleven-v3", "fal/gemini-tts"] as const;
 const HOSTED_CLONE_FALLBACK = ["fal/chatterbox/text-to-speech", "fal/f5-tts", "fal/zonos2"] as const;
+/** Schema fields that take the voice sample to clone, preferred first. */
+const REFERENCE_FIELDS = ["reference_audio_url", "ref_audio_url", "audio_url"] as const;
 const HOSTED_DIALOGUE_FALLBACK = [
 	"fal/elevenlabs/text-to-dialogue/eleven-v3",
 	"fal/gemini-tts",
@@ -1269,16 +1271,8 @@ function buildHostedSpeak(
 	}
 
 	if (!isDialogueInputs) raw[textField] = text;
-	const referenceField = has("reference_audio_url")
-		? "reference_audio_url"
-		: has("ref_audio_url")
-			? "ref_audio_url"
-			: has("audio_url")
-				? "audio_url"
-				: undefined;
-	const requiresReference = schema.required.some(
-		key => key === "reference_audio_url" || key === "ref_audio_url" || key === "audio_url",
-	);
+	const referenceField = REFERENCE_FIELDS.find(has);
+	const requiresReference = REFERENCE_FIELDS.some(key => schema.required.includes(key));
 	if (referenceAudio !== undefined) {
 		if (isChatterboxMulti) {
 			raw.voice = referenceAudio;
@@ -3338,18 +3332,16 @@ async function runSpeak(
 	);
 	let { targets } = chosen;
 	if (selector === undefined && opts.referenceAudio !== undefined) {
-		const role = settingsInstance.getModelRole("speech")?.trim();
-		const cloner = role ? targets.find(target => target.kind === "hosted") : undefined;
-		if (role && !cloner) {
-			throw (
-				chosen.refusal ??
-				new ToolError(
-					`modelRoles.speech (${role}) cannot clone a voice from referenceAudio. Pass a cloning model as model, such as fal/chatterbox/text-to-speech.`,
-				)
-			);
+		// An extension that cannot run now says why: another service never gets its request.
+		if (chosen.refusal) throw chosen.refusal;
+		const role = targets[0];
+		let clones = false;
+		if (role?.kind === "hosted" && role.client) {
+			const { fields } = (await getModelSchema(role.client, role.id, signal)).parsed;
+			clones = REFERENCE_FIELDS.some(key => fields[key] !== undefined);
 		}
-		if (cloner?.kind === "hosted" && cloner.client) {
-			targets = [cloner];
+		if (role && clones) {
+			targets = [role];
 		} else {
 			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
 			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));

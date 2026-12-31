@@ -5,6 +5,7 @@ import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { MediaKind } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
 import { sttClient } from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
 import type { MediaJobsDefinition, SpeechDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
@@ -108,11 +109,16 @@ function roles(modelRoles: Record<string, string>, chains?: Record<string, strin
 	return Settings.isolated({ modelRoles, ...(chains && { "retry.fallbackChains": chains }) });
 }
 
-async function run(action: "speak" | "transcribe", params: Record<string, unknown>, settings = Settings.isolated()) {
+async function run(
+	action: "speak" | "transcribe",
+	params: Record<string, unknown>,
+	settings = Settings.isolated(),
+	hostedKinds: readonly MediaKind[] = [],
+) {
 	const { details } = await runMediaSpeechAction(
 		action,
 		{ outputPath: action === "speak" ? "out/" : undefined, ...params },
-		mediaAvailability(settings, registry, undefined, []),
+		mediaAvailability(settings, registry, undefined, hostedKinds),
 		"call",
 		{
 			sessionManager: SessionManager.inMemory(dir.path()),
@@ -149,16 +155,29 @@ describe("speech role", () => {
 		expect(local).not.toHaveBeenCalled();
 	});
 
-	it("sends a voice sample to no hosted model when the role cannot clone", async () => {
-		const local = mockLocalSpeech();
-		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
-		const referenceAudio = await writeClip();
-		await expect(run("speak", { text: "Hi", referenceAudio }, roles({ speech: "local/phonon-31m" }))).rejects.toThrow(
-			/local\/phonon-31m\) cannot clone/,
-		);
-		expect(requests).toEqual([]);
-		expect(local).not.toHaveBeenCalled();
-	});
+	it.each(["local/phonon-31m", "acme/plain"])(
+		"clones on Stencil Cloud when the role %s cannot clone",
+		async speech => {
+			const local = mockLocalSpeech();
+			await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+			const inputSchema = { type: "object", required: ["text"], properties: { text: { type: "string" } } };
+			register({
+				apiKey: "sk-acme",
+				mediaJobs: jobs({ models: [{ id: "plain", name: "Plain", kind: "tts", inputSchema }] }),
+			});
+			const params = { text: "Hi", referenceAudio: await writeClip() };
+			// The test server refuses every request, so only its address shows where the sample's job went.
+			await expect(run("speak", params, roles({ speech }), ["tts"])).rejects.toThrow();
+			expect(decodeURIComponent(requests[0] ?? "")).toContain("fal/chatterbox/text-to-speech");
+			requests = [];
+			await expect(run("speak", { ...params, model: speech }, roles({ speech }), ["tts"])).rejects.toThrow(
+				/not (support|accept) referenceAudio/,
+			);
+			expect(requests).toEqual([]);
+			expect(submitted).toEqual([]);
+			expect(local).not.toHaveBeenCalled();
+		},
+	);
 
 	it("lets an explicit catalog model override an extension role", async () => {
 		mockLocalSpeech();
