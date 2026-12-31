@@ -5,6 +5,9 @@
 ### Fixed
 
 - Cache warming prices a native bridge compaction at the Standard rate it is sent at and, after an Anthropic Fast turn, without assuming it can read the Fast-speed cache, instead of doubling its cost ([#25193](https://github.com/can1357/oh-my-pi/pull/25193) by [@eggpeat](https://github.com/eggpeat))
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
 ## [19.9.1] - 2026-12-30
 
