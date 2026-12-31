@@ -1,14 +1,18 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { AgentSession } from "../../src/session/agent-session";
+import { SessionManager } from "../../src/session/session-manager";
 import { SubagentSpawnSignal } from "../../src/thread/subagent-spawn-signal";
 import {
 	prewarmSubagentWorker,
 	SubagentWorkerPool,
 	setSubagentWorkerPoolForTests,
 } from "../../src/thread/subagent-worker";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createInMemoryAuthStorage, stubTool } from "../helpers/agent-session-setup";
 
 function message(calls: Array<{ name: string }>): AssistantMessage {
 	return {
@@ -112,6 +116,51 @@ describe("prewarmSubagentWorker", () => {
 				auth.close();
 			}
 		} finally {
+			pool.dispose();
+		}
+	});
+
+	it("counts the spawns of each assistant message of a session apart", async () => {
+		const pool = new SubagentWorkerPool({ maxWorkers: () => 4 });
+		setSubagentWorkerPoolForTests(pool);
+		const prewarm = spyOn(pool, "prewarm").mockImplementation(() => {});
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("mock", "test-key");
+		const batch = (turn: number, size: number) => ({
+			content: [
+				{
+					type: "toolCall" as const,
+					name: "task",
+					arguments: { tasks: Array.from({ length: size }, (_, item) => ({ task: `turn ${turn} item ${item}` })) },
+				},
+			],
+		});
+		// The last batch streams at the content index an earlier `read` call used.
+		const read = {
+			content: ["reading", { type: "toolCall" as const, name: "read", arguments: { path: "/x" } }],
+		};
+		const wide = { content: ["fanning out", ...batch(4, 9).content] };
+		const model = createMockModel({
+			responses: [batch(1, 4), batch(2, 4), read, wide, { content: ["done"] }],
+		});
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [stubTool("task"), stubTool("read")] },
+				streamFn: model.stream,
+			}),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(auth),
+		});
+		try {
+			await session.prompt("fan out");
+			expect(model.calls).toHaveLength(5);
+			expect(prewarm.mock.calls.map(([expected]) => expected)).toEqual([1, 4, 1, 4, 1, 9]);
+		} finally {
+			prewarm.mockRestore();
+			await session.dispose();
+			auth.close();
 			pool.dispose();
 		}
 	});
