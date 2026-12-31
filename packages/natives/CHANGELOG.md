@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a hang on macOS when stopping the system appearance observer immediately after starting it.
+
 ## [19.9.1] - 2026-12-30
 
 ### Breaking Changes
