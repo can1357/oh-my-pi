@@ -10,6 +10,7 @@ import {
 	type Api,
 	type ApiKey,
 	type AssistantMessage,
+	canDisableChatCompletionsTools,
 	type CodexCompactionContext,
 	type Context,
 	Effort,
@@ -1335,7 +1336,7 @@ export async function generateHandoffFromContext(
 				!canRetry ||
 				requestOptions.toolChoice !== undefined ||
 				!context.tools?.length ||
-				(model.compat && "supportsToolChoice" in model.compat && model.compat.supportsToolChoice === false)
+				!canDisableChatCompletionsTools(model, requestOptions)
 			) {
 				throw new Error("Handoff generation failed: a tool call interrupted the document");
 			}

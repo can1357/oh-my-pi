@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `models.yml` now accepts `compat.handoffToolChoice: omit` on a provider or model to preserve the prompt cache during Chat Completions handoffs on servers that drop tools under `none` ([#24607](https://github.com/can1357/oh-my-pi/pull/24607) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

@@ -58,6 +58,7 @@ import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
+import { resolveOpenAICompatPolicy } from "./providers/openai-shared";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
@@ -1529,6 +1530,19 @@ function normalizeMandatoryReasoningOptions<TApi extends Api>(
 	const floor = defaultSupportedEffort(model);
 	if (floor === undefined) return options;
 	return { ...options, reasoning: floor, disableReasoning: undefined, forceReasoningOff: undefined };
+}
+
+/** Whether a simple Chat Completions request with tools can put `tool_choice: "none"` on the wire. */
+export function canDisableChatCompletionsTools(model: Model, options: SimpleStreamOptions): boolean {
+	const normalized = normalizeMandatoryReasoningOptions(model, options);
+	// The choice itself can suppress reasoning, so resolve the proposed request, not the previous one.
+	return resolveOpenAICompatPolicy(model, {
+		endpoint: "chat-completions",
+		reasoning: resolveOpenAiReasoningEffort(model, normalized),
+		disableReasoning: normalized?.disableReasoning || normalized?.forceReasoningOff,
+		toolChoice: "none",
+		hasTools: true,
+	}).compat.supportsToolChoice;
 }
 
 function supportsExplicitOpenAIResponsesPromptCache(compat: unknown): boolean {

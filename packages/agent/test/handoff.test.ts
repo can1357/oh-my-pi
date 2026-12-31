@@ -14,7 +14,7 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
+import { completionsModel, deltaStream, recordingFetch } from "../../ai/test/helpers/tai8";
 import { cursorAssistant } from "../../ai/test/helpers/tai9";
 import { createAssistantMessage } from "./helpers";
 
@@ -165,39 +165,69 @@ describe("handoff helpers", () => {
 		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
 	});
 
+	const interruptedHandoff = () =>
+		recordingFetch(
+			deltaStream(
+				[
+					{ content: "## Goal\nLet me check first." },
+					{
+						tool_calls: [
+							{
+								index: 0,
+								id: "call_probe",
+								type: "function",
+								function: { name: probeTool.name, arguments: "{}" },
+							},
+						],
+					},
+				],
+				"tool_calls",
+			),
+			deltaStream([{ content: "## Goal\nComplete handoff" }]),
+		);
+
 	test("discards a partial Goal and retries with none without changing the cached context", async () => {
-		const bodies: Record<string, unknown>[] = [];
+		const fetch = interruptedHandoff();
 		const document = await generateHandoffFromContext(handoffContext(), chatModel, {
-			streamOptions: {
-				...routing,
-				fetch: async (_url, init) => {
-					bodies.push(JSON.parse(String(init?.body)));
-					if (bodies.length === 1) {
-						return deltaStream(
-							[
-								{ content: "## Goal\nLet me check first." },
-								{
-									tool_calls: [
-										{
-											index: 0,
-											id: "call_probe",
-											type: "function",
-											function: { name: probeTool.name, arguments: "{}" },
-										},
-									],
-								},
-							],
-							"tool_calls",
-						);
-					}
-					return deltaStream([{ content: "## Goal\nComplete handoff" }]);
-				},
-			},
+			streamOptions: { ...routing, fetch },
 		});
 		expect(document).toBe("## Goal\nComplete handoff");
-		expect(bodies.map(body => body.tool_choice)).toEqual([undefined, "none"]);
-		expect(bodies[1]).toEqual({ ...bodies[0], tool_choice: "none" });
+		expect(fetch.bodies.map(body => body.tool_choice)).toEqual([undefined, "none"]);
+		expect(fetch.bodies[1]).toEqual({ ...fetch.bodies[0], tool_choice: "none" });
 	});
+
+	test.each([
+		{ base: true, thinking: false, suppressOnChoice: false, retry: false },
+		{ base: false, thinking: true, suppressOnChoice: false, retry: true },
+		{ base: true, thinking: false, suppressOnChoice: true, retry: true },
+	])(
+		"checks whether the fallback will send none (base $base, thinking $thinking, suppress on choice $suppressOnChoice)",
+		async ({ base, thinking, suppressOnChoice, retry }) => {
+			const endpoint = completionsModel({
+				...chatSpec,
+				providerType: "sglang",
+				reasoning: true,
+				compat: {
+					handoffToolChoice: "omit",
+					supportsToolChoice: base,
+					whenThinking: { supportsToolChoice: thinking },
+					disableReasoningOnToolChoice: suppressOnChoice,
+				},
+			});
+			const fetch = interruptedHandoff();
+			const result = generateHandoffFromContext(handoffContext(), endpoint, {
+				conversationShaped: true,
+				streamOptions: { ...routing, reasoning: Effort.Medium, fetch },
+			});
+			if (retry) {
+				expect(await result).toBe("## Goal\nComplete handoff");
+				expect(fetch.bodies.map(body => body.tool_choice)).toEqual([undefined, "none"]);
+			} else {
+				await expect(result).rejects.toThrow("tool call");
+				expect(fetch.bodies.map(body => body.tool_choice)).toEqual([undefined]);
+			}
+		},
+	);
 
 	const call = { type: "toolCall", id: "call_probe", name: probeTool.name, arguments: {} } as const;
 	const interrupted = createAssistantMessage([{ type: "text", text: "## Goal\nIncomplete" }, call], "stop");
