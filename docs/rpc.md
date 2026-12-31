@@ -735,6 +735,7 @@ Prompting `/loop` runs loop mode as in the interactive TUI: after every yield th
 `set_paused` does what `/pause` does in the interactive TUI: with `paused: true`, no agent in the process (main, subagents, advisors) starts another model call or tool until `paused: false`. It aborts nothing, and what already started, such as a streaming reply or a long shell command, runs to its end. The response is `{ paused }`.
 
 - `get_state.paused` reports the pause, and every change is also sent as `{ type: "paused_changed", paused }`. Both are about this pause only, not the short holds omp takes itself, for example while it moves a session to another project.
+- It holds agent turns only. Side requests outside them, such as `/btw` questions, still call the model while paused.
 - A held turn still counts as streaming. `abort` ends it and leaves the pause on.
 - A prompt sent while paused is accepted, but its message enters the transcript only once its turn starts.
 - The command overtakes queued commands, so the resume always gets through. The pause ends with the process.
