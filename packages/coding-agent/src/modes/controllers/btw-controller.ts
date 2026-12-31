@@ -1611,15 +1611,17 @@ export class BtwController {
 	 * keeps answering, with its card and store ready for the return to it.
 	 */
 	async #closeView(end: boolean): Promise<void> {
-		this.#generation++;
+		if (end) {
+			this.#generation++;
+			for (const cancel of this.#awaitingExtensions.values()) cancel();
+			this.#awaitingExtensions.clear();
+			this.#transitionCount++;
+		}
 		// Only a session move ends delivery watches: a same-session history open disposes too while steers are queued.
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		for (const [message, delivery] of this.#deliveries) {
 			if (delivery.sessionId !== sessionId) this.#stopWatchingDelivery(message);
 		}
-		for (const cancel of this.#awaitingExtensions.values()) cancel();
-		this.#awaitingExtensions.clear();
-		this.#transitionCount++;
 		try {
 			// Main moved to another session mid-run (no `agent_end`): every span ends, its held card goes away.
 			// The first history open closes the view too, within the same session: the spans stay.
@@ -1628,9 +1630,11 @@ export class BtwController {
 			for (const request of this.#spanRequests.values()) {
 				if (request.span && this.#spanMoved(request.span)) this.handleCancel(request);
 			}
-			// A timeout must stop the caller before it moves/deletes the old path.
-			// Keep the current view/store available until outstanding writes settle.
-			await this.flush();
+			if (end) {
+				// A timeout must stop the caller before it moves/deletes the old path.
+				// Keep the current view/store available until outstanding writes settle.
+				await this.flush();
+			}
 			this.#historyOverlay?.close();
 			this.#hideInline();
 			this.#focus.set(undefined);
@@ -1654,12 +1658,12 @@ export class BtwController {
 				}
 				for (const key of this.#stores.keys()) if (!open.has(key)) this.#stores.delete(key);
 			}
-			this.#replays.clear();
+			if (end) this.#replays.clear();
 			this.#store = undefined;
 			this.#storeKey = undefined;
 			this.#storeSession = undefined;
 		} finally {
-			this.#transitionCount--;
+			if (end) this.#transitionCount--;
 		}
 	}
 
