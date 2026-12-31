@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Workpool summaries now count completed, failed and cancelled items and list tasks that never reached a worker ([#25217](https://github.com/can1357/oh-my-pi/pull/25217) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 
