@@ -557,6 +557,8 @@ export interface AgentSessionConfig {
 	reloadOwnedMcpServers?: () => Promise<MCPLoadResult | undefined>;
 	/** System prompt used by automatic session-title generation. */
 	titleSystemPrompt?: string;
+	/** A one-shot print host cannot carry speculative summaries across invocations. */
+	printMode?: boolean;
 	/**
 	 * Name the unnamed session from the operator's messages, once each reply
 	 * begins (see `title.generator`). Only the interactive TUI sets this; print,
