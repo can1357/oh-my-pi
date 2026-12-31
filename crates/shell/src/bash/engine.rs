@@ -37,15 +37,17 @@ pub struct EngineConfig {
 	pub vpid_base:        u32,
 	/// Platform semantics (default: the build target).
 	pub platform:         Platform,
-	/// End the in-engine work of a subshell's background jobs once the
-	/// subshell exits (default `false`: they run on as orphans, as in bash).
+	/// End the in-engine work a subshell or a job leaves behind once it is
+	/// gone (default `false`: it runs on as an orphan, as in bash).
 	/// An orphaned job is ended, with its pipeline stages and subshells, as
 	/// an untrapped `TERM` ends it as soon as any of them is in a shell loop
 	/// (even one waiting on an external), runs a native task or waits in
 	/// `wait`; its own background jobs are judged the same way in turn. A
 	/// job that is just its external program (`(server >log &)`, also after
 	/// builtins such as `cd` on the way to it) and a detached (`nohup`) tree
-	/// run on.
+	/// run on. So do a coprocess and the reader of a `>( … )`, which end with
+	/// their input, unless they loop without ever having read and that input
+	/// is over; and a trap, until it is done.
 	pub end_orphan_jobs:  bool,
 	/// The most bytes one read keeps (`$(<file)`, `. /dev/stdin`, `read`,
 	/// `mapfile`; default 256 MiB). A read of more fails, so input that never
