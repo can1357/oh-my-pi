@@ -23,7 +23,7 @@ use std::{
 	time::SystemTime,
 };
 
-use stencil_diff::{diff_line_tokens, line_tokens_str};
+use stencil_diff::{diff_line_tokens, line_tokens};
 
 use crate::{
 	engine::{FileOp, Location, Resolved},
@@ -90,8 +90,8 @@ fn restore_untouched_line_endings(
 		.split_inclusive('\n')
 		.map(line_ending_of)
 		.collect();
-	let old = line_tokens_str(before_lf);
-	let new = line_tokens_str(after_lf);
+	let old = line_tokens(before_lf);
+	let new = line_tokens(after_lf);
 	// Lines outside the edited region are untouched by construction and keep
 	// their own endings. Diffing only the region between them stops a duplicate
 	// of an untouched line from being matched in place of it.
