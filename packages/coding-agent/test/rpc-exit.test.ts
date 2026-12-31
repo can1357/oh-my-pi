@@ -130,11 +130,8 @@ describe("RPC exit", () => {
 				rpc.send({ type: "prompt", message: "/goaltest-move stuck" });
 				await rpc.frame("the freeze", f => f.message === "session frozen");
 				rpc.send({ id: "stuck", type: "bash", command: "echo never" });
+				// The extension's own request must be enough: no further frame follows it.
 				if (end === "the client disconnects") rpc.child.stdin.end();
-				else {
-					await Bun.sleep(600);
-					rpc.send({ type: "get_state" });
-				}
 				expect(await rpc.exit()).toBe(1);
 				expect(rpc.frames).toContainEqual(expect.objectContaining({ type: "notice", source: "project-move" }));
 			} finally {

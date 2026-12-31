@@ -1952,6 +1952,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const shutdownState = { requested: false };
 
 	/**
+	 * Accepted commands wait for a project move without a limit of their own, so an exit waits here before it
+	 * drains them. A move that never lets go leaves nothing that could still finish: report it and end the process.
+	 */
+	const waitForProjectMoveOrExit = async (): Promise<void> => {
+		try {
+			await session.waitForProjectMove();
+		} catch (error) {
+			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
+			await outputWriter.close();
+			process.exit(1);
+		}
+	};
+
+	/**
 	 * Extension UI context that uses the RPC protocol.
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
@@ -2241,6 +2255,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			dictationBridge.dispose();
 			// Settles the tracked `/reload`, which starts the shutdown when no other frame or task does.
 			session.dropQueuedReload();
+			// A command held by a project move settles only with the move, so its limit starts now.
+			void waitForProjectMoveOrExit();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2313,20 +2329,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// queued here, so the success path drains the same queue before it exits.
 		await outputWriter.close();
 		process.exit(0);
-	};
-
-	/**
-	 * Accepted commands wait for a project move without a limit of their own, so an exit waits here before it
-	 * drains them. A move that never lets go leaves nothing that could still finish: report it and end the process.
-	 */
-	const waitForProjectMoveOrExit = async (): Promise<void> => {
-		try {
-			await session.waitForProjectMove();
-		} catch (error) {
-			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
-			await outputWriter.close();
-			process.exit(1);
-		}
 	};
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
