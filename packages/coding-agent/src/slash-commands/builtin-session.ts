@@ -772,7 +772,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// reads stays in the terminal's default foreground.
 			const theme = currentTheme();
 			const style: PromptViewStyle = {
-				heading: text => theme.fg("accent", text),
+				// Bold label gold, not accent blue: the sheet's own title is already accent-colored.
+				heading: text => theme.style("strong customMessageLabel", text),
 				note: text => theme.fg("dim", text),
 				hidden: text => theme.fg("warning", text),
 			};
