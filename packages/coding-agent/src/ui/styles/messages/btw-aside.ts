@@ -13,9 +13,14 @@ function paintWithoutImages(child: UiNode, cx: PaintContext, width: number): rea
 	if (roleOf(child) === "omp.user.images") return [];
 	if (roleOf(child) !== "omp.btw.aside.turn") return cx.paint(child, width).rows;
 	const rows: string[] = [];
+	let afterThinking = false;
 	for (const part of child.children()) {
 		if (roleOf(part) === "omp.user.images") continue;
-		rows.push(...cx.paint(part, width).rows);
+		const painted = cx.paint(part, width).rows;
+		if (painted.length === 0) continue;
+		if (afterThinking) rows.push("");
+		rows.push(...painted);
+		afterThinking = roleOf(part)?.startsWith("omp.thinking") === true;
 	}
 	return rows;
 }
