@@ -4,7 +4,7 @@
 
 ### Added
 
-- Pick a provider with `modelRoles.music` for music, `audio` for sound effects, `mesh` for 3D generation, `video` for video generation and `videoEdit` for video editing. Extensions can register media jobs and speech synthesis through `pi.registerProvider()`.
+- Pick a provider with `modelRoles.music` for music, `audio` for sound effects, `mesh` for 3D generation, `video` for video generation and `videoEdit` for video editing. Extensions can register media jobs and speech synthesis through `pi.registerProvider()` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 
