@@ -73,9 +73,12 @@ async function handleManualSkills(ctx: InteractiveModeContext, arg: string): Pro
 	const nextPatterns = withManualSkillsAll(current, next);
 	if (nextPatterns.length === 0) cfgSkillsManualSkills.unset(ctx.settings);
 	else cfgSkillsManualSkills.set(ctx.settings, nextPatterns);
-	// Re-discover so the skills list (and the system prompt's skill listing on its next fold)
-	// matches the persisted setting.
+	// Re-discover so the skills list matches the persisted setting, then fold the head now:
+	// refreshSkills holds the system prompt refresh while the prompt cache is warm, and the
+	// listing lives in the system prompt, so without the fold neither the next request nor
+	// /prompt would see the change yet.
 	await ctx.refreshSkillState();
+	await ctx.session.forceHeadFold();
 	report(next);
 }
 
