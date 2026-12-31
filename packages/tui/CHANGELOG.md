@@ -13,6 +13,9 @@
 ### Fixed
 
 - Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
+### Fixed
+
+- Fixed SIXEL images being cut off on Windows when the console title updated while a frame was still draining ([#22824](https://github.com/can1357/oh-my-pi/issues/22824), [#25231](https://github.com/can1357/oh-my-pi/pull/25231) by [@kouhe3](https://github.com/kouhe3))
 
 ## [19.8.15] - 2026-12-27
 

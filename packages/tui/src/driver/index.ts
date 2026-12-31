@@ -76,6 +76,10 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	setProgress(active: boolean): void;
 	/** Set the hardware cursor's shape (a Vim mode's block or bar); stopping hands the user's own back. */
 	setCursorShape(shape: CursorShape): void;
+	/** Bytes queued or in flight on the terminal output sink; 0 when none. */
+	outputPending(): number;
+	/** Run `callback` once the output sink drains (at once when it has no backlog). */
+	onOutputDrain(callback: () => void): void;
 	/**
 	 * The terminal went away: stdin ended or failed, stdout failed, or output
 	 * stopped draining for good. The driver has already handed the terminal
@@ -633,6 +637,11 @@ export function createTerminalDriver(
 		},
 		setProgress: active => terminal.setProgress(active),
 		setCursorShape: shape => terminal.setCursorShape(shape),
+		outputPending: () => stream?.pending() ?? 0,
+		onOutputDrain(callback) {
+			if (!stream || stream.pending() === 0) callback();
+			else stream.onDrain(callback);
+		},
 		onDisconnect(listener) {
 			disconnectListeners.add(listener);
 			return () => disconnectListeners.delete(listener);

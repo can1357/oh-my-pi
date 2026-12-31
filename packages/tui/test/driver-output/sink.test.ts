@@ -9,9 +9,19 @@ import { KittyTerminal } from "kitty-vt-wasm";
 
 function fakeStream() {
 	const writes: string[] = [];
+	const callbacks: (() => void)[] = [];
 	return {
 		writes,
-		stream: { write: (data: string) => (writes.push(data), true), writableLength: 42, once: () => {} },
+		callbacks,
+		stream: {
+			write: (data: string, callback?: () => void) => {
+				writes.push(data);
+				if (callback) callbacks.push(callback);
+				return true;
+			},
+			writableLength: 42,
+			once: () => {},
+		},
 	};
 }
 
@@ -39,12 +49,86 @@ describe("streamSink", () => {
 		expect(chunks.join("")).toBe(text);
 	});
 
-	it("writes once outside ConPTY and reports the backlog", () => {
-		const { writes, stream } = fakeStream();
+	it("writes once outside ConPTY and reports pending bytes until the write completes", () => {
+		const { writes, stream, callbacks } = fakeStream();
 		const sink = streamSink(stream, { conpty: () => false });
-		sink.write("x".repeat(CONPTY_CHUNK_BYTES * 2));
+		const data = "x".repeat(CONPTY_CHUNK_BYTES * 2);
+		sink.write(data);
 		expect(writes).toHaveLength(1);
-		expect(sink.pending()).toBe(42);
+		expect(writes[0]).toBe(data);
+		expect(sink.pending()).toBe(Buffer.byteLength(data));
+		for (const callback of callbacks.splice(0)) callback();
+		expect(sink.pending()).toBe(0);
+	});
+
+	it("waits for the last stream write completion even when backpressure flags read drained", () => {
+		const callbacks: (() => void)[] = [];
+		const stream = {
+			write: (_data: string, callback?: () => void) => {
+				if (callback) callbacks.push(callback);
+				return true;
+			},
+			writableLength: 32 * 1024,
+			writableNeedDrain: false,
+			once: () => {},
+		};
+		const sink = streamSink(stream, { conpty: () => false });
+		sink.write("x".repeat(32 * 1024));
+		expect(sink.pending()).toBe(32 * 1024);
+		let drained = false;
+		sink.onDrain(() => {
+			drained = true;
+		});
+		expect(drained).toBe(false);
+		callbacks.shift()!();
+		expect(drained).toBe(true);
+		expect(sink.pending()).toBe(0);
+	});
+
+	it("runs drain callbacks when a stream invokes write completion inline", () => {
+		const stream = {
+			write: (_data: string, callback?: () => void) => {
+				callback?.();
+				return true;
+			},
+			once: () => {},
+		};
+		const sink = streamSink(stream, { conpty: () => false });
+		sink.write("inline");
+		expect(sink.pending()).toBe(0);
+		const drained = vi.fn();
+		sink.onDrain(drained);
+		expect(drained).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps drain waiters pending until a dropped in-flight fd write completes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-held-"));
+		const fd = fs.openSync(path.join(dir, "held.bin"), "w");
+		let release: (() => void) | undefined;
+		const write = spyOn(fs, "write").mockImplementationOnce(((...args: unknown[]) => {
+			const callback = args.at(-1) as (error: null, written: number) => void;
+			const length = args[3] as number;
+			release = () => callback(null, length);
+		}) as typeof fs.write);
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+			sink.write("x".repeat(60 * 1024));
+			expect(release).toBeDefined();
+			let drained = false;
+			sink.onDrain(() => {
+				drained = true;
+			});
+			expect(sink.dropQueued?.()).toBe("in-flight");
+			expect(drained).toBe(false);
+			release!();
+			await sink.flush();
+			expect(drained).toBe(true);
+			expect(sink.pending()).toBe(0);
+		} finally {
+			write.mockRestore();
+			fs.closeSync(fd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("logs writes to PI_TUI_WRITE_LOG with clipboard payloads reduced to their length", () => {

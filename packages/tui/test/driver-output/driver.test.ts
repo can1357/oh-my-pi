@@ -236,6 +236,30 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("transcript");
 	});
 
+	it("reports the sink backlog and runs onOutputDrain callbacks once it clears", async () => {
+		let pending = 64 * 1024;
+		const drains: (() => void)[] = [];
+		const { driver } = await setup({}, { pending: () => pending, onDrain: callback => drains.push(callback) });
+		const drained = vi.fn();
+		expect(driver.outputPending()).toBe(pending);
+		driver.onOutputDrain(drained);
+		expect(drained).not.toHaveBeenCalled();
+		pending = 0;
+		for (const callback of drains.splice(0)) callback();
+		expect(drained).toHaveBeenCalledTimes(1);
+		await driver.stop();
+	});
+
+	it("runs onOutputDrain immediately without a sink backlog to wait for", async () => {
+		const pending = 0;
+		const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
+		const drained = vi.fn();
+		expect(driver.outputPending()).toBe(0);
+		driver.onOutputDrain(drained);
+		expect(drained).toHaveBeenCalledTimes(1);
+		await driver.stop();
+	});
+
 	it("probes the anchor after a resize on ConPTY inside a multiplexer (the mux answers), not outside", async () => {
 		vi.useFakeTimers();
 		try {
@@ -572,6 +596,51 @@ describe("createTerminalDriver terminal quirks", () => {
 			expect(text).toContain("<restore>");
 		} finally {
 			fs.closeSync(appendFd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps output-drain waiters pending through hand-back discard until the held fd write completes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-handback-"));
+		const fd = fs.openSync(path.join(dir, "handback.bin"), "w");
+		const realWrite = fs.write;
+		let hold = false;
+		let held: { callback: (error: null, written: number) => void; length: number } | undefined;
+		const write = vi.spyOn(fs, "write").mockImplementation(((...args: unknown[]) => {
+			if (!hold) return realWrite.apply(fs, args as Parameters<typeof fs.write>);
+			const callback = args.at(-1) as (error: null, written: number) => void;
+			held = { callback, length: args[3] as number };
+			return undefined;
+		}) as typeof fs.write);
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+			const { driver } = await setup({}, sink, {}, (_driver, fakeInput) => {
+				fakeInput.drainInput = async flush => {
+					void flush();
+				};
+			});
+			await sink.flush();
+			hold = true;
+			driver.writeRaw("F".repeat(60 * 1024));
+			expect(held).toBeDefined();
+			const drained = vi.fn();
+			driver.onOutputDrain(drained);
+			const stopping = driver.stop();
+			for (let i = 0; i < 18; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			expect(drained).not.toHaveBeenCalled();
+			hold = false;
+			held!.callback(null, held!.length);
+			await stopping;
+			await sink.flush();
+			expect(drained).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+			write.mockRestore();
+			fs.closeSync(fd);
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
