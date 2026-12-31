@@ -155,6 +155,14 @@ const REPORTED_DSML_LEAK =
 	' <｜DSML｜parameter name="timeout" string="false">15</｜DSML｜parameter>\n' +
 	" </｜DSML｜invoke>\n" +
 	" </｜DSML｜tool_calls>";
+// Issue #22781: the same envelope with a zero-width space (U+200B) at every tag
+// joint, as gateways and DeepSeek's own special-token neutralization write it.
+const PADDED_DSML_LEAK =
+	"<\u200b｜\u200bDSML｜tool_calls>\n" +
+	'<\u200b｜\u200bDSML｜invoke name="bash">\n' +
+	'<\u200b｜\u200bDSML｜parameter name="command" string="true">ls -la</\u200b｜\u200bDSML｜parameter>\n' +
+	"</\u200b｜\u200bDSML｜invoke>\n" +
+	"</\u200b｜\u200bDSML｜tool_calls>";
 const REPORTED_ARGS = { [INTENT_FIELD]: "Check Fedora 42 available packages", timeout: 15 };
 
 const bashTool: Tool = {
@@ -380,6 +388,33 @@ describe("MarkupHealingScanner DSML envelope pattern", () => {
 			'<|DSML|tool_calls><|DSML|invoke name="bash"><|DSML|parameter name="cmd" string="true">ls -la</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>';
 		expect(callArgs(heal("dsml", leak).calls)).toEqual([["bash", { cmd: "ls -la" }]]);
 	});
+
+	// Regression for #22781: padded tags were matched by nothing, so the whole
+	// envelope was stripped as malformed and the turn ended with no call run.
+	it.each([PADDED_DSML_LEAK.length, 7, 1])(
+		"parses a zero-width-space-padded DSML envelope fed in %p-char chunks",
+		step => {
+			const { visible, calls } = heal("dsml", PADDED_DSML_LEAK, step);
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "ls -la" }]]);
+		},
+	);
+
+	it("parses the ASCII spelling with zero-width-space padding", () => {
+		const leak =
+			'<\u200b|\u200bDSML|tool_calls><\u200b|\u200bDSML|invoke name="bash"><\u200b|\u200bDSML|parameter name="cmd" string="true">ls -la</\u200b|\u200bDSML|parameter></\u200b|\u200bDSML|invoke></\u200b|\u200bDSML|tool_calls>';
+		expect(callArgs(heal("dsml", leak).calls)).toEqual([["bash", { cmd: "ls -la" }]]);
+	});
+
+	it.each([PADDED_DSML_LEAK.length, 7])(
+		"keeps a fenced zero-width-space-padded envelope inert and verbatim, fed in %p-char chunks",
+		step => {
+			const input = `\`\`\`text\n${PADDED_DSML_LEAK}\n\`\`\``;
+			const { visible, calls } = heal("dsml", input, step);
+			expect(calls).toEqual([]);
+			expect(visible).toBe(input);
+		},
+	);
 
 	it.each<StreamMarkupHealingPattern>(["dsml", "thinking"])(
 		"passes a bare '<' in idle %s prose through without holding it back",

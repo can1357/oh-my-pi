@@ -238,6 +238,90 @@ const DSML_INVOKE_TOKENS = [
 ] as const;
 const DSML_PARAMETER_CLOSE_TOKENS = [DSML_PARAMETER_CLOSE_FULLWIDTH, DSML_PARAMETER_CLOSE_ASCII] as const;
 
+/**
+ * A DSML tag as gateways and DeepSeek's own special-token neutralization write
+ * it: a zero-width space (U+200B) at any of the tag's joints — behind the `<`
+ * or `</`, around either bar, behind `DSML` (issue #22781). A padded tag is
+ * the tag it pads: the scanner accepts it wherever it accepts the canonical
+ * spelling, and a match's `raw` keeps the spelling the model wrote.
+ */
+const DSML_PADDED_TAG =
+	/<\u200b*(\/?)\u200b*[｜|]\u200b*DSML\u200b*[｜|]\u200b*(tool_calls|invoke|parameter)\u200b*>/gu;
+const DSML_PADDED_TAG_AT_START = new RegExp(DSML_PADDED_TAG.source, "uy");
+
+/** The canonical token a padded DSML tag (its `raw` text, captured close slash and tag name) spells. */
+function paddedDsmlToken(raw: string, closing: string, name: string): string {
+	const fullwidth = raw.includes("｜");
+	if (name === "tool_calls") {
+		return closing
+			? fullwidth
+				? DSML_TOOL_CALLS_CLOSE_FULLWIDTH
+				: DSML_TOOL_CALLS_CLOSE_ASCII
+			: fullwidth
+				? DSML_TOOL_CALLS_OPEN_FULLWIDTH
+				: DSML_TOOL_CALLS_OPEN_ASCII;
+	}
+	if (name === "invoke") return fullwidth ? DSML_INVOKE_CLOSE_FULLWIDTH : DSML_INVOKE_CLOSE_ASCII;
+	return fullwidth ? DSML_PARAMETER_CLOSE_FULLWIDTH : DSML_PARAMETER_CLOSE_ASCII;
+}
+
+/** Earliest padded DSML tag in `text` at or after `from`; unpadded tags are the literal matcher's business. */
+function findPaddedDsmlTag(text: string, from = 0): DeepSeekTokenMatch | undefined {
+	DSML_PADDED_TAG.lastIndex = from;
+	for (let match = DSML_PADDED_TAG.exec(text); match; match = DSML_PADDED_TAG.exec(text)) {
+		if (!match[0].includes("\u200b")) continue;
+		return { token: paddedDsmlToken(match[0], match[1]!, match[2]!), raw: match[0], index: match.index };
+	}
+	return undefined;
+}
+
+/** Earliest padded DSML tag in `text` spelling one of `tokens`; other padded tags in the text are skipped. */
+function findPaddedDsmlTagAmong(text: string, tokens: readonly string[]): DeepSeekTokenMatch | undefined {
+	DSML_PADDED_TAG.lastIndex = 0;
+	for (let match = DSML_PADDED_TAG.exec(text); match; match = DSML_PADDED_TAG.exec(text)) {
+		if (!match[0].includes("\u200b")) continue;
+		const token = paddedDsmlToken(match[0], match[1]!, match[2]!);
+		if (tokens.includes(token)) return { token, raw: match[0], index: match.index };
+	}
+	return undefined;
+}
+
+/** A padded DSML tag at the very start of `text`, if one is there. */
+function paddedDsmlTagAtStart(text: string): DeepSeekTokenMatch | undefined {
+	DSML_PADDED_TAG_AT_START.lastIndex = 0;
+	const match = DSML_PADDED_TAG_AT_START.exec(text);
+	if (!match || !match[0].includes("\u200b")) return undefined;
+	return { token: paddedDsmlToken(match[0], match[1]!, match[2]!), raw: match[0], index: 0 };
+}
+
+/** Whether `text` opens a padded DSML `kind` tag: the canonical prefix with U+200B at its joints. */
+function isPaddedDsmlOpen(text: string, kind: "invoke" | "parameter"): boolean {
+	const head = /^<\u200b*[｜|]\u200b*DSML\u200b*[｜|]\u200b*/u.exec(text);
+	return head !== null && text.startsWith(kind, head[0].length);
+}
+
+/** Every spelling a fragment of a padded DSML tag could still complete into. */
+const DSML_PARTIAL_SPELLINGS = [
+	...DSML_SECTION_TOKENS,
+	...DSML_INVOKE_TOKENS,
+	DSML_PARAMETER_CLOSE_FULLWIDTH,
+	DSML_PARAMETER_CLOSE_ASCII,
+] as const;
+
+/** Whether `text` could still complete into a DSML tag spelling once its U+200B padding is discounted. */
+function isPaddedDsmlPartial(text: string): boolean {
+	if (text.length === 0 || text.includes(">")) return false;
+	const stripped = text.replaceAll("\u200b", "");
+	return DSML_PARTIAL_SPELLINGS.some(spelling => spelling.startsWith(stripped) || stripped.startsWith(spelling));
+}
+
+/** Length of a trailing fragment of `text` that could still complete into a padded DSML tag. */
+function paddedDsmlPartialLength(text: string): number {
+	const start = text.lastIndexOf("<");
+	if (start === -1) return 0;
+	return isPaddedDsmlPartial(text.slice(start)) ? text.length - start : 0;
+}
+
 // A DSML invoke/parameter opener in visible text: a call whose `tool_calls`
 // wrapper is missing, so the envelope scanner never consumed it.
 const BARE_DSML_OPEN = /<[｜|]DSML[｜|](?:invoke|parameter)\b/u;
@@ -489,6 +573,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 					: Math.max(
 							partialSuffixOverlapAny(this.#buffer, OUTSIDE_TOKENS),
 							templateTokenPartialLength(this.#buffer),
+							paddedDsmlPartialLength(this.#buffer),
 							ENCODER_TOKEN_PARTIAL.exec(this.#buffer)?.[0].length ?? 0,
 						);
 				this.#emitText(this.#buffer.slice(0, this.#buffer.length - hold), events);
@@ -762,6 +847,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				)
 					break;
 				if (partialSuffixOverlapAny(this.#buffer, DSML_SECTION_TOKENS) === this.#buffer.length) break;
+				if (isPaddedDsmlPartial(this.#buffer)) break;
 			}
 			if (this.#buffer.length === 0) break;
 			this.#buffer = this.#buffer.slice(1);
@@ -806,6 +892,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				)
 					return false;
 				if (partialSuffixOverlapAny(this.#buffer, DSML_INVOKE_TOKENS) === this.#buffer.length) return false;
+				if (isPaddedDsmlPartial(this.#buffer)) return false;
 			}
 			const consumed = this.#buffer[0]!;
 			this.#rawBlock += consumed;
@@ -815,9 +902,19 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	}
 
 	#consumeDsmlParam(final: boolean, events: InbandScanEvent[]): boolean {
-		const close = findEarliestToken(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
+		const literalClose = findEarliestToken(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
+		const paddedClose = findPaddedDsmlTagAmong(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
+		const close =
+			paddedClose && (!literalClose || paddedClose.index < literalClose.index)
+				? { index: paddedClose.index, token: paddedClose.raw }
+				: literalClose;
 		if (!close) {
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
+			const hold = final
+				? 0
+				: Math.max(
+						partialSuffixOverlapAny(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS),
+						paddedDsmlPartialLength(this.#buffer),
+					);
 			const chunk = this.#buffer.slice(0, this.#buffer.length - hold);
 			this.#streamDsmlParam(chunk, events);
 			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
@@ -901,8 +998,13 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	 */
 	#findOutsideToken(final: boolean): DeepSeekTokenMatch | number | undefined {
 		const literal = findEarliestToken(this.#buffer, OUTSIDE_TOKENS);
+		const padded = findPaddedDsmlTag(this.#buffer);
+		const literalMatch: DeepSeekTokenMatch | undefined =
+			padded && (!literal || padded.index < literal.index)
+				? padded
+				: literal && { token: literal.token, raw: literal.token, index: literal.index };
 		let template = findDeepSeekTemplateToken(this.#buffer, OUTSIDE_TEMPLATE_TOKENS);
-		while (template && template.raw !== template.token && (!literal || template.index < literal.index)) {
+		while (template && template.raw !== template.token && (!literalMatch || template.index < literalMatch.index)) {
 			const code = advanceCodeState(this.#code, this.#buffer.slice(0, template.index));
 			const fence = settleBacktickRun(code.fence, code.run);
 			if (fence === 0) break;
@@ -921,10 +1023,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				template.index + template.raw.length,
 			);
 		}
-		const known =
-			template && (!literal || template.index < literal.index)
-				? template
-				: literal && { token: literal.token, raw: literal.token, index: literal.index };
+		const known = template && (!literalMatch || template.index < literalMatch.index) ? template : literalMatch;
 		// Any other token of the encoder's shape is a control token the host left in the text,
 		// unless the model is showing it in a code span.
 		ENCODER_TOKEN.lastIndex = 0;
@@ -945,19 +1044,25 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	#matchingDsmlClose(fullwidth: string, ascii: string): string | undefined {
 		if (this.#buffer.startsWith(fullwidth)) return fullwidth;
 		if (this.#buffer.startsWith(ascii)) return ascii;
-		return undefined;
+		const padded = paddedDsmlTagAtStart(this.#buffer);
+		return padded && (padded.token === fullwidth || padded.token === ascii) ? padded.raw : undefined;
 	}
 
 	#matchDsmlOpen(
 		kind: "invoke" | "parameter",
 	): { name: string; stringAttr: string | undefined; raw: string } | undefined {
-		if (!this.#buffer.startsWith(`<｜DSML｜${kind}`) && !this.#buffer.startsWith(`<|DSML|${kind}`)) return undefined;
+		if (
+			!this.#buffer.startsWith(`<｜DSML｜${kind}`) &&
+			!this.#buffer.startsWith(`<|DSML|${kind}`) &&
+			!isPaddedDsmlOpen(this.#buffer, kind)
+		)
+			return undefined;
 		const end = this.#buffer.indexOf(">");
 		if (end === -1) return undefined;
 		const tag = this.#buffer.slice(0, end + 1);
-		const name = /\sname="([^"]*)"/.exec(tag)?.[1];
+		const name = /[\s\u200b]name="([^"]*)"/.exec(tag)?.[1];
 		if (name === undefined) return undefined;
-		const stringAttr = /\sstring="(true|false)"/.exec(tag)?.[1];
+		const stringAttr = /[\s\u200b]string="(true|false)"/.exec(tag)?.[1];
 		this.#buffer = this.#buffer.slice(end + 1);
 		return { name, stringAttr, raw: tag };
 	}

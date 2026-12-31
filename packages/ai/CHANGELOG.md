@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed DSML tool calls whose tags carry zero-width spaces (U+200B), as gateways and DeepSeek's own special-token neutralization write them, being stripped as malformed instead of running ([#22781](https://github.com/can1357/oh-my-pi/issues/22781))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
