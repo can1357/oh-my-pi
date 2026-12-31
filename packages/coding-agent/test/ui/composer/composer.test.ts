@@ -138,7 +138,8 @@ describe("raw field selection", () => {
 	});
 	test("hides the alternate prediction hint while Tab cannot open the list", () => {
 		const { composer, type } = make({ text: "test" });
-		composer.setPredictions({ choices: () => ["test", "try again"], shown() {}, accepted() {} });
+		const choices = ["test", "try again"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 		expect(rows(composer).join("")).toContain("1 more");
 		type(SELECT_ALL, "\t");
 		expect(rows(composer).join("")).not.toContain("1 more");
@@ -148,7 +149,8 @@ describe("raw field selection", () => {
 	});
 	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
 		const { composer, type } = make({ text: "test" });
-		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });
+		const choices = ["testing now"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 		composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "ing", wordCompletionFeedback() {} });
 
 		type(SELECT_ALL, "\t");
@@ -160,6 +162,91 @@ describe("raw field selection", () => {
 		expect(rows(composer).join("")).toContain("ing");
 		type("\t");
 		expect(composer.text()).toBe("testing ");
+	});
+});
+
+describe("prediction capitalization", () => {
+	test("keeps the typed prefix through insertion and switching alternatives, retaining original ranks", () => {
+		const { composer, type } = make({ text: "FiX" });
+		const accepted: number[] = [];
+		const choices = ["fix tests", "FIX lint", "ship it"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: index => accepted.push(index) });
+		expect(rows(composer).join("")).toContain(" tests");
+		type("\t");
+		expect(composer.text()).toBe("FiX tests");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("FiX lint");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("ship it");
+		expect(accepted).toEqual([0, 1, 2]);
+	});
+
+	test("a stale second match cannot insert just because the first choice is unchanged", () => {
+		const { composer, type } = make({ text: "Ru" });
+		let choices = ["inspect", "run tests"];
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		expect(rows(composer).join("")).toContain("n tests");
+		choices = ["inspect", "run lint"];
+		type("\t");
+		expect(composer.text()).toBe("Ru");
+		expect(accepted).toEqual([]);
+	});
+
+	test("a retired popup cannot insert its projected spelling", () => {
+		const { composer, type, sent } = make({ text: "Ru" });
+		let choices = ["run tests", "run lint"];
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		type("\t", "\t", "\x1b[B");
+		expect(composer.completing()).toBe(true);
+		choices = ["run tests", "review"];
+		type("\r");
+		expect(composer.text()).toBe("Run tests");
+		expect(accepted).toEqual([0]);
+		expect(sent).toEqual([]);
+	});
+
+	test("keeps the prefix when switching back from an unrelated alternative", () => {
+		const { composer, type } = make({ text: "FiX" });
+		const choices = ["fix tests", "show diff", "fix lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t", "\t", "\x1b[B", "\r");
+		expect(composer.text()).toBe("show diff");
+		type("\t", "\x1b[B", "\r");
+		expect(composer.text()).toBe("FiX lint");
+	});
+
+	test("inserts just the suffix with Right even when folding expands the prefix", () => {
+		const { composer, type } = make({ text: "İD" });
+		const choices = ["İd lookup", "i\u0307d lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\x1b[C");
+		expect(composer.text()).toBe("İD lookup");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("İD lint");
+	});
+
+	test("matches final and medial sigma without changing the typed prefix", () => {
+		const { composer, type } = make({ text: "ΟΣ" });
+		const choices = ["οσα", "οσο"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t");
+		expect(composer.text()).toBe("ΟΣα");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("ΟΣο");
+	});
+
+	test("restores alternative switching and the typed prefix after undo", () => {
+		const { composer, type } = make({ text: "Ru" });
+		const choices = ["run", "run tests"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t", "!", "\x1f");
+		expect(composer.text()).toBe("Run");
+		type("\t");
+		expect(composer.text()).toBe("Run");
+		type("\x1b[B", "\t");
+		expect(composer.text()).toBe("Run tests");
 	});
 });
 

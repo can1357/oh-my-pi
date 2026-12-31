@@ -298,16 +298,36 @@ export type SubmitTransform = (text: string) => string | undefined;
 export type ComposerActionHandler = (act: string, value: string | undefined) => boolean;
 
 /**
- * Whole-message predictions of the next prompt, most likely first: the first one the single-line
- * draft is a strict prefix of shows as ghost text; Tab or Right inserts its rest.
+ * Whole-message predictions of the next prompt, most likely first. Preview the remaining text
+ * of the first case-insensitive prefix match for a single-line draft. Press Tab or Right to insert it.
  */
 export interface ComposerPredictions {
-	/** The alternatives (reactive), undefined while none is ready. */
+	/** Reactive alternatives, undefined while none is ready. Return the same array for the life
+	 * of an offer and a fresh one for each new offer, even when the text is identical. */
 	choices(): readonly string[] | undefined;
 	/** The ghost first painted. */
 	shown(): void;
 	/** The alternative at `rank` was inserted. */
 	accepted(rank: number): void;
+}
+
+/** A draft can end at a Greek sigma that is medial in the full prediction. */
+function foldPrediction(text: string): string {
+	return text.toLowerCase().replaceAll("ς", "σ");
+}
+
+/** Offset in the original choice, even when lowercasing expands a letter such as İ. */
+function predictionPrefixEnd(choice: string, folded: string): number {
+	if (foldPrediction(choice.slice(0, folded.length)) === folded) return folded.length;
+	if (!foldPrediction(choice).startsWith(folded)) return -1;
+	let end = 0;
+	let remaining = folded.length;
+	for (const letter of choice) {
+		end += letter.length;
+		remaining -= letter.toLowerCase().length;
+		if (remaining <= 0) return remaining === 0 ? end : -1;
+	}
+	return -1;
 }
 
 /**
@@ -559,12 +579,14 @@ export class Composer {
 	#holdTyped:
 		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
 		| undefined;
-	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
+	readonly #predictions = signal<(ComposerPredictions & { retain(choices?: readonly string[]): boolean }) | undefined>(
+		undefined,
+	);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
 	#insertedPrediction: string | undefined;
 	/** The open popup lists predictions (accepting replaces the whole draft). */
-	#predictionPopup = false;
+	#predictionPopup?: readonly string[];
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
 	#completionRequest: AbortController | undefined;
@@ -1562,7 +1584,54 @@ export class Composer {
 
 	/** The prediction source (`undefined`: none). */
 	setPredictions(predictions: ComposerPredictions | undefined): void {
-		this.#predictions.set(predictions);
+		if (!predictions) {
+			this.#predictions.set(undefined);
+			return;
+		}
+		// Keep the prefix across alternative picks and undo, but never carry it into another offer.
+		let accepted: { original: readonly string[]; choices: readonly string[] } | undefined;
+		const projected = computed(() => {
+			const original = predictions.choices();
+			if (!original?.length) return;
+			const typed = this.#text();
+			if (!typed || typed.includes("\n")) return { original, choices: original };
+			// A chip can display a shorter label than the selector in the accepted text.
+			if (accepted?.original === original && (accepted.choices.includes(typed) || this.#document().atoms.length)) {
+				return accepted;
+			}
+			const folded = foldPrediction(typed);
+			let choices: string[] | undefined;
+			for (const [index, choice] of original.entries()) {
+				if (choice.startsWith(typed)) continue;
+				const end = predictionPrefixEnd(choice, folded);
+				if (end < 0) continue;
+				choices ??= original.slice();
+				choices[index] = typed + choice.slice(end);
+			}
+			return { original, choices: choices ?? original };
+		});
+		// Context messages can retire a cached preview without a reactive notification.
+		// Both keyboard acceptance and a late click must still see the live offer.
+		const current = () => {
+			const offer = projected();
+			if (!offer) return;
+			const live = predictions.choices();
+			if (live === offer.original) return offer;
+			if (live?.length === offer.original.length && live.every((choice, i) => choice === offer.original[i])) {
+				return offer;
+			}
+		};
+		this.#predictions.set({
+			choices: () => current()?.choices,
+			retain: choices => {
+				const offer = current();
+				if (!offer || (choices && choices !== offer.choices)) return false;
+				accepted = offer;
+				return true;
+			},
+			shown: () => predictions.shown(),
+			accepted: rank => predictions.accepted(rank),
+		});
 	}
 
 	/** A selection can end at the caret too, but inserting a suffix would replace it. */
@@ -1581,6 +1650,11 @@ export class Composer {
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
+
+	#acceptGhost(): boolean {
+		if (!this.#shownPrediction() || !this.#predictions.peek()?.retain()) return false;
+		return this.#acceptPrediction();
+	}
 
 	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
 	tabIdle(): boolean {
@@ -1605,7 +1679,7 @@ export class Composer {
 		const index = choices.indexOf(typed);
 		if (index < 0) return false;
 		this.#closeCompletion();
-		this.#predictionPopup = true;
+		this.#predictionPopup = choices;
 		this.#completion.set({ items: choices.map(value => ({ value, label: value })), prefix: "", selected: index });
 		return true;
 	}
@@ -2073,7 +2147,7 @@ export class Composer {
 	// ─── Completion ─────────────────────────────────────────────────────────
 
 	#closeCompletion(): void {
-		this.#predictionPopup = false;
+		this.#predictionPopup = undefined;
 		this.#replacing = undefined;
 		this.#completionRequest?.abort();
 		this.#completionRequest = undefined;
@@ -2317,6 +2391,10 @@ export class Composer {
 			return;
 		}
 		if (this.#predictionPopup) {
+			if (!this.#predictions.peek()?.retain(this.#predictionPopup)) {
+				this.#closeCompletion();
+				return;
+			}
 			this.#closeCompletion();
 			this.#change(0, this.#text().length, value, value.length, "edit");
 			this.#insertedPrediction = value;
@@ -2731,11 +2809,11 @@ export class Composer {
 			return true;
 		}
 		if (tab) {
-			if (this.#acceptPrediction() || this.#listPredictions() || this.#acceptWord(true)) return true;
+			if (this.#acceptGhost() || this.#listPredictions() || this.#acceptWord(true)) return true;
 			void this.#complete(true);
 			return true;
 		}
-		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
+		if (right) return this.#acceptGhost() || this.#acceptWord(false);
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";

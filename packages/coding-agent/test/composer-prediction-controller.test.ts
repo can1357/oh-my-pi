@@ -20,10 +20,13 @@ import {
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { typeKeys } from "./helpers/tcodingagen30-composer";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -367,14 +370,25 @@ describe("ComposerPredictionController", () => {
 				excludeFromContext,
 				timestamp,
 			}) as AgentMessage;
-		const { controller, messages, reply } = harness();
+		const { controller, editor, messages, reply } = harness();
+		const accepted: number[] = [];
+		editor.setPredictions({
+			choices: () => controller.choices,
+			shown() {},
+			accepted: rank => accepted.push(rank),
+		});
 		controller.request();
 		messages.push(extensionRow(2, true));
 		await reply(0, "now run the tests");
 		expect(controller.choices).toEqual(["now run the tests"]);
-
+		typeKeys(editor, "no");
+		const frame = paintNode(corpusEnvironment("dark"), editor.node, 80);
+		expect(Bun.stripANSI(frame.rows.join(""))).toContain("w run the tests");
 		messages.push(extensionRow(3, false));
 		expect(controller.choices).toBeUndefined();
+		typeKeys(editor, "\t");
+		expect(editor.text()).toBe("no");
+		expect(accepted).toEqual([]);
 	});
 
 	it("drops a reply that lands after cancel or a newer request", async () => {
