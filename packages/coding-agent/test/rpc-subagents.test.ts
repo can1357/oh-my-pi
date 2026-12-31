@@ -96,10 +96,13 @@ describe("RPC subagent registry", () => {
 
 	test("emits progress frames after explicit progress subscription and snapshots tracked subagents", () => {
 		const { frames, registry, lifecycle, progress } = tracked("progress");
-		lifecycle({ parentToolCallId: "toolu_parent" });
+		const createdAt = 1_700_000_000_000;
+		lifecycle({ parentToolCallId: "toolu_parent", createdAt });
+		expect(registry.getSubagents()[0].createdAt).toBe(createdAt);
 		progress();
 		expect(frames.map(frame => frame.type)).toEqual(["subagent_lifecycle", "subagent_progress"]);
-		expect(frames[1]).toMatchObject({ payload: { compactionBoundaries: BOUNDARIES } });
+		expect(frames[1]).toMatchObject({ payload: { compactionBoundaries: BOUNDARIES, createdAt } });
+		expect(registry.getSubagents()[0].createdAt).toBe(createdAt);
 		// A later lifecycle frame carries no positions and must not drop the known ones.
 		lifecycle();
 		expect(registry.getSubagents()).toMatchObject([
@@ -111,8 +114,12 @@ describe("RPC subagent registry", () => {
 				sessionFile: SESSION_FILE,
 				parentToolCallId: "toolu_parent",
 				compactionBoundaries: BOUNDARIES,
+				createdAt,
 			},
 		]);
+		// A lost worker cannot supply its own timestamp on the terminal frame.
+		lifecycle({ status: "failed" });
+		expect(frames.at(-1)).toMatchObject({ payload: { status: "failed", createdAt } });
 	});
 
 	test.each<{ command: RpcSessionChangeCommand; session: Partial<RpcSessionChangeSession>; data: object }>([

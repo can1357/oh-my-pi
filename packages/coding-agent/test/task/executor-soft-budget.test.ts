@@ -51,6 +51,7 @@ type WakeObserver = (records: CustomMessage[]) => ((error?: unknown) => void | P
 
 // A bundled scout exercises the built-in ceiling together with a lower task.softRequestBudget.
 const scoutAgent: AgentDefinition = { name: "scout", description: "test", systemPrompt: "test", source: "bundled" };
+const ORIGINAL_CREATED_AT = 1_700_000_000_000;
 
 interface Scout extends FakeSession {
 	wakeObserver(): WakeObserver | undefined;
@@ -181,6 +182,7 @@ describe("runSubprocess soft request budget", () => {
 					session: fake.session,
 					sessionFile,
 					status: "running",
+					createdAt: ORIGINAL_CREATED_AT,
 				});
 			}
 			return fake.session;
@@ -296,6 +298,9 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.advisor).toBe(true);
 		// Resumable stop, not a terminal kill: the ref stays adopted and live.
 		expectAdoptedIdle(id, fake);
+		for (const frame of rpc.frames) {
+			if (frame.type !== "subagent_event") expect(frame.payload.createdAt).toBe(ORIGINAL_CREATED_AT);
+		}
 
 		const expectRpcTurn = async (body: string, outcome: "woken" | "revived", advisedTurn: boolean) => {
 			rpc.frames.length = 0;
@@ -309,6 +314,9 @@ describe("runSubprocess soft request budget", () => {
 			// The badge must appear before the awakened agent emits its first request.
 			if (advisedTurn) expect(firstProgress?.payload.progress.requests).toBe(0);
 			expect(rpc.frames.at(-1)).toMatchObject({ type: "subagent_lifecycle", payload: { id, status: "completed" } });
+			for (const frame of rpc.frames) {
+				if (frame.type !== "subagent_event") expect(frame.payload.createdAt).toBe(ORIGINAL_CREATED_AT);
+			}
 		};
 
 		await expectRpcTurn("resume your inventory", "woken", true);

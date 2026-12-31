@@ -3924,6 +3924,8 @@ type SubagentSnapshot struct {
 	// Latest positions from the subagent's progress frames; absent until its session reports.
 	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
 	ParentToolCallID     *string               `json:"parentToolCallId,omitempty"`
+	// Original agent creation time in Unix milliseconds, shared by all turns.
+	CreatedAt *int64 `json:"createdAt,omitempty"`
 }
 
 func (v *SubagentSnapshot) UnmarshalJSON(data []byte) error {
@@ -3946,6 +3948,7 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("progress", &out.Progress)
 	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
+	d.optional("createdAt", &out.CreatedAt)
 	if d.err != nil {
 		return d.err
 	}
@@ -5807,6 +5810,8 @@ type SubagentLifecyclePayload struct {
 	ParentToolCallID *string                 `json:"parentToolCallId,omitempty"`
 	// The subagent runs as a detached background job.
 	Detached *bool `json:"detached,omitempty"`
+	// Original agent creation time in Unix milliseconds, shared by all turns.
+	CreatedAt *int64 `json:"createdAt,omitempty"`
 }
 
 func (v *SubagentLifecyclePayload) UnmarshalJSON(data []byte) error {
@@ -5825,6 +5830,7 @@ func (v *SubagentLifecyclePayload) decodeFrom(raw map[string]json.RawMessage) er
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("detached", &out.Detached)
+	d.optional("createdAt", &out.CreatedAt)
 	if d.err != nil {
 		return d.err
 	}
@@ -5845,6 +5851,8 @@ type SubagentProgressPayload struct {
 	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
 	SessionFile          *string               `json:"sessionFile,omitempty"`
 	Detached             *bool                 `json:"detached,omitempty"`
+	// Original agent creation time in Unix milliseconds, shared by all turns.
+	CreatedAt *int64 `json:"createdAt,omitempty"`
 }
 
 func (v *SubagentProgressPayload) UnmarshalJSON(data []byte) error {
@@ -5864,6 +5872,7 @@ func (v *SubagentProgressPayload) decodeFrom(raw map[string]json.RawMessage) err
 	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("detached", &out.Detached)
+	d.optional("createdAt", &out.CreatedAt)
 	if d.err != nil {
 		return d.err
 	}

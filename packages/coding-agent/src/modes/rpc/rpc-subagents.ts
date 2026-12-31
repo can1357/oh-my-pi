@@ -203,6 +203,7 @@ export class RpcSubagentRegistry {
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
 		const snapshot: RpcSubagentSnapshot = {
 			id: payload.id,
+			createdAt: existing?.createdAt ?? payload.createdAt,
 			index: payload.index,
 			agent: payload.agent,
 			agentSource: payload.agentSource,
@@ -223,7 +224,11 @@ export class RpcSubagentRegistry {
 			this.#subagents.set(payload.id, snapshot);
 		}
 		if (this.#subscriptionLevel !== "off") {
-			this.#output({ type: "subagent_lifecycle", payload });
+			const { createdAt } = snapshot;
+			this.#output({
+				type: "subagent_lifecycle",
+				payload: payload.createdAt === createdAt ? payload : { ...payload, createdAt },
+			});
 		}
 	}
 
@@ -237,6 +242,7 @@ export class RpcSubagentRegistry {
 		this.#rememberTranscriptSession(progress.id, sessionFile);
 		this.#subagents.set(progress.id, {
 			id: progress.id,
+			createdAt: existing.createdAt,
 			index: payload.index,
 			agent: payload.agent,
 			agentSource: payload.agentSource,
@@ -251,7 +257,7 @@ export class RpcSubagentRegistry {
 			compactionBoundaries: payload.compactionBoundaries,
 		});
 		if (this.#subscriptionLevel !== "off") {
-			this.#output({ type: "subagent_progress", payload });
+			this.#output({ type: "subagent_progress", payload: { ...payload, createdAt: existing.createdAt } });
 		}
 	}
 

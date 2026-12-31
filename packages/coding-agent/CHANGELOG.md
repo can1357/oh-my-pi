@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC clients can read a subagent's `createdAt` time in Unix milliseconds from `get_subagents` and subagent lifecycle and progress events ([#25289](https://github.com/can1357/oh-my-pi/pull/25289) by [@vlakam](https://github.com/vlakam))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

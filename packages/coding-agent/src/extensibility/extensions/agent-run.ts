@@ -134,11 +134,15 @@ export async function startExtensionAgent(
 		await transcript.close().catch(() => {});
 		if (sessionFile) await storage.unlink(sessionFile).catch(() => {});
 	};
+	// A restarted host recovers this agent's creation time from its transcript header.
+	const header = transcript.getHeader();
+	const createdAt = header ? Date.parse(header.timestamp) : undefined;
 	const ref = registry.registerIfAvailable(
 		{
 			id,
 			displayName: id,
 			kind: "sub",
+			createdAt: Number.isFinite(createdAt) ? createdAt : undefined,
 			parentId: ownerId,
 			session: null,
 			sessionFile,
@@ -201,6 +205,7 @@ export async function startExtensionAgent(
 	const lifecycleFrame = (status: SubagentLifecyclePayload["status"]): void => {
 		const payload: SubagentLifecyclePayload = {
 			id,
+			createdAt: ref.createdAt,
 			agent,
 			agentSource: "user",
 			...(description ? { description } : {}),

@@ -32,6 +32,8 @@ export type SubagentRunEnd = "completed" | "failed" | "aborted";
 /** Payload emitted on TASK_SUBAGENT_LIFECYCLE_CHANNEL */
 export interface SubagentLifecyclePayload {
 	id: string;
+	/** Original agent creation time in Unix milliseconds, shared by all turns. */
+	createdAt?: number;
 	agent: string;
 	agentSource: AgentSource;
 	description?: string;

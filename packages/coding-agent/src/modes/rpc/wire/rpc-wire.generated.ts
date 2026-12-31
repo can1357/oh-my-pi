@@ -944,6 +944,8 @@ export interface SubagentSnapshot {
 	/** Latest positions from the subagent's progress frames; absent until its session reports. */
 	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
+	/** Original agent creation time in Unix milliseconds, shared by all turns. */
+	createdAt?: number;
 }
 
 /** Incremental subagent transcript read. */
@@ -1375,6 +1377,8 @@ export interface SubagentLifecyclePayload {
 	parentToolCallId?: string;
 	/** The subagent runs as a detached background job. */
 	detached?: boolean;
+	/** Original agent creation time in Unix milliseconds, shared by all turns. */
+	createdAt?: number;
 }
 
 export interface SubagentProgressPayload {
@@ -1390,6 +1394,8 @@ export interface SubagentProgressPayload {
 	compactionBoundaries?: CompactionBoundaries | null;
 	sessionFile?: string;
 	detached?: boolean;
+	/** Original agent creation time in Unix milliseconds, shared by all turns. */
+	createdAt?: number;
 }
 
 export interface SubagentEventPayload {
