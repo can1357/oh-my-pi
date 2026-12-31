@@ -381,6 +381,8 @@ describe("archive activity", () => {
 			[{ error: false }, ["c3", "c2"]],
 			[{ since: at(3), until: at(6) }, ["c2"]],
 			[{ limit: 1 }, ["c3"]],
+			// A newer call its result rules out takes no place from an older match.
+			[{ error: true, limit: 1 }, ["c1"]],
 			// Look-around falls back to PCRE2, as in the grep tool.
 			[{ match: "(?<=/usr/bin/)sed\\b" }, ["c1"]],
 		];
@@ -388,6 +390,56 @@ describe("archive activity", () => {
 			expect(callIds(await call({ action: "calls", ...filter })), JSON.stringify(filter)).toEqual(expected);
 		}
 		await expect(call({ action: "calls", match: "x", flags: "g" })).rejects.toThrow("flags may hold only");
+	});
+
+	it("pairs a result with the newest call of its id, and a call with its newest result", async () => {
+		const id = `ids-${crypto.randomUUID()}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			assistant(at(20), [toolCall("twice", "bash", { command: "first" })]),
+			toolResult(at(21), "twice", "bash", "one"),
+			assistant(at(22), [toolCall("twice", "read", { path: "second" })]),
+			toolResult(at(23), "twice", "read", "two", true),
+			toolResult(at(24), "twice", "read", "three"),
+		]);
+		const found = async (filter: Record<string, unknown>) =>
+			(await call<ArchiveCall[]>({ action: "calls", since: at(20), ...filter })).map(({ tool, result }) => [
+				tool,
+				result,
+			]);
+		expect(await found({})).toEqual([
+			["read", "three"],
+			["bash", "one"],
+		]);
+		expect(await found({ tool: "bash" })).toEqual([["bash", "one"]]);
+		expect(await found({ error: true })).toEqual([]);
+		expect(await found({ result: "two" })).toEqual([]);
+	});
+
+	// Peak memory comes from /proc: `maxRSS` starts at the parent's.
+	it.skipIf(process.platform !== "linux")("scans a transcript without loading it whole", async () => {
+		const peakMemory = async (images: number) => {
+			const file = path.join(root, `images-${images}.jsonl`);
+			const image = { type: "image", mimeType: "image/png", data: "A".repeat(8 * 1024 * 1024) };
+			const line = `${JSON.stringify(entry(at(0), { role: "user", content: [image] }))}\n`;
+			for (let i = 0; i < images; i++) fs.appendFileSync(file, line);
+			fs.appendFileSync(
+				file,
+				`${JSON.stringify(assistant(at(1), [toolCall("last", "bash", { command: "ls" })]))}\n`,
+			);
+			const scan = `
+				import { transcriptCalls } from "@oh-my-pi/pi-natives";
+				const files = [{ path: process.argv[1], newest: 0 }];
+				const { calls } = await transcriptCalls({ files, filter: {}, limit: 10 });
+				const [, peak] = /^VmHWM:\\s+(\\d+) kB$/m.exec(await Bun.file("/proc/self/status").text());
+				console.log(JSON.stringify({ calls: calls.map(call => call.callId), peak: Number(peak) }));
+			`;
+			const child = Bun.spawn([process.execPath, "-e", scan, file], { cwd: import.meta.dir, stderr: "inherit" });
+			const { calls, peak }: { calls: string[]; peak: number } = JSON.parse(await child.stdout.text());
+			expect(calls).toEqual(["last"]);
+			return peak;
+		};
+		// Forty such lines (320 MB) take about as much as one.
+		expect(await peakMemory(40)).toBeLessThan((await peakMemory(1)) * 2);
 	});
 
 	it("keeps a call still awaiting its result out of failure filters, past a half-written line", async () => {

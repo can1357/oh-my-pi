@@ -4,7 +4,8 @@
 //! over message text, thinking, call arguments, and results, call counts, and
 //! one transcript's records back `archive.calls`, `grep`, `stats`, and
 //! `messages`. The caller picks the transcripts (project, time window,
-//! subagents); this module reads them in parallel.
+//! subagents); this module reads them in parallel, each line by line: a scan
+//! holds the hits it may return and one line per file, never a transcript.
 //!
 //! A line is classified from its head before any parse: entries other than
 //! `session` and `message`, and message roles a scan does not need, are never
@@ -14,7 +15,14 @@
 //! keep.
 
 use std::{
-	borrow::Cow, collections::HashMap, fmt, fs, marker::PhantomData, num::NonZero, sync::Arc,
+	borrow::Cow,
+	collections::{HashMap, VecDeque},
+	fmt,
+	fs::File,
+	io::{self, BufRead, BufReader},
+	marker::PhantomData,
+	num::NonZero,
+	sync::Arc,
 };
 
 use grep_matcher::{Match, Matcher};
@@ -43,6 +51,12 @@ const SNIPPET_CHARS: usize = 100;
 const CUT_MARK: &str = "\n…\n";
 /// Leading bytes of a message line searched for its role before a full parse.
 const ROLE_PROBE_BYTES: usize = 1024;
+/// Bytes read from a transcript at once. Smaller reads wait noticeably longer
+/// for the disk when a large transcript is not in the page cache.
+const READ_BYTES: usize = 1024 * 1024;
+/// Line buffer kept between lines; a longer line (an inline image) gives its
+/// memory back.
+const LINE_BYTES: usize = 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // N-API surface
@@ -299,7 +313,7 @@ pub fn transcript_calls<'env>(
 	options: TranscriptCallsOptions<'env>,
 ) -> Result<PromiseRaw<'env, TranscriptCallsResult>> {
 	let TranscriptCallsOptions { files, since, until, filter, flags, limit, signal } = options;
-	let matcher = CallMatcher::new(filter, flags, Window::new(since, until))?;
+	let matcher = Arc::new(CallMatcher::new(filter, flags, Window::new(since, until))?);
 	let ct = task::CancelToken::new(None, signal);
 	task::future(env, "transcript_calls", async move {
 		let (calls, headers) = scan(
@@ -307,18 +321,10 @@ pub fn transcript_calls<'env>(
 			Some(limit as usize),
 			Roles::ALL,
 			ct,
-			move |file, records| {
-				let paired = pair_calls(records);
-				let mut hits = Vec::new();
-				for row in paired.calls.iter().rev() {
-					if hits.len() >= limit as usize {
-						break;
-					}
-					if matcher.matches(row) {
-						hits.push(call_output(file, row, &paired.texts));
-					}
-				}
-				hits
+			move |file| CallScan {
+				file,
+				calls: Calls::new(Arc::clone(&matcher), Some(limit as usize)),
+				reasoning: Reasoning::default(),
 			},
 			|call| call.at,
 		)
@@ -338,7 +344,7 @@ pub fn transcript_grep<'env>(
 ) -> Result<PromiseRaw<'env, TranscriptGrepResult>> {
 	let TranscriptGrepOptions { files, since, until, pattern, flags, sources, tools, limit, signal } =
 		options;
-	let engine = compile(&pattern, flags.as_ref())?;
+	let engine = Arc::new(compile(&pattern, flags.as_ref())?);
 	let window = Window::new(since, until);
 	let wants = |source| sources.contains(&source);
 	let roles = Roles {
@@ -348,6 +354,8 @@ pub fn transcript_grep<'env>(
 			|| wants(TranscriptSource::Args),
 		results:   wants(TranscriptSource::Result),
 	};
+	let sources: Arc<[TranscriptSource]> = sources.into();
+	let tools: Option<Arc<[String]>> = tools.map(Into::into);
 	let ct = task::CancelToken::new(None, signal);
 	task::future(env, "transcript_grep", async move {
 		let (hits, headers) = scan(
@@ -355,90 +363,13 @@ pub fn transcript_grep<'env>(
 			Some(limit as usize),
 			roles,
 			ct,
-			move |file, records| {
-				let tool_ok = |tool: &str| {
-					tools
-						.as_ref()
-						.is_none_or(|tools| tools.iter().any(|t| t == tool))
-				};
-				let mut hits = Vec::new();
-				for record in records.iter().rev() {
-					if hits.len() >= limit as usize {
-						break;
-					}
-					let hit = match record {
-						Record::Text(text) => {
-							let source = match text.role {
-								TextRole::User => TranscriptSource::User,
-								TextRole::Assistant => TranscriptSource::Assistant,
-								TextRole::Thinking => TranscriptSource::Thinking,
-							};
-							if !sources.contains(&source) || !window.contains(text.at) {
-								continue;
-							}
-							find(&engine, &text.text).map(|found| {
-								grep_hit(
-									file,
-									text.entry.as_deref(),
-									text.at,
-									source,
-									None,
-									None,
-									&text.text,
-									found,
-								)
-							})
-						},
-						Record::Call(call) => {
-							if !sources.contains(&TranscriptSource::Args)
-								|| !window.contains(call.at)
-								|| !tool_ok(&call.tool)
-							{
-								continue;
-							}
-							let Some(args) = call
-								.args
-								.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-							else {
-								continue;
-							};
-							find_in_value(&args, &engine).map(|(text, found)| {
-								grep_hit(
-									file,
-									call.entry.as_deref(),
-									call.at,
-									TranscriptSource::Args,
-									Some(&call.tool),
-									Some(&call.call_id),
-									text,
-									found,
-								)
-							})
-						},
-						Record::Outcome(outcome) => {
-							if !sources.contains(&TranscriptSource::Result)
-								|| !window.contains(outcome.at)
-								|| (tools.is_some() && !outcome.tool.as_deref().is_some_and(tool_ok))
-							{
-								continue;
-							}
-							find(&engine, &outcome.text).map(|found| {
-								grep_hit(
-									file,
-									None,
-									outcome.at,
-									TranscriptSource::Result,
-									outcome.tool.as_deref(),
-									Some(&outcome.call_id),
-									&outcome.text,
-									found,
-								)
-							})
-						},
-					};
-					hits.extend(hit);
-				}
-				hits
+			move |file| GrepScan {
+				file,
+				engine: Arc::clone(&engine),
+				window,
+				sources: Arc::clone(&sources),
+				tools: tools.clone(),
+				hits: Newest::new(Some(limit as usize)),
 			},
 			|hit| hit.at,
 		)
@@ -457,7 +388,7 @@ pub fn transcript_stats<'env>(
 	options: TranscriptStatsOptions<'env>,
 ) -> Result<PromiseRaw<'env, TranscriptStatsResult>> {
 	let TranscriptStatsOptions { files, since, until, filter, flags, by, signal } = options;
-	let matcher = CallMatcher::new(filter, flags, Window::new(since, until))?;
+	let matcher = Arc::new(CallMatcher::new(filter, flags, Window::new(since, until))?);
 	let ct = task::CancelToken::new(None, signal);
 	let zone = TimeZone::system();
 	task::future(env, "transcript_stats", async move {
@@ -467,30 +398,11 @@ pub fn transcript_stats<'env>(
 			None,
 			roles,
 			ct,
-			move |file, records| {
-				let paired = pair_calls(records);
-				let mut buckets: HashMap<Option<String>, (u32, u32)> = HashMap::new();
-				for row in paired.calls.iter().filter(|row| matcher.matches(row)) {
-					let key = match by {
-						TranscriptStatsKey::Tool => Some(row.call.tool.to_string()),
-						TranscriptStatsKey::Model => row.call.model.as_deref().map(str::to_owned),
-						TranscriptStatsKey::Version => row.call.version.as_deref().map(str::to_owned),
-						TranscriptStatsKey::Day => Timestamp::from_millisecond(row.call.at)
-							.ok()
-							.filter(|_| row.call.at > 0)
-							.map(|at| at.to_zoned(zone.clone()).date().to_string()),
-						TranscriptStatsKey::PerTranscript => None,
-					};
-					let bucket = buckets.entry(key).or_default();
-					bucket.0 += 1;
-					if row.outcome.as_ref().is_some_and(|outcome| outcome.is_error) {
-						bucket.1 += 1;
-					}
-				}
-				buckets
-					.into_iter()
-					.map(|(key, (calls, errors))| TranscriptStat { file, key, calls, errors })
-					.collect()
+			move |file| StatsScan {
+				file,
+				by,
+				zone: zone.clone(),
+				calls: Calls::new(Arc::clone(&matcher), None),
 			},
 			|_| 0.0,
 		)
@@ -520,18 +432,13 @@ pub fn transcript_messages(
 				|| wants(TranscriptRecordKind::Call),
 			results:   wants(TranscriptRecordKind::Result),
 		};
-		let buf = fs::read(&path).map_err(|err| Error::from_reason(format!("{path}: {err}")))?;
-		ct.heartbeat()?;
-		let transcript = read_transcript(&buf, roles);
-		let mut kept: Vec<TranscriptRecord> = transcript
-			.records
-			.iter()
-			.map(record_output)
-			.filter(|record| wants(record.kind) && window.contains(record.at as i64))
-			.collect();
-		let excess = kept.len().saturating_sub(limit as usize);
-		kept.drain(..excess);
-		Ok(kept)
+		let mut kept = Newest::new(Some(limit as usize));
+		read_transcript(&path, roles, &ct, |record| {
+			if wants(record.kind()) && window.contains(record.at()) {
+				kept.push(record_output(&record));
+			}
+		})?;
+		Ok(kept.items.into())
 	}))
 }
 
@@ -577,29 +484,69 @@ impl Roles {
 	}
 }
 
-/// Runs `per_file` over every readable transcript of `files`, one blocking
-/// job per file on Tokio's pool, and merges the hits newest first. With a
-/// `limit`, files are read newest first in batches, and reading stops once the
-/// next batch is older than the `limit`-th hit kept.
-async fn scan<H, F, A>(
+/// What a scan gathers from one transcript, whose records it sees once, in
+/// order.
+trait Scan {
+	type Hit;
+
+	fn record(&mut self, record: Record<'_>);
+
+	/// The hits, newest first.
+	fn hits(self) -> Vec<Self::Hit>;
+}
+
+/// The newest `limit` items pushed (every one without a limit), oldest first.
+struct Newest<T> {
+	items:   VecDeque<T>,
+	limit:   Option<usize>,
+	/// Items pushed out: the position of `items[0]` among all pushed.
+	dropped: usize,
+}
+
+impl<T> Newest<T> {
+	const fn new(limit: Option<usize>) -> Self {
+		Self { items: VecDeque::new(), limit, dropped: 0 }
+	}
+
+	/// Adds `item`, returning its position among all pushed.
+	fn push(&mut self, item: T) -> usize {
+		self.items.push_back(item);
+		if self.limit.is_some_and(|limit| self.items.len() > limit) {
+			self.items.pop_front();
+			self.dropped += 1;
+		}
+		self.dropped + self.items.len() - 1
+	}
+
+	/// The item at `position` among all pushed, unless pushed out.
+	fn get_mut(&mut self, position: usize) -> Option<&mut T> {
+		self.items.get_mut(position.checked_sub(self.dropped)?)
+	}
+}
+
+/// Runs a scan `per_file` over every readable transcript of `files`, one
+/// blocking job per file on Tokio's pool, and merges the hits newest first.
+/// With a `limit`, files are read newest first in batches, and reading stops
+/// once the next batch is older than the `limit`-th hit kept.
+async fn scan<S, F, A>(
 	files: Vec<TranscriptFile>,
 	limit: Option<usize>,
 	roles: Roles,
 	ct: task::CancelToken,
 	per_file: F,
 	at: A,
-) -> Result<(Vec<H>, Vec<TranscriptHeader>)>
+) -> Result<(Vec<S::Hit>, Vec<TranscriptHeader>)>
 where
-	H: Send + 'static,
-	F: for<'a> Fn(u32, Vec<Record<'a>>) -> Vec<H> + Send + Sync + 'static,
-	A: Fn(&H) -> f64 + Send,
+	S: Scan<Hit: Send + 'static>,
+	F: Fn(u32) -> S + Send + Sync + 'static,
+	A: Fn(&S::Hit) -> f64 + Send,
 {
 	let mut order: Vec<usize> = (0..files.len()).collect();
 	order.sort_by(|&a, &b| files[b].newest.total_cmp(&files[a].newest));
 	let files: Arc<[TranscriptFile]> = files.into();
 	let per_file = Arc::new(per_file);
 	let batch = std::thread::available_parallelism().map_or(1, NonZero::get) * 2;
-	let mut hits: Vec<H> = Vec::new();
+	let mut hits: Vec<S::Hit> = Vec::new();
 	let mut headers = Vec::new();
 	for indices in order.chunks(batch) {
 		ct.heartbeat()?;
@@ -614,13 +561,14 @@ where
 			.map(|&index| {
 				let files = Arc::clone(&files);
 				let per_file = Arc::clone(&per_file);
+				let ct = ct.clone();
 				task::spawn_blocking("transcript_scan", move || {
-					read_file(&files[index].path, index, roles, &*per_file)
+					read_file(&files[index].path, index, roles, &ct, &*per_file)
 				})
 			})
 			.collect();
 		for read in reads {
-			let (header, found) = read.await?;
+			let (header, found) = read.await??;
 			headers.extend(header);
 			hits.extend(found);
 		}
@@ -632,25 +580,21 @@ where
 	Ok((hits, headers))
 }
 
-/// The header and `per_file`'s hits of transcript `index`; an unreadable file
-/// has neither.
-fn read_file<H>(
+/// The header and hits of transcript `index`; an unreadable file has neither.
+fn read_file<S: Scan>(
 	path: &str,
 	index: usize,
 	roles: Roles,
-	per_file: &impl for<'a> Fn(u32, Vec<Record<'a>>) -> Vec<H>,
-) -> (Option<TranscriptHeader>, Vec<H>) {
-	let Ok(buf) = fs::read(path) else {
-		return (None, Vec::new());
-	};
-	let transcript = read_transcript(&buf, roles);
+	ct: &task::CancelToken,
+	per_file: &impl Fn(u32) -> S,
+) -> Result<(Option<TranscriptHeader>, Vec<S::Hit>)> {
 	let file = clamp_u32(index as u64);
-	let header = transcript.header.map(|(id, cwd)| TranscriptHeader {
-		file,
-		id: id.into_owned(),
-		cwd: cwd.into_owned(),
-	});
-	(header, per_file(file, transcript.records))
+	let mut scan = per_file(file);
+	let Ok(header) = read_transcript(path, roles, ct, |record| scan.record(record)) else {
+		ct.heartbeat()?;
+		return Ok((None, Vec::new()));
+	};
+	Ok((header.map(|(id, cwd)| TranscriptHeader { file, id, cwd }), scan.hits()))
 }
 
 /// Calls matching a [`TranscriptCallFilter`] within a window.
@@ -679,34 +623,18 @@ impl CallMatcher {
 		})
 	}
 
-	fn matches(&self, row: &CallRow<'_>) -> bool {
-		if !self.window.contains(row.call.at)
+	/// Whether the call itself passes; its result may still rule it out.
+	fn matches_call(&self, call: &ToolCall<'_>) -> bool {
+		if !self.window.contains(call.at)
 			|| self
 				.tools
 				.as_ref()
-				.is_some_and(|tools| !tools.iter().any(|t| *t == row.call.tool))
-		{
-			return false;
-		}
-		if let Some(want) = self.error
-			&& row
-				.outcome
-				.as_ref()
-				.is_none_or(|outcome| outcome.is_error != want)
-		{
-			return false;
-		}
-		if let Some(engine) = &self.result
-			&& row
-				.outcome
-				.as_ref()
-				.is_none_or(|outcome| find(engine, &outcome.text).is_none())
+				.is_some_and(|tools| !tools.iter().any(|t| *t == call.tool))
 		{
 			return false;
 		}
 		if let Some(engine) = &self.args {
-			let Some(args) = row
-				.call
+			let Some(args) = call
 				.args
 				.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
 			else {
@@ -715,6 +643,280 @@ impl CallMatcher {
 			return find_in_value(&args, engine).is_some();
 		}
 		true
+	}
+
+	fn matches_outcome(&self, outcome: &Outcome<'_>) -> bool {
+		self.error.is_none_or(|want| outcome.is_error == want)
+			&& self
+				.result
+				.as_ref()
+				.is_none_or(|engine| find(engine, &outcome.text).is_some())
+	}
+
+	/// Whether a call without a result matches, so that none can rule it out.
+	const fn ignores_outcomes(&self) -> bool {
+		self.error.is_none() && self.result.is_none()
+	}
+}
+
+/// Pairs the calls a [`CallMatcher`] keeps with their results, each held as a
+/// `T` built from the call.
+struct Calls<T> {
+	matcher: Arc<CallMatcher>,
+	/// The calls, and whether each matches with the result it has so far.
+	held:    Newest<(T, bool)>,
+	limit:   Option<usize>,
+	/// Position in `held` of the newest call of each id.
+	by_id:   HashMap<String, usize>,
+}
+
+impl<T> Calls<T> {
+	fn new(matcher: Arc<CallMatcher>, limit: Option<usize>) -> Self {
+		// A result can still rule out a newer call, so older ones only make room
+		// when the filter reads none.
+		let held = Newest::new(limit.filter(|_| matcher.ignores_outcomes()));
+		Self { matcher, held, limit, by_id: HashMap::new() }
+	}
+
+	fn call(&mut self, call: &ToolCall<'_>, build: impl FnOnce() -> T) {
+		if self.matcher.matches_call(call) {
+			let position = self.held.push((build(), self.matcher.ignores_outcomes()));
+			self.by_id.insert(call.call_id.to_string(), position);
+		} else {
+			// Its result must not land on an older call of the same id.
+			self.by_id.remove(call.call_id.as_ref());
+		}
+	}
+
+	fn outcome(&mut self, outcome: &Outcome<'_>, apply: impl FnOnce(&mut T)) {
+		if let Some(&position) = self.by_id.get(outcome.call_id.as_ref())
+			&& let Some((call, matches)) = self.held.get_mut(position)
+		{
+			*matches = self.matcher.matches_outcome(outcome);
+			if *matches {
+				apply(call);
+			}
+		}
+	}
+
+	/// The newest `limit` matches, newest first.
+	fn matches(self) -> impl Iterator<Item = T> {
+		self
+			.held
+			.items
+			.into_iter()
+			.rev()
+			.filter_map(|(call, matches)| matches.then_some(call))
+			.take(self.limit.unwrap_or(usize::MAX))
+	}
+}
+
+/// The thinking and reply texts a call follows: those of one message, or the
+/// newest text when it carries no entry id.
+#[derive(Default)]
+struct Reasoning {
+	entry:   Option<String>,
+	texts:   Vec<String>,
+	/// Their last [`REASONING_CHARS`] characters, shared by the calls that
+	/// follow them.
+	excerpt: Option<Arc<str>>,
+}
+
+impl Reasoning {
+	/// Takes in the next text; a user message starts over.
+	fn text(&mut self, text: Utterance<'_>) {
+		let entry = text.entry.map(Cow::into_owned);
+		if text.role == TextRole::User || entry.is_none() || entry != self.entry {
+			self.texts.clear();
+		}
+		self.entry = entry;
+		self.excerpt = None;
+		if text.role != TextRole::User {
+			self.texts.push(text.text.into_owned());
+		}
+	}
+
+	fn excerpt(&mut self) -> Option<Arc<str>> {
+		if self.excerpt.is_none() && !self.texts.is_empty() {
+			self.excerpt = Some(tail(&self.texts.join("\n\n"), REASONING_CHARS).into());
+		}
+		self.excerpt.clone()
+	}
+}
+
+/// Gathers [`transcript_calls`]' hits.
+struct CallScan {
+	file:      u32,
+	/// Each call without its reasoning, and that.
+	calls:     Calls<(TranscriptCall, Option<Arc<str>>)>,
+	reasoning: Reasoning,
+}
+
+impl Scan for CallScan {
+	type Hit = TranscriptCall;
+
+	fn record(&mut self, record: Record<'_>) {
+		match record {
+			Record::Text(text) => self.reasoning.text(text),
+			Record::Call(call) => self
+				.calls
+				.call(&call, || (call_output(self.file, &call), self.reasoning.excerpt())),
+			Record::Outcome(outcome) => self.calls.outcome(&outcome, |(call, _)| {
+				call.result = Some(excerpt(&outcome.text, RESULT_EDGE).into_owned());
+				call.result_chars = Some(clamp_u32(outcome.text.encode_utf16().count() as u64));
+				call.is_error = Some(outcome.is_error);
+			}),
+		}
+	}
+
+	fn hits(self) -> Vec<TranscriptCall> {
+		self
+			.calls
+			.matches()
+			.map(|(call, reasoning)| TranscriptCall {
+				reasoning: reasoning.as_deref().map(str::to_owned),
+				..call
+			})
+			.collect()
+	}
+}
+
+/// Gathers [`transcript_stats`]' counts.
+struct StatsScan {
+	file:  u32,
+	by:    TranscriptStatsKey,
+	zone:  TimeZone,
+	/// Each call's key, and whether it failed.
+	calls: Calls<(Option<String>, bool)>,
+}
+
+impl Scan for StatsScan {
+	type Hit = TranscriptStat;
+
+	fn record(&mut self, record: Record<'_>) {
+		match record {
+			Record::Text(_) => {},
+			Record::Call(call) => self.calls.call(&call, || {
+				let key = match self.by {
+					TranscriptStatsKey::Tool => Some(call.tool.to_string()),
+					TranscriptStatsKey::Model => call.model.as_deref().map(str::to_owned),
+					TranscriptStatsKey::Version => call.version.as_deref().map(str::to_owned),
+					TranscriptStatsKey::Day => Timestamp::from_millisecond(call.at)
+						.ok()
+						.filter(|_| call.at > 0)
+						.map(|at| at.to_zoned(self.zone.clone()).date().to_string()),
+					TranscriptStatsKey::PerTranscript => None,
+				};
+				(key, false)
+			}),
+			Record::Outcome(outcome) => self
+				.calls
+				.outcome(&outcome, |(_, failed)| *failed = outcome.is_error),
+		}
+	}
+
+	fn hits(self) -> Vec<TranscriptStat> {
+		let mut buckets: HashMap<Option<String>, (u32, u32)> = HashMap::new();
+		for (key, failed) in self.calls.matches() {
+			let bucket = buckets.entry(key).or_default();
+			bucket.0 += 1;
+			bucket.1 += u32::from(failed);
+		}
+		buckets
+			.into_iter()
+			.map(|(key, (calls, errors))| TranscriptStat { file: self.file, key, calls, errors })
+			.collect()
+	}
+}
+
+/// Gathers [`transcript_grep`]'s hits.
+struct GrepScan {
+	file:    u32,
+	engine:  Arc<Engine>,
+	window:  Window,
+	sources: Arc<[TranscriptSource]>,
+	tools:   Option<Arc<[String]>>,
+	hits:    Newest<TranscriptGrepHit>,
+}
+
+impl GrepScan {
+	/// Whether text of `source` at `at` is searched.
+	fn searches(&self, source: TranscriptSource, at: i64) -> bool {
+		self.sources.contains(&source) && self.window.contains(at)
+	}
+
+	fn tool_ok(&self, tool: Option<&str>) -> bool {
+		self
+			.tools
+			.as_ref()
+			.is_none_or(|tools| tool.is_some_and(|tool| tools.iter().any(|t| t == tool)))
+	}
+
+	fn hit(&self, record: &Record<'_>) -> Option<TranscriptGrepHit> {
+		match record {
+			Record::Text(text) => {
+				let source = match text.role {
+					TextRole::User => TranscriptSource::User,
+					TextRole::Assistant => TranscriptSource::Assistant,
+					TextRole::Thinking => TranscriptSource::Thinking,
+				};
+				if !self.searches(source, text.at) {
+					return None;
+				}
+				let found = find(&self.engine, &text.text)?;
+				let entry = text.entry.as_deref();
+				Some(grep_hit(self.file, entry, text.at, source, None, None, &text.text, found))
+			},
+			Record::Call(call) => {
+				if !self.searches(TranscriptSource::Args, call.at) || !self.tool_ok(Some(&call.tool)) {
+					return None;
+				}
+				let args = serde_json::from_str::<Value>(call.args?.get()).ok()?;
+				let (text, found) = find_in_value(&args, &self.engine)?;
+				Some(grep_hit(
+					self.file,
+					call.entry.as_deref(),
+					call.at,
+					TranscriptSource::Args,
+					Some(&call.tool),
+					Some(&call.call_id),
+					text,
+					found,
+				))
+			},
+			Record::Outcome(outcome) => {
+				if !self.searches(TranscriptSource::Result, outcome.at)
+					|| !self.tool_ok(outcome.tool.as_deref())
+				{
+					return None;
+				}
+				let found = find(&self.engine, &outcome.text)?;
+				Some(grep_hit(
+					self.file,
+					None,
+					outcome.at,
+					TranscriptSource::Result,
+					outcome.tool.as_deref(),
+					Some(&outcome.call_id),
+					&outcome.text,
+					found,
+				))
+			},
+		}
+	}
+}
+
+impl Scan for GrepScan {
+	type Hit = TranscriptGrepHit;
+
+	fn record(&mut self, record: Record<'_>) {
+		if let Some(hit) = self.hit(&record) {
+			self.hits.push(hit);
+		}
+	}
+
+	fn hits(self) -> Vec<TranscriptGrepHit> {
+		self.hits.items.into_iter().rev().collect()
 	}
 }
 
@@ -816,26 +1018,26 @@ enum Record<'a> {
 	Outcome(Outcome<'a>),
 }
 
-/// The header and records of one transcript, borrowing its bytes.
-#[derive(Default)]
-struct Transcript<'a> {
-	/// Session id and working directory.
-	header:  Option<(Cow<'a, str>, Cow<'a, str>)>,
-	records: Vec<Record<'a>>,
-}
+impl Record<'_> {
+	const fn kind(&self) -> TranscriptRecordKind {
+		match self {
+			Self::Text(text) => match text.role {
+				TextRole::User => TranscriptRecordKind::User,
+				TextRole::Assistant => TranscriptRecordKind::Assistant,
+				TextRole::Thinking => TranscriptRecordKind::Thinking,
+			},
+			Self::Call(_) => TranscriptRecordKind::Call,
+			Self::Outcome(_) => TranscriptRecordKind::Result,
+		}
+	}
 
-/// A call with its result and the index of the newest thinking or reply text
-/// before it.
-struct CallRow<'a> {
-	call:      ToolCall<'a>,
-	reasoning: Option<usize>,
-	outcome:   Option<Outcome<'a>>,
-}
-
-/// A transcript's calls, paired with results, and its texts.
-struct PairedCalls<'a> {
-	texts: Vec<Utterance<'a>>,
-	calls: Vec<CallRow<'a>>,
+	const fn at(&self) -> i64 {
+		match self {
+			Self::Text(text) => text.at,
+			Self::Call(call) => call.at,
+			Self::Outcome(outcome) => outcome.at,
+		}
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -870,41 +1072,51 @@ fn probe_role(line: &[u8]) -> Option<&str> {
 	std::str::from_utf8(&rest[..end]).ok()
 }
 
-/// The header and the records of `roles` among `buf`'s complete lines; an
-/// unparseable line, such as a half-written last one, is skipped.
-fn read_transcript(buf: &[u8], roles: Roles) -> Transcript<'_> {
-	let mut transcript = Transcript::default();
-	for line in buf.split(|&byte| byte == b'\n') {
-		match line_kind(line) {
+/// Hands `out` the records of `roles` in the transcript at `path`, in order,
+/// and returns its session id and working directory. An unparseable line, such
+/// as a half-written last one, is skipped. Fails once `ct` is cancelled.
+fn read_transcript(
+	path: &str,
+	roles: Roles,
+	ct: &task::CancelToken,
+	mut out: impl FnMut(Record<'_>),
+) -> Result<Option<(String, String)>> {
+	let unreadable = |err: io::Error| Error::from_reason(format!("{path}: {err}"));
+	let mut reader = BufReader::with_capacity(READ_BYTES, File::open(path).map_err(unreadable)?);
+	let mut header = None;
+	let mut line = Vec::new();
+	loop {
+		ct.heartbeat()?;
+		line.clear();
+		line.shrink_to(LINE_BYTES);
+		if reader.read_until(b'\n', &mut line).map_err(unreadable)? == 0 {
+			return Ok(header);
+		}
+		match line_kind(&line) {
 			Some(LineKind::Message) => {
-				if probe_role(line).is_some_and(|role| !roles.wants(role)) {
+				if probe_role(&line).is_some_and(|role| !roles.wants(role)) {
 					continue;
 				}
-				let Ok(text) = std::str::from_utf8(line) else {
-					continue;
-				};
-				let Ok(entry) = serde_json::from_str::<Line<'_>>(text) else {
-					continue;
-				};
-				push_message(entry, roles, &mut transcript.records);
-			},
-			Some(LineKind::Session) if transcript.header.is_none() => {
-				let Ok(text) = std::str::from_utf8(line) else {
-					continue;
-				};
-				if let Ok(Line { id: Str(Some(id)), cwd: Str(Some(cwd)), .. }) =
-					serde_json::from_str(text)
+				if let Ok(text) = std::str::from_utf8(&line)
+					&& let Ok(entry) = serde_json::from_str::<Line<'_>>(text)
 				{
-					transcript.header = Some((id, cwd));
+					push_message(entry, roles, &mut out);
+				}
+			},
+			Some(LineKind::Session) if header.is_none() => {
+				if let Ok(text) = std::str::from_utf8(&line)
+					&& let Ok(Line { id: Str(Some(id)), cwd: Str(Some(cwd)), .. }) =
+						serde_json::from_str(text)
+				{
+					header = Some((id.into_owned(), cwd.into_owned()));
 				}
 			},
 			_ => {},
 		}
 	}
-	transcript
 }
 
-fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
+fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut impl FnMut(Record<'a>)) {
 	let Some(message) = line.message else { return };
 	let Some(role) = message.role.0.as_deref() else {
 		return;
@@ -918,7 +1130,7 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 		"user" => {
 			let text = trimmed(join_text(message.content));
 			if !text.is_empty() {
-				out.push(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
+				out(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
 			}
 		},
 		"assistant" => {
@@ -926,7 +1138,7 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 				if let Content::Text(text) = message.content {
 					let text = trimmed(text);
 					if !text.is_empty() {
-						out.push(Record::Text(Utterance { role: TextRole::Assistant, at, entry, text }));
+						out(Record::Text(Utterance { role: TextRole::Assistant, at, entry, text }));
 					}
 				}
 				return;
@@ -957,7 +1169,7 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 			}
 			let thinking = trimmed(join(thinking, "\n\n"));
 			if !thinking.is_empty() {
-				out.push(Record::Text(Utterance {
+				out(Record::Text(Utterance {
 					role: TextRole::Thinking,
 					at,
 					entry: entry.clone(),
@@ -966,15 +1178,17 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 			}
 			let reply = trimmed(join(replies, "\n"));
 			if !reply.is_empty() {
-				out.push(Record::Text(Utterance { role: TextRole::Assistant, at, entry, text: reply }));
+				out(Record::Text(Utterance { role: TextRole::Assistant, at, entry, text: reply }));
 			}
-			out.extend(calls.into_iter().map(Record::Call));
+			for call in calls {
+				out(Record::Call(call));
+			}
 		},
 		"toolResult" => {
 			let Some(call_id) = message.tool_call_id.0 else {
 				return;
 			};
-			out.push(Record::Outcome(Outcome {
+			out(Record::Outcome(Outcome {
 				call_id,
 				tool: message.tool_name.0,
 				at,
@@ -986,75 +1200,28 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 	}
 }
 
-/// Pairs calls with their results and links each to the newest thinking or
-/// reply before it; a user message clears that link.
-fn pair_calls(records: Vec<Record<'_>>) -> PairedCalls<'_> {
-	let mut paired = PairedCalls { texts: Vec::new(), calls: Vec::new() };
-	let mut by_id: HashMap<Cow<'_, str>, usize> = HashMap::new();
-	let mut reasoning = None;
-	for record in records {
-		match record {
-			Record::Text(text) => {
-				reasoning = (text.role != TextRole::User).then_some(paired.texts.len());
-				paired.texts.push(text);
-			},
-			Record::Call(call) => {
-				by_id.insert(call.call_id.clone(), paired.calls.len());
-				paired
-					.calls
-					.push(CallRow { call, reasoning, outcome: None });
-			},
-			Record::Outcome(outcome) => {
-				if let Some(&index) = by_id.get(&outcome.call_id) {
-					paired.calls[index].outcome = Some(outcome);
-				}
-			},
-		}
-	}
-	paired
-}
-
-/// The thinking and reply of the message holding text `anchor`, in order.
-fn reasoning_text(texts: &[Utterance<'_>], anchor: usize) -> String {
-	let entry = texts[anchor].entry.as_deref();
-	let mut start = anchor;
-	while start > 0 {
-		let prior = &texts[start - 1];
-		if prior.role == TextRole::User || entry.is_none() || prior.entry.as_deref() != entry {
-			break;
-		}
-		start -= 1;
-	}
-	texts[start..=anchor]
-		.iter()
-		.map(|text| text.text.as_ref())
-		.collect::<Vec<_>>()
-		.join("\n\n")
-}
-
-fn call_output(file: u32, row: &CallRow<'_>, texts: &[Utterance<'_>]) -> TranscriptCall {
-	let mut args = row
-		.call
+/// `call` alone, without its result and the reasoning before it.
+fn call_output(file: u32, call: &ToolCall<'_>) -> TranscriptCall {
+	let mut args = call
 		.args
 		.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
 		.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 	cut_strings(&mut args);
-	let outcome = row.outcome.as_ref();
+	let mut args = args.to_string();
+	args.shrink_to_fit();
 	TranscriptCall {
 		file,
-		entry: row.call.entry.as_deref().map(str::to_owned),
-		at: row.call.at as f64,
-		call_id: row.call.call_id.to_string(),
-		tool: row.call.tool.to_string(),
-		args: args.to_string(),
-		result: outcome.map(|outcome| excerpt(&outcome.text, RESULT_EDGE).into_owned()),
-		result_chars: outcome.map(|outcome| clamp_u32(outcome.text.encode_utf16().count() as u64)),
-		is_error: outcome.map(|outcome| outcome.is_error),
-		reasoning: row
-			.reasoning
-			.map(|anchor| tail(&reasoning_text(texts, anchor), REASONING_CHARS).into_owned()),
-		model: row.call.model.as_deref().map(str::to_owned),
-		version: row.call.version.as_deref().map(str::to_owned),
+		entry: call.entry.as_deref().map(str::to_owned),
+		at: call.at as f64,
+		call_id: call.call_id.to_string(),
+		tool: call.tool.to_string(),
+		args,
+		result: None,
+		result_chars: None,
+		is_error: None,
+		reasoning: None,
+		model: call.model.as_deref().map(str::to_owned),
+		version: call.version.as_deref().map(str::to_owned),
 	}
 }
 
@@ -1063,11 +1230,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Text(text) => TranscriptRecord {
 			entry:    text.entry.as_deref().map(str::to_owned),
 			at:       text.at as f64,
-			kind:     match text.role {
-				TextRole::User => TranscriptRecordKind::User,
-				TextRole::Assistant => TranscriptRecordKind::Assistant,
-				TextRole::Thinking => TranscriptRecordKind::Thinking,
-			},
+			kind:     record.kind(),
 			text:     Some(text.text.to_string()),
 			tool:     None,
 			call_id:  None,
@@ -1077,7 +1240,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Call(call) => TranscriptRecord {
 			entry:    call.entry.as_deref().map(str::to_owned),
 			at:       call.at as f64,
-			kind:     TranscriptRecordKind::Call,
+			kind:     record.kind(),
 			text:     None,
 			tool:     Some(call.tool.to_string()),
 			call_id:  Some(call.call_id.to_string()),
@@ -1091,7 +1254,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Outcome(outcome) => TranscriptRecord {
 			entry:    None,
 			at:       outcome.at as f64,
-			kind:     TranscriptRecordKind::Result,
+			kind:     record.kind(),
 			text:     Some(outcome.text.to_string()),
 			tool:     outcome.tool.as_deref().map(str::to_owned),
 			call_id:  Some(outcome.call_id.to_string()),
