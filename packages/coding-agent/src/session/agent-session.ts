@@ -439,6 +439,7 @@ import type {
 	Prewalk,
 	PromptFollowUp,
 	PromptOptions,
+	CustomPromptOptions,
 	QueueSnapshot,
 	ResetSessionContextResult,
 	ResolvedRoleModel,
@@ -1194,16 +1195,6 @@ type AgentContinueOutcome =
  * nothing.
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
-
-type CustomPromptOptions = Pick<
-	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
-> & {
-	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
-	keywordSource?: string;
-	queueChipText?: string;
-	queueOnly?: boolean;
-};
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
