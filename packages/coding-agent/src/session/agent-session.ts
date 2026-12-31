@@ -8716,16 +8716,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Persist a completed warm request as off-transcript usage so session totals include its cost. Returns
-	 * whether it was recorded: not once the session has moved on from `owner`'s transcript.
+	 * whether it was recorded: not once the session has left the conversation the refresh was sent from.
 	 */
 	#recordCacheWarmUsage(
 		message: AssistantMessage,
 		extensionOverride: boolean,
 		refresh: CacheRefreshOutcome | undefined,
-		owner: CacheRefreshOwner,
+		{ sessionId, parentId }: CacheRefreshOwner,
 	): boolean {
+		const manager = this.sessionManager;
 		try {
-			const entryId = this.sessionManager.appendModelUsage(
+			// A fork or a write conflict gives the conversation a new id but keeps its entries, so look for the entry the
+			// refresh was sent from rather than compare ids. `/new`, or a switch to an unrelated session, leaves it behind.
+			if (parentId === null ? !manager.continuesSession(sessionId) : !manager.getEntry(parentId)) return false;
+			// A refresh that still answers for the conversation goes at its end, where the cache status looks for it: a
+			// rename or another call's usage may have followed the entry it was sent from. Once `/tree` has moved to a
+			// branch without that entry, it says nothing about the cache there.
+			const answers =
+				refresh !== undefined && (parentId === null || manager.getBranch().some(entry => entry.id === parentId));
+			const entryId = manager.appendModelUsage(
 				{
 					purpose: extensionOverride ? "cache-warm:extension-override" : "cache-warm",
 					api: message.api,
@@ -8736,11 +8745,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
-					...(refresh ? { cacheRefresh: refresh } : {}),
+					...(answers ? { cacheRefresh: refresh } : {}),
 				},
-				// A refresh that still answers for the conversation goes at its end, where the cache status looks for
-				// it: a rename or another call's usage may have followed the entry it was sent from.
-				refresh ? { ...owner, parentId: this.sessionManager.getLeafId() } : owner,
+				{ sessionId: manager.getSessionId(), parentId: answers ? manager.getLeafId() : parentId },
 			);
 			return entryId !== undefined;
 		} catch (error) {

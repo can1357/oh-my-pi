@@ -194,4 +194,34 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		expect(end).toMatchObject({ outcome: "hit" });
 		expect(end).not.toHaveProperty("usage");
 	});
+
+	it.each([
+		{ name: "the session forks", change: () => session.fork() },
+		{
+			name: "a write conflict moves the session to a new file",
+			// Another program replaced the file, so the next rewrite continues the conversation in a new one.
+			change: async () => {
+				await Bun.write(session.sessionManager.getSessionFile()!, "not this session");
+				await session.sessionManager.rewriteEntries();
+			},
+		},
+	])("counts a refresh still in flight when $name", async ({ change }) => {
+		const { sessionManager } = session;
+		sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+		await sessionManager.ensureOnDisk();
+		const sentFrom = sessionManager.getSessionId();
+		vi.useFakeTimers();
+		const held = Promise.withResolvers<void>();
+		reply = held.promise;
+		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
+		vi.advanceTimersByTime(1_000);
+		await flushMicrotasks();
+		expect(refreshCount).toBe(1);
+		vi.useRealTimers();
+		await change();
+		expect(sessionManager.getSessionId()).not.toBe(sentFrom);
+		held.resolve();
+		await flushMicrotasks();
+		expect(sessionManager.getUsageStatistics()).toMatchObject({ cacheRead: 100_000, aiuNano: 400_000_000 });
+	});
 });
