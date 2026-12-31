@@ -43,16 +43,26 @@ interface PageDom {
 	openOrClosedShadowRoot(element: PageElement): PageRoot | null;
 }
 
-/** Run a `chrome.debugger` request on `tabId`, emptying other extensions' frames whenever Chrome refuses it for one. */
-export async function pastForeignFrames<T>(tabId: number, request: () => Promise<T>): Promise<T> {
+/**
+ * Run a `chrome.debugger` request on `tabId`, emptying other extensions' frames whenever Chrome refuses it for one.
+ * Once `abandoned` returns true, nothing is swept or retried any more and Chrome's refusal is thrown.
+ */
+export async function pastForeignFrames<T>(
+	tabId: number,
+	request: () => Promise<T>,
+	abandoned: () => boolean = () => false,
+): Promise<T> {
 	for (let attempt = 0; ; attempt++) {
+		let refusal: unknown;
 		try {
 			return await request();
 		} catch (error) {
+			refusal = error;
 			// A vendor may re-show its menu meanwhile, so every refusal sweeps again.
 			if (
 				attempt === RETRY_DELAYS_MS.length ||
 				!FOREIGN_FRAME_REFUSAL.test(String(error)) ||
+				abandoned() ||
 				(await sweep(tabId)) === 0
 			)
 				throw error;
@@ -60,7 +70,13 @@ export async function pastForeignFrames<T>(tabId: number, request: () => Promise
 		const { promise, resolve } = Promise.withResolvers<void>();
 		setTimeout(resolve, RETRY_DELAYS_MS[attempt]);
 		await promise;
+		if (abandoned()) throw refusal;
 	}
+}
+
+/** Resolves once no sweep runs in `tabId`; one that starts later is not waited for. */
+export async function foreignFramesSettled(tabId: number): Promise<void> {
+	await sweeps.get(tabId);
 }
 
 function sweep(tabId: number): Promise<number> {

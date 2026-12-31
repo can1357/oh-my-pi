@@ -29,6 +29,7 @@ import { installSchedules } from "./worker/schedules";
 import { installSidePanel } from "./worker/side-panel";
 import { tabContext } from "./worker/tabs";
 import { installTeach } from "./worker/teach";
+import { installTabYielding } from "./worker/yielded-tabs";
 
 const hub = new PanelHub((port, windowId) => {
 	hub.emitTo(port, { event: "relay", status: relayStatus() });
@@ -70,6 +71,7 @@ setRelayHandlers({
 	},
 });
 installRelayEvents();
+installTabYielding();
 installPanelHandlers(ctx, rpcSessions);
 installOverlayEvents({
 	emit: event => hub.emit(event),

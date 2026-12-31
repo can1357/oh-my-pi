@@ -83,6 +83,20 @@ export function detachTab(tabId: number, origin: RelayLink): Promise<void> {
 	});
 }
 
+/** Detach every link from tab `tabId`, after an attach or detach already running for it. */
+export function evictTab(tabId: number): Promise<void> {
+	return serialize(tabId, async () => {
+		shared.delete(tabId);
+		detaching.add(tabId);
+		try {
+			await chrome.debugger.detach({ tabId });
+		} catch (error) {
+			detaching.delete(tabId);
+			if (!/not attached/i.test(String(error))) throw error;
+		}
+	});
+}
+
 /**
  * Run `send`, `origin`'s command on tab `tabId`'s root session. A shared switch stays on while another holder wants
  * it: turning it off for `origin` then only records that, and answers `{}`.
