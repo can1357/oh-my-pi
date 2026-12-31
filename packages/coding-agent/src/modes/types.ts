@@ -1160,7 +1160,8 @@ export interface InteractiveModeContext {
 	/** Re-query terminal appearance for an explicit display reset, then immediately replay the display. */
 	resetDisplayAfterAppearanceRefresh(): void;
 	handleDequeue(): void;
-	handleImagePaste(): Promise<boolean>;
+	/** Paste the clipboard into the focused destination; its text is left unpasted when `accepts` says no as it would land. */
+	handleImagePaste(accepts?: () => boolean): Promise<boolean>;
 	/** Attach a pasted image path to the main editor or an image-accepting prompt; other prompts refuse. */
 	handleImagePathPaste(path: string): Promise<void>;
 	/**

@@ -3909,10 +3909,11 @@ export class InputController {
 
 	/**
 	 * Paste the clipboard's image (or its text) into the focused destination; later input waits
-	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
+	 * for it to be in the draft (an image's chip, loading). Settles once it is attached. Its text
+	 * is left unpasted when `accepts` says no as it would land.
 	 */
-	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
+	handleImagePaste(accepts?: () => boolean): Promise<boolean> {
+		return this.#trackImagePaste(hold => this.#pasteClipboard(hold, this.clipboard, accepts));
 	}
 
 	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
@@ -3930,7 +3931,11 @@ export class InputController {
 		};
 	}
 
-	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
+	async #pasteClipboard(
+		hold: PasteHold,
+		clipboard: ClipboardReads = this.clipboard,
+		accepts?: () => boolean,
+	): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -4016,6 +4021,7 @@ export class InputController {
 			}
 			// Keep the initiating prompt as the only possible modal destination.
 			if (modalFocus && this.ctx.shell.focused() !== modalFocus) return false;
+			if (accepts && !accepts()) return false;
 			if (textOnlyFocus) return this.ctx.shell.paste(text);
 			sink.pasteText(text);
 			return true;

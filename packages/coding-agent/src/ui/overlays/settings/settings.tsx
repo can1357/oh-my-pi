@@ -117,6 +117,8 @@ export interface SettingsCallbacks {
 	/** The native status bar for the preview (a Tern terminal docks it). */
 	describeStatusLinePreview?(): JSXNode;
 	onPluginsChanged?(): void | Promise<void>;
+	/** The paste key in an open text field: the host reads the clipboard and pastes its text into the window, unless `accepts` says the field changed in the meantime. */
+	onPasteClipboard?(accepts: () => boolean): void;
 	onCancel(): void;
 }
 
@@ -906,7 +908,10 @@ export function SettingsWindow(props: {
 		if (open?.kind === "text") {
 			if (nav === "escape") closeEditor();
 			else if (getKeybindings().matches(key, "tui.input.submit")) submitText(open);
-			else {
+			else if (getKeybindings().matches(key, "app.clipboard.pasteImage")) {
+				// A held key's repeats paste nothing: a masked field would hide the doubled value.
+				if (key.kind === "press") callbacks.onPasteClipboard?.(() => editing() === open);
+			} else {
 				const line = editLine(open.line, key);
 				if (line) editing.set({ kind: "text", row: open.row, line });
 			}

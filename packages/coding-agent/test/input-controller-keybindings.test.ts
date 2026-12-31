@@ -1048,6 +1048,24 @@ describe("InputController paste into an ask form", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
+	it("leaves Ctrl+V clipboard text unpasted once its requester stops accepting it", async () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx, {
+			readImage: async () => null,
+			readText: async () => "from clipboard",
+			readMacFileUrls: async () => [],
+		});
+		t.setFocused(fakeNode("col"));
+		let accepting = false;
+
+		expect(await controller.handleImagePaste(() => accepting)).toBe(false);
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+
+		accepting = true;
+		expect(await controller.handleImagePaste(() => accepting)).toBe(true);
+		expect(t.fn.shell.paste).toHaveBeenCalledWith("from clipboard");
+	});
+
 	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
 		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
 		const refused = nextCall(t.fn.showStatus);

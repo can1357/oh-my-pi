@@ -584,6 +584,7 @@ export class SelectorController {
 									await this.ctx.refreshSlashCommandState();
 									resetCapabilities();
 								},
+								onPasteClipboard: accepts => void this.ctx.handleImagePaste(accepts),
 								onCancel: () => menu.handle?.close(),
 							},
 						}),
