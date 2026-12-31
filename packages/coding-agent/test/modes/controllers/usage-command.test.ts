@@ -588,6 +588,90 @@ describe("interactive /usage account visibility", () => {
 		expect(mounted()).toBeUndefined();
 	});
 
+	it("renders Mistral plan windows and local observed model consumption through the actual Tern panel", async () => {
+		vi.mocked(activityClient.loadDailyActivity).mockImplementation(async push =>
+			push(
+				[],
+				[
+					{
+						provider: "mistral",
+						model: "mistral-large-test",
+						requests: 8,
+						inputTokens: 700,
+						outputTokens: 90,
+						cacheReadTokens: 10,
+						cacheWriteTokens: 0,
+					},
+				],
+			),
+		);
+		const provider = "mistral";
+		const report: UsageReport = {
+			provider,
+			fetchedAt: now,
+			metadata: { email: "vibe@example.test", subscriptionPlan: "Pro" },
+			limits: [
+				{
+					id: "mistral:7d",
+					label: "Vibe Code weekly allowance",
+					scope: { provider, windowId: "7d" },
+					window: { id: "7d", label: "Week" },
+					amount: { unit: "percent", usedFraction: 0.25 },
+					status: "ok",
+				},
+				{
+					id: "mistral:monthly",
+					label: "Vibe Code monthly allowance",
+					scope: { provider, windowId: "monthly" },
+					window: { id: "monthly", label: "Month" },
+					amount: { unit: "percent", usedFraction: 0.5 },
+					status: "ok",
+				},
+			],
+		};
+		await using ui = await nativeShell();
+		await command(async () => [report], [], ui.shell).handleUsageCommand();
+
+		const overview = JSON.stringify(ui.tree(ui.node("col", "overview").id));
+		expect(overview).toContain("Vibe Code weekly allowance");
+		expect(overview).toContain("Vibe Code monthly allowance");
+		expect(overview).toContain("Pro");
+		expect(overview).not.toContain("Observed by model");
+		expect(overview).not.toContain("mistral-large-test");
+
+		ui.send({
+			ev: "select",
+			sf: ui.sf,
+			id: ui.node("tabs", "tabs").id,
+			item: "detail",
+		});
+		const details = JSON.stringify(ui.tree(ui.node("col", "detail").id));
+		expect(details).toContain("Plan");
+		expect(details).toContain("Pro");
+		expect(details).toContain("Observed by model");
+		expect(details).toContain("Local history · last 30 days");
+		expect(details).toContain("mistral-large-test");
+		expect(details).toContain('"requests":"8"');
+		expect(details).toContain('"tokens":"800"');
+		expect(ui.node("table", "models").p.role).toBe("omp.usage.observed-model-table");
+	});
+
+	it("does not render a pasted Mistral key as a missing Vibe quota account", async () => {
+		await authStorage.credentials.set("mistral", [
+			{ type: "api_key", key: "pasted-test-key" },
+			{ type: "api_key", key: "login-test-key", source: "login" },
+		]);
+		authStorage.usage.setProvider("mistral", {
+			id: "mistral",
+			fetchUsage: async () => null,
+		});
+
+		await command(async () => []).handleUsageCommand();
+		const overview = display();
+		expect(overview).toContain("Mistral");
+		expect(overview.match(/API key/g)).toHaveLength(1);
+	});
+
 	it("shows separate Ultra allowances rather than an account average in the overview", async () => {
 		await command(async () => ultraReports()).handleUsageCommand();
 		const overview = display();

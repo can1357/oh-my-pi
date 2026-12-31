@@ -979,7 +979,9 @@ export class UsageService implements UsageApi {
 					// 401 and flag a working credential as bad.
 					const apiKey = await this.#deps.overrides.resolve(credential.key);
 					if (!apiKey) continue;
-					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					const usageCredential = buildUsageCredential(credential);
+					usageCredential.apiKey = apiKey;
+					request = usageRequest(provider, usageCredential, baseUrl);
 				} else {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}

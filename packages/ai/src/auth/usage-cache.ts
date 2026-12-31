@@ -113,6 +113,7 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		return {
 			type: "api_key",
 			apiKey: credential.key,
+			...(credential.source ? { metadata: { source: credential.source } } : {}),
 		};
 	}
 	return {
@@ -135,6 +136,9 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 /** Build a stable usage account key; used by cache and usage probes. */
 export function usageCacheIdentity(credential: UsageCredential): string {
 	const parts: string[] = [credential.type];
+	// The same key can be pasted as a metered API credential or minted by a
+	// subscription login. Keep their report caches separate as eligibility differs.
+	if (credential.metadata?.source === "login") parts.push("source:login");
 	const accountId = credential.accountId?.trim();
 	if (accountId) parts.push(`account:${accountId}`);
 	const email = credential.email?.trim().toLowerCase();

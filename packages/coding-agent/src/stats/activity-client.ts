@@ -1,13 +1,14 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
+import type { DailyActivityPoint } from "@oh-my-pi/omp-stats";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { CURRENT_SESSION_VERSION, type ModelUsageEntry, type SessionHeader } from "../session/session-entries";
 import { logWorkerMessage } from "../subprocess/worker-client";
 import {
 	STATS_ACTIVITY_WORKER_ARG,
+	type ObservedModelUsage,
 	type StatsActivityWorkerInbound,
 	type StatsActivityWorkerOutbound,
 } from "./activity-protocol";
@@ -51,19 +52,22 @@ function spawnStatsActivityWorker(
 }
 
 /**
- * Stream daily activity for the `/usage` heatmap from a one-shot worker thread:
- * `push` receives the cached DB rows first, then the refreshed rows after an
- * incremental session sync. Resolves once the sync settles and rejects when
- * the worker cannot start, fails, or dies; the worker is terminated either way, and aborting
- * `signal` (dashboard closed) terminates it mid-sync — per-file writes are
- * transactional.
+ * Stream daily activity and trailing-30-day model totals for `/usage` from a
+ * one-shot worker thread. `push` receives cached DB rows first, then refreshed
+ * rows and model totals after an incremental session sync. Resolves once the
+ * sync settles and rejects when the worker cannot start, fails, or dies; the
+ * worker is terminated either way. Aborting `signal` (dashboard closed)
+ * terminates it mid-sync — per-file writes are transactional.
  */
-export function loadDailyActivity(push: (points: DailyActivityPoint[]) => void, signal?: AbortSignal): Promise<void> {
+export function loadDailyActivity(
+	push: (points: DailyActivityPoint[], models?: ObservedModelUsage) => void,
+	signal?: AbortSignal,
+): Promise<void> {
 	return loadActivity(push, signal);
 }
 
 async function loadActivity(
-	push: (points: DailyActivityPoint[]) => void,
+	push: (points: DailyActivityPoint[], models?: ObservedModelUsage) => void,
 	signal?: AbortSignal,
 	env?: Record<string, string>,
 ): Promise<void> {
@@ -74,7 +78,7 @@ async function loadActivity(
 		message => {
 			switch (message.type) {
 				case "activity":
-					if (message.id === requestId) push(message.points);
+					if (message.id === requestId) push(message.points, message.models);
 					return;
 				case "done":
 					resolve();

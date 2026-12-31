@@ -31,7 +31,7 @@ import type {
 import { buildRefreshableOauthCredential, mergeRefreshedUsageCredential } from "./usage";
 import type { UsageService } from "./usage";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
-import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
+import { buildUsageCredential, oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
 import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
 
@@ -301,7 +301,9 @@ export class CredentialHealth implements HealthApi {
 					results.push(base);
 					continue;
 				}
-				initialRequest = usageRequest(row.provider as Provider, { type: "api_key", apiKey }, baseUrl);
+				const usageCredential = buildUsageCredential(cred);
+				usageCredential.apiKey = apiKey;
+				initialRequest = usageRequest(row.provider as Provider, usageCredential, baseUrl);
 			} else {
 				initialRequest = oauthUsageRequest(row.provider as Provider, cred, baseUrl);
 			}

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/login mistral` browser keys now show available Vibe plan, monthly/weekly allowance, and reset details in `/usage` and `omp usage`. These are shared plan quotas only: no per-model or API-credit figures, manual-key reports, or billing/attribution changes ([#18748](https://github.com/can1357/oh-my-pi/issues/18748)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

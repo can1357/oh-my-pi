@@ -3,18 +3,21 @@
  * `/usage`: a toolbar (Overview/Details tabs, report freshness, Refresh),
  * then the Overview — headline figures, one row per provider with quotas,
  * footnotes naming the rest, a year of daily activity — or Details, the
- * per-provider limit tables; Close at the foot.
+ * per-provider limit tables and local trailing-30-day model totals; Close at
+ * the foot.
  *
  * The terminal draws its own boxed sheet from the same model
  * (`styles/panels/usage-dashboard.ts`): provider cards in columns, a
  * width-fitted calendar, the classic report under Details.
  */
 import { resolveUsedFraction, type UsageModelShare, type UsageReport } from "@oh-my-pi/pi-ai";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { formatAiuCredits } from "../../../session/aiu-billing";
+import type { ObservedModelUsage } from "../../../stats/activity-protocol";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
@@ -49,6 +52,7 @@ import {
 	type LimitStatus,
 	localIso,
 	MONTH_NAMES,
+	observedTokenCount,
 	type ProviderCard,
 	pressureTone,
 	type QuotaRow,
@@ -366,6 +370,9 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 	const { model, card } = props;
 	const who: JSXNode[] = [];
 	if (card.accounts > 1) who.push(<text role="omp.usage.provider.meta" spans={dim(`${card.accounts} accounts`)} />);
+	for (const plan of card.subscriptionPlans ?? []) {
+		who.push(<text role="omp.usage.provider.meta" spans={dim(sanitizeDisplayLine(plan))} />);
+	}
 	if (card.resetCredits) {
 		const resets = card.resetCredits;
 		const details: string[] = [];
@@ -540,6 +547,47 @@ function Activity(props: {
 	);
 }
 
+const OBSERVED_MODEL_COLUMNS: TspTableColumn[] = [
+	{ id: "model", head: "Model", grow: 1, priority: 4 },
+	{ id: "requests", head: "Requests", align: "end", priority: 3 },
+	{ id: "tokens", head: "Tokens", align: "end", priority: 2 },
+	{ id: "provider", head: "Provider", grow: 1, priority: 1 },
+];
+
+/** Machine-local observed consumption, deliberately separate from provider allowances and quota shares. */
+function ObservedModels(props: { readonly rows: ObservedModelUsage }): JSXNode {
+	const { rows } = props;
+	if (rows.length === 0) return null;
+	return (
+		<col key="observed-models" role="omp.usage.observed-models" gap="sm">
+			<SectionHead title="Observed by model">
+				<text role="omp.usage.section.meta" spans={dim("Local history · last 30 days")} />
+			</SectionHead>
+			<table
+				key="models"
+				cols={OBSERVED_MODEL_COLUMNS}
+				rows={rows.map((row, index) => ({
+					id: `m${index}`,
+					cells: {
+						model: [{ t: sanitizeDisplayLine(row.model) }],
+						provider: [{ s: "muted", t: providerDisplayName(row.provider) }],
+						requests: COMPACT_COUNT.format(row.requests),
+						tokens: COMPACT_COUNT.format(observedTokenCount(row)),
+					},
+				}))}
+				role="omp.usage.observed-model-table"
+			/>
+			<text
+				role="omp.usage.observed-models.note"
+				spans={dim(
+					"Requests and input + output + cache tokens recorded on this machine; not plan allowance, quota shares, or list-price cost.",
+				)}
+				wrap="word"
+			/>
+		</col>
+	);
+}
+
 function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const { model } = props;
 	const framed: ProviderCard[] = [];
@@ -549,6 +597,7 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	for (const card of model.cards) {
 		const shown =
 			card.windows.length > 0 ||
+			card.subscriptionPlans !== undefined ||
 			card.resetCredits !== undefined ||
 			card.credits !== undefined ||
 			card.daybreakAccounts !== undefined;
@@ -692,6 +741,12 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	);
 	const unavailable = card.unavailableAccounts;
 	const facts: { k: TspText; v: TspText }[] = [];
+	if (card.subscriptionPlans) {
+		facts.push({
+			k: [{ s: "muted", t: "Plan" }],
+			v: sanitizeDisplayLine(card.subscriptionPlans.join(" · ")),
+		});
+	}
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
 	if (notes.length > 0)
 		facts.push({
@@ -825,9 +880,13 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 
 function Details(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const { model } = props;
-	if (model.cards.length === 0)
+	const observedRows = model.observedModels ?? [];
+	if (model.cards.length === 0 && observedRows.length === 0)
 		return <text role="omp.usage.none" spans={[{ s: "muted", t: "No usage data available." }]} />;
-	return model.cards.map(card => <DetailReport model={model} card={card} />);
+	return [
+		...model.cards.map(card => <DetailReport model={model} card={card} />),
+		<ObservedModels rows={observedRows} />,
+	];
 }
 
 export function UsageDashboard(props: { readonly model: UsageDashboardModel }): JSXNode {

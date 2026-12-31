@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/usage` shows provider-reported plan names and Mistral Vibe monthly/weekly allowances. Details also lists this machine's trailing-30-day request and token totals by model from local stats history; these observed totals are not plan-wide quota shares or list-price costs. Ordinary Mistral API keys are no longer shown as missing Vibe quota accounts.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
