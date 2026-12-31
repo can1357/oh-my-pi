@@ -5,6 +5,8 @@
 ### Changed
 
 - Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
+## [19.9.1] - 2026-12-30
+
 ### Fixed
 
 - Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
