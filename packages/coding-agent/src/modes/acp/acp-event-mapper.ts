@@ -906,7 +906,7 @@ function toToolCallContent(value: unknown, options: AcpEventMapperOptions): Tool
 
 	switch (type) {
 		case "text": {
-			const text = extractStructuredText(value);
+			const text = extractStringProperty<TextLikeContent>(value, "text");
 			return text ? textToolCallContent(text) : undefined;
 		}
 		case "image":
@@ -1093,8 +1093,10 @@ function extractReadableText(value: unknown): string | undefined {
 
 	const contentBlocks = getContentBlocks(value);
 	if (contentBlocks) {
+		// Typed text blocks are already rendered individually by toToolCallContent.
 		const text = contentBlocks
-			.map(block => extractStructuredText(block))
+			.filter(block => getContentType(block) !== "text")
+			.map(block => extractStringProperty<TextLikeContent>(block, "text"))
 			.filter((chunk): chunk is string => typeof chunk === "string" && chunk.length > 0)
 			.join("\n");
 		if (text.length > 0) {
@@ -1111,7 +1113,7 @@ function extractReadableText(value: unknown): string | undefined {
 		return undefined;
 	}
 	const serialized = safeJsonStringify(value);
-	return normalizeText(serialized);
+	return serialized ? limitText(serialized) : undefined;
 }
 
 export function extractAssistantMessageText(value: unknown): string {
@@ -1171,7 +1173,7 @@ function normalizeText(text: string | undefined): string | undefined {
 		return undefined;
 	}
 	const normalized = text.trim();
-	return normalized.length > 0 ? limitText(normalized) : undefined;
+	return normalized.length > 0 ? text : undefined;
 }
 
 function limitText(text: string): string {

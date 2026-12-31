@@ -489,6 +489,14 @@ describe("ACP event mapper", () => {
 		expect(one(end("bash", "hello from stdout")).content).toEqual([text("hello from stdout")]);
 	});
 
+	it("keeps long tool output intact without appending a shortened copy", () => {
+		const output = Array.from({ length: 3000 }, (_, i) => `${i + 1}\n`).join("");
+		const result = { content: [{ type: "text", text: output }] };
+		for (const event of [progress("bash", {}, result), end("bash", result), end("bash", output)]) {
+			expect(one(event).content).toEqual([text(output)]);
+		}
+	});
+
 	it("does not serialize a wait progress envelope into content text", () => {
 		const partialResult = {
 			content: [{ type: "text", text: "" }],
