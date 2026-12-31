@@ -2428,7 +2428,7 @@ impl Shell {
 		}
 	}
 
-	/// The stopped vproc of the process `p` (and its stand-ins) is, if that
+	/// The stopped vproc among process `p` and its stand-ins, if that
 	/// process is stopped.
 	fn stopped_member<'a>(&'a self, mut p: &'a Vproc, mut stage: Option<u32>) -> Option<Vpid> {
 		loop {

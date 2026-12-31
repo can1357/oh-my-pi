@@ -246,3 +246,57 @@ fn a_process_substitution_sets_the_last_background_pid() {
 	let (out, ..) = run("read x < <(exit 123); wait $!; echo $?");
 	assert_eq!(out, "123\n");
 }
+
+#[test]
+fn stopping_pipeline_stages_updates_the_job() {
+	let body = format!("{{ {LOOP}; }}");
+	let pipe_cmd = format!(": | {body}");
+	let sub_cmd = format!(": | ( {LOOP} )");
+	let time_cmd = format!("time : | {body}");
+	let two_stage_cmd = format!("{{ until [[ -e /go ]]; do\n    :;\ndone; }} | {body}");
+	let stopped_then_cont = |cmd: &str, job_text: &str| {
+		(
+			format!(
+				"set -m; {cmd} & p=$!; kill -STOP $p; wait $p; kill -l $?; jobs; kill -CONT $p; jobs; \
+				 kill -9 %1; wait"
+			),
+			format!(
+				"STOP\n[1]+  Stopped                    {job_text}\n[1]+  Running                    \
+				 {job_text} &\n"
+			),
+		)
+	};
+	for (script, expected) in [
+		stopped_then_cont(": | { while :; do :; done; }", &pipe_cmd),
+		stopped_then_cont(": | ( while :; do :; done )", &sub_cmd),
+		stopped_then_cont("time : | { while :; do :; done; }", &time_cmd),
+	] {
+		for fault in [Fault::None, Fault::Snapshot { every: 1 }] {
+			let out = run_script(FakeHost::new(), script.as_bytes(), &[], fault);
+			assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{fault:?}: {script}");
+			assert_eq!(out.status, 0, "{fault:?}: {script}");
+			if matches!(fault, Fault::Snapshot { .. }) {
+				assert!(out.snapshots > 0, "{script}");
+			}
+		}
+	}
+
+	// Two live stages stay `Running` when only `$!` stops; once the first
+	// stage ends the job stops with the saved signal, and killing `$!` while
+	// stopped transitions it back to `Running` so `wait` returns `KILL`.
+	let script = "set -m; { until [[ -e /go ]]; do :; done; } | { while :; do :; done; } & p=$!; \
+	              kill -STOP $p; jobs; : >/go; wait $p; kill -l $?; jobs; kill -9 $p; wait $p; \
+	              kill -l $?; jobs";
+	let expected = format!(
+		"[1]+  Running                    {two_stage_cmd} &\nSTOP\n[1]+  Stopped                    \
+		 {two_stage_cmd}\nKILL\n"
+	);
+	for fault in [Fault::None, Fault::Snapshot { every: 1 }] {
+		let out = run_script(FakeHost::new(), script.as_bytes(), &[], fault);
+		assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{fault:?}");
+		assert_eq!(out.status, 0, "{fault:?}");
+		if matches!(fault, Fault::Snapshot { .. }) {
+			assert!(out.snapshots > 0);
+		}
+	}
+}
