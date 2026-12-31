@@ -1170,13 +1170,13 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
+		const configOptions = await this.#buildOpeningConfigOptions(record.session);
 		const response: NewSessionResponse = {
 			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
+			configOptions,
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, configOptions);
 		return response;
 	}
 
@@ -1184,12 +1184,12 @@ export class AcpAgent implements Agent {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
+		const configOptions = await this.#buildOpeningConfigOptions(record.session);
 		const response: LoadSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
+			configOptions,
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, configOptions);
 		return response;
 	}
 
@@ -1216,25 +1216,25 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
+		const configOptions = await this.#buildOpeningConfigOptions(record.session);
 		const response: ResumeSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
+			configOptions,
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, configOptions);
 		return response;
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#forkManagedSession(params);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
+		const configOptions = await this.#buildOpeningConfigOptions(record.session);
 		const response: ForkSessionResponse = {
 			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
+			configOptions,
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, configOptions);
 		return response;
 	}
 
@@ -2809,6 +2809,26 @@ export class AcpAgent implements Agent {
 		});
 	}
 
+	/**
+	 * Config options for the response that opens a session. Waits for background model discovery only while
+	 * the session's own model is not listed yet; {@link #pushDiscoveredConfigOptions} sends what lands later.
+	 */
+	async #buildOpeningConfigOptions(session: AgentSession): Promise<SessionConfigOption[]> {
+		const current = session.model && this.#toModelId(session.model);
+		if (!current || !this.#findAvailableModel(session, current)) {
+			await session.modelRegistry.awaitBackgroundRefresh();
+		}
+		return this.#buildConfigOptions(session);
+	}
+
+	/** Once background model discovery settles, sends the config options if they differ from `sent`. */
+	async #pushDiscoveredConfigOptions(record: ManagedSessionRecord, sent: SessionConfigOption[]): Promise<void> {
+		await record.session.modelRegistry.awaitBackgroundRefresh();
+		if (record.closedError || this.#connection.signal.aborted) return;
+		if (Bun.deepEquals(this.#buildConfigOptions(record.session), sent)) return;
+		this.#trackLifetimeDelivery(record, "config_option_update", this.#pushConfigOptionUpdate(record));
+	}
+
 	#buildConfigOptions(session: AgentSession): SessionConfigOption[] {
 		const currentModeId = this.#getCurrentModeId(session);
 		const modeOptions = this.#getAvailableModes(session).map(mode => ({
@@ -2879,9 +2899,17 @@ export class AcpAgent implements Agent {
 		return value && value !== "inherit" ? value : THINKING_OFF;
 	}
 
+	#findAvailableModel(session: AgentSession, modelId: string): Model | undefined {
+		return session.getAvailableModels().find(candidate => this.#toModelId(candidate) === modelId);
+	}
+
 	async #setModelById(session: AgentSession, modelId: string): Promise<void> {
-		await session.modelRegistry.awaitBackgroundRefresh();
-		const model = session.getAvailableModels().find(candidate => this.#toModelId(candidate) === modelId);
+		let model = this.#findAvailableModel(session, modelId);
+		if (!model) {
+			// Background discovery may not have listed it yet.
+			await session.modelRegistry.awaitBackgroundRefresh();
+			model = this.#findAvailableModel(session, modelId);
+		}
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
 		}
@@ -2980,9 +3008,12 @@ export class AcpAgent implements Agent {
 		if (entry.mode !== "plan" && !(entry.mode === "none" && prePlan)) return;
 		if (prePlan) {
 			const { identity, thinkingLevel } = prePlan;
-			// Background discovery may not have listed the pre-plan model yet.
-			await session.modelRegistry.awaitBackgroundRefresh();
-			const model = resolveExactModelIdentity(identity, session.modelRegistry);
+			let model = resolveExactModelIdentity(identity, session.modelRegistry);
+			if (!model) {
+				// Background discovery may not have listed the pre-plan model yet.
+				await session.modelRegistry.awaitBackgroundRefresh();
+				model = resolveExactModelIdentity(identity, session.modelRegistry);
+			}
 			try {
 				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
 				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
@@ -3222,7 +3253,7 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	#scheduleBootstrapUpdates(sessionId: string): void {
+	#scheduleBootstrapUpdates(sessionId: string, sentConfigOptions: SessionConfigOption[]): void {
 		// Defer first notifications until the response has reached the client.
 		// Zed's agent-client-protocol reader dispatches responses and
 		// notifications to different async tasks; sending the first
@@ -3252,6 +3283,9 @@ export class AcpAgent implements Agent {
 				return;
 			}
 			this.#activateLifetimeUpdates(record);
+			void this.#pushDiscoveredConfigOptions(record, sentConfigOptions).catch(error => {
+				logger.warn("Failed to refresh ACP config options after model discovery", { error: String(error) });
+			});
 			if (!record.commandMetadataUnsubscribe) {
 				record.commandMetadataUnsubscribe = record.session.subscribeCommandMetadataChanged(() => {
 					void this.#emitAvailableCommandsUpdate(record).catch(error => {
