@@ -2,6 +2,7 @@ import { Prose, type TocItem } from '@stencil-hq/ui';
 import { onMount } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 import { mdxComponents } from './mdx';
+import { isTraversal } from './navigation';
 import type { DocsModule } from './pages';
 
 /** What a mounted page turned out to hold: its headings, and which kinds of matter it carries. */
@@ -57,7 +58,9 @@ export function PageBody(props: PageBodyProps) {
          keys: root.querySelector('kbd') !== null,
       });
       const target = window.location.hash.slice(1);
-      if (target !== '') document.getElementById(target)?.scrollIntoView();
+      // A traversal restores the saved position (or keeps the fragment the browser picked);
+      // jumping to the hash again would undo it.
+      if (target !== '' && !isTraversal()) document.getElementById(target)?.scrollIntoView();
    });
 
    return (

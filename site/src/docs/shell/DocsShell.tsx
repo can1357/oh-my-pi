@@ -26,7 +26,7 @@ import { MissingPage } from './Missing';
 import { PageBody, type PageSurvey } from './PageBody';
 import { PageHead } from './PageHead';
 import { Pager } from './Pager';
-import { type DocsPage, type LoadedPage, loadPage, pageAt } from './pages';
+import { cachedPage, type DocsPage, type LoadedPage, loadPage, pageAt } from './pages';
 import { createTileFit } from './tileFit';
 import './docs-shell.css';
 
@@ -73,8 +73,9 @@ export function DocsShell(props: DocsShellProps) {
          setSurvey(undefined);
          setFailed(undefined);
          if (!target || target === loaded()?.page) return;
-         if (target === props.initial?.page) {
-            setLoaded(props.initial);
+         const cached = cachedPage(target) ?? (target === props.initial?.page ? props.initial : undefined);
+         if (cached) {
+            setLoaded(cached);
             return;
          }
          let current = true;
@@ -94,8 +95,11 @@ export function DocsShell(props: DocsShellProps) {
 
    /** Show only the module that the current address asks for. */
    const ready = createMemo(() => {
+      const target = page();
+      if (!target) return undefined;
       const now = loaded();
-      return now?.page === page() ? now : undefined;
+      if (now?.page === target) return now;
+      return cachedPage(target) ?? (target === props.initial?.page ? props.initial : undefined);
    });
 
    return (
