@@ -261,6 +261,7 @@ import { ServedModelTracker } from "../session/transcript/served-model-marker";
 import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
+import { runCustomModelCommand } from "./controllers/custom-model-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { InputController } from "./controllers/input-controller";
@@ -8424,6 +8425,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleCleanseCommand(args: string): Promise<void> {
 		return this.#cleanseController.start(args);
+	}
+
+	handleCustomModelCommand(args: string): Promise<void> {
+		return runCustomModelCommand(this, args);
 	}
 
 	hasActiveCleanse(): boolean {

@@ -1229,6 +1229,8 @@ export interface InteractiveModeContext {
 	handleCleanseCommand(args: string): Promise<void>;
 	hasActiveCleanse(): boolean;
 	handleCleanseEscape(): boolean;
+	/** `/custom-model` — interactive manager for the custom providers saved in models.yml. */
+	handleCustomModelCommand(args: string): Promise<void>;
 	/**
 	 * Show a read-only command report outside the transcript: in the `report` slot above the
 	 * composer like `/btw` (a full-screen page when taller, and always in fullscreen mode) in text

@@ -396,6 +396,8 @@ providers:
            maxTokens: 32000
 ```
 
+Inside a session, `/custom-model` runs the same setup interactively: pick the API type, enter the base URL and key, let it probe the endpoint for models, choose limits, and it writes the `providers.<id>` entry into `models.yml` for you (comments and unrelated keys are kept).
+
 Run `omp models spark` to verify discovery. Then run `omp setup` and choose the model in the default-model step, or open `/model` in a session and assign it to the `default` role.
 
 To preconfigure the default without the picker, add the selector to `~/.omp/agent/config.yml`:
