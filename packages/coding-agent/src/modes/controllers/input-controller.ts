@@ -2406,11 +2406,12 @@ export class InputController {
 				}
 			}
 		}
+		const matchesBuiltin = Boolean(text) && this.#matchesBuiltinSlashCommand(text);
 		// Builtins keep precedence over side file commands, matching the main
 		// dispatch; non-viewer builtins fall through to the "return first" gate.
 		if (
 			text &&
-			!this.#matchesBuiltinSlashCommand(text) &&
+			!matchesBuiltin &&
 			(await this.#runSideFileCommand(text, {
 				detach: () => this.#detachSideSubmission(draftText, images),
 				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
@@ -2418,7 +2419,13 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
+		const isKnownSlashDraft =
+			fileInvocation !== undefined &&
+			(matchesBuiltin ||
+				isKnownSkillCommand(this.ctx, text, richText) ||
+				(fileInvocation.name.length > 0 && this.#isKnownNonBuiltinSlashCommandToken(fileInvocation.name)));
+		if (text && (isKnownSlashDraft || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -2432,7 +2439,16 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
+					// Drafts reaching this prompt were already classified as chat above; never
+					// let the session re-run them as local slash commands or expand them as such.
+					() =>
+						target.prompt(text, {
+							streamingBehavior,
+							images,
+							richText,
+							throwOnDrop: true,
+							expandPromptTemplates: false,
+						}),
 					{
 						imageCount: images?.length ?? 0,
 						richText,

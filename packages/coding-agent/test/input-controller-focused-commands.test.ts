@@ -11,13 +11,21 @@
  * `/usage reset`, `/jobs kill`, `/session delete`) still require returning to main.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as shareExport from "@oh-my-pi/pi-coding-agent/export/share";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { printRows } from "../src/ui/print-rows";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 import { createInputContext } from "./helpers/tcodingagen16";
@@ -372,6 +380,119 @@ describe("focused subagent view slash commands", () => {
 	it("keeps /session delete gated to the main session, draft intact", async () => {
 		const t = await submitFocused("/session delete");
 		expect(t.editor.text()).toBe("/session delete");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["/src/widget.c:12-34", "/src/widget.c:12-34"],
+		[" /var/tmp/sample.log", "/var/tmp/sample.log"],
+	])("forwards non-command slash-prefixed draft %p to the focused agent", async (draft, expected) => {
+		const t = await submitFocused(draft);
+		expect(t.view.prompt).toHaveBeenCalledWith(expected, expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("forwards non-command slash-prefixed follow-ups to the focused agent", async () => {
+		const t = createFocused();
+		t.editor.setText("/src/widget.c:12-34");
+		await t.controller.handleFollowUp();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.view.prompt).toHaveBeenCalledWith(
+			"/src/widget.c:12-34",
+			expect.objectContaining({ streamingBehavior: "followUp" }),
+		);
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("delivers non-command slash-prefixed text to a subagent session without running subagent commands", async () => {
+		const tempDir = TempDir.createSync("omp-focused-slash-draft-");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-token");
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings,
+			cacheDbPath: tempDir.join("models.db"),
+		});
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-token",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry,
+			agentKind: "sub",
+		});
+		const shareSpy = spyOn(shareExport, "shareSession").mockResolvedValue({
+			url: "https://share.example.invalid/s#test",
+			method: "server",
+			truncated: false,
+			sealedBytes: 0,
+		});
+		try {
+			session.subscribe(() => {});
+			const t = createInputContext({
+				ctx: { viewSession: session, focusedAgentId: "Worker", commandSession: () => session },
+			});
+			const controller = new InputController(t.ctx);
+			controller.setupEditorSubmitHandler();
+
+			const shareDraft = "/share is mounted read-only";
+			const toolsDraft = "/tools contains the scripts listed tools";
+			t.editor.setText(shareDraft);
+			t.editor.submit();
+			await controller.waitForSubmissionDispatches();
+			await session.waitForIdle();
+
+			t.editor.setText(toolsDraft);
+			await controller.handleFollowUp();
+			await session.waitForIdle();
+
+			expect(shareSpy).not.toHaveBeenCalled();
+			expect(t.ctx.showStatus).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe("");
+			const deliveredUserTexts = mock.calls.map(call => {
+				const users = call.context.messages.filter(message => message.role === "user");
+				const content = users.at(-1)?.content;
+				if (content === undefined) return undefined;
+				return typeof content === "string"
+					? content
+					: content
+							.filter(part => part.type === "text")
+							.map(part => part.text)
+							.join("");
+			});
+			expect(deliveredUserTexts).toEqual([shareDraft, toolsDraft]);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+			tempDir.removeSync();
+		}
+	});
+
+	it.each([
+		[
+			"/deploy staging",
+			{ fileSlashCommands: new Set(["deploy"]) },
+			{ slashCommands: [{ name: "deploy", description: "", content: "Deploy", source: "via OMP User" }] },
+		],
+		["/skill:review src/a.ts", { skillCommands: new Map([["skill:review", { name: "review" }]]) }, {}],
+		["/ext run", {}, { extensionRunner: { getCommand: (name: string) => (name === "ext" ? {} : undefined) } }],
+		["/custom arg", {}, { customCommands: [{ command: { name: "custom" } }] }],
+		["/tpl arg", {}, { promptTemplates: [{ name: "tpl" }] }],
+		["!ls", {}, {}],
+		["$ 1 + 1", {}, {}],
+	] as const)("keeps %p gated to the main session, draft intact", async (text, ctx, session) => {
+		const t = createFocused({}, ctx, session);
+		await t.submit(text);
+		expect(t.editor.text()).toBe(text);
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
