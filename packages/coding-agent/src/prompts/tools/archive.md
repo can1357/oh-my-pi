@@ -33,7 +33,7 @@ The `archive` object exists in JavaScript and Python Eval; it is not a standalon
 - Prompt history holds prompts typed into the interactive editor, one row per unique prompt tagged with its latest submission's project and session; subagent tasks and SDK/RPC prompts are absent.
 - Recaps are short summaries written when an interactive session goes idle; many sessions have none.
 - Older work? You SHOULD `search` instead of paging through `sessions`.
-- `search` warns even in silent mode when the transcript index is catching up. Recent messages may be missing; search again shortly.
+- A `search` listing ending in "Transcript index is still catching up" may miss messages of recent sessions; search again shortly.
 </instruction>
 
 <examples>
