@@ -3,6 +3,7 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type MessageFaceEnv, messageFace } from "../../../../src/modes/interactive/messages";
 import type { BtwInjectState } from "../../../../src/modes/view-model/overlays/btw-inject";
@@ -15,6 +16,7 @@ import { BtwHistoryModel } from "../../../../src/ui/overlays/panels/btw-history-
 import { BtwPanel, BtwPanelState } from "../../../../src/ui/overlays/panels/btw-panel";
 import { BtwCard, type SideTurnMeta } from "../../../../src/ui/transcript/btw-aside";
 import "../../../../src/ui/styles/messages/index";
+import { printRows } from "../../../../src/ui/print-rows";
 import { nodeText } from "../../../helpers/btw-ui";
 
 const VALUE = "invented-value-93";
@@ -111,6 +113,81 @@ const aside = (
 			obfuscator={obfuscator}
 		/>
 	));
+
+describe("thinking in /btw", () => {
+	const rows = (view: () => JSXNode) =>
+		createRoot(dispose => {
+			try {
+				const nodes = resolveChildren(view)() as readonly UiNode[];
+				return nodes.flatMap(node => printRows(() => node, 100));
+			} finally {
+				dispose();
+			}
+		});
+	const value = record("Why?", "Because.", { thinking: `Weighing ${TOKEN}` });
+	const display = (hidden: boolean) => ({ hidden: () => hidden, proseOnly: () => true, expanded: () => false });
+	const card = (name: "aside" | "btw", hidden: boolean, turn = value) => (
+		<BtwCard
+			name={name}
+			record={() => turn}
+			folded={() => false}
+			foldKey={() => ""}
+			host={emptyHost()}
+			obfuscator={obfuscator}
+			thinking={display(hidden)}
+		/>
+	);
+	const history = (hidden: boolean) => {
+		const model = new BtwHistoryModel({
+			records: [value],
+			onClose: () => {},
+			onCopy: () => {},
+			onCancel: () => {},
+			terminalRows: () => 40,
+			obfuscator,
+			thinking: display(hidden),
+		});
+		return <BtwHistoryPanel model={model} />;
+	};
+	const panel = (hidden: boolean) => {
+		const state = new BtwPanelState();
+		state.appendThinking(value.thinking!);
+		state.setAnswer(value.answer);
+		state.markComplete();
+		return (
+			<BtwPanel
+				question="Why?"
+				state={state}
+				canFollowUp={() => false}
+				obfuscator={obfuscator}
+				thinking={display(hidden)}
+			/>
+		);
+	};
+	const surfaces: Record<string, (hidden: boolean) => JSXNode> = {
+		aside: hidden => card("aside", hidden),
+		btw: hidden => card("btw", hidden),
+		history,
+		panel,
+	};
+
+	for (const [name, view] of Object.entries(surfaces)) {
+		it(`shows above the ${name} answer in the thinking color, secrets named, unless hidden`, () => {
+			const shown = rows(() => view(false));
+			const at = shown.findIndex(row => row.includes("Weighing"));
+			expect(at).toBeGreaterThanOrEqual(0);
+			expect(shown[at]).toContain(currentTheme().fg("thinkingText", "\0").split("\0")[0]!);
+			expect(Bun.stripANSI(shown[at]!)).toContain(LABEL);
+			expect(shown.findIndex(row => row.includes("Because."))).toBeGreaterThan(at);
+			expect(rows(() => view(true)).join("\n")).not.toContain("Weighing");
+		});
+	}
+
+	it("shows in a running card before any answer text", () => {
+		const running = record("Why?", "", { thinking: "Weighing", status: "running" });
+		expect(rows(() => card("aside", false, running)).join("\n")).toContain("Weighing");
+	});
+});
 
 const answered = (text: string, stream = false) =>
 	show(() => <BtwAnswerBody answer={text} inject={undefined} stream={stream} obfuscator={obfuscator} />);
