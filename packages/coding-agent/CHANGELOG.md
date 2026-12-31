@@ -13,6 +13,7 @@
 ### Fixed
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- Collab guests reconnect after a relay crash even when they return before the host recreates the room ([#25066](https://github.com/can1357/oh-my-pi/issues/25066)).
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 

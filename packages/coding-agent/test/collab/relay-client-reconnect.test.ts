@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { seal } from "../../src/collab/crypto";
+import { packEnvelope } from "../../src/collab/protocol";
 import {
 	CollabSocket,
 	HOST_RECLAIM_BACKOFF_MAX_MS,
@@ -82,7 +84,7 @@ async function connect(role: "host" | "guest") {
 	const closes: Array<{ reason: string; willReconnect: boolean }> = [];
 	socket.onClose = (reason, willReconnect) => closes.push({ reason, willReconnect });
 	socket.connect();
-	return { socket, closes, reconnects: () => closes.map(close => close.willReconnect) };
+	return { socket, key, closes, reconnects: () => closes.map(close => close.willReconnect) };
 }
 
 beforeEach(() => {
@@ -115,6 +117,31 @@ describe("CollabSocket guest room recovery", () => {
 		vi.advanceTimersByTime(1_000);
 		ws(2).open();
 		expect(socket.isOpen).toBe(true);
+	});
+
+	it("retries a missing room after a relay crash, but not after an explicit new join", async () => {
+		const { socket, key, reconnects } = await connect("guest");
+		ws(0).open();
+		const received = Promise.withResolvers<void>();
+		socket.onFrame = () => received.resolve();
+		const data = packEnvelope(0, await seal(key, { t: "error", message: "notice" }));
+		ws(0).onmessage?.(new MessageEvent("message", { data }));
+		await received.promise;
+
+		ws(0).relayClose(1006, "");
+		vi.advanceTimersByTime(1_000);
+		ws(1).open();
+		ws(1).relayClose(4004, "no such room");
+		expect(reconnects()).toEqual([true, true]);
+		vi.advanceTimersByTime(2_000);
+		ws(2).open();
+		expect(socket.isOpen).toBe(true);
+
+		socket.close();
+		socket.connect();
+		ws(3).open();
+		ws(3).relayClose(4004, "no such room");
+		expect(reconnects().at(-1)).toBe(false);
 	});
 
 	it("keeps a missing room terminal on the initial join", async () => {

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import type { GuestClient } from "../src/lib/client";
-import { guestClient } from "./helpers/Ucollabweb1";
+import { importRoomKey, seal } from "../src/lib/codec";
+import { COLLAB_PROTO, packEnvelope } from "../src/lib/link";
+import { guestClient, TIMESTAMP } from "./helpers/Ucollabweb1";
 
 const NativeWebSocket = globalThis.WebSocket;
 const sockets: ScriptedWebSocket[] = [];
@@ -68,6 +70,37 @@ it("stays reconnecting with backoff while a dropped host recreates the room", ()
 	vi.advanceTimersByTime(1_000);
 	sockets[2]!.open();
 	expect(client.getSnapshot().phase).toBe("reconnecting");
+});
+
+it("returns to live when a restarted relay sees the guest before the host", async () => {
+	const key = await importRoomKey(new Uint8Array(32));
+	const welcome = async (socket: ScriptedWebSocket) => {
+		const frame = await seal(key, {
+			t: "welcome",
+			proto: COLLAB_PROTO,
+			state: { isStreaming: false, queuedMessageCount: 0, cwd: "/work", participants: [] },
+			header: { type: "session", id: "s1", timestamp: TIMESTAMP, cwd: "/work" },
+			agents: [],
+			entryCount: 0,
+		});
+		const live = Promise.withResolvers<void>();
+		const unsubscribe = client.subscribe(() => {
+			if (client.getSnapshot().phase === "live") live.resolve();
+		});
+		socket.onmessage?.(new MessageEvent("message", { data: packEnvelope(0, frame) }));
+		await live.promise;
+		unsubscribe();
+	};
+	await welcome(sockets[0]!);
+	sockets[0]!.close(1006, "");
+	vi.advanceTimersByTime(1_000);
+	sockets[1]!.open();
+	sockets[1]!.close(4004, "no such room");
+	expect(client.getSnapshot().phase).toBe("reconnecting");
+	vi.advanceTimersByTime(2_000);
+	sockets[2]!.open();
+	await welcome(sockets[2]!);
+	expect(client.getSnapshot().phase).toBe("live");
 });
 
 it("ends an initial join without retry when the room does not exist", () => {
