@@ -128,12 +128,15 @@ function readerLines(cx: PaintContext, model: BtwHistoryModel, sheet: UiNode, in
 			?.children()
 			.find(child => roleOf(child) === "omp.btw.answer")
 			?.children()[0];
+		const thinkingNode = node?.children().find(child => roleOf(child)?.startsWith("omp.thinking"));
+		const thinkingRows = thinkingNode ? cx.paint(thinkingNode, inner).rows : [];
 		lines.push(
 			...wrap(theme.fg(status.color, `${status.label} · ${DATE_FORMAT.format(turn.createdAt)}`), inner),
 			"",
 			theme.style("strong", theme.fg("accent", "Question")),
 			...(question ? cx.paint(question, inner).rows : []),
 			"",
+			...(thinkingRows.length > 0 ? [...thinkingRows, ""] : []),
 			theme.style("strong", theme.fg("accent", "Answer")),
 		);
 		const block = model.injectBlock(record, turn, index);
