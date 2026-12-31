@@ -23,11 +23,14 @@ export type WireAgentEnd = AgentEndEvent & {
 	awaitingAsyncWork?: true;
 };
 
-/** A session event as the wires carry it. */
-export type WireSessionEvent = Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" }> | WireAgentEnd;
+/** A session event as the public wires carry it, excluding internal view updates. */
+export type WireSessionEvent =
+	| Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" | "manual_retry_start" }>
+	| WireAgentEnd;
 
-/** Encode a session event for a wire: loop pauses and the run's end both become flagged `agent_end`s. */
-export function toWireEvent(event: AgentSessionEvent): WireSessionEvent {
+/** Encode a session event for a public wire, omitting internal view updates. */
+export function toWireEvent(event: AgentSessionEvent): WireSessionEvent | undefined {
+	if (event.type === "manual_retry_start") return undefined;
 	if (event.type === "agent_pause") {
 		return {
 			type: "agent_end",

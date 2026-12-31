@@ -632,7 +632,7 @@ export class CollabHost {
 		this.#unsubscribe = this.#ctx.session.subscribe(event => {
 			// Guests speak the per-loop `agent_end` wire shape (see loop-end-wire.ts).
 			const wireEvent = toWireEvent(event);
-			if (isWireAgentEvent(wireEvent)) this.#broadcastEvent(wireEvent);
+			if (wireEvent && isWireAgentEvent(wireEvent)) this.#broadcastEvent(wireEvent);
 			this.#onEventForState(event);
 			// `retry_fallback_applied` is not a wire event, so a guest never sees the warning the host terminal draws for
 			// it. Guests get the same text as a source-less notice, which they draw as the host does. It goes to guests

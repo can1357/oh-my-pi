@@ -159,6 +159,7 @@ import {
 	removeExitWorktrees,
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
@@ -1943,6 +1944,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			obfuscator,
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
+			wasManuallyRetried: message => this.#eventController.wasManuallyRetried(message),
 			messages: this.#messageEnv,
 		});
 		// Transcript images without a file of their own link to a blob copy of their bytes.
@@ -2397,9 +2399,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#onTranscriptAction(act: string, message: AssistantMessage | undefined, copyText?: string): void {
 		switch (act) {
-			case "retry":
-				void this.#inputController.handleRetry();
+			case "retry": {
+				const failureKey = message && sessionMessagePersistenceKey(message);
+				if (failureKey !== undefined) void this.#inputController.handleRetry(failureKey);
 				return;
+			}
 			case "switch-model":
 				this.showModelSelector({ temporaryOnly: true });
 				return;

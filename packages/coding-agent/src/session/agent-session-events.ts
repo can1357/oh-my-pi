@@ -89,6 +89,8 @@ export type AgentSessionEvent =
 			finalError?: string;
 			retryErrors?: RetryErrorUpdate[];
 	  }
+	/** The failed reply being replaced by an accepted manual retry. */
+	| { type: "manual_retry_start"; failureKey: string }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)
 	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }

@@ -100,7 +100,9 @@ export class RpcSessionEventForwarder {
 	}
 
 	forward(event: AgentSessionEvent): void {
-		const frame = this.#stamp(toWireEvent(event));
+		const wire = toWireEvent(event);
+		if (!wire) return;
+		const frame = this.#stamp(wire);
 		if (this.#filter && !this.#filter.has(frame.type)) return;
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
 			this.#output({

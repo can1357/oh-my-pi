@@ -17,8 +17,14 @@ it.each<[AgentSessionEvent, WireSessionEvent]>([
 		{ type: "agent_end", messages: [], isTerminal: true, yielded: true },
 	],
 ])("loop-end wire round-trips %j", (event, wire) => {
-	expect(toWireEvent(event)).toEqual(wire);
-	expect(fromWireEvent(toWireEvent(event))).toEqual(event);
+	const encoded = toWireEvent(event);
+	expect(encoded).toEqual(wire);
+	if (!encoded) throw new Error("Missing loop-end frame");
+	expect(fromWireEvent(encoded)).toEqual(event);
+});
+
+it("keeps local retry card updates out of the public event stream", () => {
+	expect(toWireEvent({ type: "manual_retry_start", failureKey: "failed-reply" })).toBeUndefined();
 });
 
 it("decodes a flag-less agent_end as a run end", () => {

@@ -115,6 +115,7 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
  */
 export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 	const event = toWireEvent(sessionEvent);
+	if (!event) return undefined;
 	switch (event.type) {
 		case "tool_stream_update":
 			return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName };
@@ -490,9 +491,9 @@ async function runPrintModeCore(
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		if (schemaRun) trackYield(event);
-		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
+			const frame = printableEvent(event);
+			if (frame !== undefined) stdout.writeLine(`${stringifyJsonLine(frame)}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||

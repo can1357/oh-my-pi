@@ -2776,17 +2776,19 @@ export class InputController {
 		}
 	}
 
-	async handleRetry(): Promise<void> {
+	/** Retry a selected failure, or honor the global retry shortcut when no failure is selected. */
+	async handleRetry(failureKey?: string): Promise<void> {
 		if (this.ctx.collabGuest) {
 			this.ctx.showStatus("/retry is host-only during a collab session");
 			return;
 		}
-		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
 		if (this.ctx.viewSession.requests.live) {
-			this.restartRequest();
+			// Global F5 can restart the live request; a specific failure card cannot.
+			if (failureKey === undefined) this.restartRequest();
+			else this.ctx.showStatus("Wait for the current request to finish.");
 			return;
 		}
-		const didRetry = await this.ctx.viewSession.retry();
+		const didRetry = await this.ctx.viewSession.retry(failureKey);
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus("Nothing to retry");

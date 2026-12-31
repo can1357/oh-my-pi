@@ -10,6 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- In Tern, manually retrying clears the failed request card, and Retry on an older card no longer restarts a different request ([#25236](https://github.com/can1357/oh-my-pi/issues/25236)).
 
 ## [19.9.1] - 2026-12-30
 
