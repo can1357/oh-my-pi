@@ -23,6 +23,8 @@
 
 ### Added
 
+- Added `launchDotenvNames` and `exportLaunchDotenvNames` to keep project-defined Supermemory settings untrusted across directory changes and restarts ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added `isProjectTrusted()` to check whether a project is trusted and `distrustProject()` to revoke that trust.
 - Added `configBaseDir()` to get the base configuration directory.
 - Added `LRUCache.entries()` to iterate over cached key-value pairs ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).

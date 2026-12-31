@@ -46,7 +46,7 @@ Unless you explicitly share, stream, collaborate, or send them inside a prompt t
 - **Session transcripts:** `~/.omp/agent/sessions/` (JSONL conversation history).
 - **Credentials & local state:** `~/.omp/agent/agent.db` (and `approval-cache.db` for Ask-and-remember grants).
 - **Scratch files & spilled outputs:** `local://` session scratch directories.
-- **Memory databases & stats:** local memory backends and the `/stats` (`omp stats`) dashboard (served locally on loopback).
+- **Memory databases & stats:** local memory backends and the `/stats` (`omp stats`) dashboard (served locally on loopback). Remote memory backends are the exception: Hindsight and Supermemory send conversation windows, prompts and retained facts (secrets redacted) to their server, even when the model runs locally.
 - **Project files:** files on disk are only read when you or a tool inspect them; only the content actually placed into a turn is sent to the model provider.
 
 ## Redact secrets before they leave your machine

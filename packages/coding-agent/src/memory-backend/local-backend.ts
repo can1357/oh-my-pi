@@ -21,7 +21,7 @@ export const localBackend: MemoryBackend = {
 	start(options) {
 		startMemoryStartupTask(options);
 	},
-	async buildDeveloperInstructions(agentDir, cwd, settings, session, _taskDepth, sessionManager) {
+	async buildDeveloperInstructions(agentDir, cwd, settings, session, { sessionManager } = {}) {
 		return buildMemoryToolDeveloperInstructions(
 			agentDir,
 			cwd,

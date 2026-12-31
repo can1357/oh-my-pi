@@ -4,13 +4,39 @@ import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config"
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
+import { willHaveSupermemoryState } from "../supermemory/config";
+import type { SupermemorySessionState } from "../supermemory/state";
 import type { ToolSession } from "./registry";
 
-/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight. */
+/**
+ * Whether the session's memory backend serves retain/recall: Mnemopi, or a configured Hindsight or Supermemory.
+ * Supermemory has no reflect; see {@link hasReflectBackend}.
+ */
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
+	if (backend === "supermemory") return hasSupermemoryToolState(session);
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
+}
+
+/**
+ * Whether a Supermemory state will back this session's tools. A restricted session never starts a
+ * memory backend; otherwise this mirrors {@link willHaveSupermemoryState}.
+ */
+export function hasSupermemoryToolState(session: ToolSession): boolean {
+	return session.restrictToolNames !== true && willHaveSupermemoryState(session.settings, session);
+}
+
+/** Whether the session's memory backend serves reflect: Mnemopi, or a configured Hindsight. */
+export function hasReflectBackend(session: ToolSession): boolean {
+	return cfgMemoryBackend.get(session.settings) !== "supermemory" && hasRecallBackend(session);
+}
+
+/** The session's Supermemory state, or the error a tool reports when it is missing. */
+export function requireSupermemory(session: ToolSession): SupermemorySessionState {
+	const state = session.getSupermemorySessionState?.();
+	if (!state) throw new Error("Supermemory backend is not initialised for this session.");
+	return state;
 }
 
 /** The session's Mnemopi state, or the error a tool reports when it is missing. */

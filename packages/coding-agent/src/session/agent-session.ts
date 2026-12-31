@@ -325,6 +325,7 @@ import {
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
+import type { SupermemorySessionState } from "../supermemory/state";
 import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
@@ -2056,6 +2057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
+	#supermemorySessionState: SupermemorySessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 	/** The main loop's provider request in flight, traced for the transcript's connection line. */
@@ -3319,6 +3321,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setHindsightSessionState: state => this.setHindsightSessionState(state),
 			getMnemopiSessionState: () => this.getMnemopiSessionState(),
 			takeMnemopiSessionState: () => setMnemopiSessionState(this, undefined),
+			getSupermemorySessionState: () => this.getSupermemorySessionState(),
+			setSupermemorySessionState: state => this.setSupermemorySessionState(state),
 			restoreBaseSystemPromptBeforeMemoryPromotion: prompt => {
 				this.#tools.restoreBaseSystemPrompt(prompt, this.#tools.systemPromptSources, { apply: true });
 			},
@@ -4608,6 +4612,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	getMnemopiSessionState(): MnemopiSessionState | undefined {
 		return getMnemopiSessionState(this);
+	}
+
+	getSupermemorySessionState(): SupermemorySessionState | undefined {
+		return this.#supermemorySessionState;
+	}
+
+	setSupermemorySessionState(state: SupermemorySessionState | undefined): SupermemorySessionState | undefined {
+		const previous = this.#supermemorySessionState;
+		this.#supermemorySessionState = state;
+		return previous;
 	}
 
 	/** TTSR manager for time-traveling stream rules */
@@ -9370,6 +9384,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const hindsightState = this.getHindsightSessionState();
 		const mnemopiState = setMnemopiSessionState(this, undefined);
+		const supermemoryState = this.setSupermemorySessionState(undefined);
 		// Bound the wait for a just-fired sharpshooter extraction before dropping
 		// its subscriptions, so print-mode exits don't cut queued-delta writes.
 		const sharpshooterFlushed = flushSharpshooterExtraction(this, options.mnemopiConsolidateTimeoutMs);
@@ -9389,6 +9404,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
+			supermemoryState?.dispose() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
 		]);
@@ -9662,14 +9678,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-prime the advisors across the conversation boundary and undo any
 		// memory promotion so the next turn rebuilds from the base system prompt.
 		this.#advisors.resetSessionState();
-		await this.#memory.resetContextForNewTranscript();
-
 		// Record a durable boundary on the persisted branch. The collapsed live
 		// transcript and the model-context rebuild start emission after the latest
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
+		// Memory retention re-derives its start from it, so it lands first.
 		this.sessionManager.appendResetBoundary();
+		await this.#memory.resetContextForNewTranscript();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;

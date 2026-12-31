@@ -49,11 +49,9 @@ export function restartLauncherArgv0(): string {
 }
 
 /** Hand the resume command to the supervisor before the interactive runtime exits. */
-export function requestSupervisedRestart(cmd: string[], resumeToken: string | undefined): Promise<void> | undefined {
+export function requestSupervisedRestart(cmd: string[], env: NodeJS.ProcessEnv): Promise<void> | undefined {
 	if (launcherArgv0 === undefined) return undefined;
 	if (!process.send || !process.connected) throw new Error("Restart launcher disconnected");
-	const env = { ...process.env };
-	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	const request: Restart = { type: "restart", cmd, cwd: process.cwd(), env };
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	process.send(request, error => (error ? reject(error) : resolve()));
