@@ -220,8 +220,8 @@ export interface ThinkingConfig {
 	unverified?: boolean;
 	/**
 	 * The ladder is known but the host's wire dialect for it is not: a reasoning
-	 * chat-completions model on a provider with no endpoint type, catalog entry
-	 * or known host, and no rule- or config-set `thinkingFormat` /
+	 * chat-completions model with no endpoint type that establishes a dialect,
+	 * catalog entry or known host, and no rule- or config-set `thinkingFormat` /
 	 * `reasoningDisableMode` (loopback servers included). Requests learn the
 	 * host's on and off controls by probing; learned controls keep the flag so
 	 * a direction not yet probed can still be learned.

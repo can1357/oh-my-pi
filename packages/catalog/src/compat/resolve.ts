@@ -1329,15 +1329,18 @@ function resolvePersistentThinking(
 }
 
 /**
- * Whether nothing establishes the chat-completions host's reasoning dialect:
- * no endpoint type (`providerType`), catalog entry or endpoint-type rules for
- * the provider id, known host, or rule- or config-set `thinkingFormat` /
- * `reasoningDisableMode`. Loopback servers count: an unnamed local engine is
- * as unknown as a remote one.
+ * A recognized endpoint normally establishes its reasoning dialect. A type
+ * that only describes other wire behavior leaves the host's controls learnable.
  */
 function hasUnverifiedThinkingDialect(spec: ModelSpec<Api>, axes: ResolvedAxes): boolean {
-	if (!specUsesApi(spec, "openai-completions") || spec.providerType !== undefined) return false;
-	if (providerEntry(spec.provider) !== undefined || Object.hasOwn(endpointTypes(), spec.provider)) return false;
+	if (!specUsesApi(spec, "openai-completions")) return false;
+	if (
+		axes.catalog.endpointVerifiesThinkingDialect !== false &&
+		(spec.providerType !== undefined || Object.hasOwn(endpointTypes(), spec.provider))
+	) {
+		return false;
+	}
+	if (providerEntry(spec.provider) !== undefined) return false;
 	// Configured, rule-owned or variant-level dialect controls are authoritative.
 	for (const source of [spec.compat, spec.compat?.whenThinking, axes.wire]) {
 		if (source?.thinkingFormat !== undefined || source?.reasoningDisableMode !== undefined) return false;

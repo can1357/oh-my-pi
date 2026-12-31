@@ -195,14 +195,14 @@ providers:
 - Without either, the provider's name implies a type when it is a type or alias, starts with one (`X-…`), or ends with one (`…-X`): `vllm-fast`, `acme-sglang`, and `aphrodite-prod` take `vllm`, `sglang`, and `vllm`. A name carrying two different types takes neither, and built-in catalog providers such as `ollama-cloud` keep their own rules. Only an explicit `type` defaults `api`.
 - A `type` value that is not in the table maps to the closest one, with a warning: an alias (`aphrodite`, `sonar`, `nim` → `vllm`; `llamafile`, `llama-server` → `llama.cpp`; `trtllm`, `trtllm-serve` → `tensorrt-llm`; `exllama`, `exllamav2`, `exllamav3` → `tabbyapi`), the same spelling up to case and punctuation (`vLLM`, `llama_cpp`), a name carrying a type (`vllm-nightly`), an abbreviation of exactly one type (`mlx`, `kobold`), or a typo within two edits of exactly one (`sgalng`). A value with nothing close is ignored with a warning. `compat.reasoningDisableMode` values map the same way (`none` → `none-effort`).
 - Without a type from any of these, a detected type applies ([Detected endpoint type](#detected-endpoint-type)). Precedence: `type` > `discovery.type` > name > detected.
-- Without any type, thinking controls are probed, then generic defaults apply. Full order: `type` > `discovery.type` > name > detected engine > probed thinking controls > generic OpenAI-compatible defaults.
+- If the type is unknown or does not specify how to control thinking (DS4), omp probes the server before falling back to generic OpenAI-compatible defaults.
 - The type applies to every model of the provider: `models` entries, `modelOverrides` targets, and discovered models.
 
 | `type`         | Engine or gateway        | Thinking on the wire (off / on)                                                                                              |
 | -------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
 | `vllm`         | vLLM                     | `chat_template_kwargs` `thinking`/`enable_thinking` false / true + `reasoning_effort`; gpt-oss: top-level `reasoning_effort` |
 | `sglang`       | SGLang                   | same as `vllm`                                                                                                               |
-| `ds4.c`        | DS4                      | Model defaults                                                                                                               |
+| `ds4.c`        | DS4                      | [Probed thinking controls](#probed-thinking-controls); detection only changes handoffs                                        |
 | `dynamo`       | NVIDIA Dynamo            | `chat_template_kwargs`, as `vllm`                                                                                            |
 | `lmdeploy`     | LMDeploy `api_server`    | `chat_template_kwargs`, as `vllm`                                                                                            |
 | `mlx-lm`       | `mlx_lm.server`          | `chat_template_kwargs`, as `vllm`; `tool_choice` is never sent (the server ignores it)                                       |
@@ -260,7 +260,7 @@ The result is cached in `models.db` per provider and `baseUrl`: a detected type 
 
 #### Probed thinking controls
 
-A reasoning model whose thinking request format nothing establishes learns it from the server. That is a model of a custom `api: openai-completions` provider with no type (declared, implied or detected), not a built-in catalog provider, at a `baseUrl` that is not a known host (local and LAN servers included), and without `compat.thinkingFormat` or `compat.reasoningDisableMode`. The catalog may still know the model's levels (DeepSeek V4.1 Flash: `low`, `high`, `max`), but not which request fields the engine behind the URL honors.
+On a custom `api: openai-completions` provider, omp learns how to control thinking when neither the endpoint type nor the host, catalog rules or user configuration specify the request format. This includes unrecognized local and LAN servers. Identifying DS4 does not change how omp controls thinking or invalidate what it has learned. The catalog may still know the model's levels (DeepSeek V4.1 Flash: `low`, `high`, `max`), but not which request fields the engine behind the URL honors.
 
 Probes are small real completions of a fixed arithmetic question, sent apart from your conversation, tools and session:
 
@@ -269,7 +269,7 @@ Probes are small real completions of a fixed arithmetic question, sent apart fro
 
 Each direction is probed once per provider, API, endpoint and wire model ID, and saved in `models.db` without overwriting the other direction. A found switch is kept for 30 days. A result with no working switch is kept for 1 day. A result where a preferred probe failed or timed out is kept for 30 minutes. Internal requests that force thinking off (scratchpad turns, compaction summaries) never probe; they use only what earlier requests learned. A learned off switch also sets the request format used with thinking on, as a configured `compat.reasoningDisableMode` does. For example, `chat-template-thinking-false` sends the level as `chat_template_kwargs.reasoning_effort`.
 
-To skip probing, set `type`, or set `compat.thinkingFormat` or `compat.reasoningDisableMode` on the provider or model. Discovery does not copy whether another provider's bundled row for the same model takes `reasoning_effort`, so the provider's own type, settings and defaults decide it when probing is skipped.
+To skip probing, set a `type` with a known thinking format, or set `compat.thinkingFormat` or `compat.reasoningDisableMode` on the provider or model. Discovery does not copy whether another provider's bundled row for the same model takes `reasoning_effort`, so the provider's own type, settings and defaults decide it when probing is skipped.
 
 ### Standard Responses WebSockets
 

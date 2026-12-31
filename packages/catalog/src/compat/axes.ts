@@ -637,6 +637,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * traffic from a custom gateway that reuses the provider id.
 	 */
 	"endpoint-hosts": { key: "endpointHosts", set: "catalog", shape: "array" },
+	/** A type known only for unrelated wire quirks must not supersede learned thinking controls. */
+	"endpoint-verifies-thinking-dialect": {
+		key: "endpointVerifiesThinkingDialect",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	/**
 	 * Pattern of the JSON 400/415 error body the host returns when it cannot
 	 * decode a compressed request body. Unassigned: every JSON 400/415 is a

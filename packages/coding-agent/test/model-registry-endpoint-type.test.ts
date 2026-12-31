@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { capturePayload } from "../../ai/test/helpers/tai8";
 import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash";
@@ -257,11 +259,40 @@ describe("provider endpoint type detection", () => {
 		expect(offline.requests).toEqual([]);
 	});
 
-	test("DS4 detection preserves handoff schemas unless the model opts back into none", async () => {
-		const listing = { object: "list", data: [{ id: DEEPSEEK, object: "model", owned_by: "ds4.c" }] };
-		const server = serve(url =>
-			url === `${HOST}/v1/models` ? Response.json(listing) : new Response("not found", { status: 404 }),
+	const ds4 = () =>
+		serve(url =>
+			url === `${HOST}/v1/models`
+				? Response.json({ object: "list", data: [{ id: DEEPSEEK, object: "model", owned_by: "ds4.c" }] })
+				: new Response("not found", { status: 404 }),
 		);
+
+	test("DS4 detection keeps the learned thinking-off request even when handoff omission is disabled", async () => {
+		const provider = untyped({ compat: { handoffToolChoice: "none" } });
+		writeThinkingCapability(
+			{ provider: "gpu-box", api: "openai-completions", baseUrl: provider.baseUrl, id: DEEPSEEK },
+			{
+				disable: {
+					checkedAt: Date.now(),
+					mode: "chat-template-thinking-false",
+					attempts: [{ mode: "chat-template-thinking-false", accepted: true, observed: false }],
+				},
+			},
+			fx.dir.join("models.db"),
+		);
+		const registry = await open({ "gpu-box": provider }, ds4().fetch);
+		const turn = () =>
+			capturePayload(registry.find("gpu-box", DEEPSEEK) as Model<"openai-completions">, undefined, {
+				disableReasoning: true,
+			});
+		const before = await turn();
+		expect(before.chat_template_kwargs).toMatchObject({ thinking: false, enable_thinking: false });
+		await registry.refresh("online-if-uncached");
+		expect(registry.find("gpu-box", DEEPSEEK)?.providerType).toBe("ds4.c");
+		expect(await turn()).toEqual(before);
+	});
+
+	test("DS4 detection preserves handoff schemas unless the model opts back into none", async () => {
+		const server = ds4();
 		const registry = await open(
 			{
 				"gpu-box": untyped({

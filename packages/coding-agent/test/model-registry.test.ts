@@ -1095,7 +1095,7 @@ describe("ModelRegistry", () => {
 			},
 		);
 
-		test("probes thinking controls only for untyped custom hosts and projects a learned off switch", () => {
+		test("probes unknown thinking controls and projects a learned off switch", () => {
 			const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";
 			writeConfig({
 				"hosted-deepseek": customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),

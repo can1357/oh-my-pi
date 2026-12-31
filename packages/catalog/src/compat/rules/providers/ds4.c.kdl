@@ -4,6 +4,8 @@ provider "ds4.c" {
 		detect owned-by="ds4.c"
 	}
 	on-api "openai-completions" {
+		// The fingerprint establishes schema handling, not how to turn reasoning on or off.
+		endpoint-verifies-thinking-dialect #false
 		// parse_chat_request passes NULL schemas to the renderer under "none" (#12129).
 		// https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4_server.c#L4365-L4376
 		handoff-tool-choice "omit"

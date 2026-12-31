@@ -85,6 +85,7 @@ describe("unknown host reasoning dialect", () => {
 			deepseek({ baseUrl: "https://api.together.xyz/v1" }),
 			deepseek({ compat: { thinkingFormat: "openai" } }),
 			deepseek({ compat: { reasoningDisableMode: "none-effort" } }),
+			deepseek({ providerType: "ds4.c", compat: { reasoningDisableMode: "none-effort" } }),
 		]) {
 			expect(buildModel(verified).thinking?.dialectUnverified).toBeUndefined();
 		}
