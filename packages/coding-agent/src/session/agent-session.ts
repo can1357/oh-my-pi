@@ -8549,7 +8549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Fails a {@link reloadAll} still waiting for the agent to yield, now or later. For a host about to
 	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
-	 * A reload that already started finishes.
+	 * A reload that already started, or finds the agent idle, finishes.
 	 */
 	dropQueuedReload(): void {
 		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
@@ -8563,13 +8563,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
+			const busy = () => this.#reloadGate !== undefined || this.#admittedSubmissionCount > 0 || this.isStreaming;
 			do {
-				await untilAborted(this.#reloadWaitAbort.signal, async () => {
-					await this.#reloadGate;
-					await this.waitForAdmittedSubmissions();
-					await this.waitForIdle();
-				});
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				try {
+					await untilAborted(this.#reloadWaitAbort.signal, async () => {
+						await this.#reloadGate;
+						await this.waitForAdmittedSubmissions();
+						await this.waitForIdle();
+					});
+				} catch (error) {
+					if (!this.#reloadWaitAbort.signal.aborted || busy()) throw error;
+				}
+			} while (busy());
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -16493,9 +16498,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#projectMoveScope?.adopt(paths);
 	}
 
-	/** Pending while a project move holds this session, whose files must not be touched until it resolves. */
-	get projectMoveHold(): Promise<void> | undefined {
-		return this.#projectMoveInput?.promise;
+	/** Whether a project move holds this session, whose files must not be touched meanwhile. */
+	get isProjectMoving(): boolean {
+		return this.#projectMoveInput !== undefined;
+	}
+
+	/**
+	 * For a host about to exit: resolves once no project move holds this session. Rejects after a minute,
+	 * since a move whose coordinator is gone never lets go and must not keep the process alive.
+	 */
+	async waitForProjectMove(): Promise<void> {
+		while (this.#projectMoveInput) {
+			await withTimeout(this.#projectMoveInput.promise, 60_000, "Timed out waiting for a project move to finish");
+		}
 	}
 
 	releaseProjectMoveInput(): void {
