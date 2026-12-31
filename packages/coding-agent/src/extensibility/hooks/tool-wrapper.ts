@@ -58,7 +58,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, params as Record<string, unknown>),
 					),
 				})) as ToolCallEventResult | undefined;
@@ -95,7 +95,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, effectiveParams as Record<string, unknown>),
 					),
 					content: result.content,
@@ -133,7 +133,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, effectiveParams as Record<string, unknown>),
 					),
 					content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
