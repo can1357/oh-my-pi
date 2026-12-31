@@ -4,7 +4,7 @@
 
 ### Added
 
-- RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened.
+- RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened ([#25233](https://github.com/can1357/oh-my-pi/pull/25233) by [@pasquale95](https://github.com/pasquale95)).
 
 ### Changed
 
