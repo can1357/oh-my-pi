@@ -276,7 +276,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai";
 
 type HookOptions = { apiKey?: string; fetch: FetchImpl; signal?: AbortSignal };
 
-async function call(url: string, { apiKey, fetch, signal }: HookOptions, body?: unknown) {
+async function call(url: string, { apiKey, fetch, signal }: HookOptions, body?: unknown): Promise<any> {
 	const response = await fetch(url, {
 		method: body ? "POST" : "GET",
 		headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
