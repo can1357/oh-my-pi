@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { nativeRendering } from "@oh-my-pi/pi-tui/host";
+import { nativeRendering } from "@oh-my-pi/pi-tui/native-rendering";
 import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { loadOriginalImage, parseBlobRef } from "../../../session/blob-store";
