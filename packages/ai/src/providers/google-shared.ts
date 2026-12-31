@@ -1134,9 +1134,9 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	const serviceTier = options.serviceTier;
 	// `!== "ultrafast"` narrows to the Gemini wire type; `shouldSendServiceTier` already rejects it for Google.
 	if (
-		model.provider === "google" &&
+		model.api === "google-generative-ai" &&
 		serviceTier !== "ultrafast" &&
-		shouldSendServiceTier(serviceTier, model.provider)
+		shouldSendServiceTier(serviceTier, model)
 	) {
 		config.serviceTier = serviceTier;
 	}

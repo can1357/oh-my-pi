@@ -114,6 +114,7 @@ export function buildCustomModelOverlay(
 		premiumMultiplier: modelDef.premiumMultiplier,
 		voice: modelDef.voice,
 		speechFormats: modelDef.speechFormats,
+		serviceTiers: modelDef.serviceTiers,
 		isOAuth: resolveCustomModelIsOAuth(api, providerAuth),
 		providerType,
 	};
@@ -195,6 +196,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		premiumMultiplier: resolvedModel.premiumMultiplier,
 		voice: resolvedModel.voice,
 		speechFormats: resolvedModel.speechFormats,
+		serviceTiers: resolvedModel.serviceTiers,
 		isOAuth: resolvedModel.isOAuth,
 	} as ModelSpec<Api>);
 	if (resolvedModel.cost) {

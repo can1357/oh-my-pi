@@ -229,6 +229,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
 	);
 }
 
+/** A gateway serving Gemini over the Gemini API opts into tiers by listing them on the model. */
+function advertisesGoogleTiers(model: ServiceTierModel): boolean {
+	return model.api === "google-generative-ai" && !!model.serviceTiers?.length;
+}
+
 /**
  * Classify a model into the service-tier family whose knob governs it, or
  * `undefined` when the model exposes no serving-priority control.
@@ -238,7 +243,8 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * anthropic family even though its provider is `amazon-bedrock`/`google-vertex`.
  * Custom OpenAI-compatible relays that serve OpenAI model ids are OpenAI family
  * too unless the provider owns a separate tier control (Fireworks) or rejects
- * OpenAI's service-tier field (GitHub Copilot). Devin models with a fast lane
+ * OpenAI's service-tier field (GitHub Copilot). A custom Gemini API model is
+ * google family when it lists `serviceTiers`. Devin models with a fast lane
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
@@ -257,6 +263,7 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 	if (provider === "openai" || provider === "openai-codex") return "openai";
 	if (model.api === "anthropic-messages") return "anthropic";
 	if (provider === "google" || provider === "google-vertex") return "google";
+	if (advertisesGoogleTiers(model)) return "google";
 	if (isOpenAIServiceTierModel(model)) return "openai";
 	return undefined;
 }
@@ -343,6 +350,9 @@ export function shouldSendServiceTier(
 	if (typeof target !== "string" && target && isOpenAIServiceTierModel(target)) return true;
 	if (provider === "google") {
 		return serviceTier === "flex" || serviceTier === "priority";
+	}
+	if (typeof target === "object" && advertisesGoogleTiers(target)) {
+		return (serviceTier === "flex" || serviceTier === "priority") && target.serviceTiers!.includes(serviceTier);
 	}
 	// Vertex realizes only priority (via header); flex has no documented control.
 	if (provider === "google-vertex" || provider === "fireworks") {

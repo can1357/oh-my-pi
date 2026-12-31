@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Gemini models from extension providers and custom `models.yml` providers can list `serviceTiers`, so `/fast`, `/slow` and `tier.google` work through a gateway.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

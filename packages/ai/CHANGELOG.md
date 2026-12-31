@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Gemini API models on custom providers send the `flex` and `priority` service tiers listed in their `serviceTiers`.
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

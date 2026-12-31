@@ -200,8 +200,8 @@ import {
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import {
 	type FastServiceTier,
-	isServiceTierForFamily,
 	type ModelSpeed,
+	realizesServiceTierSetting,
 	serviceTierSettingToTier,
 } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
@@ -16792,7 +16792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (model.provider === "anthropic") return { kind: "anthropic" };
 		if (model.provider === "stencil") return undefined;
 		const family = serviceTierFamily(model);
-		return family && isServiceTierForFamily(family, "flex") ? { kind: "flex", family } : undefined;
+		return family && realizesServiceTierSetting("flex", model) ? { kind: "flex", family } : undefined;
 	}
 
 	/** Whether `/slow` applies to the active model (flex tier or Claude low priority). */

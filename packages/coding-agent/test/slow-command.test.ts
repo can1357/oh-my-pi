@@ -25,7 +25,12 @@ describe("/slow", () => {
 		anthropicSlowModeLanes.lane(LANE).reset();
 	});
 
-	function createSession(provider: string, api: Api, settings = Settings.isolated()): AgentSession {
+	function createSession(
+		provider: string,
+		api: Api,
+		settings = Settings.isolated(),
+		serviceTiers?: string[],
+	): AgentSession {
 		const tempDir = TempDir.createSync("slow-command-");
 		const authStorage = createInMemoryAuthStorage();
 		cleanups.push(() => {
@@ -43,6 +48,7 @@ describe("/slow", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 8192,
 			maxTokens: 2048,
+			serviceTiers,
 		});
 		return new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
@@ -129,6 +135,16 @@ describe("/slow", () => {
 		expect(cfgProvidersAnthropicSlowMode.get(session.settings)).toBe("off");
 		expect(await slow(session, "sideways")).toContain("Usage: /slow");
 		expect(await slow(session, "status")).toContain("Usage: /slow");
+	});
+
+	it("controls the flex tier of a custom Gemini model only when the model lists it", async () => {
+		const flex = createSession("gateway", "google-generative-ai", undefined, ["flex", "priority"]);
+		await slow(flex, "on");
+		expect(flex.serviceTierByFamily).toEqual({ google: "flex" });
+
+		const priorityOnly = createSession("gateway", "google-generative-ai", undefined, ["priority"]);
+		expect(await slow(priorityOnly, "on")).toContain("no slow mode");
+		expect(priorityOnly.serviceTierByFamily).toEqual({});
 	});
 
 	it.each([
