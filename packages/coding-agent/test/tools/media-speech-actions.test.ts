@@ -1339,6 +1339,54 @@ describe("transcribe", () => {
 		expect(result.outcome?.details?.adjustments?.some(note => note.includes("diarize"))).toBe(true);
 	});
 
+	test("an extension provider's transcription handler replaces its api's transport", async () => {
+		writeWav("clip.wav");
+		const fetch: FetchImpl = async () => {
+			throw new Error("dispatch reached the built-in transport");
+		};
+		const ctx = makeContext(Settings.isolated(), fetch);
+		ctx.modelRegistry.registerProvider(
+			"acme-voice",
+			{
+				baseUrl: "https://acme.invalid/v1",
+				apiKey: "sk-acme",
+				api: "openai-transcriptions",
+				transcribe: async (model, request) => ({
+					text: `${model.id} heard ${request.fileName}`,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+				models: [
+					{
+						id: "acme-listen",
+						name: "Acme Listen",
+						kind: "stt",
+						input: ["audio"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 0,
+						maxTokens: 0,
+					},
+				],
+			},
+			"ext-acme",
+		);
+		const outcome = await runMediaSpeechAction(
+			"transcribe",
+			{ model: "acme-voice/acme-listen", audio: "clip.wav" },
+			LOCAL,
+			"call-test",
+			ctx,
+			undefined,
+		);
+		expect(outcome.details?.text).toBe("acme-listen heard clip.wav");
+	});
+
 	test("xAI transcription heals unsupported prompt/temperature/segment timestamps and keeps file last", async () => {
 		await withCredential("xai-oauth");
 		writeWav("clip.wav");

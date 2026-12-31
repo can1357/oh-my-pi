@@ -4,7 +4,7 @@
 
 ### Added
 
-- `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of an `omp auth-gateway` that loads it with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix))
+- `registerProvider` accepts `transcribe`, so an extension provider serves dictation, `media.speech.transcribe` and the `/v1/audio/transcriptions` route of an `omp auth-gateway` that loads it with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

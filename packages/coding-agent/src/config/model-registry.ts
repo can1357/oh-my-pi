@@ -6038,8 +6038,8 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * The extension transcription registered for `provider`'s speech-to-text models, which dictation and
-	 * the auth gateway run in place of their api's transport.
+	 * The extension transcription registered for `provider`'s speech-to-text models, which dictation,
+	 * `media.speech.transcribe` and the auth gateway run in place of their api's transport.
 	 */
 	getProviderTranscribe(provider: string): TranscriptionHandler | undefined {
 		return this.#runtimeTranscribes.get(provider);
@@ -6893,7 +6893,7 @@ export interface ProviderConfigInput {
 	): Promise<ImageGenerationResult>;
 	/**
 	 * Transcribes audio with this provider's speech-to-text models in place of their api's transport.
-	 * Held by this registry, so only dictation and gateway requests it routes reach it.
+	 * Held by this registry, so only the dictation, `media.speech.transcribe` and gateway requests it routes reach it.
 	 */
 	transcribe?: TranscriptionHandler;
 	/**
