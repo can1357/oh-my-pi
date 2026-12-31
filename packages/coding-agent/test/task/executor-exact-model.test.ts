@@ -37,6 +37,8 @@ async function runWorker(options: {
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
+	/** Extra fields on the caller's tool session, such as its active model. */
+	sessionOverrides?: object;
 }) {
 	const { model } = options;
 	const run = ++runs;
@@ -74,6 +76,7 @@ async function runWorker(options: {
 		enableIrc: false,
 		getSessionAgents: () => [],
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
+		...options.sessionOverrides,
 	});
 	const execution = await runStructuredSubagent({
 		session,
@@ -97,6 +100,21 @@ function reasoningModel(id: string, efforts: readonly Effort[]) {
 
 const failure = (result: { error?: string; stderr: string; output: string }) =>
 	`${result.error ?? ""}${result.stderr}${result.output}`;
+
+const POINTER =
+	"Call list_models for the models you may pass as `model`. If the one you need cannot run, stop and tell the user instead of dropping `model` or substituting another model.";
+
+/** A registry that lists `models` only once background discovery settles, so preflight defers to the executor. */
+function coldRegistry(models: Model[]) {
+	return (modelRegistry: ModelRegistry) => {
+		let warm = false;
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => (warm ? models : []));
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
+		vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
+			warm = true;
+		});
+	};
+}
 
 describe("per-call exact selection after background discovery", () => {
 	afterEach(async () => {
@@ -140,6 +158,74 @@ describe("per-call exact selection after background discovery", () => {
 			expect(result.exitCode).not.toBe(0);
 			expect(failure(result)).toMatch(/exact model|unavailable/);
 		}
+	});
+
+	it("fails an unavailable per-call model loudly and never runs the caller's own model", async () => {
+		const parent = createMockModel({ id: "parent-model", handler: () => ({ content: ["Parent answer."] }) });
+		const model = createMockModel({ id: "listed-model", handler: () => ({ content: ["Listed answer."] }) });
+		const result = await runWorker({
+			model,
+			perCallModel: "mock/absent-model",
+			setup: coldRegistry([model, parent]),
+			sessionOverrides: {
+				getActiveModel: () => parent,
+				getActiveModelString: () => "mock/parent-model",
+				getModelString: () => "mock/parent-model",
+			},
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(parent.calls).toHaveLength(0);
+		expect(model.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/absent-model is unavailable: no available model has this exact provider/model-id and thinking level. ${POINTER}`,
+		);
+	});
+
+	it("names models.offline and the active provider when offline mode hides a per-call model", async () => {
+		const model = createMockModel({ id: "off-provider", handler: () => ({ content: ["Ran offline."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings(model, { "models.offline": true }),
+			perCallModel: `mock/${model.id}`,
+			setup: coldRegistry([model]),
+			sessionOverrides: { getActiveModel: () => createMockModel({ provider: "remote", id: "parent" }) },
+		});
+		expect(model.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/off-provider is unavailable: offline mode (models.offline) allows only the active provider "remote", and no available chat model there has this exact provider/model-id. ${POINTER}`,
+		);
+	});
+
+	it.each([
+		{
+			label: "a model without credentials",
+			requested: createMockModel({ id: "signed-out" }),
+			reason: 'provider "mock" has no credentials or does not offer it',
+		},
+		{
+			label: "an image model",
+			requested: { ...createMockModel({ id: "offline-picture" }), kind: "image" as const },
+			reason: "it is an image model; a subagent needs a chat model",
+		},
+	])("names why $label on the active provider is unavailable under models.offline", async ({ requested, reason }) => {
+		const model = createMockModel({ id: "listed-chat", handler: () => ({ content: ["Listed answer."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings(model, { "models.offline": true }),
+			perCallModel: `mock/${requested.id}`,
+			setup: modelRegistry => {
+				// The catalog lists the requested model on the active provider, never as an available chat model.
+				coldRegistry([model])(modelRegistry);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, requested]);
+			},
+			sessionOverrides: { getActiveModel: () => model },
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(model.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/${requested.id} is unavailable: ${reason}. ${POINTER}`,
+		);
 	});
 
 	it("refuses the next request once the operator revokes the grant mid-run", async () => {

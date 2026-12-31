@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The `list_models` tool shows the model each subagent and model role runs on, and the exact models a per-call `model` may name. It is offered only when `task.perCallModel` is `on` or `eval` ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- Errors for a per-call `model` that cannot be used now name the model and the reason ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
 
 ### Fixed
 

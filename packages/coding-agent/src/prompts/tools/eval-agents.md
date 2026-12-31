@@ -14,6 +14,7 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
     - `@upstream` pins an aggregator route and is part of the model identity.
     - Only operator-approved models; no roles, arrays, globs or partial IDs.
     - Approved: {% for role in perCallModelAdvertisement.roles %}{{ ", " if not loop.first }}{% for pattern in role.patterns %}{{ ", " if not loop.first }}`{{ pattern }}`{% endfor %} ({{ role.role }}){% endfor %}{% if perCallModelAdvertisement.roles %}; {% endif %}{% if not perCallModelAdvertisement.parentModelWithheld %}your own current model; {% endif %}the selected bundled/user agent's own configured model.
+    - Call `list_models` for the exact models you may pass.
     - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
 {% if perCallModelAdvertisement.allowlist %}
     - Allowlist: {% for item in perCallModelAdvertisement.allowlist %}{{ ", " if not loop.first }}`{{ item }}`{% endfor %} (must also be approved).
