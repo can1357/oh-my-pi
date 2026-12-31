@@ -473,6 +473,35 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(events.map(event => event.serviceTier)).toEqual(priced);
 	});
 
+	it("labels direct Anthropic cost and usage by the served tier, not the requested Fast tier", async () => {
+		const { events, onChatUsage } = collectUsage();
+		const priced: CostEstimatorContext["serviceTier"][] = [];
+		for (const served of ["priority", "default", undefined] as const) {
+			await run(
+				[{ content: ["ok"] }],
+				{
+					serviceTier: "priority",
+					telemetry: {
+						onChatUsage,
+						costEstimator: input => {
+							priced.push(input.serviceTier);
+							return { usd: 0 };
+						},
+					},
+				},
+				{
+					model: { id: "claude-opus-5-6", provider: "anthropic" },
+					stream: relay(event => {
+						if (event.type === "done") event.message.serviceTier = served;
+						return event;
+					}),
+				},
+			);
+		}
+		expect(priced).toEqual(["priority", "default", undefined]);
+		expect(events.map(event => event.serviceTier)).toEqual(priced);
+	});
+
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {
 		let seen: CostEstimatorContext | undefined;
 		const usage = {
