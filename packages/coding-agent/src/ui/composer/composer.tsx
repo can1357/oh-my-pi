@@ -1572,14 +1572,14 @@ export class Composer {
 	}
 
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
-	readonly #shownPrediction = computed((): { index: number; suffix: string; more: number } | undefined => {
+	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
 		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
 		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
-		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length), more: choices.length - 1 };
+		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
 
 	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
@@ -1588,8 +1588,7 @@ export class Composer {
 	}
 
 	/** Insert the rest of the shown prediction (never submits). */
-	#acceptPrediction(): boolean {
-		const shown = this.#shownPrediction();
+	#acceptPrediction(shown = this.#shownPrediction()): boolean {
 		if (!shown) return false;
 		this.#insert(shown.suffix);
 		this.#insertedPrediction = this.#text();
@@ -1597,13 +1596,13 @@ export class Composer {
 		return true;
 	}
 
-	/** Down and the count browse the ghost; Tab can also reopen the list over an exact match. */
+	/** Over a draft equal to one of two or more predictions: list them all, that one selected. */
 	#listPredictions(): boolean {
 		const choices = this.#predictions.peek()?.choices();
 		const typed = this.#text();
 		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return false;
-		const index = typed === "" ? this.#shownPrediction()?.index : choices.indexOf(typed);
-		if (index === undefined || index < 0) return false;
+		const index = choices.indexOf(typed);
+		if (index < 0) return false;
 		this.#closeCompletion();
 		this.#predictionPopup = true;
 		this.#completion.set({ items: choices.map(value => ({ value, label: value })), prefix: "", selected: index });
@@ -2062,8 +2061,29 @@ export class Composer {
 		return true;
 	}
 
+	#previewChoices(): readonly string[] | undefined {
+		if (this.#text() || this.#faint() || this.#notice() || !this.#shownPrediction()) return;
+		const choices = this.#predictions()?.choices();
+		if (choices && choices.length > 1) return choices;
+	}
+
+	/** The draft is empty, so each alternative is a complete suffix for the normal ghost insertion path. */
+	#browsePredictions(): boolean {
+		const choices = this.#previewChoices();
+		const shown = this.#shownPrediction();
+		if (!choices || !shown) return false;
+		this.#closeCompletion();
+		this.#completion.set({
+			items: choices.map(value => ({ value })),
+			prefix: "",
+			selected: shown.index,
+			acceptPreview: index => this.#acceptPrediction({ ...shown, index, suffix: choices[index]! }),
+		});
+		return true;
+	}
+
 	#historyDown(): boolean {
-		if (this.#historyIndex === -1) return this.#text() === "" && this.#listPredictions();
+		if (this.#historyIndex === -1) return this.#browsePredictions();
 		const at = this.#caretRow();
 		if (at.row !== at.rows - 1) return false;
 		this.#recall(this.#historyIndex - 1, "down");
@@ -2309,6 +2329,18 @@ export class Composer {
 		const item = open.items[index];
 		if (this.#completion() !== open || !item) return;
 		const value = item.value;
+		if ((open.acceptPreview || this.#predictionPopup) && this.#predictions.peek()?.choices()?.[index] !== value) {
+			this.#closeCompletion();
+			return;
+		}
+		const acceptPreview = open.acceptPreview;
+		if (acceptPreview) {
+			batch(() => {
+				this.#closeCompletion();
+				acceptPreview(index);
+			});
+			return;
+		}
 		const replacing = this.#replacing;
 		if (replacing) {
 			this.#closeCompletion();
@@ -2317,12 +2349,11 @@ export class Composer {
 			return;
 		}
 		if (this.#predictionPopup) {
-			const source = this.#predictions.peek();
 			this.#closeCompletion();
-			if (!source || source.choices()?.[index] !== value) return;
 			this.#change(0, this.#text().length, value, value.length, "edit");
 			this.#insertedPrediction = value;
-			source.accepted(index);
+			const rank = this.#predictions.peek()?.choices()?.indexOf(value) ?? -1;
+			if (rank >= 0) this.#predictions.peek()?.accepted(rank);
 			return;
 		}
 		const provider = this.#autocomplete;
@@ -3074,14 +3105,6 @@ export class Composer {
 		effect(() => {
 			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
 		});
-		// A turn or session change can retire the suggestions without editing the draft.
-		effect(() => {
-			const open = this.#completion();
-			if (!open || !this.#predictionPopup) return;
-			const choices = this.#predictions()?.choices();
-			if (choices?.length !== open.items.length || open.items.some((item, i) => item.value !== choices[i]))
-				this.#closeCompletion();
-		});
 		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
 		// never fires for the composer, so this is what a press outside the popover there does.
 		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
@@ -3089,6 +3112,14 @@ export class Composer {
 			this.#text();
 			this.#cursor();
 			untrack(() => this.#chipPreview.set(undefined));
+		});
+		// A turn or session change can retire the suggestions without editing the draft.
+		effect(() => {
+			const open = this.#completion();
+			if (!open || !(open.acceptPreview || this.#predictionPopup)) return;
+			const choices = this.#predictions()?.choices();
+			if (choices?.length !== open.items.length || open.items.some((item, i) => item.value !== choices[i]))
+				this.#closeCompletion();
 		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
@@ -3176,7 +3207,7 @@ export class Composer {
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
-					(this.#shownPrediction() || (this.#completion() && this.#predictionPopup) || (terminal && this.#faint())
+					(this.#shownPrediction() || this.#completion()?.acceptPreview || (terminal && this.#faint())
 						? null
 						: (this.#placeholder() ?? null)),
 				...(sel ? { selection: { from: sel.from, to: sel.to } } : {}),
@@ -3348,13 +3379,13 @@ export class Composer {
 				/>
 			);
 		const predictionCount = (): JSXNode => {
-			const more = this.#shownPrediction()?.more;
-			if (!more || this.#text() !== "" || this.#faint()) return null;
+			const choices = this.#previewChoices();
+			if (!choices) return null;
 			const down = actionKey("tui.editor.cursorDown");
 			return (
 				<button
 					key="predictions"
-					text={`${down ? `${down} ` : ""}${more} more`}
+					text={`${down ? `${down} ` : ""}${choices.length - 1} more`}
 					title="Browse suggested follow-ups"
 					variant="quiet"
 					size="sm"
@@ -3493,7 +3524,8 @@ export class Composer {
 				open.items[0]?.inlineAction?.accept === "pick"
 					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
 					: this.#completionMark(open.prefix);
-			const popupTerm: PopupTerm = this.#predictionPopup
+			const predictions = open.acceptPreview || this.#predictionPopup;
+			const popupTerm: PopupTerm = predictions
 				? { predictions: true }
 				: open.prefix.startsWith("/")
 					? { columns: [12, 32], descriptionRows: 2 }
@@ -3508,7 +3540,7 @@ export class Composer {
 					term={popupTerm}
 					onPick={index => this.#accept(open, "complete", index)}
 					onRun={index => {
-						if (this.#predictionPopup) return this.#accept(open, "complete", index);
+						if (predictions) return this.#accept(open, "complete", index);
 						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
 						// before an edit run nothing (Enter would send the draft as typed).
 						if (open.revision !== this.#revision) return;
@@ -3537,7 +3569,7 @@ export class Composer {
 				}}
 				decor={nativeDecor}
 				placeholder={() =>
-					this.#text() === "" && !this.#shownPrediction() && !(this.#completion() && this.#predictionPopup)
+					this.#text() === "" && !this.#shownPrediction() && !this.#completion()?.acceptPreview
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)
 						: undefined
 				}
@@ -3582,7 +3614,7 @@ export class Composer {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
 					} else if (act === "composer.predictions") {
-						if (this.#text() === "" && !this.#faint()) this.#listPredictions();
+						this.#browsePredictions();
 					} else if (act === "composer.to.clear") {
 						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {

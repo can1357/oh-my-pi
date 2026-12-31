@@ -155,6 +155,33 @@ describe("browsing predicted follow-ups", () => {
 		expect(composer.text()).toBe(choices[1]!);
 	});
 
+	test("a notice hides the count and Down ignores the covered prediction", () => {
+		const { composer, type } = make();
+		composer.setNotice("recording");
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		expect(rows(composer).join("")).not.toContain("2 more");
+		type(down);
+		expect(composer.completing()).toBe(false);
+		composer.setNotice(undefined);
+		type(down, down, "\r");
+		expect(composer.text()).toBe(choices[1]!);
+	});
+
+	test("accepting rechecks an offer retired without a reactive update", () => {
+		const { composer, type, sent } = make();
+		let current: readonly string[] | undefined = choices;
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => current, shown() {}, accepted: rank => accepted.push(rank) });
+		type(down, down);
+		expect(composer.completing()).toBe(true);
+		current = undefined;
+		type("\r");
+		expect(composer.completing()).toBe(false);
+		expect(composer.text()).toBe("");
+		expect(accepted).toEqual([]);
+		expect(sent).toEqual([]);
+	});
+
 	test("a narrow picker keeps the selected ending visible when suggestions share a prefix", () => {
 		const { composer, type, sent } = make();
 		const offers = ["staging", "production", "development", "the backup"].map(

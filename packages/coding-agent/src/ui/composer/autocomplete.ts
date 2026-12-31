@@ -133,6 +133,8 @@ export interface Completion {
 	readonly selected: number;
 	/** The user moved the selection (Enter then applies even a description-only hit). */
 	readonly chosen?: boolean;
+	/** Pick a ghost suggestion over an empty draft, using the original offer and rank. */
+	readonly acceptPreview?: (index: number) => void;
 	/** The draft revision used by the provider, absent on a prediction or replacement picker. */
 	readonly revision?: number;
 	/** Structured palette metadata when showing unified `@` / `^` / `#<N>` mentions. */
