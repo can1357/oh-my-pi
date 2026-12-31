@@ -231,7 +231,8 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("marks only the submitted error item failed after a mixed-result batch", async () => {
-		const session = makeSession([], 1);
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 1, false, deliveries);
 		const first = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
 		const failed = { error: "review unavailable" };
@@ -255,6 +256,7 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.batches[1]?.status).toBe("completed");
 		expect(workpool.items.map(item => item.status)).toEqual(["completed", "failed", "completed"]);
 		expect(workpool.batches[1]?.output).toContain("review unavailable");
+		expect(deliveries[0]?.text).toContain("2 completed, 1 failed, 0 cancelled");
 	});
 
 	it("tombstones the worker session when clearing the yield contract fails", async () => {
@@ -433,8 +435,21 @@ describe("WorkPool dispatch", () => {
 		expect(fresh.status().freshAgents).toBe(true);
 	});
 
+	it("reports items that failed before dispatch instead of dropping them from the result", async () => {
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 1, false, deliveries);
+		vi.spyOn(structured, "reserveStructuredSubagentId").mockRejectedValueOnce(new Error("Cannot reserve worker"));
+		const workpool = pool(session, "preflight");
+		workpool.push(["review changes"]);
+		await finishPool(session, workpool);
+		expect(deliveries[0]?.text).toContain("0 completed, 1 failed, 0 cancelled");
+		expect(deliveries[0]?.text).toContain("[preflight#1] failed");
+		expect(deliveries[0]?.text).toContain("Cannot reserve worker");
+	});
+
 	it("close drops queued items but lets the in-flight turn finish", async () => {
-		const session = makeSession([], 1);
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 1, false, deliveries);
 		const first = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
 		const workpool = pool(session, "closing");
@@ -445,6 +460,8 @@ describe("WorkPool dispatch", () => {
 		first.resolve();
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);
+		expect(deliveries[0]?.text).toContain("1 completed, 0 failed, 1 cancelled");
+		expect(deliveries[0]?.text).toContain("[closing#2] cancelled");
 	});
 });
 

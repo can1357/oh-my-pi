@@ -28,6 +28,7 @@ export interface WorkPoolItem {
 	text: string;
 	agentId?: string;
 	batchId?: string;
+	dispatchError?: string;
 	status: "queued" | "running" | "completed" | "failed" | "cancelled";
 }
 
@@ -200,9 +201,11 @@ export class WorkPool {
 					manager.consumeJobResults(batchIds);
 					manager.unwatchJobs(batchIds);
 					this.closed = true;
-					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
-					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
-					return this.#renderAggregateResult();
+					const { completed, failed, cancelled } = this.#itemCounts();
+					const summary = `Pool \`${this.name}\` drained: ${completed} completed, ${failed} failed, ${cancelled} cancelled.`;
+					const cancelledPool = signal.aborted || cancelled === this.items.length;
+					this.#card(cancelledPool ? "cancelled" : "completed", this.ownerId, summary);
+					return this.#renderAggregateResult(summary);
 				} finally {
 					signal.removeEventListener("abort", onAbort);
 				}
@@ -235,12 +238,12 @@ export class WorkPool {
 		this.#dispatchChain = this.#dispatchChain
 			.then(() => this.#dispatch(item))
 			.catch(error => {
-				if (item.status === "queued") item.status = "failed";
-				logger.warn("workpool: item dispatch failed", {
-					pool: this.name,
-					item: item.id,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				const message = error instanceof Error ? error.message : String(error);
+				if (item.status === "queued") {
+					item.status = "failed";
+					item.dispatchError = message;
+				}
+				logger.warn("workpool: item dispatch failed", { pool: this.name, item: item.id, error: message });
 				this.#notifyDrained();
 			});
 	}
@@ -519,10 +522,13 @@ export class WorkPool {
 		this.#notifyDrained();
 	}
 
-	#renderAggregateResult(): string {
-		const lines = [
-			`Pool \`${this.name}\` completed (${this.items.length} item(s), ${this.batches.length} batch(es)).`,
-		];
+	#renderAggregateResult(summary: string): string {
+		const lines = [summary];
+		for (const item of this.items) {
+			if (item.batchId !== undefined) continue;
+			lines.push(`- [${item.id}] ${item.status} — ${oneLineLabel(item.text)}`);
+			if (item.dispatchError) lines.push(`  ${item.dispatchError}`);
+		}
 		for (const batch of this.batches) {
 			lines.push("", `## ${batch.id} · agent \`${batch.agentId}\` · ${batch.status}`);
 			for (const item of batch.items) {
@@ -532,7 +538,6 @@ export class WorkPool {
 			if (output) lines.push("", output);
 			lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
 		}
-		lines.push("", "Pool queue drained.");
 		return lines.join("\n");
 	}
 
@@ -556,10 +561,14 @@ export class WorkPool {
 		});
 	}
 
-	/** Return current workers, item counts, and context usage. */
-	status(): WorkPoolStatus {
+	#itemCounts(): WorkPoolStatus["items"] {
 		const counts: WorkPoolStatus["items"] = { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 };
 		for (const item of this.items) counts[item.status]++;
+		return counts;
+	}
+
+	/** Return current workers, item counts, and context usage. */
+	status(): WorkPoolStatus {
 		return {
 			name: this.name,
 			agent: this.policy.agentName,
@@ -575,7 +584,7 @@ export class WorkPool {
 				...(agent.contextWindow !== undefined ? { contextWindow: agent.contextWindow } : {}),
 				...(agent.jobId ? { current: agent.jobId } : {}),
 			})),
-			items: counts,
+			items: this.#itemCounts(),
 			batches: this.batches.length,
 		};
 	}
