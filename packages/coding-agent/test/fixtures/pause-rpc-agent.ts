@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -6,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { applyMoveControl } from "@oh-my-pi/pi-coding-agent/session/live-project-move";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 // Real SDK session and RPC dispatch; only the model is scripted.
@@ -13,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // on note.txt; every other request answers "Done.".
 // `/pausetest-hold` and `/pausetest-release`: a host hold, as a project move takes.
 // `/pausetest-shutdown`: an extension asks omp to exit.
+// `/pausetest-move`: a project move freezes the session, and a second later moves its files to `moved/`.
 const cwd = process.cwd();
 await Bun.write(path.join(cwd, "note.txt"), "note");
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -68,6 +71,22 @@ const { session } = await createAgentSession({
 			pi.registerCommand("pausetest-shutdown", {
 				description: "ask omp to exit",
 				handler: async (_args, ctx) => ctx.shutdown(),
+			});
+			pi.registerCommand("pausetest-move", {
+				description: "move the session files as a project move does",
+				handler: async () => {
+					// After this command: a move waits until no command runs.
+					setTimeout(async () => {
+						const token = "pausetest";
+						const [from, to] = [path.join(cwd, "sessions"), path.join(cwd, "moved")];
+						await applyMoveControl({ phase: "freeze", token, ids: [session.sessionId] });
+						session.emitNotice("info", "session frozen", "pausetest");
+						await Bun.sleep(1_000);
+						await fs.rename(from, to);
+						await applyMoveControl({ phase: "moved", token, paths: [{ from, to }] });
+						await applyMoveControl({ phase: "thaw", token });
+					}, 0);
+				},
 			});
 			pi.registerCommand("pausetest-release", {
 				description: "release the host hold",

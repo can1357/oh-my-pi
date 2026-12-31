@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -112,13 +113,15 @@ describe("RPC set_paused", () => {
 	}, 30_000);
 
 	test.each([
-		{ end: "the client disconnects", held: "model call", reload: false },
-		{ end: "the client disconnects", held: "tool", reload: false },
-		{ end: "the client disconnects", held: "tool", reload: true },
-		{ end: "an extension shuts omp down", held: "tool", reload: true },
+		{ end: "the client disconnects", held: "model call", reload: false, move: false },
+		{ end: "the client disconnects", held: "tool", reload: false, move: false },
+		{ end: "the client disconnects", held: "tool", reload: true, move: false },
+		{ end: "an extension shuts omp down", held: "tool", reload: true, move: false },
+		{ end: "the client disconnects", held: "tool", reload: false, move: true },
+		{ end: "the client disconnects", held: "tool", reload: true, move: true },
 	])(
-		"exits when $end with a $held held (/reload waiting: $reload)",
-		async ({ end, held, reload }) => {
+		"exits when $end with a $held held (/reload waiting: $reload, project moving: $move)",
+		async ({ end, held, reload, move }) => {
 			const child = Bun.spawn([process.execPath, FIXTURE], {
 				cwd: temp.path(),
 				env: { ...process.env, ...env() },
@@ -162,7 +165,13 @@ describe("RPC set_paused", () => {
 				if (reload) {
 					send({ type: "prompt", message: "/reload" });
 					await until("Reload queued");
-					send({ id: "owed", type: "bash", command: "sleep 1; echo finished" });
+				}
+				// A running bash would refuse the move.
+				const bash = reload && !move;
+				if (bash) send({ id: "owed", type: "bash", command: "sleep 1; echo finished" });
+				if (move) {
+					send({ type: "prompt", message: "/pausetest-move" });
+					await until("session frozen");
 				}
 				if (end === "the client disconnects") child.stdin.end();
 				else send({ type: "prompt", message: "/pausetest-shutdown" });
@@ -172,7 +181,15 @@ describe("RPC set_paused", () => {
 				})();
 				expect(await withTimeout(child.exited, 15_000, "omp stayed alive")).toBe(0);
 				await rest;
-				if (reload) {
+				if (move) {
+					// omp waited for the move, and closed the transcript in its new place.
+					expect(await fs.readdir(temp.path())).not.toContain("sessions");
+					const [file] = (await fs.readdir(path.join(temp.path(), "moved"))).filter(name =>
+						name.endsWith(".jsonl"),
+					);
+					expect(await Bun.file(path.join(temp.path(), "moved", file!)).text()).toContain('"read-1"');
+				}
+				if (bash) {
 					// Work that does not depend on the held turn still finishes and answers.
 					const owed = text.split("\n").find(line => line.includes('"id":"owed"'));
 					expect(JSON.parse(owed!)).toMatchObject({ success: true, data: { output: "finished\n", exitCode: 0 } });

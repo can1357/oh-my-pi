@@ -51,6 +51,7 @@ import {
 	writesToolCallsAsText,
 } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -7170,6 +7171,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
 				try {
+					// beginDispose() throws while a project move holds the session. A move whose coordinator is
+					// gone never lets go, and must not keep the process alive.
+					while (session.projectMoveHold) {
+						await withTimeout(session.projectMoveHold, 60_000, "Timed out waiting for a project move to finish");
+					}
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.

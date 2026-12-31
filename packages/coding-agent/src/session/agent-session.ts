@@ -1530,6 +1530,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	/** Aborted by {@link dropQueuedReload}. */
+	readonly #reloadWaitAbort = new AbortController();
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -8544,6 +8546,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return promise;
 	}
 
+	/**
+	 * Fails a {@link reloadAll} still waiting for the agent to yield, now or later. For a host about to
+	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
+	 * A reload that already started finishes.
+	 */
+	dropQueuedReload(): void {
+		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
+	}
+
 	async #runQueuedReload(
 		queued: { keepCache: boolean },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
@@ -8553,9 +8564,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
 			do {
-				await this.#reloadGate;
-				await this.waitForAdmittedSubmissions();
-				await this.waitForIdle();
+				await untilAborted(this.#reloadWaitAbort.signal, async () => {
+					await this.#reloadGate;
+					await this.waitForAdmittedSubmissions();
+					await this.waitForIdle();
+				});
 			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
 			this.#reloadGate = gate;
 		} finally {
@@ -16478,6 +16491,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
 		this.#projectMoveScope?.adopt(paths);
+	}
+
+	/** Pending while a project move holds this session, whose files must not be touched until it resolves. */
+	get projectMoveHold(): Promise<void> | undefined {
+		return this.#projectMoveInput?.promise;
 	}
 
 	releaseProjectMoveInput(): void {
