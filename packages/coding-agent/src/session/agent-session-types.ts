@@ -557,6 +557,8 @@ export interface AgentSessionConfig {
 	reloadOwnedMcpServers?: () => Promise<MCPLoadResult | undefined>;
 	/** System prompt used by automatic session-title generation. */
 	titleSystemPrompt?: string;
+	/** A one-shot print host cannot carry speculative summaries across invocations. */
+	printMode?: boolean;
 	/**
 	 * Name the unnamed session from the operator's messages, once each reply
 	 * begins (see `title.generator`). Only the interactive TUI sets this; print,
@@ -650,6 +652,17 @@ export interface PromptOptions {
 	 */
 	followUps?: readonly PromptFollowUp[];
 }
+
+/** Options of `promptCustomMessage()`. */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
