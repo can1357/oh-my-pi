@@ -348,7 +348,7 @@ async fn required_approval_watches_the_input_and_its_marker() {
 /// Read with lower-case names only, such an entry has no path or timestamp, so
 /// an unchanged file reads as changed on every load.
 #[tokio::test]
-async fn watch_list_imports_pre_2_33_field_names() {
+async fn watch_list_imports_pre_2_32_3_field_names() {
 	let tree = Sandbox::new();
 	tree.write("proj/watched", "one");
 	let watched = super::lossy(&omp_vfs::normalize_lexically(&tree.path("proj/watched")));
