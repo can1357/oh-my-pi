@@ -8,7 +8,7 @@
  * and every remote send fails with a clear receipt.
  */
 import type { IrcDeliveryReceipt } from "./irc-types";
-import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import { isBunTestRuntime, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
@@ -214,6 +214,8 @@ export class AgentMesh {
 		const signal = this.#lifetime.signal;
 		this.#project ??= await canonicalProjectDir(this.#projectDir);
 		if (signal.aborted) return;
+		// The test runner must never reach, or spawn, the user's daemon.
+		if (isBunTestRuntime()) return;
 		const client = await daemonClient();
 		if (signal.aborted || client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) return;
 		if (!this.#client) {

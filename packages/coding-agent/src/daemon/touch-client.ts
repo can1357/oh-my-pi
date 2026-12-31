@@ -1,8 +1,8 @@
 import { TouchOwner } from "@oh-my-pi/pi-natives";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { errorMessage, isBunTestRuntime, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "./client";
 import { daemonTokenPath, daemonTouchEndpoint } from "./paths";
-import type { DaemonClient } from "./protocol";
+import { DAEMON_DIR_ENV, type DaemonClient } from "./protocol";
 
 /** The writer capability for one tool step; close it when the step ends. */
 export interface DaemonTouchRoute {
@@ -68,6 +68,8 @@ function getLink(sock: string): OwnerLink {
 
 /** Open a route for one tool step; missing touch tracking must not fail the tool. */
 export async function openDaemonTouch(step: string): Promise<DaemonTouchRoute | undefined> {
+	// The test runner must never reach the user's daemon, only one a test isolated via the env.
+	if (isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	let link: OwnerLink | undefined;
 	try {
 		link = getLink(daemonTouchEndpoint());

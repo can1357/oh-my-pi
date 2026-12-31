@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus, PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "../src/session/session-manager";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 
 const answer = "Saved answer for the restart regression";
 const resumePrefix = ["omp-wrapper", "--"];
@@ -48,6 +49,8 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
+	// The runtime is not a test runner, so its agent mesh starts a daemon: one this test owns and shuts down.
+	await using daemon = await IsolatedDaemon.create();
 	const args = [
 		path.join(import.meta.dir, "../src/cli.ts"),
 		"--offline",
@@ -77,6 +80,7 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 					OSC7577_TOKEN: "supervised-restart-token-0123",
 					// The CI runner sets this to 1, which makes omp treat its terminal as headless and report nothing.
 					PI_TEST_RUNTIME: "",
+					OMP_DAEMON_DIR: daemon.dir,
 				},
 				cols: 100,
 				rows: 40,
