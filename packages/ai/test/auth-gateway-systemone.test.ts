@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { type ImageContent, type JudgmentRequest, NativeJudge } from "@oh-my-pi/pi-ai";
+import { createNativeJudge, type ImageContent, type JudgmentRequest, NativeJudge } from "@oh-my-pi/pi-ai";
 import { buildGatewayApiKeyResolver } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -270,6 +270,21 @@ describe("auth-gateway POST /v1/systemone", () => {
 		const harness = await boot();
 		expect((await harness.post("/alpha/decisions", { model: "jev-latest", ...REQUEST })).status).toBe(200);
 		expect(harness.calls).toHaveLength(1);
+	});
+
+	it("answers OpenRouter judgments from a pi-native client configured with the gateway root", async () => {
+		const harness = await boot();
+		const client = createNativeJudge(
+			{ ...OPENROUTER_JEV, transport: "pi-native", baseUrl: harness.url },
+			{ apiKey: GW_TOKEN },
+		);
+		const result = await client.judge({
+			state: REQUEST.state,
+			questions: { urgent: { type: "noul", instructions: REQUEST.questions.urgent.instructions.question } },
+		});
+
+		expect(result.answers.urgent.noul).toBe(UPSTREAM_ANSWER.answers.urgent.noul);
+		expect(harness.calls.map(call => call.url)).toEqual([`${OPENROUTER_JEV.baseUrl}/decisions`]);
 	});
 
 	it("routes OpenRouter Jev image judgments through Decisions without TypeSafe image opt-in", async () => {

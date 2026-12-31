@@ -721,7 +721,11 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		provider: model.provider,
 		model: model.requestModelId ?? model.id,
 		baseUrl: model.baseUrl,
-		basePath: resolveJudgmentBasePath(model),
+		// pi-native keeps the gateway root on the model; its Decisions alias lives under /alpha.
+		basePath:
+			model.transport === "pi-native" && model.api === "openrouter-decisions"
+				? "/alpha"
+				: resolveJudgmentBasePath(model),
 		maxQuestions: resolveJudgmentQuestionsMax(model),
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
