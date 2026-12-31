@@ -5,7 +5,7 @@
 auth "bf16" {
 	name "BF16"
 	login "api-key" {
-		auth-url "https://bf16.ai/dashboard/keys"
+		auth-url "https://bf16.ai/docs/api-keys"
 		instructions "Create or copy an API key from your bf16.ai dashboard"
 		prompt "Paste your bf16.ai API key" placeholder="sk-bf16-v1-..."
 		normalize "strip-bearer"
