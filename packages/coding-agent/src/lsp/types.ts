@@ -338,6 +338,12 @@ export interface ServerConfig {
 	 * On unless `false`.
 	 */
 	watchFiles?: boolean;
+	/**
+	 * `false` for a server that advertises `workspace.workspaceFolders.changeNotifications`
+	 * but never loads the folders it is told about; omp then treats it as one that cannot
+	 * take new folders. Otherwise the server's own claim decides.
+	 */
+	workspaceFolderChanges?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
 	/**

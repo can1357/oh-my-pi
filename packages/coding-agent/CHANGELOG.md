@@ -10,6 +10,8 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- `lsp` now answers for C# files in another worktree of the repository: omp starts a second OmniSharp there, since OmniSharp says it can take the folder but never loads it. Other servers that do this can be marked with `workspaceFolderChanges: false` in `lsp.json` ([#25225](https://github.com/can1357/oh-my-pi/issues/25225)).
+- An `lsp` rename that changes nothing now fails with "Rename returned no edits" instead of reporting "Applied rename:" ([#25225](https://github.com/can1357/oh-my-pi/issues/25225)).
 
 ## [19.9.1] - 2026-12-30
 

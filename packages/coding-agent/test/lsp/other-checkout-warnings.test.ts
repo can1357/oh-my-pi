@@ -68,12 +68,12 @@ function location(file: string, line: number, character: number): Location {
 	};
 }
 
-async function configureServer(initOptions: FakeLspOptions): Promise<void> {
+async function configureServer(initOptions: FakeLspOptions, name = SERVER_NAME): Promise<void> {
 	await Bun.write(
 		path.join(cwd, "lsp.json"),
 		JSON.stringify({
 			servers: {
-				[SERVER_NAME]: {
+				[name]: {
 					command: process.execPath,
 					args: ["run", FIXTURE],
 					fileTypes: [EXT],
@@ -84,6 +84,24 @@ async function configureServer(initOptions: FakeLspOptions): Promise<void> {
 			},
 		}),
 	);
+}
+
+/** Makes `cwd` a git repository and `checkout` a linked worktree of it, or a copy borrowing its objects. */
+async function shareRepository(kind: "a linked worktree" | "a copy borrowing the repository's objects"): Promise<void> {
+	const gitDir = path.join(cwd, ".git");
+	await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+	await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+	await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+	if (kind === "a linked worktree") {
+		await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+		await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+	} else {
+		const copyGitDir = path.join(checkout, ".git");
+		await fs.rm(copyGitDir);
+		await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
+		await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
+		await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
+	}
 }
 
 async function executeConfigured(params: LspParams): Promise<string> {
@@ -251,21 +269,7 @@ it("keeps the checkout note for code actions that only return commands", async (
 it.each(["a linked worktree", "a copy borrowing the repository's objects"] as const)(
 	"serves %s of the session's repository from a server rooted there",
 	async kind => {
-		const gitDir = path.join(cwd, ".git");
-		await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
-		await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
-		await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
-		if (kind === "a linked worktree") {
-			await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
-			await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
-		} else {
-			const copyGitDir = path.join(checkout, ".git");
-			await fs.rm(copyGitDir);
-			await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
-			await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
-			await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
-		}
-
+		await shareRepository(kind);
 		const output = await references([location(queriedFile, 0, 4)], false);
 		expect(output).toContain(`${FILE}:1:5`);
 		expect(output).not.toContain("cannot load the checkout");
@@ -275,6 +279,53 @@ it.each(["a linked worktree", "a copy borrowing the repository's objects"] as co
 		expect(Object.keys((await serverState()).didOpen)).toEqual([]);
 	},
 );
+
+// The entry inherits the built-in omnisharp settings; the real server claims folder support but ignores added folders.
+it("starts omnisharp in a linked worktree although it claims to accept workspace folders", async () => {
+	await shareRepository("a linked worktree");
+	await configureServer(
+		{
+			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
+			responses: { "textDocument/references": [location(queriedFile, 0, 4)] },
+		},
+		"omnisharp",
+	);
+	expect(await executeConfigured({ action: "references" })).toContain(`${FILE}:1:5`);
+
+	const config = getConfig(cwd).servers.omnisharp!;
+	const state = async (root: string) =>
+		(await sendRequest(await getOrCreateClient(config, root), "test/state", {})) as {
+			didOpen: Record<string, number>;
+			workspaceFolders: string[];
+		};
+	expect(Object.keys((await state(checkout)).didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+	expect(await state(cwd)).toMatchObject({ didOpen: {}, workspaceFolders: [] });
+});
+
+it.each([
+	["an empty edit", { changes: {} }],
+	["no edit", null],
+])("reports a rename answered with %s as failed, with the checkout note", async (_label, edit) => {
+	await configureServer(
+		{
+			capabilities: { renameProvider: true, ...FOLDER_CHANGES },
+			responses: { "textDocument/rename": edit },
+		},
+		"omnisharp",
+	);
+	const tool = new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
+	const result = await tool.execute("rename", {
+		action: "rename",
+		file: queriedFile,
+		line: 1,
+		symbol: "target",
+		new_name: "renamed",
+	});
+	const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+	expect(result.isError).toBe(true);
+	expect(text).not.toContain("Applied rename");
+	expect(text).toContain("cannot load the checkout");
+});
 
 it("opens a file reached through a symlink inside a folder the server was told about", async () => {
 	await references([]);

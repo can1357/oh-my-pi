@@ -364,6 +364,7 @@
 		"args": ["-z", "--hostPID", "$PID", "--encoding", "utf-8", "--languageserver"],
 		"fileTypes": [".cs", ".csx"],
 		"rootMarkers": ["*.sln", "*.csproj", "omnisharp.json", ".git"],
+		"workspaceFolderChanges": false,
 		"settings": {
 			"FormattingOptions": {
 				"EnableEditorConfigSupport": true
