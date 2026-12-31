@@ -256,19 +256,17 @@ impl GitRepo {
 	/// configured signer; a signer failure leaves HEAD unchanged.
 	pub fn commit_create(&self, message: &str, options: &CommitOptions) -> Result<String> {
 		self
-			.commit_with_index(message, options, None)
+			.commit_with_index(message, options, false)
 			.map(|(id, _)| id)
 	}
 
 	/// Publish a private-index commit and its shared-index reconciliation.
-	/// `selection` is the patch applied to the private index; overlapping
-	/// staged edits are preserved and reported. A missing expected HEAD means
-	/// the branch must be unborn.
+	/// Overlapping staged edits are preserved and reported. A missing expected
+	/// HEAD means the branch must be unborn.
 	pub fn commit_reconciled(
 		&self,
 		message: &str,
 		options: &CommitOptions,
-		selection: &str,
 	) -> Result<(String, Vec<String>)> {
 		if options.index_path.is_none() || !options.files.is_empty() {
 			return Err(Error::backend(
@@ -276,14 +274,14 @@ impl GitRepo {
 				"reconciliation requires a complete private index",
 			));
 		}
-		self.commit_with_index(message, options, Some(selection))
+		self.commit_with_index(message, options, true)
 	}
 
 	fn commit_with_index(
 		&self,
 		message: &str,
 		options: &CommitOptions,
-		reconcile: Option<&str>,
+		reconcile: bool,
 	) -> Result<(String, Vec<String>)> {
 		let repo = self.gix_commit()?;
 		// Git rejects a malformed value before doing any work; reading it as
@@ -310,7 +308,7 @@ impl GitRepo {
 		// `write_index_tree`.
 		let mut index = load_index()?;
 		reject_unmerged_index(&index, "git commit")?;
-		let selected_tree = (reconcile.is_some() && !options.no_verify)
+		let selected_tree = (reconcile && !options.no_verify)
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
@@ -328,7 +326,7 @@ impl GitRepo {
 					actual:   old_commit.map(|id| id.to_hex().to_string()),
 				});
 			}
-		} else if reconcile.is_some() && old_commit.is_some() {
+		} else if reconcile && old_commit.is_some() {
 			return Err(Error::HeadMoved {
 				expected: commit_head_label(None),
 				actual:   old_commit.map(|id| id.to_hex().to_string()),
@@ -447,22 +445,13 @@ impl GitRepo {
 				.map_err(|err| Error::backend("git commit", err))?
 				.id
 		};
-		let prepared_index = if let Some(selection) = reconcile {
-			let hook_patch = match selected_tree {
-				Some(selected) if selected != tree => {
-					self.diff_tree(&selected.to_hex().to_string(), &tree.to_hex().to_string(), true)?
-				},
-				_ => String::new(),
+		let prepared_index = if reconcile {
+			let parent_tree = match &old_commit {
+				Some(id) => commit_tree(&repo, id)?,
+				None => repo.empty_tree().id,
 			};
-			let selected = selected_tree.unwrap_or(tree);
-			Some(Self::prepare_commit_index(
-				&repo,
-				selection,
-				&hook_patch,
-				selected,
-				tree,
-				old_commit,
-			)?)
+			let selected_tree = selected_tree.unwrap_or(tree);
+			Some(Self::prepare_commit_index(&repo, parent_tree, selected_tree, tree)?)
 		} else {
 			None
 		};
@@ -479,7 +468,9 @@ impl GitRepo {
 		let notes = if let Some((lock, mut notes)) = prepared_index {
 			// As in Git, publish the written index after the ref swap succeeds.
 			// A failed swap drops the lock and leaves the original index in place.
-			if let Err(err) = lock.commit() {
+			if let Some(lock) = lock
+				&& let Err(err) = lock.commit()
+			{
 				notes.push(format!(
 					"Commit {id} was published, but the prepared shared index could not be installed \
 					 ({}); inspect `git diff --cached` before committing again.",

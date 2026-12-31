@@ -49,6 +49,15 @@ const installSubjectRewriteHook = (root: string) =>
 		"EOF",
 	]);
 
+/** Moves `old.txt` to `new.txt` and edits it, only in the index the hook was handed. */
+const installRenameHook = (root: string) =>
+	installHook(root, "pre-commit", [
+		"set -eu",
+		"blob=$(git show :old.txt | sed 's/two/2/' | git hash-object -w --stdin)",
+		"git update-index --force-remove old.txt",
+		'git update-index --add --cacheinfo "100644,$blob,new.txt"',
+	]);
+
 async function jj(cwd: string, args: readonly string[]): Promise<void> {
 	if (!jjBinary) throw new Error("jj is unavailable");
 	const proc = Bun.spawn([jjBinary, ...args], {
@@ -615,6 +624,71 @@ describe("selective commit flow", () => {
 			expect(await repo.git("status", "--porcelain")).toBe("M  other.txt\n");
 		}
 	});
+
+	posixOnly(
+		"keeps a file renamed by a pre-commit hook in the next commit when its old path has staged work",
+		async () => {
+			const repo = await emptyRepo();
+			await repo.seed({ "agent.txt": "before\n", "old.txt": "one\ntwo\nthree\nfour\n" });
+			await Bun.write(repo.at("old.txt"), "staged by the user\n");
+			await repo.git("add", "old.txt");
+			await installRenameHook(repo.root);
+			await repo.edit({ "agent.txt": "after\n" });
+
+			const outcome = await repo.commit(await repo.draft(), "fix: agent");
+			expect(await repo.git("show", "HEAD:new.txt")).toBe("one\n2\nthree\nfour\n");
+			await repo.git("commit", "-q", "--no-verify", "-m", "next");
+
+			expect(await repo.git("ls-tree", "--name-only", "HEAD")).toBe("agent.txt\nnew.txt\nold.txt\n");
+			expect(await repo.git("show", "HEAD:new.txt")).toBe("one\n2\nthree\nfour\n");
+			expect(await repo.git("show", "HEAD:old.txt")).toBe("staged by the user\n");
+			expect(outcome.indexNotes).toEqual([expect.stringContaining("old.txt")]);
+		},
+	);
+
+	posixOnly.each([{ amend: true }, { allowEmpty: true }])(
+		"keeps a file renamed by a pre-commit hook in the next commit after an empty selection with %j",
+		async mode => {
+			const repo = await emptyRepo();
+			await repo.seed({ "other.txt": "before\n", "old.txt": "one\ntwo\nthree\nfour\n" });
+			await repo.edit({ "other.txt": "staged by another agent\n" }, "Other");
+			await repo.git("add", "other.txt");
+			await installRenameHook(repo.root);
+
+			const outcome = await repo.commit(await repo.draft(), { subject: "fix: empty", ...mode });
+			expect(await repo.git("show", "HEAD:new.txt")).toBe("one\n2\nthree\nfour\n");
+			expect(await repo.git("show", "HEAD:other.txt")).toBe("before\n");
+			await repo.git("commit", "-q", "--no-verify", "-m", "next");
+
+			expect(await repo.git("ls-tree", "--name-only", "HEAD")).toBe("new.txt\nother.txt\n");
+			expect(await repo.git("show", "HEAD:new.txt")).toBe("one\n2\nthree\nfour\n");
+			expect(await repo.git("show", "HEAD:other.txt")).toBe("staged by another agent\n");
+			expect(outcome.indexNotes).toEqual([]);
+		},
+	);
+
+	// Other platforms' filesystems do not take these names.
+	it.skipIf(process.platform !== "linux").each([{ amend: true }, { allowEmpty: true }])(
+		"keeps file names that are not UTF-8 in the index after an empty selection with %j",
+		async mode => {
+			const repo = await emptyRepo();
+			await repo.seed({ "a.txt": "a\n" });
+			// Latin-1 names, quoted the way Git does.
+			const add = (name: string, line: string) =>
+				`diff --git "a/${name}" "b/${name}"\nnew file mode 100644\n--- /dev/null\n+++ "b/${name}"\n@@ -0,0 +1 @@\n+${line}\n`;
+			const patch = repo.at(".git/latin1.patch");
+			await Bun.write(patch, add("caf\\350.txt", "one") + add("caf\\351.txt", "two"));
+			await repo.git("apply", "--index", patch);
+			await repo.git("commit", "-qm", "latin1");
+			const before = await repo.git("ls-files", "--stage");
+
+			const outcome = await repo.commit(await repo.draft(), { subject: "fix: empty", ...mode });
+
+			expect(outcome.indexNotes).toEqual([]);
+			expect(await repo.git("ls-files", "--stage")).toBe(before);
+			expect(await repo.git("diff", "--cached", "--name-status")).toBe("");
+		},
+	);
 
 	it("commits modes, executable deletions, symlinks, BOMs, and non-UTF-8 files exactly as in the worktree", async () => {
 		const repo = await emptyRepo();

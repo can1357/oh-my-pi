@@ -560,32 +560,47 @@ fn expand_sparse_index(
 	repo: &gix::Repository,
 	index: &gix::index::File,
 ) -> Result<gix::index::File> {
-	use gix::index::entry::{Flags, Mode, Stat};
-
 	let mut state = gix::index::State::new(repo.object_hash());
 	for entry in index.entries() {
 		let path = entry.path(index);
-		if entry.mode == Mode::DIR {
-			let subtree = repo
-				.index_from_tree(&entry.id)
-				.map_err(|err| Error::backend("git diff --cached", err))?;
-			for leaf in subtree.entries() {
-				let mut full_path = path.to_owned();
-				full_path.extend_from_slice(leaf.path(&subtree));
-				state.dangerously_push_entry(
-					Stat::default(),
-					leaf.id,
-					Flags::EXTENDED | Flags::SKIP_WORKTREE,
-					leaf.mode,
-					full_path.as_ref(),
-				);
-			}
+		if entry.mode.is_sparse() {
+			push_sparse_dir(repo, &mut state, path, entry.id, "git diff --cached")?;
 		} else {
 			state.dangerously_push_entry(entry.stat, entry.id, entry.flags, entry.mode, path);
 		}
 	}
 	state.sort_entries();
 	Ok(gix::index::File::from_state(state, repo.index_path()))
+}
+
+/// Append the files of the collapsed directory `dir`, whose path ends in `/`,
+/// to `state`, marked as absent from the worktree. The caller sorts the
+/// entries.
+pub(super) fn push_sparse_dir(
+	repo: &gix::Repository,
+	state: &mut gix::index::State,
+	dir: &BStr,
+	tree: gix::ObjectId,
+	op: &'static str,
+) -> Result<()> {
+	use gix::index::entry::{Flags, Stat};
+
+	let files = repo
+		.index_from_tree(&tree)
+		.map_err(|err| Error::backend(op, err))?;
+	let mut path = dir.to_owned();
+	for file in files.entries() {
+		path.truncate(dir.len());
+		path.extend_from_slice(file.path(&files));
+		state.dangerously_push_entry(
+			Stat::default(),
+			file.id,
+			Flags::EXTENDED | Flags::SKIP_WORKTREE,
+			file.mode,
+			path.as_ref(),
+		);
+	}
+	Ok(())
 }
 
 /// gix's rename tracker only considers blobs, but git pairs a deleted and an

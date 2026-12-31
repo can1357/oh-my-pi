@@ -1,5 +1,7 @@
 //! Signal parsing and `kill` behavior at the virtual-process boundary.
 
+use bstr::ByteSlice as _;
+
 use crate::{
 	bash::{Platform, SigSet, Signal},
 	testkit::{FakeHost, Fault, run_script},
@@ -99,6 +101,72 @@ fn kill_numbered_job_terminates_its_pipeline_after_snapshot() {
 		);
 		assert_eq!(result.stdout, b"status=137\n", "{fault:?}");
 		assert_eq!(result.status, 0, "{fault:?}");
+	}
+}
+
+/// bash forks once for `( … ) &` and for the last stage of `a | b &`, and
+/// `$!` names that process (goldens from bash 5.3.20). Failure mode: the
+/// signal is spent on a vproc that only waits for it: its traps do not run,
+/// `wait` loses its status and it runs on.
+#[test]
+fn a_signal_to_a_jobs_pid_reaches_its_subshell_or_last_stage() {
+	for (job, signals, expected) in [
+		("( trap 'echo term; exit 3' TERM; spin ) &", "kill $p", "term\nst=3\n"),
+		(
+			"( trap 'echo usr' USR1; trap 'exit 4' TERM; spin ) &",
+			"kill -USR1 $p; delay; kill $p",
+			"usr\nst=4\n",
+		),
+		("( trap 'exit 5' TERM; spin ) >/log 2>&1 &", "kill $p", "st=5\n"),
+		("( ( trap 'echo inner; exit 6' TERM; spin ) ) &", "kill $p", "inner\nst=6\n"),
+		("hold | ( trap 'echo last; exit 7' TERM; spin ) &", "kill $p", "last\nst=7\n"),
+		("hold | { trap 'echo last; exit 7' TERM; spin; } &", "kill $p", "last\nst=7\n"),
+		("coproc ( trap 'exit 2' TERM; spin );", "kill $p", "st=2\n"),
+		// A job is no pipeline of the shell's own (`lastpipe`), and its status is
+		// not inverted.
+		(
+			"shopt -s lastpipe; hold | ( trap 'echo last; exit 7' TERM; spin ) &",
+			"kill $p",
+			"last\nst=7\n",
+		),
+		("! hold | ( trap 'exit 7' TERM; spin ) &", "kill $p", "st=7\n"),
+		// The job goes on until every stage has ended, and by then `$!` may name
+		// none.
+		("{ hold; echo x >/left; } | spin &", "kill -KILL $p", "st=137\nleft\n"),
+		("{ hold; echo x >/left; } | : &", "kill $p || echo gone", "gone\nst=0\nleft\n"),
+		("( trap '' TERM; spin ) &", "kill $p; delay; kill -KILL $p", "st=137\n"),
+		(
+			"( spin beat ) &",
+			"kill -STOP $p; : >/beat; delay; delay; [[ -s /beat ]] || echo stopped; kill -CONT $p; \
+			 delay; delay; [[ -s /beat ]] && echo resumed; kill $p",
+			"stopped\nresumed\nst=143\n",
+		),
+		// A trap for `CONT` does not keep the job stopped.
+		(
+			"( trap 'echo cont' CONT; trap 'exit 9' TERM; spin ) &",
+			"kill -STOP $p; delay; kill -CONT $p; delay; delay; kill $p; delay; kill -KILL $p",
+			"cont\nst=9\n",
+		),
+		// A process of its own inside the job gets no signal.
+		("( hold | { trap 'echo last' TERM; delay; delay; } ) &", "kill $p", "st=143\n"),
+		(
+			"{ trap 'echo own; exit 8' TERM; ( delay; delay; echo ran ); } &",
+			"kill $p",
+			"ran\nown\nst=8\n",
+		),
+	] {
+		for fault in [Fault::None, Fault::Snapshot { every: 17 }] {
+			let mut host = FakeHost::new();
+			host.countdown("hold", 60, 0);
+			host.countdown("delay", 8, 0);
+			let script = format!(
+				"beat() {{ echo x >/beat; }}; spin() {{ for ((n = 0; n < 99; n++)); do $1; delay; \
+				 done; }}; {job} p=$!; delay; {signals}; wait $p; echo st=$?; [[ -s /left ]] && echo \
+				 left"
+			);
+			let result = run_script(host, script.as_bytes(), &[], fault);
+			assert_eq!(result.stdout.as_bstr(), expected.as_bytes().as_bstr(), "{fault:?}: {job}");
+		}
 	}
 }
 
