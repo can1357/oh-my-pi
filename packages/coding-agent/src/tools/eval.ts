@@ -47,6 +47,7 @@ import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { storeOriginalImage } from "../session/blob-store";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
@@ -719,11 +720,17 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						continue;
 					}
 					const resized = await resizeImage(output, { excludeWebP });
+					const original =
+						output.original ??
+						(resized.data === output.data
+							? undefined
+							: await storeOriginalImage(Buffer.from(output.data, "base64")));
 					images.push({
 						type: "image",
 						data: resized.data,
 						mimeType: resized.mimeType,
 						...(output.detail === undefined ? {} : { detail: output.detail }),
+						...(original ? { original } : {}),
 						// Remote references are valid only while the bytes remain unchanged.
 						...(resized.data === output.data && resized.mimeType === output.mimeType
 							? { url: output.url, providerFile: output.providerFile }
