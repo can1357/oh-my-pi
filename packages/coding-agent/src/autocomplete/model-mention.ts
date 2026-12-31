@@ -58,26 +58,24 @@ export interface ModelSuffixCompletion {
 }
 
 /**
- * Whether applying `modifiers` to `selector` names or dispatches another literal model id in
- * `available` (so the mention would resolve to that model instead of applying the modifiers).
+ * Whether `selector` with `modifiers`, or the `:<effort>` selector it dispatches, is an `available`
+ * model id: the mention would resolve to that literal model instead.
  */
 export function modelModifiersCollide(
 	selector: string,
 	modifiers: ModelMentionModifiers,
-	available: ReadonlySet<string> | undefined,
+	available: ReadonlySet<string>,
 ): boolean {
-	if (!available) return false;
-	const canonical = withMentionModifiers(selector, modifiers);
-	if (canonical !== selector && available.has(canonical)) return true;
-	if (!modifiers.speed) return false;
-	const dispatch = withMentionModifiers(selector, { effort: modifiers.effort });
-	return dispatch !== selector && available.has(dispatch);
+	const { effort, speed } = modifiers;
+	return (
+		available.has(withMentionModifiers(selector, modifiers)) ||
+		(effort !== undefined && speed !== undefined && available.has(withMentionModifiers(selector, { effort })))
+	);
 }
 
 /**
  * Efforts, then speeds, of the model at `selector` that complete `suffix.typed`, keeping the
- * kind `suffix.fixed` already names. Drops rows whose selector, or the `:<effort>` selector they
- * dispatch, is an `available` model id: the mention would resolve to that literal model instead.
+ * kind `suffix.fixed` already names. Drops rows that collide with an `available` model id.
  */
 export function modelSuffixCompletions(
 	model: Model,
@@ -89,7 +87,7 @@ export function modelSuffixCompletions(
 	const completions: ModelSuffixCompletion[] = [];
 	const add = (keyword: string, modifiers: ModelMentionModifiers) => {
 		if (!keyword.startsWith(typed)) return;
-		if (modelModifiersCollide(selector, modifiers, available)) return;
+		if (available && modelModifiersCollide(selector, modifiers, available)) return;
 		completions.push({ selector: withMentionModifiers(selector, modifiers), modifiers, keyword });
 	};
 	if (fixed?.kind !== "effort") {

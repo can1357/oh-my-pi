@@ -91,12 +91,7 @@ import { mentionInsertText, type UnifiedMentionSnapshot } from "../../autocomple
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
 import { MENTION_STYLES } from "../../autocomplete/mentions/style";
-import type {
-	MentionItem,
-	MentionModelEffort,
-	MentionPaletteView,
-	MentionScopeId,
-} from "../../autocomplete/mentions/types";
+import type { MentionItem, MentionPaletteView, MentionScopeId } from "../../autocomplete/mentions/types";
 import {
 	extractAtFilePrefix,
 	isDirectoryCompletionValue,
@@ -342,19 +337,6 @@ const SPACE_ABSORBERS = /^[-.,;:!?)\]}\n]$/;
 function isMentionItem(item: unknown): item is MentionItem {
 	return (
 		typeof item === "object" && item !== null && "category" in item && "insertText" in item && "pickerItem" in item
-	);
-}
-
-function sameModelEffort(a: MentionModelEffort | undefined, b: MentionModelEffort | undefined): boolean {
-	if (a === b) return true;
-	if (!a || !b) return false;
-	return (
-		a.selector === b.selector &&
-		a.selected === b.selected &&
-		a.speed === b.speed &&
-		a.provider === b.provider &&
-		a.supported.length === b.supported.length &&
-		a.supported.every((step, i) => step === b.supported[i])
 	);
 }
 
@@ -2167,14 +2149,13 @@ export class Composer {
 				: kept >= 0 && (lockFocus || kept === 0)
 					? kept
 					: Math.max(0, kept >= 0 && sameQuery ? kept : 0);
-			const nextEffort = snapshot.items[nextSelected]?.modelEffort;
+			// Model discovery can change a row's levels: drop a stepped one the row no longer offers.
+			const stepped = sameQuery && kept === nextSelected ? open.effortOverride : undefined;
 			const preservedEffort =
-				sameQuery &&
-				kept === nextSelected &&
-				open.effortOverride !== undefined &&
-				nextEffort !== undefined &&
-				(open.effortOverride === AUTO_THINKING || nextEffort.supported.includes(open.effortOverride))
-					? open.effortOverride
+				stepped === undefined ||
+				stepped === AUTO_THINKING ||
+				snapshot.items[nextSelected]?.modelEffort?.supported.includes(stepped)
+					? stepped
 					: undefined;
 			// Skip redundant reactive updates when the visible palette snapshot is unchanged.
 			if (
@@ -2190,7 +2171,8 @@ export class Composer {
 					const next = snapshot.items[i];
 					return (
 						prev.value === next?.value &&
-						sameModelEffort(isMentionItem(prev) ? prev.modelEffort : undefined, next?.modelEffort)
+						isMentionItem(prev) &&
+						Bun.deepEquals(prev.modelEffort?.supported, next.modelEffort?.supported)
 					);
 				})
 			) {
@@ -2390,6 +2372,7 @@ export class Composer {
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
 		const mentionItem = open.mention !== undefined && isMentionItem(item) ? item : undefined;
+		// The stepped level belongs to the highlighted row, not to another one activated directly.
 		const effortOverride = index === open.selected ? open.effortOverride : undefined;
 		const result =
 			mentionItem && provider.applyMentionCompletion
@@ -2720,33 +2703,18 @@ export class Composer {
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {
-			// Shift+Left/Right steps thinking effort on a highlighted model row; Tab/Shift+Tab cycles it on `^`.
-			if (open.mention) {
-				const isCaretModelMention = open.prefix.startsWith("^");
-				const stepDir =
-					key.id === "shift+right"
-						? 1
-						: key.id === "shift+left"
-							? -1
-							: isCaretModelMention && key.id === "shift+tab"
-								? -1
-								: isCaretModelMention && tab
-									? 1
-									: 0;
-				if (stepDir !== 0) {
-					const currentItem = open.items[open.selected];
-					const effort = isMentionItem(currentItem) ? currentItem.modelEffort : undefined;
-					if (effort && effort.supported.length > 0) {
-						const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
-						const active = open.effortOverride ?? effort.selected;
-						const idx = Math.max(0, ladder.indexOf(active));
-						const wrap = key.id === "shift+tab" || tab;
-						const nextIdx = wrap
-							? (idx + stepDir + ladder.length) % ladder.length
-							: Math.max(0, Math.min(ladder.length - 1, idx + stepDir));
-						this.#completion.set({ ...open, effortOverride: ladder[nextIdx]!, chosen: true });
-						return true;
-					}
+			// Shift+Left/Right steps thinking effort on a highlighted model row.
+			if (open.mention && (key.id === "shift+left" || key.id === "shift+right")) {
+				const currentItem = open.items[open.selected];
+				const effort = isMentionItem(currentItem) ? currentItem.modelEffort : undefined;
+				if (effort && effort.supported.length > 0) {
+					const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
+					const active = open.effortOverride ?? effort.selected;
+					const idx = Math.max(0, ladder.indexOf(active));
+					const delta = key.id === "shift+right" ? 1 : -1;
+					const nextEffort = ladder[Math.max(0, Math.min(ladder.length - 1, idx + delta))]!;
+					this.#completion.set({ ...open, effortOverride: nextEffort, chosen: true });
+					return true;
 				}
 			}
 			const count = open.items.length;
@@ -3383,28 +3351,19 @@ export class Composer {
 				const mentionItems = open.items as readonly MentionItem[];
 				const selectedItem = mentionItems[open.selected];
 				const activeEffort = open.effortOverride ?? selectedItem?.modelEffort?.selected;
-				const isCaretModelMention = open.prefix.startsWith("^");
-				// Default `@m:` model mentions inherit thinking (no `:level` suffix) and hide the effort
-				// slider until a `:level` suffix or Shift+←/→ is used. `^` always shows it for thinking models
-				// (defaulting to `auto`) so available levels are visible up front.
-				const typedEffortColon =
-					!isCaretModelMention &&
-					(/^@(?:m|model|models):/i.test(open.prefix)
-						? open.prefix.slice(open.prefix.indexOf(":") + 1).includes(":")
-						: open.prefix.slice(1).includes(":"));
+				// `^` only picks models, so it always shows the effort slider. Elsewhere a model inherits
+				// thinking until the user types a `:level` suffix or steps an override via Shift+←/→.
 				const showLevel =
-					selectedItem?.modelEffort !== undefined &&
-					selectedItem.modelEffort.supported.length > 0 &&
-					(isCaretModelMention ||
-						typedEffortColon ||
-						(activeEffort !== undefined && activeEffort !== AUTO_THINKING));
+					open.prefix.startsWith("^") ||
+					(activeEffort !== undefined && activeEffort !== AUTO_THINKING) ||
+					open.prefix.replace(/^@(?:m|model|models):/i, "").includes(":");
 				const level: TspPickerLevel | null =
 					showLevel && selectedItem?.modelEffort
 						? {
 								label: "Thinking",
 								detail: selectedItem.modelEffort.provider,
 								steps: [
-									{ id: AUTO_THINKING, label: AUTO_THINKING },
+									{ id: AUTO_THINKING, label: "default" },
 									...selectedItem.modelEffort.supported.map(step => ({ id: step, label: step })),
 								],
 								value: activeEffort ?? AUTO_THINKING,
@@ -3436,12 +3395,7 @@ export class Composer {
 					const tone = item.pickerItem.dot ?? item.pickerItem.tone;
 					glyphs[item.pickerItem.id] = { t: plainLine(item.icon), s: tone ?? MENTION_STYLES[item.category].color };
 				}
-				const tabKey = isCaretModelMention ? actionKey("tui.input.tab") : "";
-				const mentionTerm: MentionPopupTerm = {
-					maxLines: this.#autocompleteMaxVisible(),
-					glyphs,
-					...(isCaretModelMention ? { levelHint: tabKey ? `${tabKey} · ⇧←/→` : "⇧←/→" } : {}),
-				};
+				const mentionTerm: MentionPopupTerm = { maxLines: this.#autocompleteMaxVisible(), glyphs };
 				const scopeLabel = palette.scopes.find(scope => scope.id === palette.scope)?.label;
 				const typed = this.#mentionQuery(open, palette);
 
@@ -3499,13 +3453,12 @@ export class Composer {
 								return;
 							}
 							if (act === "level" && event.value !== undefined) {
-								const effort = selectedItem?.modelEffort;
-								const next =
-									effort &&
-									(event.value === AUTO_THINKING
+								// The event may name a level of a ladder a refresh has since replaced.
+								const effortOverride =
+									event.value === AUTO_THINKING
 										? AUTO_THINKING
-										: effort.supported.find(step => step === event.value));
-								if (next) this.#completion.set({ ...open, effortOverride: next, chosen: true });
+										: selectedItem?.modelEffort?.supported.find(step => step === event.value);
+								if (effortOverride) this.#completion.set({ ...open, effortOverride, chosen: true });
 								return;
 							}
 							// A click on a scope of the bar enters it; on the active one, leaves it.

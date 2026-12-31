@@ -31,12 +31,9 @@ import {
 
 const COALESCE_MS = 16;
 
-/** Effective inserted text for a mention item, applying a valid thinking-effort override. */
+/** The text accepting `item` inserts, with its thinking level replaced by `effortOverride`. */
 export function mentionInsertText(item: MentionItem, effortOverride?: Effort | "auto"): string {
 	if (!item.modelEffort || effortOverride === undefined) return item.insertText;
-	if (effortOverride !== AUTO_THINKING && !item.modelEffort.supported.includes(effortOverride)) {
-		return item.insertText;
-	}
 	const { selector, speed } = item.modelEffort;
 	const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
 	const tagged = withMentionModifiers(selector, { effort, speed });

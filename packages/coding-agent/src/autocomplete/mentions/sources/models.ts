@@ -203,11 +203,6 @@ export class ModelsMentionSource implements MentionSource {
 	#rankerProviderOrder?: readonly string[];
 	#providerCache?: { items: ReadonlyArray<ModelBrowserItem>; keys: ReadonlySet<string> };
 	#availableCache?: { models: readonly Model[]; ids: ReadonlySet<string> };
-	#collisionCache?: {
-		available: ReadonlySet<string>;
-		scopeItems: ReadonlyArray<ModelBrowserItem>;
-		ids: ReadonlySet<string>;
-	};
 
 	constructor(host: ModelsMentionHost) {
 		this.#host = host;
@@ -245,23 +240,6 @@ export class ModelsMentionSource implements MentionSource {
 		return ids;
 	}
 
-	#collisionIds(scope: SessionModelScope): ReadonlySet<string> {
-		const available = this.#availableIds();
-		if (this.#collisionCache?.available === available && this.#collisionCache.scopeItems === scope.items) {
-			return this.#collisionCache.ids;
-		}
-		let extra: Set<string> | undefined;
-		for (const item of scope.items) {
-			if (!available.has(item.selector)) {
-				extra ??= new Set(available);
-				extra.add(item.selector);
-			}
-		}
-		const ids = extra ?? available;
-		this.#collisionCache = { available, scopeItems: scope.items, ids };
-		return ids;
-	}
-
 	/** Whether `head` prefixes any available model provider id (used to disambiguate `anthropic/…` vs `src/…`). */
 	hasProviderPrefix(head: string): boolean {
 		const key = compactModelSearchText(head);
@@ -286,7 +264,7 @@ export class ModelsMentionSource implements MentionSource {
 
 		const ranker = this.#getRanker(scope);
 		const trimmed = q.query.trim();
-		const available = this.#collisionIds(scope);
+		const available = this.#availableIds();
 
 		// Bare query: return session scope items in MRU/role order.
 		if (!trimmed && q.modelSuffix === undefined) {
