@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Restored the focused composer before replaying a long transcript when a Tern surface is lost
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
