@@ -256,8 +256,12 @@ export class Shell {
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
 				const inline = this.#inlineMouse();
-				// Fullscreen owns button drags; native surfaces keep their existing mouse mode.
-				const fullscreen = !host.native && options.screen?.() === "fullscreen";
+				const overlay = this.overlays.mouse();
+				// Tern sends clicks and hover over TSP. Mouse reporting would only take the wheel from
+				// surfaces it scrolls itself, such as a subagent transcript.
+				if (host.native) return host.setMouse("off");
+				// Fullscreen owns button drags.
+				const fullscreen = options.screen?.() === "fullscreen";
 				const tracking = !fullscreen
 					? inline
 					: options.fullscreenMouse?.() === false
@@ -265,7 +269,7 @@ export class Shell {
 						: inline === "any"
 							? "any"
 							: "drag";
-				host.setMouse(this.overlays.mouse() ?? tracking);
+				host.setMouse(overlay ?? tracking);
 			});
 			return dispose;
 		});
