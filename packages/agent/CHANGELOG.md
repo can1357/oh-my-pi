@@ -4,7 +4,7 @@
 
 ### Added
 
-- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds.
+- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
 
 ## [19.9.1] - 2026-12-30
 
