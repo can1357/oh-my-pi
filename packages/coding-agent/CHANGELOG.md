@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Browsers omp opens on macOS no longer add Chrome's search icon to the menu bar ([#25244](https://github.com/can1357/oh-my-pi/pull/25244) by [@shgew](https://github.com/shgew)).
+- The Chromium omp runs for the browser tool on macOS no longer adds a search icon to the menu bar ([#25244](https://github.com/can1357/oh-my-pi/pull/25244) by [@shgew](https://github.com/shgew)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 

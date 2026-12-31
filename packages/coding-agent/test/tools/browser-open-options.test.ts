@@ -109,16 +109,19 @@ describe("browser open options CDP helpers", () => {
 	it.each([true, false])("keeps Chromium's search icon out of the macOS menu bar (headless: %p)", async headless => {
 		const vp = { width: 800, height: 600 };
 		const puppeteer = await loadPuppeteer();
-		const disabled = async (os: NodeJS.Platform) => {
+		// Chromium honors only the last `--disable-features`, so everything must end up in one switch.
+		const disableSwitches = async (os: NodeJS.Platform) => {
 			const args = await puppeteer.defaultArgs({
 				headless,
 				args: buildHeadlessLaunchArgs(vp, { headless, platform: os }),
 			});
 			const prefix = "--disable-features=";
-			return args.flatMap(arg => (arg.startsWith(prefix) ? arg.slice(prefix.length).split(",") : []));
+			return args.filter(arg => arg.startsWith(prefix)).map(arg => arg.slice(prefix.length).split(","));
 		};
-		expect(await disabled("darwin")).toContain("OmniboxEverywhere");
-		expect(await disabled("linux")).not.toContain("OmniboxEverywhere");
+		expect(await disableSwitches("darwin")).toEqual([
+			expect.arrayContaining(["OmniboxEverywhere", "MacAllowBackgroundingRenderProcesses"]),
+		]);
+		expect((await disableSwitches("linux")).flat()).not.toContain("OmniboxEverywhere");
 	});
 
 	it.each(["chromium", "webkit", "own", "auto", "http://127.0.0.1:9"])(
