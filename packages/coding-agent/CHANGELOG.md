@@ -10,7 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
-- The clipboard paste key (Ctrl+V by default) now pastes into an open `/settings` text field instead of doing nothing, which left Enter saving an empty value and clearing the setting.
+- The clipboard paste key (Ctrl+V by default) now pastes into an open `/settings` text field instead of doing nothing, which left Enter saving an empty value and clearing the setting ([#25239](https://github.com/can1357/oh-my-pi/pull/25239) by [@zhsks311](https://github.com/zhsks311)).
 
 ## [19.9.1] - 2026-12-30
 
