@@ -67,6 +67,8 @@ export function BtwInjectAnswer(props: {
 	readonly parts: BtwInjectParts;
 	readonly state: BtwInjectState;
 	readonly stream: boolean;
+	/** The subagent the steer was sent to; undefined for main. */
+	readonly agent?: string;
 	/** Fallback steer text when `parts.verbatim` is true (e.g. `<inject/>` echoing the turn's question). */
 	readonly fallbackText?: string;
 	/** The role of the prose around the card. */
@@ -95,8 +97,9 @@ export function BtwInjectAnswer(props: {
 	const sent = props.state === "sent";
 	const clickable = !sent && !props.stream && props.sendAction !== undefined;
 	const rawInject = parts.verbatim ? (props.fallbackText ?? "") : parts.inject;
+	const sentLabel = props.agent !== undefined ? `Sent to ${props.agent}` : BTW_INJECTED_LABEL;
 	const actionSpans: TspSpan[] = sent
-		? [{ s: "success", t: `➤ ${BTW_INJECTED_LABEL}` }]
+		? [{ s: "success", t: `➤ ${sentLabel}` }]
 		: [
 				{ s: "customMessageLabel", t: BTW_INJECT_LABEL },
 				...(clickable && props.sendKey ? [{ s: "dim", t: `  ${props.sendKey}` } as TspSpan] : []),
@@ -127,6 +130,8 @@ export function BtwAnswerBody(props: {
 	readonly answer: string;
 	readonly inject: BtwInjectState | undefined;
 	readonly stream: boolean;
+	/** The subagent the steer was sent to; undefined for main. */
+	readonly agent?: string;
 	/** Fallback steer text when the answer uses verbatim `<inject/>`. */
 	readonly fallbackInjectText?: string;
 	readonly role?: string;
@@ -144,6 +149,7 @@ export function BtwAnswerBody(props: {
 				parts={parts}
 				state={props.inject}
 				stream={props.stream}
+				agent={props.agent}
 				fallbackText={props.fallbackInjectText}
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}

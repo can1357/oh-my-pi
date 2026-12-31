@@ -3112,4 +3112,205 @@ describe("BtwController inject", () => {
 		expect(ctx.showError).not.toHaveBeenCalledWith(expect.stringContaining("Cannot inject"));
 		expect(prompt).toHaveBeenCalledTimes(1);
 	});
+
+	it("retries a refused subagent aside with its image after a session switch and resume", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-retry-"));
+		let mainSessionId = "main-session";
+		const manager = (sessionId: () => string, leafId: string) =>
+			({
+				getLeafId: () => leafId,
+				getBranch: () => [
+					{ id: leafId, type: "message", message: { role: "user", content: "task", timestamp: 1 } },
+				],
+				getSessionId: sessionId,
+				getArtifactsDir: () => directory,
+				getCwd: () => directory,
+				ensureOnDisk: async () => {},
+			}) as unknown as InteractiveModeContext["sessionManager"];
+		const mainManager = manager(() => mainSessionId, "main-leaf");
+		const workerManager = manager(() => "worker-session", "worker-leaf");
+		const mainPrompt = vi.fn<InjectPrompt>(admitted);
+		const workerPrompt = vi
+			.fn<InjectPrompt>()
+			.mockImplementationOnce(async () => {
+				throw new Error("No model selected.");
+			})
+			.mockImplementation(admitted);
+		const main = fakeSession(answering("Main"), {
+			prompt: mainPrompt,
+			isStreaming: true,
+			sessionManager: mainManager,
+		});
+		const worker = fakeSession(answering("<inject/> On it.") as Turn, {
+			prompt: workerPrompt,
+			isStreaming: true,
+			sessionManager: workerManager,
+		});
+		const ctx = makeCtx(main, { steeringTarget: "aside" });
+		ctx.sessionManager = mainManager;
+		setNative(ctx.shell, true);
+		const controller = new BtwController(ctx);
+		const showWorker = async () => {
+			Object.assign(ctx, { focusedAgentId: "Worker", viewSession: worker });
+			ctx.shell.transcript.clear();
+			await controller.placeNotes();
+		};
+
+		try {
+			await showWorker();
+			expect(
+				await controller.askWhileWorking({
+					question: "Check the footer.",
+					images: [screenshot],
+					draft: { text: "Check the footer." },
+				}),
+			).toBe(true);
+			await waitFor(() => workerPrompt.mock.calls.length === 1);
+			await controller.flush();
+			await drain();
+			worker.emit({ type: "agent_end", messages: [assistantMessage("Done")] });
+			worker.emitRunState("idle");
+			await controller.flush();
+
+			// Main moves to another session, then resumes the original one in this same controller.
+			Object.assign(ctx, { focusedAgentId: undefined, viewSession: main });
+			ctx.shell.transcript.clear();
+			mainSessionId = "main-session-2";
+			await controller.dispose();
+			mainSessionId = "main-session";
+			await showWorker();
+
+			const card = notesIn(ctx.shell).find(note => note.text().includes("Check the footer."));
+			expect(card).toBeDefined();
+			card!.press("btw-expand");
+			expect(card!.menu).toContain("btw-inject");
+			card!.press("btw-inject");
+			await waitFor(() => workerPrompt.mock.calls.length === 2 || mainPrompt.mock.calls.length > 0);
+			await controller.flush();
+			await drain();
+
+			expect(mainPrompt).not.toHaveBeenCalled();
+			expect(workerPrompt).toHaveBeenCalledTimes(2);
+			expect(workerPrompt.mock.calls[1]![0] as unknown).toEqual([
+				{ type: "text", text: "Check the footer." },
+				screenshot,
+			]);
+			expect(card!.text()).toContain("Sent to Worker");
+			expect(card!.text()).not.toContain("Sent to main");
+			card!.press("btw-fold");
+			expect(card!.text()).toContain("Sent to Worker");
+			expect(card!.text()).not.toContain("Sent to main");
+		} finally {
+			await controller.dispose();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("sends the focused rebuilt subagent aside's retry on Alt+I instead of a later run's request", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-retry-key-"));
+		let mainSessionId = "main-session";
+		const manager = (sessionId: () => string, leafId: string) =>
+			({
+				getLeafId: () => leafId,
+				getBranch: () => [
+					{ id: leafId, type: "message", message: { role: "user", content: "task", timestamp: 1 } },
+				],
+				getSessionId: sessionId,
+				getArtifactsDir: () => directory,
+				getCwd: () => directory,
+				ensureOnDisk: async () => {},
+			}) as unknown as InteractiveModeContext["sessionManager"];
+		const mainManager = manager(() => mainSessionId, "main-leaf");
+		const workerManager = manager(() => "worker-session", "worker-leaf");
+		const mainPrompt = vi.fn<InjectPrompt>(admitted);
+		const workerPrompt = vi
+			.fn<InjectPrompt>()
+			.mockImplementationOnce(async () => {
+				throw new Error("No model selected.");
+			})
+			.mockImplementationOnce(async () => {
+				throw new Error("No model selected.");
+			})
+			.mockImplementation(admitted);
+		const main = fakeSession(answering("Main"), {
+			prompt: mainPrompt,
+			isStreaming: true,
+			sessionManager: mainManager,
+		});
+		const worker = fakeSession(answering("<inject/> On it.") as Turn, {
+			prompt: workerPrompt,
+			isStreaming: true,
+			sessionManager: workerManager,
+		});
+		const ctx = makeCtx(main, { steeringTarget: "aside" });
+		ctx.sessionManager = mainManager;
+		setNative(ctx.shell, true);
+		const controller = new BtwController(ctx);
+		const showWorker = async () => {
+			Object.assign(ctx, { focusedAgentId: "Worker", viewSession: worker });
+			ctx.shell.transcript.clear();
+			await controller.placeNotes();
+		};
+
+		try {
+			await showWorker();
+			expect(
+				await controller.askWhileWorking({
+					question: "Check the footer.",
+					images: [screenshot],
+					draft: { text: "Check the footer." },
+				}),
+			).toBe(true);
+			await waitFor(() => workerPrompt.mock.calls.length === 1);
+			await controller.flush();
+			await drain();
+			worker.emit({ type: "agent_end", messages: [assistantMessage("Done")] });
+			worker.emitRunState("idle");
+			await controller.flush();
+
+			// Main moves to another session, then resumes the original one in this same controller.
+			Object.assign(ctx, { focusedAgentId: undefined, viewSession: main });
+			ctx.shell.transcript.clear();
+			mainSessionId = "main-session-2";
+			await controller.dispose();
+			mainSessionId = "main-session";
+			await showWorker();
+
+			const first = notesIn(ctx.shell).find(note => note.text().includes("Check the footer."));
+			expect(first).toBeDefined();
+			first!.press("btw-expand");
+			expect(controller.canInject()).toBe(true);
+
+			// A second Worker run also has a refused steer; Alt+I must still retry the focused card.
+			expect(
+				await controller.askWhileWorking({
+					question: "Change the headline.",
+					draft: { text: "Change the headline." },
+				}),
+			).toBe(true);
+			await waitFor(() => workerPrompt.mock.calls.length === 2);
+			await controller.flush();
+			await drain();
+			const second = notesIn(ctx.shell).find(note => note.text().includes("Change the headline."));
+			expect(second).toBeDefined();
+
+			expect(controller.handleInject()).toBe(true);
+			await waitFor(() => workerPrompt.mock.calls.length === 3 || mainPrompt.mock.calls.length > 0);
+			await controller.flush();
+			await drain();
+
+			expect(mainPrompt).not.toHaveBeenCalled();
+			expect(workerPrompt).toHaveBeenCalledTimes(3);
+			expect(workerPrompt.mock.calls[2]![0] as unknown).toEqual([
+				{ type: "text", text: "Check the footer." },
+				screenshot,
+			]);
+			expect(first!.text()).toContain("Sent to Worker");
+			expect(first!.text()).not.toContain("Sent to main");
+			expect(second!.text()).not.toContain("Sent to Worker");
+		} finally {
+			await controller.dispose();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
 });

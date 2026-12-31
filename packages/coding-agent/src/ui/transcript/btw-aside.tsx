@@ -17,7 +17,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../modes/view-model/chrome/error-block";
-import type { BtwInjectState } from "../../modes/view-model/overlays/btw-inject";
+import { BTW_INJECTED_LABEL, type BtwInjectState } from "../../modes/view-model/overlays/btw-inject";
 import type { BtwNoteAction, BtwNoteHost } from "../../modes/view-model/overlays/btw-note";
 import {
 	type BtwHistoryRecord,
@@ -68,6 +68,8 @@ export interface SideTurnMeta {
 export interface BtwCardProps {
 	/** Badge label: `"aside"` for mid-turn auto-steer threads, `"btw"` for explicit `/btw` threads. */
 	readonly name: "aside" | "btw";
+	/** The subagent owning this card; undefined for main. */
+	readonly agent?: string;
 	readonly record: Accessor<BtwHistoryRecord>;
 	/** The first turn the card draws, heading it with its question; default `0`. Earlier ones show in other cards. */
 	readonly firstTurn?: Accessor<number>;
@@ -459,6 +461,7 @@ function AutoSteerTurnBody(props: {
 
 function AskFirstTurnBody(props: {
 	readonly turn: BtwHistoryTurn;
+	readonly agent?: string;
 	readonly inject: BtwInjectState | undefined;
 	readonly sendAction?: string;
 	readonly sendKey?: string;
@@ -475,6 +478,7 @@ function AskFirstTurnBody(props: {
 			<BtwAnswerBody
 				role="omp.btw.aside.answer"
 				answer={turn.answer}
+				agent={props.agent}
 				fallbackInjectText={btwQuestionText(turn)}
 				inject={props.inject}
 				stream={running}
@@ -556,7 +560,15 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 							? undefined
 							: (latestMetaNote ??
 								(sentSteer !== undefined && sameAsHead
-									? { s: "success", t: props.name === "aside" ? "Passed to the agent" : "Sent to main" }
+									? {
+											s: "success",
+											t:
+												props.agent !== undefined
+													? `Sent to ${props.agent}`
+													: props.name === "aside"
+														? "Passed to the agent"
+														: BTW_INJECTED_LABEL,
+										}
 									: undefined) ??
 								latestStatus ??
 								(canInject ? { s: "accent", t: "Steer ready" } : undefined));
@@ -656,6 +668,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 												) : (
 													<AskFirstTurnBody
 														turn={turn}
+														agent={props.agent}
 														inject={inject}
 														sendAction={isLatest && canInject ? "btw-inject" : undefined}
 														sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
