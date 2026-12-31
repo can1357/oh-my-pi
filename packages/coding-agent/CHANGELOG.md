@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Truncated `eval` and Python output notices now report the kept head and tail line ranges and elided middle count instead of a wrong tail-only range ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Truncated `eval` and Python output notices now report the kept head and tail line ranges and elided middle count instead of a wrong tail-only range ([#25209](https://github.com/can1357/oh-my-pi/pull/25209) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
 
