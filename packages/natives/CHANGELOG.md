@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Breaking Changes
