@@ -14,7 +14,7 @@ import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils"
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
-import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
+import { formatDimensionNote, getImageResizeLimits, type ImageResizeOptions, resizeImage } from "./image-resize";
 import { decodeStillImageJpeg, VideoError } from "./video";
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
@@ -62,12 +62,15 @@ function imageFromBase64DataUrl(imageUrl: unknown): ImageContent | undefined {
 }
 
 function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOptions | undefined): string {
+	// Key on the limits actually applied, so changing images.maxDimension / images.maxBytes
+	// never serves an image normalized under the previous limits.
+	const limits = getImageResizeLimits();
 	// String, not JSON: JSON.stringify turns Infinity into null, which would collide with an unset cap.
 	const resizeKey = [
-		resize?.maxWidth,
-		resize?.maxHeight,
+		resize?.maxWidth ?? limits.maxWidth,
+		resize?.maxHeight ?? limits.maxHeight,
 		resize?.minDimension,
-		resize?.maxBytes,
+		resize?.maxBytes ?? limits.maxBytes,
 		resize?.jpegQuality,
 	].join(",");
 	return `${resizeKey}:${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}:${String(Bun.hash(image.data))}`;
