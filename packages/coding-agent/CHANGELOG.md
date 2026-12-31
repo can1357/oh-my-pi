@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
@@ -10,13 +14,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
-### Added
-
-- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
-
-### Fixed
-
-- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.9.1] - 2026-12-30
 

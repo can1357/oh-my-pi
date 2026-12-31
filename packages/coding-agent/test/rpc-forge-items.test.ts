@@ -16,6 +16,16 @@ const row = (number: number, title: string, updatedAt: string, extra: object = {
 });
 
 const REPO_VIEW = `"repo view") echo https://github.com/owner/repo ;;`;
+const fail = (message: string) => `echo "${message}" >&2; exit 1`;
+const GH_SIGNED_OUT = fail("gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.");
+/** What the real CLIs print when an environment variable names a host that no remote is on. */
+const GH_HOST_MISMATCH = fail(
+	"none of the git remotes configured for this repository correspond to the GH_HOST environment variable. Try adding a matching remote or unsetting the variable",
+);
+const GH_HOST_UNSET = fail("set the GH_HOST environment variable to specify which GitHub host to use");
+const GITLAB_HOST_MISMATCH = fail(
+	"none of the git remotes configured for this repository correspond to the GITLAB_HOST environment variable. Try adding a matching remote or unsetting the variable.",
+);
 /** What the real CLIs print in a checkout whose remote is on another forge. */
 const GH_UNKNOWN_HOST = `echo "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use \\\`gh auth login\\\`" >&2; exit 1`;
 const GLAB_UNKNOWN_HOST = `echo "none of the git remotes configured for this repository point to a known GitLab host. Please use \\\`glab auth login\\\` to authenticate and configure a new host for glab." >&2; exit 1`;
@@ -168,19 +178,55 @@ esac`,
 		expect(await rejectionOf(client.getForgeItems())).toMatchObject({ code: "no_repository" });
 	}, 30_000);
 
-	test("tells a signed-out gh from a checkout hosted on neither forge", async () => {
-		await fakeCli(
-			"gh",
-			`if [ -e "${bin}/elsewhere" ]; then ${GH_UNKNOWN_HOST}; fi
-echo "gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable." >&2; exit 4`,
-		);
-		await fakeCli("glab", GLAB_UNKNOWN_HOST);
-		await client.start();
+	const GITHUB = "git@github.com:owner/repo.git";
+	const GITLAB = "https://gitlab.com/group/project.git";
+	const ELSEWHERE = "https://codeberg.org/owner/repo.git";
 
-		expect(await rejectionOf(client.getForgeItems())).toMatchObject({ code: "signed_out" });
-		await Bun.write(path.join(bin, "elsewhere"), "");
-		expect(await rejectionOf(client.getForgeItems())).toMatchObject({ code: "no_repository" });
-	}, 30_000);
+	/** `gh` and `glab` are script bodies; `undefined` leaves the CLI out. */
+	test.each([
+		["a signed-out gh on GitHub", GITHUB, GH_SIGNED_OUT, GLAB_UNKNOWN_HOST, "signed_out", "gh auth login"],
+		["a wrong GH_HOST on GitHub without glab", GITHUB, GH_HOST_MISMATCH, undefined, "no_repository", "GH_HOST"],
+		["a missing glab on GitLab with a signed-out gh", GITLAB, GH_SIGNED_OUT, undefined, "cli_missing", "(glab)"],
+		[
+			"a wrong GITLAB_HOST on GitLab without gh",
+			GITLAB,
+			undefined,
+			GITLAB_HOST_MISMATCH,
+			"no_repository",
+			"GITLAB_HOST",
+		],
+		["an unknown host", ELSEWHERE, GH_UNKNOWN_HOST, GLAB_UNKNOWN_HOST, "no_repository", "gh knows"],
+		[
+			"an unknown host with a signed-out gh",
+			ELSEWHERE,
+			GH_SIGNED_OUT,
+			GLAB_UNKNOWN_HOST,
+			"no_repository",
+			"glab knows",
+		],
+		[
+			"an unknown host with GH_ENTERPRISE_TOKEN set",
+			ELSEWHERE,
+			GH_HOST_UNSET,
+			GLAB_UNKNOWN_HOST,
+			"no_repository",
+			"GH_HOST",
+		],
+	] as const)(
+		"reports %s",
+		async (_label, remote, gh, glab, code, advice) => {
+			git("remote", "set-url", "origin", remote);
+			if (gh) await fakeCli("gh", gh);
+			if (glab) await fakeCli("glab", glab);
+			await client.start();
+
+			expect(await rejectionOf(client.getForgeItems())).toMatchObject({
+				code,
+				message: expect.stringContaining(advice),
+			});
+		},
+		30_000,
+	);
 
 	test("answers other commands and overlapping requests while a slow list is running", async () => {
 		await fakeGh(`${REPO_VIEW}

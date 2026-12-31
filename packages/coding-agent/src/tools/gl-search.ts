@@ -97,6 +97,7 @@ async function resolveSearchScope(
 				msg.includes("not a git repository") ||
 				msg.includes("no git remotes") ||
 				msg.includes("none of the git remotes") ||
+				msg.includes("no git remote of this checkout") ||
 				msg.includes("no remotes") ||
 				msg.includes("not a gitlab");
 			if (!isNoGitlabProject) throw err;

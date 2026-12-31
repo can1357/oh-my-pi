@@ -1,6 +1,7 @@
 /**
  * Issues, pull requests and merge requests of a checkout's repository, listed through `gh` or `glab`.
  */
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { github } from "../utils/github";
@@ -90,31 +91,60 @@ const KIND_UNAVAILABLE = /has disabled |403 Forbidden/;
 function unavailableCode(message: string): ForgeUnavailableCode | undefined {
 	if (message.includes("CLI is not authenticated")) return "signed_out";
 	if (/CLI \(\w+\) is not installed/.test(message)) return "cli_missing";
-	if (message.startsWith("No Git remote of this checkout")) return "no_repository";
+	// The last two are the CLIs' own words when an environment variable names a host that no remote is on.
+	if (/No Git remote of this checkout|none of the git remotes|set the GH_HOST environment variable/.test(message)) {
+		return "no_repository";
+	}
 	return undefined;
 }
 
+/** Host of a remote URL, in URL form or as `[user@]host:path`. */
+const REMOTE_HOST = /^(?:[\w+]+:\/\/)?(?:[^@/]+@)?([^:/]+)[:/]/;
+
+async function hasRemoteOn(repository: VcsGitRepo, host: string, signal: AbortSignal): Promise<boolean> {
+	for (const name of await repository.remoteList(signal)) {
+		const url = await repository.remoteUrl(name, signal);
+		const remoteHost = url && REMOTE_HOST.exec(url)?.[1]?.toLowerCase();
+		// A subdomain is the same forge: `ssh.github.com` and `altssh.gitlab.com` serve SSH over port 443.
+		if (remoteHost && (remoteHost === host || remoteHost.endsWith(`.${host}`))) return true;
+	}
+	return false;
+}
+
 /** The forge and repository of `cwd`'s checkout: GitHub when `gh` knows a remote, else GitLab. */
-async function resolveForge(cwd: string, signal: AbortSignal): Promise<Pick<ForgeItemList, "forge" | "repo">> {
-	const failures: unknown[] = [];
+async function resolveForge(
+	repository: VcsGitRepo,
+	cwd: string,
+	signal: AbortSignal,
+): Promise<Pick<ForgeItemList, "forge" | "repo">> {
+	let ghFailure: unknown;
 	try {
 		return { forge: "github", repo: await resolveDefaultRepoMemoized(cwd, signal) };
 	} catch (err) {
-		failures.push(err);
+		ghFailure = err;
 	}
+	let glabFailure: unknown;
 	try {
 		return { forge: "gitlab", repo: await resolveDefaultGitlabProjectMemoized(cwd, signal) };
 	} catch (err) {
-		failures.push(err);
+		glabFailure = err;
 	}
 
-	// A CLI that fails for another reason did recognize the remote, so its error is the one to report.
-	const codes = failures.map(err => unavailableCode(errorMessage(err)));
-	const recognized = codes.findLastIndex(code => code !== "no_repository" && code !== "cli_missing");
-	if (recognized !== -1) throw failures[recognized];
+	// On a forge's own host, only its CLI can say what is wrong.
+	if (await hasRemoteOn(repository, "github.com", signal)) throw ghFailure;
+	if (await hasRemoteOn(repository, "gitlab.com", signal)) throw glabFailure;
+
+	// On another host, a CLI that fails for an unlisted reason did recognize the remote. A signed-out `glab` did too,
+	// but `gh` checks its login before it looks at the remotes.
+	const ghMessage = errorMessage(ghFailure);
+	const glabMessage = errorMessage(glabFailure);
+	const ghCode = unavailableCode(ghMessage);
+	const glabCode = unavailableCode(glabMessage);
+	if (glabCode === undefined || glabCode === "signed_out") throw glabFailure;
+	if (ghCode === undefined) throw ghFailure;
 	throw new ForgeUnavailableError(
-		failures.map(errorMessage).join("\n"),
-		codes.includes("cli_missing") ? "cli_missing" : "no_repository",
+		`${ghMessage}\n${glabMessage}`,
+		ghCode === "cli_missing" || glabCode === "cli_missing" ? "cli_missing" : "no_repository",
 	);
 }
 
@@ -182,12 +212,12 @@ async function listGitlabItems(
  */
 export async function listForgeItems(cwd: string, options: ForgeListOptions): Promise<ForgeItemList> {
 	const signal = AbortSignal.timeout(LIST_TIMEOUT_MS);
-	const remotes = await vcs.git(cwd)?.remoteList(signal);
-	if (!remotes?.length) {
+	const repository = vcs.git(cwd);
+	if (!repository || !(await repository.remoteList(signal)).length) {
 		throw new ForgeUnavailableError("The session directory has no Git repository with a remote.", "no_repository");
 	}
 	try {
-		const { forge, repo } = await resolveForge(cwd, signal);
+		const { forge, repo } = await resolveForge(repository, cwd, signal);
 		const settled = await Promise.allSettled(
 			forge === "github"
 				? [listGithubItems(cwd, repo, "pr", options, signal), listGithubItems(cwd, repo, "issue", options, signal)]

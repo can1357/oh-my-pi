@@ -278,6 +278,8 @@ When there is nothing to list from, the error has one of these codes, and its me
 | `cli_missing`   | `gh` or `glab` is not installed, and the other cannot list the repository |
 | `signed_out`    | The CLI for the repository is not signed in                       |
 
+A signed-out `gh` gives `signed_out` only when a remote is on `github.com`. On another host, such as GitHub Enterprise, `gh` does not say whether the repository is on GitHub, so the code is `no_repository` or `cli_missing` and the message includes the sign-in advice.
+
 The command runs concurrently like `bash`, so the server keeps reading other commands while it waits for the forge.
 
 #### Session commands
