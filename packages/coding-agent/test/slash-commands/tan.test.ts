@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { tuiSlash } from "../helpers/codingagen-29";
 
 describe("/tan slash command", () => {
@@ -11,5 +13,20 @@ describe("/tan slash command", () => {
 		expect(await h.run(input)).toBe(true);
 		expect(h.composer.clearDraft).toHaveBeenCalled();
 		expect(h.handleTanCommand).toHaveBeenCalledWith(work, undefined);
+	});
+
+	it.each([
+		["shows the usage for empty work", "/tan   ", true, "Usage: /tan <work>"],
+		["refuses in a host that runs no tans", "/tan write", false, "/tan is not available in this mode."],
+	])("%s without sending a prompt", async (_name, input, hosted, message) => {
+		const output = vi.fn();
+		const runTanCommand = vi.fn(async (_work: string) => {});
+		const result = await executeAcpBuiltinSlashCommand(input, {
+			output,
+			...(hosted && { runTanCommand }),
+		} as unknown as SlashCommandRuntime);
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(output).toHaveBeenCalledWith(message);
+		expect(runTanCommand).not.toHaveBeenCalled();
 	});
 });

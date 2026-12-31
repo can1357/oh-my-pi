@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

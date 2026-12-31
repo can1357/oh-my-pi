@@ -106,6 +106,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
+import { TanCommandController } from "../controllers/tan-command-controller";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcLoopController } from "./rpc-loop";
 import { RpcPlanController } from "./rpc-plan";
@@ -1746,6 +1747,8 @@ export interface RpcModeOptions {
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	/** `--no-ui`: extensions run with `hasUI=false` and no UI frames; tool UI and host-issued login are unaffected. */
 	headless?: boolean;
+	/** The bus extensions listen on; a `/tan` agent reports its run there too, as task subagents do. */
+	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	input?: ReadableStream<Uint8Array>;
 	/** Builds `live_start` sessions; defaults to the real {@link LiveSessionController}. */
@@ -2306,7 +2309,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
-	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
+	const hostFeatures: Record<SlashCommandHostFeature, boolean> = {
+		plan: !options.headless,
+		loop: true,
+		goal: true,
+		tan: true,
+	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
@@ -2433,6 +2441,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}),
 							startGuidedGoal: initial =>
 								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
+							runTanCommand: async work => {
+								const controller = new TanCommandController({
+									session,
+									sessionManager: session.sessionManager,
+									settings: session.settings,
+									mcpManager: options.mcpManager,
+									eventBus: options.eventBus,
+									subagentEventBus,
+									// The host draws the tan from its subagent frames and its transcript rows.
+									dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
+									showStatus: status => output({ type: "command_output", text: status }),
+									showError: message => output({ type: "notice", level: "error", message, source: "tan" }),
+								});
+								await controller.start(work, images, {
+									signal: builtinAbort.signal,
+									isCurrent: async () =>
+										(await isCurrent()) &&
+										!builtinAbort.signal.aborted &&
+										session.sessionManager.getSessionId() === transcriptId,
+								});
+							},
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));

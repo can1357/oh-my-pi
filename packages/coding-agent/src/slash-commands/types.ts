@@ -116,6 +116,8 @@ export interface SlashCommandRuntime {
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+	/** Dispatch `/tan` work with the submitted images, reporting the outcome itself; absent where the host runs no tans. */
+	runTanCommand?: (work: string) => Promise<void>;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
@@ -167,7 +169,7 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 }
 
 /** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "loop" | "goal";
+export type SlashCommandHostFeature = "plan" | "loop" | "goal" | "tan";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

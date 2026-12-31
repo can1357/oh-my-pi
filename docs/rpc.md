@@ -729,6 +729,15 @@ Prompting `/loop` runs loop mode as in the interactive TUI: after every yield th
 - A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
 - Goal continuation waits while a loop is on.
 
+### `/tan` over RPC
+
+Prompting `/tan <work>` forks the session into a background agent, as in the interactive TUI. The clone works in the same working tree while the main agent goes on, and, like a `task` subagent, it runs without approval prompts; `tools.approval` policies still apply. The prompt returns at once with `agentInvoked: false`, also while a turn streams.
+
+- The run is reported as a subagent with `agent: "tan"` and `detached: true`: subscribe with `set_subagent_subscription`, read it with `get_subagent_messages`, steer it with `steer_subagent` and stop it with `cancel_subagent`.
+- The session gets a `custom` message with `customType: "background-tan-dispatch"` (`details`: `jobId`, `agentId`, `work`, `sessionFile`) and, when the job ends, one with `customType: "tan-result"` and `display: true` (`details`: `agentId`, `work`, `report`, `failed`, `durationMs`). Both are kept out of the model's context. How the run ended is the subagent's lifecycle `status`; `failed` reports only that the job itself failed.
+- A refusal (no model, disabled async jobs, unpersisted session) arrives as a `notice` with `level: "error"` and `source: "tan"`.
+- Naming the agent can take a moment. `abort`, `abort_and_restore_queue`, `abort_and_prompt` or a disconnect before the clone starts cancels the dispatch, and so do `clear_context` and a session change.
+
 ### `set_slow_mode` payload
 
 `set_slow_mode` turns `/slow` on or off for the active model, exactly like the
