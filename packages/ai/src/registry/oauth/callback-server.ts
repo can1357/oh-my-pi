@@ -10,6 +10,8 @@
  * - generateAuthUrl(): Build provider-specific authorization URL
  * - exchangeToken(): Exchange authorization code for tokens
  */
+import { once } from "node:events";
+import * as http from "node:http";
 import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
 import { timingSafeEqual } from "../../auth-gateway/http";
@@ -42,14 +44,17 @@ const LAUNCH_PATH = "/launch";
 
 export type CallbackResult = { code: string; state: string };
 
-/**
- * Subset of {@link Bun.Server} this flow depends on, so a `localhost` flow can
- * hand back one listener per loopback address family while still looking like a
- * single server to callers.
- */
+/** The lifetime of the listeners for one callback, regardless of transport. */
 interface CallbackServer {
-	readonly port: Bun.Server<unknown>["port"];
-	stop: Bun.Server<unknown>["stop"];
+	readonly port?: number;
+	stop(closeActiveConnections?: boolean): void | Promise<void>;
+}
+
+interface CallbackResponse {
+	status: number;
+	headers?: Record<string, string>;
+	body?: string;
+	settle?: () => void;
 }
 
 /**
@@ -358,7 +363,7 @@ export abstract class OAuthCallbackFlow {
 					);
 				}
 			}
-			server?.stop();
+			await server?.stop();
 		}
 	}
 
@@ -393,6 +398,13 @@ export abstract class OAuthCallbackFlow {
 	async #startCallbackServer(
 		expectedState: string,
 	): Promise<{ server: CallbackServer; redirectUri: string; launchUrl: string | undefined }> {
+		if (this.ctrl.callbackSocketPath) {
+			return {
+				server: await this.#serveSocket(this.ctrl.callbackSocketPath, expectedState),
+				redirectUri: this.#buildRedirectUri(),
+				launchUrl: this.#launchUrlIfSafe(this.preferredPort),
+			};
+		}
 		try {
 			const server = this.#createServer(this.preferredPort, expectedState);
 			// `preferredPort: 0` opts into a random port — read the actual bound
@@ -571,7 +583,7 @@ export abstract class OAuthCallbackFlow {
 			// #resolveServerPort reports that case precisely.
 			if (typeof boundPort !== "number") return primary;
 			if (!dualStack) return primary;
-			let companion: Bun.Server<unknown>;
+			let companion: CallbackServer;
 			try {
 				companion = this.#serve(IPV6_LOOPBACK, boundPort, expectedState);
 			} catch (cause) {
@@ -597,14 +609,54 @@ export abstract class OAuthCallbackFlow {
 		}
 	}
 
-	/** Bind one loopback listener serving the callback and launch routes. */
-	#serve(hostname: string, port: number, expectedState: string): Bun.Server<unknown> {
-		return Bun.serve({
+	/** Bind one TCP loopback listener serving the callback and launch routes. */
+	#serve(hostname: string, port: number, expectedState: string): CallbackServer {
+		const server = Bun.serve({
 			hostname,
 			port,
 			reusePort: false,
-			fetch: req => this.#handleCallback(req, expectedState),
+			fetch: req => {
+				const { body, status, headers, settle } = this.#handleCallback(new URL(req.url), expectedState);
+				if (settle) queueMicrotask(settle);
+				return new Response(body, { status, headers });
+			},
 		});
+		return {
+			port: server.port,
+			stop(closeActiveConnections) {
+				void server.stop(closeActiveConnections);
+			},
+		};
+	}
+
+	/**
+	 * A Unix listener accepts silent SSH connections too; Bun's Linux HTTP TCP listener
+	 * defers accepting them until they send data, beyond the reach of server shutdown.
+	 */
+	async #serveSocket(socketPath: string, expectedState: string): Promise<CallbackServer> {
+		const server = http.createServer((req, res) => {
+			const url = URL.parse(req.url ?? "/", "http://localhost");
+			if (!url) {
+				res.writeHead(400).end();
+				return;
+			}
+			const { body, status, headers, settle } = this.#handleCallback(url, expectedState);
+			res.setHeader("Connection", "close");
+			res.writeHead(status, headers);
+			// A fast token exchange can shut the socket down in the same turn.
+			// Settle the OAuth callback only after handing off the full response.
+			res.end(body, settle);
+		});
+		server.listen(socketPath);
+		await once(server, "listening");
+		return {
+			stop() {
+				const closed = Promise.withResolvers<void>();
+				server.close(error => (error ? closed.reject(error) : closed.resolve()));
+				server.closeAllConnections();
+				return closed.promise;
+			},
+		};
 	}
 
 	/**
@@ -619,18 +671,16 @@ export abstract class OAuthCallbackFlow {
 	 * self-redirect. `#startCallbackServer` also suppresses `launchUrl` in that
 	 * case, so the launch route is never advertised when it would collide.
 	 */
-	#handleCallback(req: Request, expectedState: string): Response {
-		const url = new URL(req.url);
-
+	#handleCallback(url: URL, expectedState: string): CallbackResponse {
 		if (url.pathname !== this.callbackPath) {
 			if (url.pathname === LAUNCH_PATH) {
 				const pending = this.#pendingAuthUrl;
 				if (!pending) {
-					return new Response("OAuth launch URL is no longer active", { status: 503 });
+					return { body: "OAuth launch URL is no longer active", status: 503 };
 				}
-				return Response.redirect(pending, 302);
+				return { status: 302, headers: { Location: new URL(pending).href } };
 			}
-			return new Response("Not Found", { status: 404 });
+			return { body: "Not Found", status: 404 };
 		}
 
 		const code = url.searchParams.get("code");
@@ -657,11 +707,10 @@ export abstract class OAuthCallbackFlow {
 			resultState = { ok: true, code, state };
 		}
 
+		let settle: (() => void) | undefined;
 		if (resultState.ok) {
 			const resolve = this.#callbackResolve;
-			queueMicrotask(() => {
-				resolve?.({ code: resultState.code, state: resultState.state });
-			});
+			settle = () => resolve?.({ code: resultState.code, state: resultState.state });
 		} else if (error && genuine) {
 			// The redirect carries our state nonce, so it came from the genuine
 			// authorization flow (e.g. the user denied the consent screen).
@@ -670,18 +719,15 @@ export abstract class OAuthCallbackFlow {
 			// ignored — any local process can forge those (#4106).
 			const reject = this.#callbackReject;
 			const message = `Authorization failed: ${errorDescription}`;
-			queueMicrotask(() => {
-				reject?.(new AIError.OAuthError(message, { kind: "device-auth", code: error }));
-			});
+			settle = () => reject?.(new AIError.OAuthError(message, { kind: "device-auth", code: error }));
 		}
 
-		return new Response(
-			(templateHtml as unknown as string).replaceAll("__OAUTH_STATE__", () => serializeCallbackState(resultState)),
-			{
-				status: resultState.ok || canceled ? 200 : 500,
-				headers: { "Content-Type": "text/html" },
-			},
-		);
+		return {
+			body: String(templateHtml).replaceAll("__OAUTH_STATE__", () => serializeCallbackState(resultState)),
+			status: resultState.ok || canceled ? 200 : 500,
+			headers: { "Content-Type": "text/html" },
+			settle,
+		};
 	}
 
 	/**

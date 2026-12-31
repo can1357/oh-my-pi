@@ -103,6 +103,7 @@ export class OAuthAccounts implements OAuthApi {
 			onPrompt: ctrl.onPrompt,
 			onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
 			onBrowserSession: ctrl.onBrowserSession,
+			callbackSocketPath: ctrl.callbackSocketPath,
 			signal: ctrl.signal,
 			fetch: ctrl.fetch,
 		});

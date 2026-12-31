@@ -289,24 +289,29 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	await runRemoteLogin(providerArg, flags.via, flags.dryRun ?? false, flags.noExtensions ?? false);
 }
 
+const BROKER_CALLBACK_SOCKET_ENV = "OMP_AUTH_BROKER_CALLBACK_SOCKET";
+
 async function runLocalLogin(rl: readline.Interface, provider: string): Promise<void> {
-	// Drive the per-provider OAuth dance in-process. Persists into the same
-	// SQLite store the broker uses.
-	const store = await openLocalAuthCredentialStore();
-	const storage = new AuthStorage(store);
-	await storage.credentials.reload();
+	const callbackSocketPath = process.env[BROKER_CALLBACK_SOCKET_ENV];
+	const socketDir = callbackSocketPath ? path.dirname(callbackSocketPath) : undefined;
+	// Reserve the directory atomically so no other user can replace the endpoint in /tmp.
+	if (socketDir) await fs.mkdir(socketDir, { mode: 0o700 });
 	try {
-		await runTerminalOAuthLogin(rl, storage, provider);
-		process.stdout.write(`\nCredentials saved to ${getAgentDbPath()}\n`);
+		const store = await openLocalAuthCredentialStore();
+		try {
+			const storage = new AuthStorage(store);
+			await storage.credentials.reload();
+			await runTerminalOAuthLogin(rl, storage, provider, { callbackSocketPath });
+			process.stdout.write(`\nCredentials saved to ${getAgentDbPath()}\n`);
+		} finally {
+			store.close();
+		}
 	} finally {
-		store.close();
+		if (socketDir) await fs.rmdir(socketDir);
 	}
 }
 
-/**
- * SSH must forward the same concrete port the remote OAuth flow advertises to the browser. The remote host loads its
- * own extensions unless `noExtensions` is set.
- */
+/** Forward the provider's browser-facing port to a single-use socket on the broker host. */
 export function remoteLoginSshArgs(provider: string, via: string, noExtensions = false): string[] {
 	const policy = authPolicyFor(provider);
 	const callback = policy?.login?.kind === "oauth-code" ? policy.login.callback : undefined;
@@ -320,13 +325,14 @@ export function remoteLoginSshArgs(provider: string, via: string, noExtensions =
 			`No known OAuth callback port for '${provider}'. Use device-code flow on the broker host directly.`,
 		);
 	}
+	const socketPath = `/tmp/omp-oauth-${crypto.randomUUID()}/callback.sock`;
 	return [
 		"-L",
-		`${port}:127.0.0.1:${port}`,
+		`${port}:${socketPath}`,
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}${noExtensions ? " --no-extensions" : ""}`,
+		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${BROKER_CALLBACK_SOCKET_ENV}=${socketPath} ${APP_NAME} auth-broker login ${provider}${noExtensions ? " --no-extensions" : ""}`,
 	];
 }
 

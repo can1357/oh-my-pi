@@ -370,7 +370,7 @@ An invalid `KIRO_API_REGION` is an error rather than a silent fallback. `/login 
 
 | Variable                           | Default / behavior                                                                                                          |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` | Anthropic callback port (default `54545`). Local login can fall back to a free port or request one with `0`. SSH broker login requires a fixed port and uses it on both ends of the tunnel. |
+| `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` | Anthropic callback port (default `54545`). Local login can fall back to a free port or request one with `0`. SSH broker login requires a fixed browser callback port and forwards it to the remote host. |
 
 ### GitLab Duo
 
