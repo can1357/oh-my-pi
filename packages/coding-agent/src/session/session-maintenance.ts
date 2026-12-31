@@ -3293,8 +3293,13 @@ export class SessionMaintenance {
 		};
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
+			// The handoff reads the live messages: cut them at the same call. They fill up ahead of the journal,
+			// so either one may still lack results.
 			const liveMessages = this.#host.agent.state.messages;
-			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
+			const pendingMessage =
+				pendingEntry < 0
+					? findPendingToolCall(liveMessages, message => message)
+					: liveMessages.findLastIndex(message => message.role === "assistant");
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				model,
 				autoTriggered: true,
