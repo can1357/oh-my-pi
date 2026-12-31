@@ -10,13 +10,11 @@
  * translations impose on first-class pi-ai fields (service tier, cache
  * markers, thinking budgets, tool-choice variants, …).
  *
- * The streaming wire is {@link AssistantMessageEvent} serialized verbatim and
- * SSE-framed. Same type pi-ai already produces internally; the client feeds
- * each parsed event straight into `AssistantMessageEventStream.push()` with
- * no translation. Including `partial: AssistantMessage` on every delta is
- * O(N²) in turn length on the wire — acceptable for the loopback / sidecar
- * topology this transport is designed for; provider latency dominates the
- * actual cost.
+ * The streaming wire is SSE-framed {@link AssistantMessageEvent}s. Same type
+ * pi-ai already produces internally; the client feeds each parsed event
+ * straight into `AssistantMessageEventStream.push()` with no translation.
+ * Every frame carries the whole `partial: AssistantMessage`, so frames are
+ * built only as the reader takes them (see {@link encodeStream}).
  *
  * Endpoint contract:
  *   POST /v1/pi/stream
@@ -30,7 +28,7 @@
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
@@ -124,17 +122,20 @@ const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
 const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
+function encodeFrame(payload: unknown): Uint8Array {
+	return SSE_ENCODER.encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
 /**
- * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
+ * Ship {@link AssistantMessageEvent}s SSE-framed, in order.
  *
- * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
- * `partial: AssistantMessage` on every delta is quadratic in turn length
- * on the wire, but for the loopback / sidecar topology this transport
- * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway
- * sidecar) the bandwidth cost is negligible compared to provider latency —
- * and the client gets to feed the events straight into its existing
- * `AssistantMessageEventStream.push()` plumbing with zero translation.
+ * The pi-native client is pi-ai itself, so the canonical event type IS the
+ * wire type. Each frame repeats the whole reply so far in `partial`, so a
+ * frame is serialized only when the reader asks for one: waiting events share
+ * the provider's live `partial` and cost a few bytes each, while serialized
+ * ones would pile up quadratically behind a slow reader (issue #24919).
+ * Adjacent deltas of one block that are already waiting leave as one frame;
+ * a reader that keeps up gets every delta as it arrives.
  */
 export function encodeStream(
 	events: AssistantMessageEventStream,
@@ -142,72 +143,95 @@ export function encodeStream(
 	_options?: SimpleStreamOptions,
 	control?: AuthGatewayStreamControl,
 ): ReadableStream<Uint8Array> {
-	let cancelled = control?.signal?.aborted === true;
+	const iterator = events[Symbol.asyncIterator]();
+	// Absent when a custom API returns a plain async iterable; its deltas go out one by one.
+	const backlog: readonly AssistantMessageEvent[] | undefined = events.queue;
+	/** Event read while merging that belongs in the next frame. */
+	let held: AssistantMessageEvent | undefined;
+	let settled = false;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
-	const stopKeepalive = () => {
-		if (keepaliveTimer !== undefined) {
-			clearInterval(keepaliveTimer);
-			keepaliveTimer = undefined;
+	const settle = () => {
+		if (settled) return;
+		settled = true;
+		clearInterval(keepaliveTimer);
+		control?.signal?.removeEventListener("abort", settle);
+		held = undefined;
+		void closeSource();
+	};
+	// A custom API's iterator may throw from `return()`; that must not keep `onCancel` from running.
+	const closeSource = async () => {
+		try {
+			await iterator.return?.();
+		} catch {}
+	};
+
+	const nextEvent = async (): Promise<AssistantMessageEvent | undefined> => {
+		let event = held;
+		held = undefined;
+		if (!event) {
+			const next = await iterator.next();
+			if (next.done) return undefined;
+			event = next.value;
 		}
+		if (!("delta" in event) || !backlog?.length) return event;
+		let delta = event.delta;
+		while (backlog.length > 0) {
+			const next = await iterator.next();
+			if (next.done) break;
+			const following = next.value;
+			if (
+				!("delta" in following) ||
+				following.type !== event.type ||
+				following.contentIndex !== event.contentIndex
+			) {
+				held = following;
+				break;
+			}
+			delta += following.delta;
+			event = following;
+		}
+		return { ...event, delta };
 	};
-	const markCancelled = () => {
-		cancelled = true;
-		stopKeepalive();
-	};
-	control?.signal?.addEventListener("abort", markCancelled, { once: true });
+
 	return new ReadableStream<Uint8Array>({
-		async start(controller) {
+		start(controller) {
+			if (control?.signal?.aborted) {
+				settle();
+				controller.close();
+				return;
+			}
+			control?.signal?.addEventListener("abort", settle, { once: true });
+			controller.enqueue(SSE_KEEPALIVE);
+			keepaliveTimer = setInterval(() => {
+				// Bytes already waiting for the reader keep the connection busy by themselves.
+				if ((controller.desiredSize ?? 0) > 0) controller.enqueue(SSE_KEEPALIVE);
+			}, STREAM_KEEPALIVE_INTERVAL_MS);
+		},
+		async pull(controller) {
+			if (settled) return;
 			try {
-				if (cancelled) {
-					controller.close();
-					return;
-				}
-				controller.enqueue(SSE_KEEPALIVE);
-				keepaliveTimer = setInterval(() => {
-					try {
-						if (cancelled) {
-							stopKeepalive();
-							return;
-						}
-						controller.enqueue(SSE_KEEPALIVE);
-					} catch {
-						// Controller already closed/errored (client gone); stop the timer.
-						stopKeepalive();
-					}
-				}, STREAM_KEEPALIVE_INTERVAL_MS);
-				for await (const event of events) {
-					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
-					if (event.type === "done" || event.type === "error") break;
-				}
-				if (!cancelled) {
-					controller.enqueue(SSE_DONE);
-					controller.close();
+				const event = await nextEvent();
+				if (settled) return;
+				if (event) {
+					controller.enqueue(encodeFrame(event));
+					if (event.type !== "done" && event.type !== "error") return;
 				}
 			} catch (err) {
-				if (!cancelled) {
-					// Best-effort error envelope so the client iterator resolves
-					// instead of hanging on the dropped connection. Shape matches the
-					// canonical `error` event minus the `error: AssistantMessage`
-					// payload (we don't have a usable one here); `streamPiNative`
-					// rebuilds that payload from its own model.
-					const message = err instanceof Error ? err.message : String(err);
-					controller.enqueue(
-						SSE_ENCODER.encode(
-							`data: ${JSON.stringify({ type: "error", reason: "error", errorMessage: message })}\n\n`,
-						),
-					);
-					controller.enqueue(SSE_DONE);
-					controller.close();
-				}
-			} finally {
-				stopKeepalive();
-				control?.signal?.removeEventListener("abort", markCancelled);
+				if (settled) return;
+				// Best-effort error envelope so the client iterator resolves
+				// instead of hanging on the dropped connection. Shape matches the
+				// canonical `error` event minus the `error: AssistantMessage`
+				// payload (we don't have a usable one here); `streamPiNative`
+				// rebuilds that payload from its own model.
+				const message = err instanceof Error ? err.message : String(err);
+				controller.enqueue(encodeFrame({ type: "error", reason: "error", errorMessage: message }));
 			}
+			controller.enqueue(SSE_DONE);
+			controller.close();
+			settle();
 		},
 		cancel(reason) {
-			markCancelled();
-			control?.signal?.removeEventListener("abort", markCancelled);
+			settle();
 			control?.onCancel?.(reason);
 		},
 	});

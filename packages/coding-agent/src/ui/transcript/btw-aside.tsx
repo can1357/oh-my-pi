@@ -38,6 +38,7 @@ import {
 } from "../overlays/panels/btw-answer";
 import { type SideFigureOptions, SideFigures } from "../overlays/panels/btw-figures";
 import { BtwImages, btwQuestionText } from "../overlays/panels/btw-question";
+import { SideThinking, type SideThinkingDisplay, SideThinkingView } from "../overlays/panels/btw-thinking";
 import { providerDisplayText } from "./provider-text";
 import css from "./btw-aside.css" with { type: "text" };
 
@@ -72,6 +73,8 @@ export interface BtwCardProps {
 	readonly showImages?: Accessor<boolean>;
 	/** How the answers' figures draw; absent: they stay Markdown. */
 	readonly figures?: SideFigureOptions;
+	/** How the turns' thinking shows; absent: in full. */
+	readonly thinking?: SideThinkingDisplay;
 	readonly folded: Accessor<boolean>;
 	/** Key hint for folding/expanding this card (shown on the newest card in plain terminals). */
 	readonly foldKey: Accessor<string>;
@@ -482,6 +485,7 @@ function AskFirstTurnBody(props: {
 
 export function BtwCard(props: BtwCardProps): JSXNode {
 	const figures = props.figures && new SideFigures(props.figures);
+	const thinkingView = new SideThinkingView(props.thinking);
 	const run = (action: string): void => {
 		if (Object.hasOwn(NOTE_ACTIONS, action)) props.host.run(props.record(), action as BtwNoteAction);
 	};
@@ -516,6 +520,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 				const active = props.active?.() ?? false;
 				props.revision?.();
 				figures?.track();
+				thinkingView.track();
 				return untrack(() => {
 					const menu = props.host.menu(record, folded);
 					const turns = getBtwTurns(record);
@@ -590,11 +595,14 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 										const meta = metaMap?.get(index);
 										const inject = props.host.injectState(record, index);
 										const isAutoSteer = meta?.autoSteer ?? (props.name === "aside" && inject === undefined);
+										const thinking = thinkingView.text(turn.thinking);
+										const answered = turn.answer.trim() !== "";
 										// Nothing to show under the head yet: an empty column would still take a gap.
 										if (
 											index === first &&
 											turn.status === "running" &&
-											!turn.answer.trim() &&
+											!answered &&
+											!thinking &&
 											!turn.images?.length
 										) {
 											return null;
@@ -614,6 +622,16 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 													<text role="omp.btw.aside.question" wrap="word" spans={questionSpans} />
 												)}
 												<BtwImages images={turn.images} showImages={props.showImages} />
+												{thinking && (
+													<SideThinking
+														view={thinkingView}
+														text={thinking}
+														stream={turn.status === "running"}
+														answered={answered}
+														scope={`${index}`}
+														obfuscator={props.obfuscator}
+													/>
+												)}
 												{isAutoSteer ? (
 													<AutoSteerTurnBody
 														turn={turn}
