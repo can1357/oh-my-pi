@@ -157,6 +157,7 @@ describe("buildLocalFileArgumentCompletions", () => {
 
 	it("inserts an encoded local:// URL so whitespace and metachar names survive trimming", async () => {
 		await Bun.write(local(" plan.md"), "spaced");
+		await Bun.write(local("my note.md"), "spaced too");
 		await Bun.write(local("a#b.md"), "hash");
 
 		const items = await completions("");
@@ -168,6 +169,10 @@ describe("buildLocalFileArgumentCompletions", () => {
 		// name does not collapse onto the "plan.md" sibling.
 		const resolved = await resolveLocalEditorTarget("local://%20plan.md", options);
 		expect(resolved.path).toBe(await fs.realpath(local(" plan.md")));
+
+		// Raw prefixes with a space or `#` still match the readable name.
+		expect((await completions("my n"))?.map(i => i.value)).toEqual(["local://my%20note.md"]);
+		expect((await completions("a#"))?.map(i => i.value)).toEqual(["local://a%23b.md"]);
 	});
 
 	// Windows filenames cannot contain control bytes.

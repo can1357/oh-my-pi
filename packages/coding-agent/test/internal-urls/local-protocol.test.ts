@@ -48,6 +48,34 @@ describe("LocalProtocolHandler", () => {
 		expect(file).toMatchObject({ content: "trace", contentType: "text/plain" });
 	});
 
+	it("percent-encodes local:// names in completion values and listing links", async () => {
+		const root = tmp.join("local");
+		await fs.mkdir(root, { recursive: true });
+		const files = [
+			["my note.md", "my%20note.md"],
+			["a#b.md", "a%23b.md"],
+			["100%.md", "100%25.md"],
+			["笔记.md", "%E7%AC%94%E8%AE%B0.md"],
+		];
+		// Windows filenames cannot contain `?`.
+		if (process.platform !== "win32") files.push(["what?.md", "what%3F.md"]);
+		for (const [name] of files) await Bun.write(path.join(root, name), name);
+
+		const ctx = context();
+		const candidates = await router.complete("local", "", ctx);
+		expect(candidates?.map(candidate => candidate.value).sort()).toEqual(files.map(([, encoded]) => encoded).sort());
+		expect(candidates?.map(candidate => candidate.label).sort()).toEqual(files.map(([name]) => name).sort());
+		for (const [name, encoded] of files) {
+			const resource = await router.resolve(`local://${encoded}`, ctx);
+			expect(resource.content).toBe(name);
+		}
+
+		const listing = await router.resolve("local://", ctx);
+		for (const [, encoded] of files) {
+			expect(listing.content).toContain(`](local://${encoded})`);
+		}
+	});
+
 	it("locates files and the root directory, and nothing for missing entries", async () => {
 		const localFile = tmp.join("local", "report.json");
 		await Bun.write(localFile, '{"report":true}');

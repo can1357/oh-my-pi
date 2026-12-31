@@ -134,6 +134,11 @@ async function buildFileResource(
 	};
 }
 
+/** Encode a filesystem name as `local://` path segments. `/` stays a separator; `%`, `#`, `?` are encoded once. */
+export function encodeLocalPath(name: string): string {
+	return encodeURIComponent(name).replaceAll("%2F", "/");
+}
+
 async function listFilesRecursively(rootPath: string): Promise<string[]> {
 	const files: string[] = [];
 	// Sibling directories are read concurrently; the final sort fixes the order.
@@ -171,7 +176,8 @@ function listCompletionFiles(localRoot: string): Promise<string[]> {
 
 async function buildListing(url: InternalUrl, localRoot: string): Promise<InternalResource> {
 	const files = await listFilesRecursively(localRoot);
-	const listing = files.length === 0 ? "(empty)" : files.map(file => `- [${file}](local://${file})`).join("\n");
+	const listing =
+		files.length === 0 ? "(empty)" : files.map(file => `- [${file}](local://${encodeLocalPath(file)})`).join("\n");
 	const content =
 		`# Local\n\n` +
 		`Session-scoped scratch space for large intermediate data, subagent handoffs, and reusable planning artifacts.\n\n` +
@@ -547,7 +553,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		const localRoot = path.resolve(resolveLocalRoot(opts));
 		try {
 			const files = await listCompletionFiles(localRoot);
-			return files.map(value => ({ value }));
+			return files.map(value => ({ value: encodeLocalPath(value), label: value }));
 		} catch (err) {
 			if (isEnoent(err)) return [];
 			throw err;

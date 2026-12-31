@@ -16,6 +16,10 @@
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
+### Fixed
+
+- `local://` files with `#`, `?`, or `%` in their names now open from listings and completions instead of failing or opening the wrong file ([#24411](https://github.com/can1357/oh-my-pi/pull/24411) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
