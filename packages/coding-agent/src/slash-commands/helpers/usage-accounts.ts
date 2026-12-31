@@ -4,6 +4,8 @@ import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
 export interface UsageAccountIdentity {
 	provider: string;
 	type: "api_key" | "oauth";
+	/** Stored OAuth row id, also carried by usage reports and re-login warnings. */
+	credentialId?: number;
 	email?: string;
 	accountId?: string;
 	projectId?: string;
@@ -37,6 +39,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 			provider,
 			type: credential.type,
 			...(credential.type === "oauth" && {
+				credentialId: id,
 				email: credential.email,
 				accountId: credential.accountId,
 				projectId: credential.projectId,

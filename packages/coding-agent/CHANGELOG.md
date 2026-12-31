@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp usage --json` now lists OAuth re-login warnings and their deadlines, including with `--redact` ([#24584](https://github.com/can1357/oh-my-pi/pull/24584) by [@ff66ccff](https://github.com/ff66ccff))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
