@@ -659,58 +659,6 @@ async fn cancel_stops_a_read_whose_parts_never_wait() {
 	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
-/// `read` does not keep what it takes from an endless NUL source: bash
-/// skips NUL bytes and the delimiter never comes. While the read runs,
-/// resident memory must not grow with the bytes read. Both counters are
-/// the process's, so the test runs in a process of its own.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn endless_nul_input_is_not_kept() {
-	const MARKER: &str = "PI_SHELL_TEST_ENDLESS_NUL_INPUT";
-	if std::env::var_os(MARKER).is_none() {
-		// The child reads at full speed: no timed test of this process runs
-		// beside it.
-		let _guard = shell_test_lock().lock().await;
-		run_isolated_kill_test("shell::tests::session::endless_nul_input_is_not_kept", MARKER, false)
-			.await;
-		return;
-	}
-	fn proc_field(file: &str, key: &str) -> u64 {
-		let text = std::fs::read_to_string(format!("/proc/self/{file}")).expect("procfs");
-		let line = text
-			.lines()
-			.find(|l| l.starts_with(key))
-			.expect("procfs field");
-		line[key.len()..]
-			.split_whitespace()
-			.next()
-			.and_then(|v| v.parse().ok())
-			.expect("procfs value")
-	}
-	let sample = || (proc_field("io", "rchar:"), proc_field("status", "VmRSS:") * 1024);
-	let samples = async {
-		time::sleep(Duration::from_millis(300)).await;
-		let first = sample();
-		time::sleep(Duration::from_millis(1000)).await;
-		(first, sample())
-	};
-	// The samples are taken while this run holds the shell test lock.
-	let _guard = shell_test_lock().lock().await;
-	let (run, ((read0, rss0), (read1, rss1))) = tokio::join!(
-		time::timeout(
-			Duration::from_secs(10),
-			capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(1500))),
-		),
-		samples
-	);
-	let (result, _) = run.expect("the cancelled run must return");
-	assert!(result.timed_out, "{result:?}");
-	let read = read1 - read0;
-	let grew = rss1.saturating_sub(rss0);
-	assert!(read >= 1 << 20, "the read did not run: {read} bytes read in 1 s");
-	assert!(grew < read / 4, "kept {grew} bytes of {read} read");
-}
-
 /// Keeping a NUL run as one does not change what `read` assigns from input
 /// that mixes NUL bytes with text. A `\` takes the NUL after it, as in
 /// bash, so the line does not continue.

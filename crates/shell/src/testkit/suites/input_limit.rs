@@ -97,6 +97,28 @@ fn a_read_keeps_at_most_the_input_limit() {
 	}
 }
 
+/// `read` keeps a run of NUL bytes as one, so NUL input does not count
+/// against the bound, and an endless source (`/dev/zero`) neither fills
+/// memory nor ends the read. The file is read in blocks, and the NULs of a
+/// block join within it. The pipe is read one byte at a time, as
+/// `/dev/zero` is, so each NUL must join the one kept before it; its run
+/// also outlasts one turn of the read.
+#[test]
+fn nul_input_of_a_read_does_not_fill_the_input_limit() {
+	const LIMIT: usize = 4096;
+	let fs = MemFs::new();
+	let mut line = vec![0; 16 * LIMIT];
+	line.extend_from_slice(b"end\n");
+	fs.add_file("/tmp/zeros", &line, 0o644);
+	for src in [
+		"read x < /tmp/zeros; echo \"st=$? x=$x\"",
+		"{ printf '\\0%.0s' {1..32768}; echo end; } | { read x; echo \"st=$? x=$x\"; }",
+	] {
+		let (stdout, stderr, status) = bash_with_limit(fs.clone(), LIMIT, src);
+		assert_eq!((stdout.as_str(), status), ("st=0 x=end\n", 0), "{src}: {stderr}");
+	}
+}
+
 /// The parts of one `read` share the bound. Without `-r` each `\`-newline
 /// starts a new part, and the bound held for each part alone, so
 /// `yes 'a\' | read x` grew until the run was cancelled. Here eight lines of
