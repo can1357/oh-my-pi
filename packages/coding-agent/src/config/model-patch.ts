@@ -280,6 +280,7 @@ export interface ModelPatch {
 	premiumMultiplier?: number;
 	voice?: string;
 	speechFormats?: Model<Api>["speechFormats"];
+	serviceTiers?: Model<Api>["serviceTiers"];
 }
 
 /**
@@ -330,6 +331,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.premiumMultiplier !== undefined) result.premiumMultiplier = patch.premiumMultiplier;
 	if (patch.voice !== undefined) result.voice = patch.voice;
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
+	if (patch.serviceTiers !== undefined) result.serviceTiers = patch.serviceTiers;
 	if (patch.cost) {
 		const longContext = patch.cost.longContext ?? base.cost.longContext;
 		result.cost = {

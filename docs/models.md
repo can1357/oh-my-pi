@@ -143,6 +143,12 @@ models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay 
 `never`) states when forked side turns share the model's prompt cache; automatic ones that would miss it
 are skipped.
 
+`serviceTiers` turns on service tiers for a `google-generative-ai` model on a custom provider: it follows
+`tier.google`, `/fast` (`priority`) and `/slow` (`flex`) for the tiers it lists, and sends none without the
+field. Extension providers set it on their model rows the same way. It is not a general allowlist: on an
+OpenAI model behind a custom OpenAI-compatible provider it only enables `ultrafast` and does not restrict
+other tiers, and the built-in `google` provider ignores it.
+
 Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when a `media.speech.speak` call or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
 ```yaml
@@ -673,7 +679,7 @@ Provider defaults vs per-model overrides:
 - Provider `headers`, `compat`, and `remoteCompaction` are baselines.
 - Model `headers` override provider header keys.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
-  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
+  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `serviceTiers`, `contextWindow`,
   `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `sideTurnCache`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,

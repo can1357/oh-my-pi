@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Gemini models from extension providers and custom `models.yml` providers can list `serviceTiers`, so `/fast`, `/slow` and `tier.google` work through a gateway ([#25245](https://github.com/can1357/oh-my-pi/pull/25245) by [@shgew](https://github.com/shgew)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
 ### Fixed
 
+- `/slow` no longer claims to be on for Gemini on Vertex, which has no flex tier to send ([#25245](https://github.com/can1357/oh-my-pi/pull/25245) by [@shgew](https://github.com/shgew)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 

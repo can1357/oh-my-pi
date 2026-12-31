@@ -202,6 +202,7 @@ import {
 	type FastServiceTier,
 	isServiceTierForFamily,
 	type ModelSpeed,
+	realizesServiceTierSetting,
 	serviceTierSettingToTier,
 } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
@@ -16784,7 +16785,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * What `/slow` controls for the active model: the `flex` service tier on the
-	 * OpenAI/Google families, or subscription slow mode on direct Anthropic.
+	 * OpenAI/Google families, or subscription slow mode on direct Anthropic. The
+	 * model itself may not accept `flex`; see {@link isSlowModeSupported}.
 	 */
 	#slowModeTarget(): { kind: "flex"; family: ServiceTierFamily } | { kind: "anthropic" } | undefined {
 		const model = this.model;
@@ -16795,9 +16797,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return family && isServiceTierForFamily(family, "flex") ? { kind: "flex", family } : undefined;
 	}
 
-	/** Whether `/slow` applies to the active model (flex tier or Claude low priority). */
+	/**
+	 * Whether `/slow` can be turned on for the active model (flex tier or Claude
+	 * low priority). Turning it off does not depend on it.
+	 */
 	isSlowModeSupported(): boolean {
-		return this.#slowModeTarget() !== undefined;
+		const target = this.#slowModeTarget();
+		if (target?.kind !== "flex") return target !== undefined;
+		return this.model !== undefined && realizesServiceTierSetting("flex", this.model);
 	}
 
 	/**
@@ -16807,7 +16814,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	getSlowModeScope(): "session" | "global" | undefined {
 		const target = this.#slowModeTarget();
-		if (!target) return undefined;
+		if (!target || !this.isSlowModeSupported()) return undefined;
 		return target.kind === "anthropic" ? "global" : "session";
 	}
 
@@ -16818,7 +16825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	isSlowModeEnabled(): boolean {
 		const target = this.#slowModeTarget();
-		if (!target) return false;
+		if (!target || !this.isSlowModeSupported()) return false;
 		if (target.kind === "anthropic") return cfgProvidersAnthropicSlowMode.get(this.settings) === "auto";
 		return this.serviceTierByFamily[target.family] === "flex";
 	}
@@ -16828,11 +16835,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session's `flex` tier. Anthropic: sets `providers.anthropic.slowMode` to
 	 * `auto`/`off`; on also enters an already-offered (or user-stopped) slow
 	 * window right away, off stops the active one. Returns false when the model
-	 * has no slow mode.
+	 * has no slow mode to turn on; off still clears a `flex` tier selected on
+	 * another model of the family.
 	 */
 	setSlowMode(enabled: boolean): boolean {
 		const target = this.#slowModeTarget();
-		if (!target) return false;
+		if (!target || (enabled && !this.isSlowModeSupported())) return false;
 		if (target.kind === "flex") {
 			if (enabled) this.setServiceTierFamily(target.family, "flex");
 			else if (this.serviceTierByFamily[target.family] === "flex") {
