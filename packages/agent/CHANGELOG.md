@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool call that already returned a real result no longer also gets an automatic "not executed" error when its turn is interrupted ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

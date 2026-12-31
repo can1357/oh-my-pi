@@ -1842,9 +1842,15 @@ async function runLoopBody(
 					// Cursor exec-resolved blocks already have their toolResult buffered
 					// for out-of-band emission; a placeholder aborted result here would
 					// pair a duplicate to the same toolCallId (issue #4348 codex review).
+					// The same holds for any call whose real result already reached the
+					// context out of band: it is answered, and a "not executed" placeholder
+					// beside that answer would contradict it.
+					const answeredToolCallIds = toolCallIdsAnsweredAfterTurn(currentContext.messages);
 					const toolCalls = message.content.filter(
 						(c): c is ToolCallContent =>
-							c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+							c.type === "toolCall" &&
+							(c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true &&
+							!answeredToolCallIds.has(c.id),
 					);
 					// Provider-built aborted messages (stream error events) carry no
 					// per-tool labels; derive them from a tool-scoped abort signal so
@@ -1933,6 +1939,10 @@ async function runLoopBody(
 
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
+				// Calls the provider already answered out of band (a server-side tool whose
+				// result reached the context during the stream). They are paired, so no
+				// "not executed" placeholder may follow and contradict the real answer.
+				const answeredToolCallIds = toolCallIdsAnsweredAfterTurn(currentContext.messages);
 				let unresolvedToolCallIds: string[] | undefined;
 				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
 				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
@@ -1946,6 +1956,7 @@ async function runLoopBody(
 					// that complies with the reminder pays no message-cache invalidation.
 					// Re-engage so the loop never yields while the requirement is unmet.
 					for (const toolCall of toolCalls) {
+						if (answeredToolCallIds.has(toolCall.id)) continue;
 						// A call to the required tool that fails `satisfies` already did what the
 						// generic notice asks; give it the host's notice naming the invocation needed.
 						const wrongInvocationNotice =
@@ -2018,6 +2029,7 @@ async function runLoopBody(
 					const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
 					const skipErrMsg = deadlinePassed ? "Deadline exceeded" : undefined;
 					for (const toolCall of toolCalls) {
+						if (answeredToolCallIds.has(toolCall.id)) continue;
 						const result = createAbortedToolResult(
 							toolCall,
 							stream,
@@ -2036,7 +2048,7 @@ async function runLoopBody(
 					}
 					if (
 						message.stopReason === "length" &&
-						toolResults.length > 0 &&
+						toolCalls.length > 0 &&
 						!deadlinePassed &&
 						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS
 					) {
@@ -4458,6 +4470,21 @@ export function createSyntheticToolResultMessage(
 		isError: true,
 		timestamp: Date.now(),
 	};
+}
+
+/**
+ * Tool-call ids the results trailing the last assistant turn in `messages` answer.
+ * A failed turn whose call was already answered out of band must not be paired
+ * with a second, contradictory "not executed" placeholder.
+ */
+function toolCallIdsAnsweredAfterTurn(messages: readonly AgentMessage[]): Set<string> {
+	const answered = new Set<string>();
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message.role === "assistant") break;
+		if (message.role === "toolResult") answered.add(message.toolCallId);
+	}
+	return answered;
 }
 
 /**

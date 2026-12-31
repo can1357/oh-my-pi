@@ -485,6 +485,8 @@ type PendingRetryError = {
 	recovery: AssistantRetryRecoveryKind;
 	attempt: number;
 	note: string;
+	/** A completed tool result must stay paired with this turn however the retry saga ends. */
+	hasCompletedToolWork: boolean;
 };
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -1397,7 +1399,7 @@ export class TurnRecovery {
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
-		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
+		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; preserveFailedTurn: boolean },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
@@ -1413,6 +1415,7 @@ export class TurnRecovery {
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
+			hasCompletedToolWork: options.preserveFailedTurn && this.#hasCompletedToolResults(message),
 		});
 	}
 
@@ -1436,7 +1439,15 @@ export class TurnRecovery {
 			}
 			if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
 			let retryRecovery: AssistantRetryRecovery;
-			if (completion.status === "recovered") {
+			// Completed tool work outlives the saga: a later attempt that fails (or a
+			// spent retry budget) must not drop the calls and results already done.
+			if (pending.hasCompletedToolWork) {
+				retryRecovery = {
+					kind: "auto-retry",
+					status: "continued",
+					attempt: pending.attempt,
+				};
+			} else if (completion.status === "recovered") {
 				retryRecovery = {
 					kind: "auto-retry",
 					status: "recovered",
@@ -1466,7 +1477,7 @@ export class TurnRecovery {
 			retryErrors.push({
 				entryId: entry.id,
 				persistenceKey: pending.persistenceKey,
-				note: retryRecovery.note,
+				note: pending.note,
 				retryRecovery,
 			});
 		}
@@ -2431,6 +2442,30 @@ export class TurnRecovery {
 			unexecutedToolCallIds.add(candidate.toolCallId);
 		}
 		return unexecutedToolCallIds.size === emittedToolCallIds.size;
+	}
+
+	/** Whether a preserved turn has a real tool result whose side effects a retry must not repeat. */
+	#hasCompletedToolResults(message: AssistantMessage): boolean {
+		const toolCallIds = new Set<string>();
+		for (const block of message.content) {
+			if (block.type === "toolCall") toolCallIds.add(block.id);
+		}
+		if (toolCallIds.size === 0) return false;
+		const messages = this.#host.agent.state.messages;
+		const assistantIndex = this.#assistantIndex(messages, message);
+		if (assistantIndex < 0) return false;
+		for (let i = assistantIndex + 1; i < messages.length; i++) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant") break;
+			if (
+				candidate.role === "toolResult" &&
+				toolCallIds.has(candidate.toolCallId) &&
+				!isSyntheticToolResultMessage(candidate)
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -4274,7 +4309,12 @@ export class TurnRecovery {
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		await this.#recordPendingRetryError(message, id, {
+			switchedCredential,
+			switchedModel,
+			delayMs,
+			preserveFailedTurn,
+		});
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
