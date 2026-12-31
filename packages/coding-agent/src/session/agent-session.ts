@@ -6940,7 +6940,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// continue from where it stopped. Replay would duplicate committed text
 				// and a trailing assistant prefill is rejected.
 				maintenanceRoute("committed-text-stream-stall-continued");
+				// `message_end` gave `msg` out as a snapshot; `agent_pause` carries the loop's own copy.
+				if (fallbackAssistant) fallbackAssistant.retryRecovery = msg.retryRecovery;
 				endLoop({ continuing: true });
+				await this.#recovery.persistContinuedTurn(msg);
 				return;
 			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
