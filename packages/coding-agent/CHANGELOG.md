@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- `/move` suggestions are always alphabetical, and directories with more than eight matches show the first eight instead of an arbitrary subset ([#25200](https://github.com/can1357/oh-my-pi/issues/25200)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
