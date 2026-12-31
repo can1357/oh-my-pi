@@ -740,10 +740,17 @@ export class RpcShutdownCoordinator {
 	#tasks = new Set<Promise<void>>();
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
+	readonly #beforeDrain: () => void;
 	readonly #performShutdown: () => Promise<void>;
 
-	constructor(options: { isShutdownRequested: () => boolean; performShutdown: () => Promise<void> }) {
+	/** `beforeDrain` must release every tracked task that waits for something only `performShutdown` ends. */
+	constructor(options: {
+		isShutdownRequested: () => boolean;
+		beforeDrain: () => void;
+		performShutdown: () => Promise<void>;
+	}) {
 		this.#isShutdownRequested = options.isShutdownRequested;
+		this.#beforeDrain = options.beforeDrain;
 		this.#performShutdown = options.performShutdown;
 	}
 
@@ -765,6 +772,7 @@ export class RpcShutdownCoordinator {
 
 	/** Await every tracked task, including tasks tracked while draining. */
 	async drain(): Promise<void> {
+		this.#beforeDrain();
 		while (this.#tasks.size > 0) {
 			await Promise.allSettled(Array.from(this.#tasks));
 		}
@@ -3544,6 +3552,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// re-checks the request as each task settles.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
+		// `/reload` waits for the turn, which only the dispose below ends.
+		beforeDrain: () => session.dropQueuedReload(),
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
