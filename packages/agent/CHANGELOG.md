@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
 ### Fixed
 
+- Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
 
 ## [19.8.16] - 2026-12-29
