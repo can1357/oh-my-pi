@@ -10,7 +10,7 @@
  * (device-bound providers), exactly as the CLI sees them.
  *
  * Sub-verbs:
- *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>]` — boots the gateway against the configured broker.
+ *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>] [--session-memory=<MB>]` — boots the gateway against the configured broker.
  *   - `stdio` — serves the same routes as JSON lines on stdin/stdout with this omp's own credentials
  *     and model roles (`auth-gateway-stdio.ts`).
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
@@ -71,6 +71,8 @@ export interface AuthGatewayCommandArgs {
 		bind?: string;
 		regenerate?: boolean;
 		trustProxyHeaders?: boolean;
+		/** Megabytes of memory for conversations `serve` keeps between turns. */
+		sessionMemory?: number;
 		/**
 		 * Disable bearer-token auth on inbound requests. Useful when the gateway
 		 * is bound to loopback (the default `127.0.0.1:4000`) and you don't want
@@ -399,6 +401,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	if (flags.clients !== undefined && flags.noAuth) {
 		throw new Error("`--clients` needs bearer auth; drop `--no-auth`.");
 	}
+	if (flags.sessionMemory !== undefined && flags.sessionMemory < 1) {
+		throw new Error("--session-memory takes a positive number of megabytes");
+	}
 	const bind = flags.bind ?? DEFAULT_AUTH_GATEWAY_BIND;
 	const gatewayToken = flags.noAuth ? null : await ensureTokenFile(getTokenFilePath());
 	// Read before touching the broker, so a bad file fails the command at once.
@@ -472,6 +477,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		bind,
 		bearerTokens: gatewayToken ? [gatewayToken] : [],
 		trustProxyHeaders: flags.trustProxyHeaders,
+		sessionMemoryMb: flags.sessionMemory,
 		version: VERSION,
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),

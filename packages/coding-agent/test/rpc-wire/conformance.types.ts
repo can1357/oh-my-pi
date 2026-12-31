@@ -70,7 +70,13 @@ import type {
 import type * as Wire from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { SavedBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type {
+	ContextCategoryBreakdown,
+	ContextCategoryId,
+	ContextCategoryUsage,
+} from "@oh-my-pi/pi-coding-agent/session/context-view-model";
+import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
@@ -268,6 +274,8 @@ export type State = Assert<
 		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
 		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
+		modelPresets: Outbound<RpcSessionState["modelPresets"], Wire.ModelPresetsState>;
+		compactionBoundaries: Outbound<CompactionBoundaries, Wire.CompactionBoundaries>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;
@@ -289,6 +297,9 @@ export type State = Assert<
 		sessionStats: Outbound<SessionStats, Wire.SessionStats>;
 		sessionStatsTokens: Outbound<SessionStats["tokens"], Wire.TokenUsage>;
 		sessionCredits: Outbound<NonNullable<SessionStats["credits"]>, Wire.SessionCredits>;
+		contextBreakdown: Outbound<ContextCategoryBreakdown, Wire.ContextCategoryBreakdown>;
+		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
+		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;
@@ -298,9 +309,9 @@ export type State = Assert<
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
 		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
-		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;
+		btwHistoryTurn: Outbound<SavedBtwTurn, Wire.BtwHistoryTurn>;
 		logoutAccount: Outbound<LogoutAccount, Wire.LogoutAccount>;
-		btwStatuses: Same<BtwHistoryTurn["status"], Wire.BtwStatus>;
+		btwStatuses: Same<SavedBtwTurn["status"], Wire.BtwStatus>;
 		model: OutboundSubset<Model, Wire.ModelInfo>;
 		modelCost: OutboundSubset<Model["cost"], Wire.ModelCost>;
 		thinkingConfig: OutboundSubset<NonNullable<Model["thinking"]>, Wire.ThinkingConfig>;

@@ -75,6 +75,25 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+it("names the unset quick-cycle roles and tells the user where to assign them", async () => {
+	const t = createInputContext({
+		session: { settings: Settings.isolated(), cycleRoleModels: async () => undefined },
+	});
+	const settingsState = beginSettingsTest();
+	try {
+		await Settings.init({ inMemory: true });
+		await new InputController(t.ctx).cycleRoleModel();
+	} finally {
+		restoreSettingsTestState(settingsState);
+	}
+	const message = t.fn.showStatus.mock.calls.at(-1)?.[0];
+	expect(message).toContain("smol");
+	expect(message).toContain("slow");
+	expect(message).not.toContain("default");
+	expect(message).toContain("/model");
+	expect(message).toContain("Roles");
+});
+
 describe("focused subagent view slash commands", () => {
 	it("resumes the focused session for . and c", async () => {
 		for (const shortcut of [".", "c"]) {
@@ -162,7 +181,12 @@ describe("focused subagent view slash commands", () => {
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
 		const t = createFocused(
 			{
-				model: { provider: "anthropic", id: "claude-sonnet", reasoning: true },
+				model: {
+					provider: "anthropic",
+					id: "claude-sonnet",
+					reasoning: true,
+					thinking: { efforts: ["low", "medium", "high"] },
+				},
 				getAvailableEffortSelectors: () => ["off", "auto", "low", "medium", "high"],
 				setThinkingLevel: vi.fn(),
 			},

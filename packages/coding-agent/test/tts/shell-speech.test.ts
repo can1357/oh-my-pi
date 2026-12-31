@@ -230,6 +230,7 @@ describe("say through the session's speech setup", () => {
 		const { host, services } = await cloudHost("xai", `${xai.provider}/${xai.id}`);
 		services.cloudAnswer = () => ({
 			audio: encodeWav(new Float32Array([0, 0.5, -0.5]), 16_000),
+			format: "wav",
 			mimeType: "audio/wav",
 			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
 		});
