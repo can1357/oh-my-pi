@@ -342,6 +342,30 @@ fn an_orphan_in_a_tracked_job_ends_with_the_job() {
 	assert_eq!(settle(&mut r, 1_000), Settled::Idle);
 }
 
+// Failure mode: the foreground work a trap runs (a subshell, a nested shell)
+// is ended with the shell that trapped, so a partial log is left behind when
+// that shell is orphaned mid-trap. A loop the trap backgrounds is still ended
+// once the trap is done.
+#[test]
+fn a_running_traps_foreground_work_outlives_its_shell() {
+	for arm in ["trap cl EXIT", "trap cl TERM; kill -TERM $BASHPID"] {
+		for body in [
+			"( for i in 1 2; do delay; echo \"$i\" >>/out; done )",
+			"bash -c 'for i in 1 2; do delay; echo \"$i\" >>/out; done'",
+		] {
+			let src = format!(
+				"cl() {{ echo start >>/out; while :; do :; done & {body}; echo end >>/out; }}; ( ( \
+				 {arm} ) & while [[ ! -s /out ]]; do delay; done )"
+			);
+			let mut r = rig(true, &Signals::default());
+			assert_eq!(run(&mut r, &src), 0, "{src}");
+			assert_eq!(settle(&mut r, 1_000), Settled::Idle, "{src}");
+			let read = run(&mut r, "[[ $(</out) == $'start\\n1\\n2\\nend' ]]");
+			assert_eq!(read, 0, "{src}");
+		}
+	}
+}
+
 // Failure mode: the default engine (bash's behavior, obash) ends orphaned
 // jobs.
 #[test]
