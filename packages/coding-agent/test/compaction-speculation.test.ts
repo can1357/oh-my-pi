@@ -90,6 +90,7 @@ describe("async speculative compaction", () => {
 
 	type HostOptions = {
 		asyncEnabled?: boolean;
+		prePromptTokens?: number;
 		methodOrder?: CompactionMethod[];
 		experimental?: boolean;
 		recoveryTools?: boolean;
@@ -108,6 +109,7 @@ describe("async speculative compaction", () => {
 
 	function createMaintenance({
 		asyncEnabled = true,
+		prePromptTokens,
 		methodOrder = ["soft"],
 		experimental = false,
 		recoveryTools = true,
@@ -135,6 +137,7 @@ describe("async speculative compaction", () => {
 			providerSessionState: new Map(),
 			model: () => model,
 			promptGeneration: () => 0,
+			getContextBreakdown: () => (prePromptTokens === undefined ? undefined : { usedTokens: prePromptTokens }),
 			hasExperimentalContextRolloverTools: () => recoveryTools,
 			queueExperimentalContextNotesReminder: () => events.push("notes-reminder"),
 			sessionId: () => sessionManager.getSessionId(),
@@ -363,7 +366,7 @@ describe("async speculative compaction", () => {
 	it.each([THRESHOLD - 1_000, THRESHOLD + 1_000])(
 		"does not start a summary after a final print answer at %i tokens",
 		async input => {
-			maintenance = createMaintenance({ printMode: true });
+			maintenance = createMaintenance({ printMode: true, prePromptTokens: THRESHOLD + 1_000 });
 			const compact = stubCompact();
 			const answer = assistantMessage("Done.", model);
 			answer.usage.totalTokens = input;
@@ -371,12 +374,30 @@ describe("async speculative compaction", () => {
 			await maintenance.speculationCompletion();
 			expect(compact).not.toHaveBeenCalled();
 
-			// A later threshold pass still commits a summary.
-			await runThreshold();
-			expect(lastCompaction()?.summary).toBe("summary 1");
+			await maintenance.runPrePromptCompactionIfNeeded([userMessage("Continue.")]);
+			await waitForState("armed");
 			expect(compact).toHaveBeenCalledTimes(1);
 		},
 	);
+
+	it("recovers from a failed compaction between print prompts without summarizing the final answer", async () => {
+		maintenance = createMaintenance({ printMode: true, asyncEnabled: false, prePromptTokens: THRESHOLD + 1_000 });
+		const compact = stubCompact(n => (n === 1 ? { summary: "expanding summary ".repeat(20_000) } : {}));
+		const high = assistantMessage("Large answer", model);
+		high.usage.totalTokens = THRESHOLD + 1_000;
+		expect((await maintenance.checkCompaction(high)).automaticContinuationBlocked).toBe(true);
+		cfgCompactionAsyncEnabled.override(maintenanceSettings, true);
+		await maintenance.runPrePromptCompactionIfNeeded([userMessage("Try again.")]);
+		expect(maintenance.speculationState).toBe("idle");
+
+		const recovered = assistantMessage("Done.", model);
+		recovered.usage.totalTokens = 39_000;
+		await maintenance.checkCompaction(recovered);
+		expect(compact).toHaveBeenCalledTimes(1);
+		await maintenance.runPrePromptCompactionIfNeeded([userMessage("Continue.")]);
+		await waitForState("armed");
+		expect(compact).toHaveBeenCalledTimes(2);
+	});
 
 	it("commits an already prepared summary when a print answer crosses the threshold", async () => {
 		maintenance = createMaintenance({ printMode: true });
