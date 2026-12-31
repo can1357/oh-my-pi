@@ -445,6 +445,43 @@ describe("AgentSession message pipeline", () => {
 		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
 	});
 
+	it("keeps a half-received secret placeholder out of side-turn thinking when the turn fails, but delivers finished thinking whole", async () => {
+		const obfuscator = makeSideObfuscator();
+		const placeholder = obfuscator.obfuscate(sideSecret);
+		const thinkingOf = async (chunks: string[], fails: boolean) => {
+			const message: AssistantMessage = {
+				...createAssistantMessage(""),
+				content: [{ type: "thinking", thinking: chunks.join("") }],
+			};
+			const session = makeSession({
+				obfuscator,
+				sideStreamFn: () => {
+					const stream = new AssistantMessageEventStream();
+					for (const delta of chunks)
+						stream.push({ type: "thinking_delta", contentIndex: 0, delta, partial: message });
+					if (fails) stream.push({ type: "error", reason: "error", error: { ...message, stopReason: "error" } });
+					else stream.push({ type: "done", reason: "stop", message });
+					return stream;
+				},
+			});
+			let thinking = "";
+			const turn = session.runEphemeralTurn({
+				promptText: "Question?",
+				onThinkingDelta: delta => {
+					thinking += delta;
+				},
+			});
+			if (fails) await expect(turn).rejects.toThrow();
+			else await turn;
+			return thinking;
+		};
+		expect(await thinkingOf(["Using ", placeholder.slice(0, -3)], true)).toBe("Using ");
+		expect(await thinkingOf(["Using ", placeholder.slice(0, -3), placeholder.slice(-3)], false)).toBe(
+			`Using ${placeholder}`,
+		);
+		expect(await thinkingOf(["The pid is $"], false)).toBe("The pid is $");
+	});
+
 	/** Records an abortable side stream; abort ends it with an `aborted` error. */
 	function abortableSideStream() {
 		const started = Promise.withResolvers<void>();
