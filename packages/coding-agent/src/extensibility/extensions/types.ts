@@ -2759,7 +2759,7 @@ export interface ProviderModelConfig {
 	input: Model["input"];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
-	/** Service tiers the endpoint accepts; `flex` and `priority` enable `/slow` and `/fast` on Gemini API models. */
+	/** `flex` and `priority` enable `/slow` and `/fast` on a Gemini API model; see `docs/models.md` for other APIs. */
 	serviceTiers?: Model["serviceTiers"];
 	/** Cost per million tokens. */
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };

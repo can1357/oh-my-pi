@@ -141,11 +141,26 @@ describe("/slow", () => {
 		const flex = createSession("gateway", "google-generative-ai", undefined, ["flex", "priority"]);
 		await slow(flex, "on");
 		expect(flex.serviceTierByFamily).toEqual({ google: "flex" });
-
-		const priorityOnly = createSession("gateway", "google-generative-ai", undefined, ["priority"]);
-		expect(await slow(priorityOnly, "on")).toContain("no slow mode");
-		expect(priorityOnly.serviceTierByFamily).toEqual({});
 	});
+
+	it.each([
+		["google-vertex", "google-vertex", undefined],
+		["gateway", "google-generative-ai", ["priority"]],
+	] as const)(
+		"cannot turn on for %s without flex, but off clears a flex tier set on another model",
+		async (...row) => {
+			const [provider, api, serviceTiers] = row;
+			const session = createSession(provider, api, undefined, serviceTiers && [...serviceTiers]);
+			expect(await slow(session, "on")).toContain("no slow mode");
+			expect(session.serviceTierByFamily).toEqual({});
+
+			session.setServiceTierFamily("google", "flex");
+			expect(session.isSlowModeEnabled()).toBe(false);
+			expect(slowModeValue(session)).toBe("off");
+			expect(await slow(session, "off")).not.toContain("no slow mode");
+			expect(session.serviceTierByFamily).toEqual({});
+		},
+	);
 
 	it.each([
 		["anthropic", "anthropic-messages", true, true, "global"],

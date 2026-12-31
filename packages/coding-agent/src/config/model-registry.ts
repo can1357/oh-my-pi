@@ -6926,7 +6926,7 @@ export interface ProviderConfigInput {
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
-		/** Service tiers the endpoint accepts (see `Model.serviceTiers`). */
+		/** Service tiers the model offers (see `Model.serviceTiers`). */
 		serviceTiers?: Model<Api>["serviceTiers"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;

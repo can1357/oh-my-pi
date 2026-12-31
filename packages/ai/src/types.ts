@@ -298,7 +298,8 @@ export function resolveModelServiceTier(
  * omitting `service_tier` is identical to requesting `auto`, and the Codex
  * (ChatGPT OAuth) endpoint rejects an explicit `auto` outright. OpenAI /
  * OpenAI-Codex accept every other {@link ServiceTier}; Google (Gemini API +
- * Vertex) and OpenRouter accept `flex`/`priority`; Fireworks Serverless
+ * Vertex) and OpenRouter accept `flex`/`priority`; a Gemini API model on a
+ * custom provider accepts those of the two it lists; Fireworks Serverless
  * realizes only its Priority serving path. Anthropic is absent because it
  * realizes `priority` via `speed: "fast"`.
  *
@@ -352,7 +353,9 @@ export function shouldSendServiceTier(
 		return serviceTier === "flex" || serviceTier === "priority";
 	}
 	if (typeof target === "object" && advertisesGoogleTiers(target)) {
-		return (serviceTier === "flex" || serviceTier === "priority") && target.serviceTiers!.includes(serviceTier);
+		return (
+			(serviceTier === "flex" || serviceTier === "priority") && target.serviceTiers?.includes(serviceTier) === true
+		);
 	}
 	// Vertex realizes only priority (via header); flex has no documented control.
 	if (provider === "google-vertex" || provider === "fireworks") {
