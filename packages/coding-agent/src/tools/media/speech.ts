@@ -60,7 +60,7 @@ import {
 	snapToNumericEnum,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { resolveMediaRoute, roleProviders } from "./role-routing";
+import { type MediaRoute, resolveMediaRoute, roleProviders, roleRoutes } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
@@ -3137,46 +3137,43 @@ function selectTarget(
 	return { kind: "hosted", id: hostedId };
 }
 
-/** The target of an explicit `selector`, else of a role that names more than catalog models; otherwise undefined. */
-function routedTarget(
-	selector: string | undefined,
-	action: "speak" | "transcribe",
-	params: Params,
-	available: MediaAvailability,
-	ctx: MediaContext,
-	settingsInstance: Settings,
-): SpeechTarget | undefined {
-	const routeCtx = { ...ctx, settings: settingsInstance };
-	const route = resolveMediaRoute(`speech.${action}`, { ...params, model: selector }, available, routeCtx);
-	if (route?.kind === "extension") return { kind: "hosted", id: route.model, client: route.client };
-	const chosen = route?.model ?? selector;
-	return chosen === undefined ? undefined : selectTarget(chosen, action, available, ctx, settingsInstance);
-}
-
 /**
- * What to try for a request, best first: only an explicit `selector`, else the role's target and then `defaults`.
- * `refusal` says why the role itself cannot run; what may stand in for it is in `targets`.
+ * What to try for a request, best first: only an explicit `selector`, else every entry of the role and its fallback
+ * chain, then `defaults`. `refusal` is why a job model among the entries cannot run.
  */
 function chooseTargets(
 	selector: string | undefined,
 	action: "speak" | "transcribe",
-	params: Params,
 	available: MediaAvailability,
 	ctx: MediaContext,
 	settingsInstance: Settings,
 	defaults: () => SpeechTarget[],
 ): { targets: SpeechTarget[]; refusal?: ToolError } {
-	let first: SpeechTarget | undefined;
-	try {
-		first = routedTarget(selector, action, params, available, ctx, settingsInstance);
-	} catch (error) {
-		if (selector !== undefined || !(error instanceof ToolError)) throw error;
-		return { targets: defaults(), refusal: error };
+	const op = `speech.${action}`;
+	const routeCtx = { ...ctx, settings: settingsInstance };
+	const toTarget = (route: MediaRoute): SpeechTarget =>
+		route.kind === "extension"
+			? { kind: "hosted", id: route.model, client: route.client }
+			: selectTarget(route.model, action, available, ctx, settingsInstance);
+	if (selector !== undefined) {
+		const route = resolveMediaRoute(op, { model: selector }, available, routeCtx);
+		return { targets: [toTarget(route ?? { kind: "catalog", model: selector })] };
 	}
-	if (!first) return { targets: defaults() };
-	if (selector !== undefined) return { targets: [first] };
-	const label = targetLabel(first);
-	return { targets: [first, ...defaults().filter(target => targetLabel(target) !== label)] };
+	const { routes, refusal } = roleRoutes(op, available, routeCtx);
+	const listed = new Map<string, SpeechTarget>();
+	for (const route of routes) {
+		try {
+			const target = toTarget(route);
+			listed.set(targetLabel(target), target);
+		} catch (error) {
+			// An entry this action cannot use, such as a cloud model in offline mode, is passed over.
+			if (!(error instanceof ToolError)) throw error;
+		}
+	}
+	const others = defaults().filter(target => !listed.has(targetLabel(target)));
+	const configured = settingsInstance.getModelRole(action === "speak" ? "speech" : "dictation")?.trim();
+	// The fallback chain of an unset role follows the default model it is a fallback for.
+	return { targets: configured ? [...listed.values(), ...others] : [...others, ...listed.values()], refusal };
 }
 
 /**
@@ -3339,13 +3336,11 @@ async function runSpeak(
 	const text = textValue;
 	const opts = parseCommonOptions(params, outputPath);
 	const selector = readString(params, "model");
-	const chosen = chooseTargets(selector, "speak", params, available, ctx, settingsInstance, () =>
+	const chosen = chooseTargets(selector, "speak", available, ctx, settingsInstance, () =>
 		defaultSpeakTargets(settingsInstance, ctx, opts, available),
 	);
 	let { targets } = chosen;
 	if (selector === undefined && opts.referenceAudio !== undefined) {
-		// An extension that cannot run now says why: another service never gets its request.
-		if (chosen.refusal) throw chosen.refusal;
 		let cloning: SpeechTarget | undefined;
 		if (hasExplicitRole(settingsInstance, "speech")) {
 			for (const target of targets) {
@@ -3360,6 +3355,8 @@ async function runSpeak(
 		if (cloning) {
 			targets = [cloning];
 		} else {
+			// A listed extension that cannot run now says why: another service does not get its request.
+			if (chosen.refusal) throw chosen.refusal;
 			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
 			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
 		}
@@ -3428,7 +3425,7 @@ async function runTranscribe(
 	}
 	const options = parseSttOptions(params);
 	const selector = readString(params, "model");
-	const { targets, refusal } = chooseTargets(selector, "transcribe", params, available, ctx, settingsInstance, () =>
+	const { targets, refusal } = chooseTargets(selector, "transcribe", available, ctx, settingsInstance, () =>
 		defaultTranscribeTargets(settingsInstance, ctx, options, available),
 	);
 	if (targets.length === 0) throw refusal ?? noTargetError("dictation", settingsInstance);

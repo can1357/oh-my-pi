@@ -1344,6 +1344,32 @@ describe("media.image extension providers", () => {
 		expect(seen).toHaveLength(0);
 	});
 
+	it("moves from failing catalog models to the entry the role lists next", async () => {
+		const models = ["first", "second"].map(name => catalogModel(name, "picture", "openai-images"));
+		const requests: string[] = [];
+		const { modelRegistry } = await extensionContext(Settings.isolated());
+		const ctx = roleContext(
+			Settings.isolated({
+				modelRoles: { image: "first/picture" },
+				"retry.fallbackChains": { image: ["second/picture", "acme/still"] },
+			}),
+			models,
+			async input => {
+				requests.push(new URL(String(input)).hostname);
+				return new Response("overloaded", { status: 503 });
+			},
+		);
+		ctx.modelRegistry.registerProvider("acme", {
+			apiKey: "sk-acme",
+			mediaJobs: modelRegistry.getProviderMediaJobs("acme"),
+		});
+		const available: MediaAvailability = { ...ROLE_ONLY, extensionJobs: ["image"] };
+		const result = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, available, ctx);
+		expect(result.details.model).toBe("acme/still");
+		expect([...new Set(requests)]).toEqual(["first.example", "second.example"]);
+		expect(jobs).toHaveLength(1);
+	});
+
 	it("lets an explicit model win over the role in both directions", async () => {
 		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
 		const params = { prompt: "a fox", outputPath: outputPath() };

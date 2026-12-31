@@ -15,7 +15,7 @@ import { resolveReadPath } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { type HealResult, leaves, type RootSchema, type SchemaNode } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { resolveMediaRoute, roleProviders } from "./role-routing";
+import { resolveMediaRoute, roleProviders, roleRoutes } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -2501,6 +2501,26 @@ export async function runMediaImageAction(
 	const route = resolveMediaRoute(`image.${activeAction}`, { model: activeRequest.model }, available, ctx);
 	if (route?.kind === "extension") {
 		return runHostedImage(activeAction, activeRequest, route.model, callId, ctx, signal, route.client);
+	}
+	if (route?.kind === "catalog" && activeRequest.model === undefined) {
+		// The role lists job models too, which the catalog's own chain does not know.
+		const failures: AggregateError[] = [];
+		for (const entry of roleRoutes(`image.${activeAction}`, available, ctx).routes) {
+			if (entry.kind !== "catalog") {
+				const client = entry.kind === "extension" ? entry.client : undefined;
+				return runHostedImage(activeAction, activeRequest, entry.model, callId, ctx, signal, client);
+			}
+			try {
+				return await runRoleBasedImage(activeAction, { ...activeRequest, model: entry.model }, ctx, callId, signal);
+			} catch (error) {
+				if (!(error instanceof AggregateError)) throw error;
+				failures.push(error);
+			}
+		}
+		throw new AggregateError(
+			failures.flatMap(({ errors }) => errors),
+			failures.map(({ message }) => message).join("\n"),
+		);
 	}
 	if (route) activeRequest = { ...activeRequest, model: route.model };
 

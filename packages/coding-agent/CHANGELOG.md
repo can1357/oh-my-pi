@@ -17,7 +17,7 @@
 - `media.video.gen` now uses `modelRoles.video` even when Stencil Cloud video is available ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 - `media.image` no longer falls back to a hosted `fal/` model when `modelRoles.image` cannot run, unless the role names Stencil Cloud ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 - `media.speech.speak` no longer falls back to xAI when `modelRoles.speech` cannot run, unless the role names xAI ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
-- `referenceAudio` now clones on the model `modelRoles.speech` names when that model can clone a voice ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- `referenceAudio` now clones on the first model of `modelRoles.speech` that can clone a voice, if there is one ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

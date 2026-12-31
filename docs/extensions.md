@@ -289,7 +289,7 @@ async function call(url: string, { apiKey, fetch, signal }: HookOptions, body?: 
 }
 
 pi.registerProvider("studio", {
-	apiKey: "STUDIO_API_KEY",
+	apiKey: process.env.STUDIO_API_KEY ? "STUDIO_API_KEY" : undefined,
 	mediaJobs: {
 		models: [
 			{
@@ -319,7 +319,7 @@ pi.registerProvider("studio", {
 - **Input:** omp fits options such as `duration` to `inputSchema`. Instead of `inputSchema`, a provider can have `schema(model, options)`, called when a model is first inspected or run. It also lets users name models missing from `models`.
 - **Jobs:** `status` is `queued`, `running`, `succeeded`, `failed` or `cancelled`. Each output has a public `url`, or `data` bytes when the download needs a key. A model without files returns `result`; a failed job says why in `error`.
 - **Optional hooks:** `upload(file, options)` returns the address to send for a local file; without it only URLs are accepted. Without `cancel(id, options)`, `media.job.cancel` is refused.
-- **Credentials:** models are offered only once the provider has a credential, unless `keyless: true` is set.
+- **Credentials:** models are offered only once the provider has a credential, unless `keyless: true` is set. Any registered `apiKey` counts as one, even the name of an unset variable, which would then be sent as the key itself. So pass `apiKey` only when the variable is set, as above. A provider that defines `models`, like the one below, must have an `apiKey` or `oauth`: register it only when the variable is set.
 - **Billing:** omp sends `submit` once, without `signal`. Only an error with `status: 401` repeats it, with another key, so throw 401 only if nothing ran. Any other 4xx except 408 also means nothing ran. After any other error, or no answer within two minutes, the agent is told that the job may still run and be billed, and no other model is tried.
 
 `speech` synthesizes the provider's `kind: "tts"` models, whose `api` can then be any string:
@@ -358,7 +358,7 @@ pi.registerProvider("studio-voice", {
 ```
 
 - `capabilities.formats` lists what it can return, its default first. `options` names what it reads out of `voice`, `language`, `speed`, `sampleRate`, `bitRate` and `instructions`; omp drops the rest and tells the agent. `maxChars` caps the text of one request.
-- An error with a numeric `status` lets the next model the `speech` role allows try, and 401 first refreshes the key. An error without `status` ends the request.
+- After an error with a numeric `status`, the next model the `speech` role allows is tried, even if the provider billed the failed request; 401 first refreshes the key. An error without `status` ends the request.
 - Only `media.speech.speak` uses this hook.
 
 #### Lending credentials

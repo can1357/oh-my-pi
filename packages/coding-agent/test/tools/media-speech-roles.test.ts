@@ -229,6 +229,59 @@ describe("speech role", () => {
 		expect(hostedJobs).toEqual([{ model: chatterbox, input: { text: "Hi", audio_url: sample } }]);
 	});
 
+	it.each<[name: string, role: string, chain: string[] | undefined]>([
+		["second, after a catalog model", "local/phonon-31m, acme/say", undefined],
+		["second, after a job model that cannot clone", "acme/plain, acme/say", undefined],
+		["in the fallback chain", "local/phonon-31m", ["acme/plain", "acme/say"]],
+		["in the fallback chain of an unset role", "", ["acme/say"]],
+	])("clones on the listed job model that can: %s", async (_name, speech, chain) => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		const [say] = jobs().models;
+		const inputSchema = { type: "object", required: ["text"], properties: { text: { type: "string" } } };
+		const plain = { id: "plain", name: "Plain", kind: "tts" as const, inputSchema };
+		register({ apiKey: "sk-acme", mediaJobs: jobs({ models: [plain, say!] }) });
+		const settings = roles(speech ? { speech } : {}, chain && { speech: chain });
+		const spoken = await run("speak", { text: "Hi", referenceAudio: await writeClip() }, settings, ["tts"]);
+		expect(spoken.model).toBe("acme/say");
+		expect(submitted.map(({ model }) => model)).toEqual(["say"]);
+		expect(requests).toEqual([]);
+	});
+
+	it("names why a listed job model cannot run instead of cloning on Stencil Cloud", async () => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		register({ mediaJobs: jobs() });
+		const settings = roles({ speech: "local/phonon-31m" }, { speech: ["acme/say"] });
+		const params = { text: "Hi", referenceAudio: await writeClip() };
+		await expect(run("speak", params, settings, ["tts"])).rejects.toThrow(/no credential/);
+		expect(requests).toEqual([]);
+	});
+
+	it("moves from a failing speech hook to the job model listed next, and stops once a job was sent", async () => {
+		const local = mockLocalSpeech();
+		register(
+			voice(async () => {
+				throw Object.assign(new Error("overloaded"), { status: 503 });
+			}),
+		);
+		register({ apiKey: "sk-studio", mediaJobs: jobs() }, "studio");
+		const inRole = await run("speak", { text: "Hi" }, roles({ speech: "acme/voice, studio/say" }));
+		const chained = { speech: ["studio/say", "local/phonon-31m"] };
+		const inChain = await run("speak", { text: "Hi" }, roles({ speech: "acme/voice" }, chained));
+		expect([inRole.model, inChain.model]).toEqual(["studio/say", "studio/say"]);
+
+		let attempts = 0;
+		const submit = async () => {
+			attempts++;
+			throw Object.assign(new Error("overloaded"), { status: 503 });
+		};
+		register({ apiKey: "sk-studio", mediaJobs: jobs({ submit }) }, "studio");
+		await expect(run("speak", { text: "Hi" }, roles({ speech: "acme/voice" }, chained))).rejects.toThrow(
+			/may still run and be billed/,
+		);
+		expect(attempts).toBe(1);
+		expect(local).not.toHaveBeenCalled();
+	});
+
 	it("lets an explicit catalog model override an extension role", async () => {
 		mockLocalSpeech();
 		register({ apiKey: "sk-acme", mediaJobs: jobs() });
@@ -360,6 +413,15 @@ describe("dictation role", () => {
 		expect((await run("transcribe", { audio }, roles({ dictation: model }))).model).toBe(model);
 		expect((await run("transcribe", { audio, model }, roles({ dictation: "acme/hear" }))).model).toBe(model);
 		expect(submitted).toEqual([]);
+	});
+
+	it("moves from a failing provider to the job model listed next", async () => {
+		await auth.credentials.set("openai", [{ type: "api_key", key: "sk-openai" }]);
+		registry = new ModelRegistry(auth);
+		register({ apiKey: "sk-acme", mediaJobs: jobs() });
+		const settings = roles({ dictation: "openai/gpt-4o-transcribe" }, { dictation: ["acme/hear"] });
+		expect((await run("transcribe", { audio: await writeClip() }, settings)).model).toBe("acme/hear");
+		expect(requests).toHaveLength(1);
 	});
 
 	it("transcribes on this device, with no other vendor, when the role cannot run or its request fails", async () => {

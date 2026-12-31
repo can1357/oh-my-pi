@@ -68,39 +68,25 @@ describe("media guide", () => {
 		expect(prelude(EMPTY).enabled?.()).toBe(false);
 	});
 
-	it("names no Stencil default when only an extension offers the kind", () => {
-		const topics = prelude({ ...EMPTY, extensionJobs: ["image", "video", "audio", "3d"] }).topics ?? {};
-		expect(topics.image).toMatch(/Pass `model` to `gen` and `edit` unless the user set the `image` role/);
-		expect(topics.image).not.toContain("Omit `model`");
-		expect(topics.video).toMatch(/Pass `model` unless the user set the `video` role/);
-		expect(topics.video).not.toContain("Omit `model`");
+	it("names no Stencil model for images and video when only an extension offers them", () => {
+		const topics = prelude({ ...EMPTY, extensionJobs: ["image", "video"] }).topics ?? {};
 		for (const [topic, action] of [
 			["image", "removeBg"],
 			["video", "lipsync"],
 		] as const) {
 			expect(topics[topic]).toContain(`media.${topic}.${action}(`);
-			expect(topics[topic]).toContain("always pass a `model`");
 			expect(topics[topic]).not.toContain("fal/");
 		}
-		for (const topic of ["audio", "mesh"]) {
-			expect(topics[topic]).toMatch(/`fal\/` models and defaults below do not apply.*Always pass a `model`/);
-		}
+		const besideOpenRouter = prelude({ ...EMPTY, openrouterVideo: true, extensionJobs: ["video"] }).topics?.video;
+		expect(besideOpenRouter).toContain("google/veo-3.1");
+		expect(besideOpenRouter).not.toContain("fal/");
 	});
 
-	it("keeps OpenRouter the video default beside an extension's models", () => {
-		const video = prelude({ ...EMPTY, openrouterVideo: true, extensionJobs: ["video"] }).topics?.video;
-		expect(video).toContain("Runs on OpenRouter (`google/veo-3.1` default");
-		expect(video).not.toContain("fal/");
-	});
-
-	it("keeps the Stencil defaults beside an extension's models", () => {
+	it("keeps the guides of a Stencil session when an extension offers the same kinds", () => {
 		const alone = prelude(HOSTED).topics ?? {};
 		const both = prelude({ ...HOSTED, extensionJobs: ["image", "video", "audio", "3d"] }).topics ?? {};
 		expect(both).toEqual(alone);
-		expect(alone.image).toContain("Omit `model` for the default image model");
-		expect(alone.video).toContain("text → `fal/veo3.1/fast`");
-		expect(alone.audio).not.toContain("do not apply");
-		expect(alone.mesh).not.toContain("do not apply");
+		for (const topic of ["image", "video", "audio", "mesh"]) expect(alone[topic]).toContain("fal/");
 	});
 
 	it("links every hosted namespace to instructions for each of its actions", () => {
