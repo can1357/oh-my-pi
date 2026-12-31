@@ -1898,13 +1898,12 @@ export class TurnRecovery {
 		const yieldAskController = new AbortController();
 		this.#yieldAskAbortController = yieldAskController;
 
-		const isSuperseded = (): boolean =>
+		const isCancelled = (): boolean =>
 			yieldAskController.signal.aborted ||
 			sessionSignal?.aborted === true ||
 			this.#host.abortInProgress() ||
 			this.#host.isDisposed() ||
-			this.#host.promptGeneration() !== generation ||
-			this.#host.hasQueuedMessages?.() === true;
+			this.#host.promptGeneration() !== generation;
 
 		const askSignal = sessionSignal
 			? AbortSignal.any([sessionSignal, yieldAskController.signal])
@@ -1931,7 +1930,7 @@ export class TurnRecovery {
 				clearTimeout(judgeTimeout);
 			}
 
-			if (isSuperseded()) return "superseded";
+			if (isCancelled() || this.#host.hasQueuedMessages?.()) return "superseded";
 			if (!verdict?.shouldExtract) return "pass";
 
 			const extractBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_EXTRACT_TIMEOUT_MS);
@@ -1952,7 +1951,7 @@ export class TurnRecovery {
 				clearTimeout(extractTimeout);
 			}
 
-			if (isSuperseded()) return "superseded";
+			if (isCancelled() || this.#host.hasQueuedMessages?.()) return "superseded";
 			if (!extractedForm) return "pass";
 
 			if (cfgAskNotify.get(this.#host.settings) !== "off") {
@@ -1995,11 +1994,11 @@ export class TurnRecovery {
 				return "pass";
 			}
 
-			if (isSuperseded()) return "superseded";
-			if (!answered) return "pass";
-
-			const formatted = formatYieldAskAnswer(extractedForm.form, answered);
-			if (!formatted) return "pass";
+			// Composer input cancels the dialog. Extension and collab messages can queue
+			// without closing it, so keep a submitted answer behind them as a follow-up.
+			if (isCancelled()) return "superseded";
+			const formatted = answered && formatYieldAskAnswer(extractedForm.form, answered);
+			if (!formatted) return this.#host.hasQueuedMessages?.() ? "superseded" : "pass";
 
 			this.#yieldAskCount++;
 			this.#host.agent.followUp({

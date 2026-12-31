@@ -294,13 +294,7 @@ describe("yield-to-ask pure contracts", () => {
 });
 
 describe("AgentSession yield-to-ask lifecycle", () => {
-	it("never marks the turn complete while classifying or showing the ask, then continues the same run on submit", async () => {
-		const dialogOpened = Promise.withResolvers<void>();
-		const dialogAnswer = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
-		let runActiveDuringDialog = false;
-		let agentEndsDuringDialog = -1;
-		let dialogTimeout: number | undefined = 999;
-
+	function mockApplyFixQuestion() {
 		const extracted = renderExtractedAskHtml({
 			kind: "form",
 			fields: [
@@ -323,6 +317,15 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 				scores: { ...POSITIVE_SCORES, asksGreenlight: 0.02, actionKind: "none" },
 			});
 		vi.spyOn(yieldToAsk, "extractYieldAskForm").mockResolvedValueOnce(extracted);
+	}
+
+	it("never marks the turn complete while classifying or showing the ask, then continues the same run on submit", async () => {
+		const dialogOpened = Promise.withResolvers<void>();
+		const dialogAnswer = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		let runActiveDuringDialog = false;
+		let agentEndsDuringDialog = -1;
+		let dialogTimeout: number | undefined = 999;
+		mockApplyFixQuestion();
 
 		const { session, events } = await createYieldAskHarness(
 			[
@@ -369,6 +372,45 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 							.join(""),
 			);
 		expect(userTexts).toContain("Apply the fix and run tests? → Apply fix and test");
+	});
+
+	it.each(["extension", "collab guest"])("delivers the submitted answer after a queued %s message", async source => {
+		mockApplyFixQuestion();
+		const content = "Check the failing build first.";
+		const { session, events } = await createYieldAskHarness(
+			[
+				{ content: ["Should I apply the fix and run tests?"], stopReason: "stop" },
+				{ content: ["Checked the build."], stopReason: "stop" },
+				{ content: ["Applied the fix and ran tests."], stopReason: "stop" },
+			],
+			{
+				formDialog: async () => {
+					if (source === "extension") {
+						await session.sendCustomMessage(
+							{ customType: "relay", content, display: true },
+							{ triggerTurn: true },
+						);
+					} else {
+						await session.promptCustomMessage(
+							{ customType: "collab-prompt", content, display: true, attribution: "user" },
+							{ streamingBehavior: "steer" },
+						);
+					}
+					return { data: { apply_fix: "apply" } };
+				},
+			},
+		);
+
+		await session.prompt("Find the bug.");
+		await session.waitForRunEnd();
+
+		expect(session.messages.slice(2)).toMatchObject([
+			{ role: "custom", content },
+			{ role: "assistant", stopReason: "stop" },
+			{ role: "user", content: [{ type: "text", text: "Apply the fix and run tests? → Apply fix and test" }] },
+			{ role: "assistant", stopReason: "stop" },
+		]);
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
 	});
 
 	it("lets the turn settle cleanly with no extra turn when the user cancels the extracted ask", async () => {
