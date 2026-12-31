@@ -38,7 +38,7 @@ print(transcript["text"])
 
 ## Selecting models
 
-Set `modelRoles` in `config.yml` to choose providers independently. Replace these example IDs with models your providers offer. A job provider registers the model and its kind; a URL alone does not teach omp a new wire format.
+Set `modelRoles` in `config.yml` to choose providers independently. Replace these example IDs with models your providers offer. An extension registers a job provider's models and their kinds, see [Media jobs and speech](../extensions.md#media-jobs-and-speech); a URL alone does not teach omp a new wire format.
 
 ```yaml
 modelRoles:
