@@ -178,6 +178,75 @@ describe("focused subagent view slash commands", () => {
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		"/path/to/file.c:77-120",
+		"/path/to/file.c:77-120 — what does this range do?",
+		"/path/to/file.c:77-120\n\n```c\nint main(void) { return 0; }\n```",
+	])("sends the path-like draft %p to the focused agent as a message, as the main session does", async text => {
+		const t = await submitFocused(text);
+		expect(t.view.prompt).toHaveBeenCalledTimes(1);
+		expect(t.view.prompt).toHaveBeenCalledWith(text, expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(t.ctx.showStatus).not.toHaveBeenCalledWith(
+			expect.stringContaining("That command runs in the main session"),
+			expect.anything(),
+		);
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("keeps an extension command gated to the main session, draft intact", async () => {
+		const t = createFocused(
+			{},
+			{},
+			{ extensionRunner: { getCommand: (name: string) => (name === "deploy" ? {} : undefined) } },
+		);
+		await t.submit("/deploy production");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("/deploy production");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("That command runs in the main session"),
+			expect.anything(),
+		);
+	});
+
+	it("keeps a custom command gated to the main session, draft intact", async () => {
+		const t = createFocused({}, {}, { customCommands: [{ command: { name: "release" } }] });
+		await t.submit("/release");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("/release");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("That command runs in the main session"),
+			expect.anything(),
+		);
+	});
+
+	it("keeps a skill command gated to the main session, draft intact", async () => {
+		const t = createFocused(
+			{},
+			{ skillCommands: new Map([["skill:research", { filePath: "/skills/research/SKILL.md" }]]) },
+			{},
+		);
+		await t.submit("/skill:research the topic");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("/skill:research the topic");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("That command runs in the main session"),
+			expect.anything(),
+		);
+	});
+
+	it.each(["!echo hi", "$ x = 1"])(
+		"keeps the local-exec draft %p gated to the main session, draft intact",
+		async text => {
+			const t = await submitFocused(text);
+			expect(t.view.prompt).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe(text);
+			expect(t.ctx.showStatus).toHaveBeenCalledWith(
+				expect.stringContaining("That command runs in the main session"),
+				expect.anything(),
+			);
+		},
+	);
+
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
 		const t = createFocused(
 			{

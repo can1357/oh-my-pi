@@ -2314,6 +2314,22 @@ export class InputController {
 		return builtin !== undefined && (builtin.allowArgs === true || !parsed.args);
 	}
 
+	/**
+	 * Whether a `/` draft resolves to a command the main session would run — a builtin
+	 * or alias, an extension or custom command, a prompt template, a file command, or a
+	 * skill — as opposed to prose that merely starts with `/`, like an absolute path.
+	 */
+	#resolvesToSlashCommand(text: string): boolean {
+		if (!text.startsWith("/")) return false;
+		const parsed = parseSlashCommand(text);
+		if (!parsed) return false;
+		return (
+			lookupBuiltinSlashCommand(parsed.name) !== undefined ||
+			isKnownSkillCommand(this.ctx, text) ||
+			this.#isKnownNonBuiltinSlashCommandToken(parsed.name)
+		);
+	}
+
 	/** Whether `text` invokes a registered extension command, which runs locally instead of prompting the model. */
 	#isLocalExtensionCommand(text: string): boolean {
 		const extensionCommandSpace = text.indexOf(" ");
@@ -2460,7 +2476,7 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		if (text && (isCommandDraft(text, richText) || this.#resolvesToSlashCommand(text))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
