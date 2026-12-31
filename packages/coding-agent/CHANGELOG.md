@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- `/restart` and `--restore` no longer load every past subagent transcript at once, which took gigabytes of memory in long sessions ([#25201](https://github.com/can1357/oh-my-pi/issues/25201)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

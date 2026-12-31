@@ -6,7 +6,7 @@
  * The parent's latest activation before this restore limits recovery to
  * subagents active since that boundary, including revivals registered before
  * a second crash; older interrupted work is not restarted.
- * Every persisted subagent transcript under the session ({@link collectSubSessions})
+ * Every persisted subagent transcript under the session ({@link listSubSessionFiles})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
  * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
  * more monitored turn as a background job of its parent: the lifecycle reviver
@@ -22,7 +22,7 @@
  * turn off as a process exit does, so a restart and a crash go on the same way.
  */
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
@@ -35,17 +35,20 @@ import {
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
-import { customSessionStorage } from "../session/session-storage";
-import { collectSubSessions } from "../session/sub-sessions";
+import { customSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import { listSubSessionFiles, loadSubSession } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
-import { readStepProgress } from "./steps";
+import { readStepProgress, type StepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
+
+/** How far a transcript's mtime may trail its messages: coarse timestamps, a file server's clock. */
+const MTIME_SLACK_MS = 60_000;
 
 function previousActivation(entries: readonly SessionEntry[]): { start: number; reactivated: Set<string> } | undefined {
 	let current = false;
@@ -76,6 +79,16 @@ function lastMessageTime(entries: readonly SessionEntry[]): number | undefined {
 		return Number.isFinite(timestamp) ? timestamp : undefined;
 	}
 	return undefined;
+}
+
+/** Whether `file` may hold a message newer than `start`, judged by its mtime; false when it is gone. */
+function writtenSince(file: string, start: number, storage: SessionStorage): boolean {
+	try {
+		return storage.statSync(file).mtimeMs + MTIME_SLACK_MS > start;
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
 }
 
 /** Where restored subagents' lifecycle and progress frames go, as a live run's do. */
@@ -115,7 +128,7 @@ interface Revival {
 	ref: AgentRef;
 	sessionFile: string;
 	init: PersistedSessionInit;
-	entries: readonly SessionEntry[];
+	steps: StepProgress | undefined;
 }
 
 /** The revivals `ownerId` spawned, keyed by its spawning call. */
@@ -143,21 +156,22 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const registry = AgentRegistry.global();
 	const storage = customSessionStorage(session.sessionManager.getStorage?.());
 	await ensurePersistedRoster(registry, sessionFile, storage);
-	const subSessions = await collectSubSessions(sessionFile, {
-		storage,
-		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
-	});
+	const onUnreadable = (key: string) => logger.warn("Subagent transcript unreadable; not restored", { key });
+	const statStorage = storage ?? new FileSessionStorage();
+	const files = await listSubSessionFiles(sessionFile, { storage });
 	// Parents first: a child's result is delivered to its parent's session.
-	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
+	files.sort((a, b) => a.key.split("/").length - b.key.split("/").length);
 	const revivals: Revival[] = [];
-	for (const key of keys) {
-		const sub = subSessions[key]!;
-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
+	// A long session has gigabytes of finished transcripts: read only those that can
+	// qualify, and hold no more than one at a time.
+	for (const found of files) {
+		const { key, agentId: id } = found;
+		const reactivated = previous.reactivated.has(id);
+		if (found.aborted || (!reactivated && !writtenSince(found.file, previous.start, statStorage))) continue;
+		const sub = await loadSubSession(found, { storage, onUnreadable });
+		if (!sub || !hasRestorableTurn(sub.entries)) continue;
 		const lastMessage = lastMessageTime(sub.entries);
-		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(sub.agentId))) {
-			continue;
-		}
-		const id = sub.agentId;
+		if (lastMessage === undefined || (lastMessage <= previous.start && !reactivated)) continue;
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
 		const expectedFile = path.resolve(sessionFile.slice(0, -6), `${key}.jsonl`);
@@ -172,7 +186,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
+		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, steps: readStepProgress(sub.entries) });
 	}
 	return revivals;
 }
@@ -188,9 +202,8 @@ async function startRevival(
 	revivals: readonly Revival[],
 	options: RestoreOptions,
 ): Promise<void> {
-	const { id, ref, sessionFile, init } = revival;
+	const { id, ref, sessionFile, init, steps } = revival;
 	const agentName = persistedAgentName(ref.displayName, init);
-	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
 	// Persist ownership before launching a revival: its transcript may remain
 	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
