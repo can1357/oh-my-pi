@@ -243,7 +243,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
 			expect(records.some(entry => entry.path === path.join(outside, "scratch.txt"))).toBe(false);
 			expect(await Bun.file(path.join(outside, "scratch.txt")).text()).toBe("scratch\n");
-			expect(records.filter(entry => entry.path.includes("/out/"))).toEqual([]);
+			expect(records.filter(entry => path.relative(root, entry.path).startsWith("out/"))).toEqual([]);
 			const notes = records.filter(entry => entry.path === path.join(root, "notes.md"));
 			expect(await journal.snapshots(notes)).toEqual([
 				{ agent: "Main", before: "one\ntwo\n", after: "one\ntwo\nthree\n" },
