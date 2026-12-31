@@ -1497,9 +1497,33 @@ describe("BtwController while working", () => {
 				ctx.sessionManager = manager;
 				await controller.askWhileWorking(said("first"));
 				await controller.askWhileWorking(said("second"));
-				showWorker();
-				await controller.start("");
-				main.turns[0]!.resolve(reply("First answer"));
+				const realUpsert = BtwHistoryStore.prototype.upsert;
+				const writeStarted = Promise.withResolvers<void>();
+				const writeGate = Promise.withResolvers<void>();
+				let switching: Promise<boolean> | undefined;
+				vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(function (
+					this: BtwHistoryStore,
+					record,
+				) {
+					writeStarted.resolve();
+					queueMicrotask(() => {
+						showWorker();
+						switching = controller.start("");
+					});
+					return writeGate.promise.then(() => realUpsert.call(this, record));
+				});
+				let promptCallsDuringSwitch: number;
+				try {
+					main.turns[0]!.resolve(reply("First answer"));
+					await writeStarted.promise;
+					for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+					promptCallsDuringSwitch = main.prompt.mock.calls.length;
+				} finally {
+					writeGate.resolve();
+				}
+				expect(switching).toBeDefined();
+				await switching;
+				expect(promptCallsDuringSwitch).toBe(0);
 				await main.secondTurn;
 				main.turns[1]!.resolve(reply("Second answer"));
 				await drain();
@@ -2565,22 +2589,31 @@ describe("BtwController while working", () => {
 				assistantMessage: answer,
 				messages: [lookup, result, answer],
 			}));
-		const ctx = makeCtx(fakeSession(turn as unknown as Turn));
-		setNative(ctx.shell, true);
-		const controller = track(new BtwController(ctx));
+		await withManager(async manager => {
+			const artifacts = manager.getArtifactsDir()!;
+			const main = fakeSession(turn as unknown as Turn);
+			const ctx = makeCtx(main);
+			ctx.sessionManager = manager;
+			setNative(ctx.shell, true);
+			const controller = track(new BtwController(ctx));
 
-		expect(await controller.start("What port does it use?")).toBe(true);
-		await controller.flush();
-		await drain();
-		const card = noteIn(ctx.shell);
-		card.press("btw-focus");
-		expect(await controller.submitFollowUp("And what host?")).toBe(true);
-		await controller.flush();
-		await drain();
+			expect(await controller.start("What port does it use?")).toBe(true);
+			await drain();
+			await controller.flush();
+			const worker = focusedSession(answering("Worker reply."), artifacts);
+			focus(ctx, worker);
+			expect(await controller.start("")).toBe(true);
+			Object.assign(ctx, { focusedAgentId: undefined, viewSession: main });
+			expect(await controller.start("")).toBe(true);
+			const [record] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			expect(await controller.startFollowUp(record!.id, "And what host?")).toBe(true);
+			await drain();
+			await controller.flush();
 
-		const history = turn.mock.calls[1]![0].history as Message[];
-		expect(history.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		expect(history[2]).toMatchObject({ toolCallId: "c1", content: [{ text: "port = 8080" }] });
+			const history = turn.mock.calls[1]![0].history as Message[];
+			expect(history.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+			expect(history[2]).toMatchObject({ toolCallId: "c1", content: [{ text: "port = 8080" }] });
+		});
 	});
 
 	it("marks a request main never took in back in the editor when main is stopped", async () => {
@@ -3073,6 +3106,26 @@ describe("BtwController inject", () => {
 		expect(moved).toBe(false);
 		expect(session.prompt).toHaveBeenCalledTimes(1);
 		expect(third.canInject()).toBe(true);
+
+		// Switching to a subagent view while extensions load still delivers to the original agent.
+		const fourth = await injecting();
+		const worker = injectSession(steeringTurn(), undefined, {
+			sessionManager: {
+				getLeafId: () => "worker-leaf",
+				getSessionId: () => "worker-session",
+				getArtifactsDir: () => undefined,
+				getCwd: () => os.tmpdir(),
+				ensureOnDisk: async () => {},
+			},
+		});
+		focus(ctx, worker);
+		await fourth.start("");
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+		load.resolve();
+		await drain();
+		expect(session.prompt).toHaveBeenCalledTimes(2);
+		expect(session.prompt).toHaveBeenLastCalledWith(steeringPrompt, expect.anything());
+		expect(worker.prompt).not.toHaveBeenCalled();
 	});
 
 	it("takes back a send the session drops, so the key is the one way to retry", async () => {
