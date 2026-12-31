@@ -8,7 +8,6 @@ import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type MessageFaceEnv, messageFace } from "../../../src/modes/interactive/messages";
 import {
 	ASIDE_STALE_MS,
 	ASIDE_STALE_TURNS,
@@ -24,7 +23,7 @@ import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -47,6 +46,7 @@ import {
 	setNative,
 } from "../../helpers/btw-ui";
 import { useSessionHarness } from "../../helpers/agent-session-8";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { waitFor } from "../../helpers/t-coding-agen-34";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
@@ -1679,38 +1679,75 @@ describe("BtwController while working", () => {
 		expect(folded.split("\n")).toHaveLength(1);
 	});
 
-	it("keeps a worker-homed agent's request out of the transcript that already shows it in a card", async () => {
+	it("keeps a focused worker's cloned request hidden while its card is shown or parked", async () => {
 		const pending = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
 		const prompt = mainPrompt();
-		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
-		const ctx = makeCtx(session);
+		const mainManager = SessionManager.inMemory(os.tmpdir());
+		const workerManager = SessionManager.inMemory(os.tmpdir());
+		const main = fakeSession(answering(), { sessionManager: mainManager });
+		const worker = fakeSession(turn as unknown as Turn, {
+			prompt,
+			isStreaming: true,
+			sessionManager: workerManager,
+		});
+		const ctx = createInteractiveModeContext({
+			session: main,
+			viewSession: worker,
+			sessionManager: mainManager,
+			focusedAgentId: "Worker",
+			settings: Settings.isolated(),
+		});
+		const workerView = ctx.viewSession;
+		Object.defineProperty(ctx, "viewSession", {
+			configurable: true,
+			get: () => (ctx.focusedAgentId === undefined ? ctx.session : workerView),
+		});
 		setNative(ctx.shell, true);
 		const controller = track(new BtwController(ctx));
+		const requestText = "Rotate the inert test token.";
+		const renderedRequestCount = () => renderTranscript(ctx).join("\n").split(requestText).length - 1;
 
 		expect(await controller.askWhileWorking(said("check the footer"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
-		turn.mock.calls[0]![0].onTextDelta?.("<inject>Check the footer.</inject>");
+		turn.mock.calls[0]![0].onTextDelta?.(`<inject>${requestText}</inject>`);
 		await until(() => prompt.mock.calls.length === 1);
-		const queued = session.queuedMessages.at(-1) as { details?: { asideId?: string } };
-		const asideId = queued.details?.asideId;
-		expect(typeof asideId).toBe("string");
-		consumeQueued(session);
+		const queued = worker.queuedMessages.at(-1) as { details?: { asideId?: string } };
+		expect(typeof queued.details?.asideId).toBe("string");
+		consumeQueued(worker);
 		await drain();
 		// A worker sends its messages back as structured clones: the copy carries the id, never the object.
 		const sent = { role: "custom", timestamp: 1, ...structuredClone(queued) } as AgentMessage;
 		const copy = structuredClone(sent) as AgentMessage;
 		expect(copy).not.toBe(sent);
-		const env = {} as MessageFaceEnv;
-		expect(messageFace(sent, env, { transcript: ctx.shell.transcript })).toBeUndefined();
-		expect(messageFace(copy, env, { transcript: ctx.shell.transcript })).toBeUndefined();
-		// A separate transcript without the card (e.g. Rewind) still shows the saved request.
-		expect(messageFace(sent, env, { transcript: new Transcript() })).toBeDefined();
-		// Another request's card does not stand in for this one.
-		const other = { ...structuredClone(sent), details: { asideId: "aside-other" } } as AgentMessage;
-		expect(messageFace(other, env, { transcript: ctx.shell.transcript })).toBeDefined();
-		pending.resolve(reply("<inject>Check the footer.</inject> On it."));
+		// The real focused-worker presenter must supply the transcript that owns the card.
+		expect(ctx.presentMessage(sent)).toBeUndefined();
+		expect(ctx.presentMessage(copy)).toBeUndefined();
+
+		const final = reply(`<inject>${requestText}</inject> On it.`);
+		pending.resolve(final);
+		await until(() => cardText(ctx, "check the footer").includes("On it."));
 		await controller.flush();
+		expect(renderedRequestCount()).toBe(1);
+
+		// End the run and detach the settled card, then park its view as a focus replay does.
+		worker.emit({ type: "agent_end", messages: final.messages });
+		await controller.dispose();
+		const parkedCard = noteIn(ctx.shell).block;
+		if (!parkedCard) throw new Error("Expected the aside card block");
+		Object.assign(ctx, { focusedAgentId: undefined });
+		ctx.shell.transcript.stage();
+		ctx.present(() => jsx("text", { text: "Main view" }));
+		ctx.shell.transcript.commit({ parkExcept: new Set() });
+		await controller.placeNotes();
+		expect(parkedCard.node.disposed).toBe(false);
+
+		// Unparking restores the original card; its cloned request still gets no standalone block.
+		Object.assign(ctx, { focusedAgentId: "Worker" });
+		ctx.shell.transcript.unpark();
+		expect(ctx.shell.transcript.shownBlocks()).toContain(parkedCard);
+		ctx.presentMessage(structuredClone(sent));
+		expect(renderedRequestCount()).toBe(1);
 	});
 
 	it("settles a card placed while its answer streams once its answer and request are final", async () => {

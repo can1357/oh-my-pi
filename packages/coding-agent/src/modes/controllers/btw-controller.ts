@@ -1013,7 +1013,7 @@ export class BtwController {
 		const kept: SideCardView[] = [];
 		for (const other of this.#cardOrder.peek()) {
 			if (other === card) continue;
-			if (this.#cardShown(other) || this.#returns(other) || other.focusedAgentId !== card.focusedAgentId) {
+			if (this.#cardMounted(other) || this.#returns(other) || other.focusedAgentId !== card.focusedAgentId) {
 				kept.push(other);
 				continue;
 			}
@@ -1188,6 +1188,11 @@ export class BtwController {
 	#cardShown(card: SideCardView, shown?: ReadonlySet<TranscriptBlock>): boolean {
 		if (!card.block) return false;
 		return shown ? shown.has(card.block) : untrack(this.ctx.shell.transcript.blocks).includes(card.block);
+	}
+
+	/** Whether its block still exists, including off-screen in a parked view. */
+	#cardMounted(card: SideCardView): boolean {
+		return card.block !== undefined && !card.block.node.disposed;
 	}
 
 	/** Takes a card away. */
@@ -1671,7 +1676,7 @@ export class BtwController {
 			for (const card of new Set([...this.#cards.values(), ...this.#cardOrder.peek()])) {
 				if (kept.has(card) || (!end && this.#requestFor(card.id))) continue;
 				if (card.detached) {
-					if (!this.#cardShown(card)) this.#dropCard(card);
+					if (!this.#cardMounted(card)) this.#dropCard(card);
 					continue;
 				}
 				if (card.sessionId !== this.#sessionManager.getSessionId()) this.#dropCard(card);

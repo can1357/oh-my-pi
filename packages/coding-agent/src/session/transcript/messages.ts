@@ -10,6 +10,7 @@ import type {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
 // The transcript's own message roles, known to every AgentMessage switch.
@@ -42,6 +43,18 @@ export interface BtwInjectDetails {
 	 * is matched by this id, never by object identity.
 	 */
 	asideId?: string;
+}
+
+/** Reads the string fields of a persisted or worker-supplied `btw-inject` details value. */
+export function readBtwInjectDetails(details: unknown): BtwInjectDetails | undefined {
+	if (!isRecord(details)) return undefined;
+	const agent = typeof details.agent === "string" ? details.agent : undefined;
+	const asideId = typeof details.asideId === "string" ? details.asideId : undefined;
+	if (agent === undefined && asideId === undefined) return undefined;
+	return {
+		...(agent === undefined ? {} : { agent }),
+		...(asideId === undefined ? {} : { asideId }),
+	};
 }
 
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";

@@ -355,11 +355,10 @@ export function forgetAsideCard(owner: object, asideId: string): void {
 	if (cards.size === 0) asideCards.delete(owner);
 }
 
-/** Whether a side card of `owner` already shows the `btw → main` request `message`: `owner` then draws nothing for it. */
-export function shownInAsideCard(message: { details?: unknown }, owner: object | undefined): boolean {
-	if (!owner) return false;
-	const asideId = (message.details as BtwInjectDetails | undefined)?.asideId;
-	return typeof asideId === "string" && (asideCards.get(owner)?.get(asideId)?.() ?? false);
+/** Whether a side card of `owner` already shows the request with these details: `owner` then draws nothing for it. */
+export function shownInAsideCard(details: BtwInjectDetails | undefined, owner: object | undefined): boolean {
+	if (!owner || !details?.asideId) return false;
+	return asideCards.get(owner)?.get(details.asideId)?.() ?? false;
 }
 
 /**
