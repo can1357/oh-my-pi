@@ -5,6 +5,12 @@
 ### Fixed
 
 - Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending, untouched lines now keep their own ending, and added or replaced lines still take the first one ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926))
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Embedded `tar -h` now archives circular directory symlinks as links instead of following them until the disk is full ([#25088](https://github.com/can1357/oh-my-pi/issues/25088), [#25257](https://github.com/can1357/oh-my-pi/pull/25257) by [@bengidev](https://github.com/bengidev)).
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 
 ## [19.9.1] - 2026-12-30

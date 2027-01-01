@@ -5,7 +5,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
-import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
+import { acpReservedNames, isAcpBuiltinShadowedName } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
 import type { SlashCommandHostFeature } from "./types";
@@ -53,11 +53,7 @@ export async function buildAvailableSlashCommands(
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
 		if (!command.handle) continue;
-		if (command.hostFeature && !hostFeatures[command.hostFeature]) {
-			// Still dispatched as a builtin, so no other command may be listed under its names.
-			for (const name of [command.name, ...(command.aliases ?? [])]) seenNames.add(name);
-			continue;
-		}
+		if (command.hostFeature && !hostFeatures[command.hostFeature]) continue;
 		let { subcommands } = command;
 		let hint = command.acpInputHint ?? command.inlineHint;
 		// As in its TUI completions, `/compact` names `spotlight` only where Spotlight may serve the session.
@@ -93,8 +89,9 @@ export async function buildAvailableSlashCommands(
 
 	const runner = session.extensionRunner;
 	if (runner) {
-		for (const command of runner.getRegisteredCommands(ACP_BUILTIN_RESERVED_NAMES)) {
-			if (isAcpBuiltinShadowedName(command.name)) continue;
+		const reserved = acpReservedNames(hostFeatures);
+		for (const command of runner.getRegisteredCommands(reserved)) {
+			if (isAcpBuiltinShadowedName(command.name, reserved)) continue;
 			appendCommand({
 				name: command.name,
 				description: command.description ?? "(extension command)",

@@ -1,6 +1,12 @@
 import { $which, isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
+import {
+	FORGE_NON_INTERACTIVE_ENV,
+	ForgeCliError,
+	type ForgeCliResult,
+	type ForgeCliSpec,
+	runForgeCli,
+} from "./forge-cli";
 
 /** Options shaping `gh` failure messages and output handling. */
 export interface GhCommandOptions {
@@ -27,10 +33,22 @@ const GH_SPEC: ForgeCliSpec = {
 	timeoutMs: GH_COMMAND_TIMEOUT_MS,
 };
 
-function formatGhFailure(args: readonly string[], stdout: string, stderr: string, options?: GhCommandOptions): string {
+/** The error for a failed `gh` call, with a code when its output names a reason callers act on. */
+function ghFailure(args: readonly string[], stdout: string, stderr: string, options?: GhCommandOptions): ToolError {
 	const message = (stderr || stdout).trim();
-	if (message.includes("gh auth login") || message.includes("not logged into any GitHub hosts")) {
-		return "GitHub CLI is not authenticated. Run `gh auth login`.";
+	// This message suggests `gh auth login` too, but signing in does not help a checkout hosted elsewhere.
+	if (message.includes("point to a known GitHub host")) {
+		return new ForgeCliError(
+			"No Git remote of this checkout is on a GitHub host that gh knows. For GitHub Enterprise, run `gh auth login --hostname <host>`.",
+			"no_repository",
+		);
+	}
+	if (
+		message.includes("gh auth login") ||
+		message.includes("not logged into any GitHub hosts") ||
+		message.includes("could not find any host configurations")
+	) {
+		return new ForgeCliError("GitHub CLI is not authenticated. Run `gh auth login`.", "signed_out");
 	}
 	if (
 		!options?.repoProvided &&
@@ -38,10 +56,18 @@ function formatGhFailure(args: readonly string[], stdout: string, stderr: string
 			message.includes("no git remotes found") ||
 			message.includes("unable to determine current repository"))
 	) {
-		return "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.";
+		return new ForgeCliError(
+			"GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.",
+			"no_repository",
+		);
 	}
-	if (message) return message;
-	return `GitHub CLI command failed: gh ${args.join(" ")}`;
+	// In GitHub Actions gh asks for a token instead of a login, and says how to pass it.
+	if (message.includes("set the GH_TOKEN environment variable")) return new ForgeCliError(message, "signed_out");
+	// gh's words when an environment variable names a host that no remote is on.
+	if (message.includes("none of the git remotes") || message.includes("set the GH_HOST environment variable")) {
+		return new ForgeCliError(message, "no_repository");
+	}
+	return new ToolError(message || `GitHub CLI command failed: gh ${args.join(" ")}`);
 }
 
 function describeGitHubApiError(value: unknown): string | undefined {
@@ -78,18 +104,12 @@ function parseGitHubApiErrorMessages(stdout: string): string[] {
 	return [...messages];
 }
 
-function formatGhJsonFailure(
-	args: readonly string[],
-	stdout: string,
-	stderr: string,
-	options?: GhCommandOptions,
-): string {
-	const rawMessage = (stderr || stdout).trim();
-	const fallback = formatGhFailure(args, stdout, stderr, options);
-	if (fallback !== rawMessage) return fallback;
-	const details = parseGitHubApiErrorMessages(stdout).filter(message => !fallback.includes(message));
-	if (details.length === 0) return fallback;
-	return `${fallback}\nGitHub details:\n${details.map(message => `- ${message}`).join("\n")}`;
+function ghJsonFailure(args: readonly string[], stdout: string, stderr: string, options?: GhCommandOptions): ToolError {
+	const failure = ghFailure(args, stdout, stderr, options);
+	if (failure instanceof ForgeCliError) return failure;
+	const details = parseGitHubApiErrorMessages(stdout).filter(message => !failure.message.includes(message));
+	if (details.length === 0) return failure;
+	return new ToolError(`${failure.message}\nGitHub details:\n${details.map(message => `- ${message}`).join("\n")}`);
 }
 
 /** The sanctioned `gh` CLI runner: non-interactive env, bounded capture, deadline. */
@@ -111,7 +131,7 @@ export const github = {
 	async json<T>(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<T> {
 		const result = await github.run(cwd, args, signal, { ...options, readOnly: true });
 		if (result.exitCode !== 0) {
-			throw new ToolError(formatGhJsonFailure(args, result.stdout, result.stderr, options));
+			throw ghJsonFailure(args, result.stdout, result.stderr, options);
 		}
 		if (!result.stdout) throw new ToolError("GitHub CLI returned empty output.");
 		try {
@@ -124,7 +144,7 @@ export const github = {
 	/** Run `gh` and return stdout as text. Throws on non-zero exit. */
 	async text(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<string> {
 		const result = await github.run(cwd, args, signal, options);
-		if (result.exitCode !== 0) throw new ToolError(formatGhFailure(args, result.stdout, result.stderr, options));
+		if (result.exitCode !== 0) throw ghFailure(args, result.stdout, result.stderr, options);
 		return result.stdout;
 	},
 };
