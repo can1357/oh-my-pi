@@ -119,6 +119,15 @@ export function resetCodexWebSocketAppendState(state: CodexWebSocketSessionState
 	state.lastResponseItems = undefined;
 }
 
+/** The first eligible request after the cooldown can open a fresh socket; no background reconnect. */
+export function isCodexWebSocketCoolingDown(state: CodexWebSocketSessionState): boolean {
+	return (
+		state.websocketCooldownMs !== undefined &&
+		state.lastFallbackAt !== undefined &&
+		Date.now() - state.lastFallbackAt < state.websocketCooldownMs
+	);
+}
+
 /** Current Codex transport selection and connection status for host diagnostics. */
 export interface OpenAICodexTransportDetails {
 	websocketPreferred: boolean;
@@ -195,7 +204,7 @@ export function getOpenAICodexTransportDetails(
 	return {
 		websocketPreferred,
 		lastTransport: state?.lastTransport,
-		websocketDisabled: state?.disableWebsocket ?? false,
+		websocketDisabled: state !== undefined && isCodexWebSocketCoolingDown(state),
 		websocketConnected: state?.connection?.isOpen() ?? false,
 		fallbackCount: state?.fallbackCount ?? 0,
 		canAppend: state?.canAppend ?? false,

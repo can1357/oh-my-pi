@@ -1870,6 +1870,242 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it("recovers from SSE with one full websocket request, then resumes image-free deltas", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: (socket, index) => (index === 0 ? failOnConnect(socket) : undefined),
+		});
+		const fetch = captureFetch();
+		using options = wsSession("ws-recover", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
+		const context = createCodexTestContext();
+		context.messages.push({
+			role: "user",
+			content: [{ type: "image", data: "AQIDBA==", mimeType: "image/png" }],
+			timestamp: start,
+		});
+		const { replies } = await runTurns(model, options, [context, "wait", "SSE only", "recover", "delta"], turn => {
+			clock.mockReturnValue(start + [0, 59_999, 60_000, 60_001, 60_002][turn]);
+			return turn === 2 ? { preferWebsockets: false } : {};
+		});
+		expect(replies.map(reply => reply.stopReason)).toEqual(["stop", "stop", "stop", "stop", "stop"]);
+		expect(fetch.requests).toHaveLength(3);
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("AQIDBA==");
+		expect(JSON.stringify(ws.requests[1]?.input)).not.toContain("AQIDBA==");
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketDisabled: false,
+			fallbackCount: 1,
+			canAppend: true,
+		});
+	});
+
+	function dropSocket(socket: MockWebSocket): void {
+		socket.readyState = MockWebSocket.CLOSED;
+		socket.emit("close", new CloseEvent("close", { code: 1006 }));
+	}
+
+	function recoverySession(onSend: Parameters<typeof installScriptedWebSocket>[0]) {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(onSend, {
+			onConnect: (socket, index) => (index === 0 ? failOnConnect(socket) : undefined),
+		});
+		const fetch = captureFetch();
+		const model = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
+		const context = createCodexTestContext();
+		context.messages.push({
+			role: "user",
+			content: [{ type: "image", data: "AQIDBA==", mimeType: "image/png" }],
+			timestamp: start,
+		});
+		return { ws, fetch, model, context, at: (ms: number) => clock.mockReturnValue(start + ms) };
+	}
+
+	it("reserves the only recovery upload before awaiting attestation", async () => {
+		const { ws, fetch, model, context, at } = recoverySession(dropSocket);
+		using options = wsSession("ws-probe-overlap", { fetch });
+		await runCodex(model, context, options);
+		at(60_000);
+		const started = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<undefined>();
+		vi.spyOn(codexAttestation, "getCodexAttestationHeader").mockImplementationOnce(() => {
+			started.resolve();
+			return resume.promise;
+		});
+		const probe = runCodex(model, context, options);
+		await started.promise;
+		try {
+			expect((await runCodex(model, context, options)).stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(1);
+			expect(fetch.requests).toHaveLength(2);
+		} finally {
+			resume.resolve(undefined);
+		}
+		expect((await probe).stopReason).toBe("stop");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("AQIDBA==");
+		expect(fetch.requests).toHaveLength(3);
+		expect(getOpenAICodexTransportDetails(model, options).fallbackCount).toBe(2);
+	});
+
+	it("replays a retryable provider error on a recovery probe only over SSE", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { ws, fetch, model, context, at } = recoverySession(socket => {
+			socket.sendJson({
+				type: "error",
+				code: "server_error",
+				message: "An error occurred while processing your request.",
+			});
+		});
+		using options = wsSession("ws-probe-provider-error", { fetch });
+		await runCodex(model, context, options);
+		at(60_000);
+		expect((await runCodex(model, context, options)).stopReason).toBe("stop");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("AQIDBA==");
+		expect(fetch.requests).toHaveLength(2);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			fallbackCount: 2,
+			websocketDisabled: true,
+		});
+	});
+
+	it("does not replay a probe provider error after streaming text", async () => {
+		const { ws, fetch, model, context, at } = recoverySession(socket => {
+			for (const event of codexResponseEvents({ text: "Partial" }).slice(0, 3)) socket.sendJson(event);
+			socket.sendJson({
+				type: "error",
+				code: "server_error",
+				message: "An error occurred while processing your request.",
+			});
+		});
+		using options = wsSession("ws-probe-committed", { fetch });
+		await runCodex(model, context, options);
+		at(60_000);
+		const result = await runCodex(model, context, options);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "Partial" }));
+		expect(ws.requests).toHaveLength(1);
+		expect(fetch.requests).toHaveLength(1);
+	});
+
+	it("restarts cooldown after a shared compaction probe drops even when binary input forbids replay", async () => {
+		const { ws, fetch, model, context, at } = recoverySession(dropSocket);
+		using options = wsSession("ws-probe-compaction", { fetch });
+		await runCodex(model, context, options);
+		at(60_000);
+		const compact = async () => {
+			const events = await openCodexCompactionEventStream(
+				model,
+				{
+					model: model.id,
+					input: [
+						{
+							type: "message",
+							role: "user",
+							content: [{ type: "input_image", image_url: "data:image/png;base64,AQIDBA==" }],
+						},
+						{ type: "compaction_trigger" },
+					],
+				},
+				{ ...options, isolateCompactionTransport: false, responsesLite: false, allowPostSendSseReplay: false },
+			);
+			for await (const _event of events) {
+				/* drain the stream */
+			}
+		};
+		await expect(compact()).rejects.toThrow(/websocket closed/i);
+		expect(fetch.requests).toHaveLength(1);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			fallbackCount: 2,
+			websocketDisabled: true,
+		});
+		await compact();
+		expect(ws.requests).toHaveLength(1);
+		expect(fetch.requests).toHaveLength(2);
+	});
+
+	it("releases the recovery claim on cancellation without extending cooldown", async () => {
+		const controller = new AbortController();
+		const { ws, fetch, model, context, at } = recoverySession((socket, request, index) => {
+			if (index === 0) controller.abort();
+			else replyWithAnswer(socket, request, index);
+		});
+		using options = wsSession("ws-probe-cancel", { fetch });
+		await runCodex(model, context, options);
+		at(60_000);
+		expect((await runCodex(model, context, { ...options, signal: controller.signal })).stopReason).toBe("aborted");
+		expect((await runCodex(model, context, options)).stopReason).toBe("stop");
+		expect(ws.requests).toHaveLength(2);
+		expect(fetch.requests).toHaveLength(1);
+		expect(getOpenAICodexTransportDetails(model, options).fallbackCount).toBe(1);
+	});
+
+	it.each([
+		["15000", 15_000, 30_000],
+		["300000", 300_000, 300_000],
+		["bad", 60_000, 120_000],
+		["0", 60_000, 120_000],
+		["600000", 300_000, 300_000],
+	] as const)("applies the initial websocket cooldown override %s", async (value, initial, next) => {
+		await withEnv({ PI_CODEX_WEBSOCKET_FALLBACK_COOLDOWN_MS: value }, async () => {
+			const { ws, fetch, model, context, at } = recoverySession(dropSocket);
+			using options = wsSession("ws-probe-config", { fetch });
+			for (const ms of [0, initial - 1, initial, initial + next - 1, initial + next]) {
+				at(ms);
+				expect((await runCodex(model, context, options)).stopReason).toBe("stop");
+				expect(ws.requests).toHaveLength(ms < initial ? 0 : ms < initial + next ? 1 : 2);
+			}
+		});
+	});
+
+	it("limits repeated failures to one websocket probe per window and caps the wait at five minutes", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetch = captureFetch();
+		using options = wsSession("ws-persistent-failure", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		for (const [attempt, seconds] of [0, 60, 180, 420, 720, 1020].entries()) {
+			const boundary = start + seconds * 1000;
+			if (attempt > 0) {
+				clock.mockReturnValue(boundary - 1);
+				expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+				expect(ws.sockets).toHaveLength(attempt);
+			}
+			clock.mockReturnValue(boundary);
+			expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(attempt + 1);
+		}
+		expect(fetch.requests).toHaveLength(11);
+	});
+
+	it("backs off failed websocket probes and resets the delay after a successful turn", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: (socket, index) => (index === 2 || index === 4 ? undefined : failOnConnect(socket)),
+		});
+		const fetch = captureFetch();
+		using options = wsSession("ws-backoff", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const turns = [0, 60_000, 120_000, 180_000, 240_000, 300_000];
+		for (const elapsed of turns) {
+			clock.mockReturnValue(start + elapsed);
+			expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+		}
+		expect(ws.sockets).toHaveLength(5);
+		expect(fetch.requests).toHaveLength(4);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketDisabled: false,
+			fallbackCount: 3,
+			lastTransport: "websocket",
+		});
+	});
+
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
