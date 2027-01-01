@@ -261,7 +261,12 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
-import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import {
+	expandSlashCommand,
+	type FileSlashCommand,
+	loadSlashCommands,
+	parseFileSlashInvocation,
+} from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
@@ -439,6 +444,7 @@ import type {
 	Prewalk,
 	PromptFollowUp,
 	PromptOptions,
+	CustomPromptOptions,
 	QueueSnapshot,
 	ResetSessionContextResult,
 	ResolvedRoleModel,
@@ -758,6 +764,7 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
+	type SleepPreventionMode,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
 	cfgPrewalkFrom,
@@ -836,6 +843,7 @@ import {
 } from "../utils/title-settings";
 import {
 	cfgArchiveEnabled,
+	cfgAsyncPrintWake,
 	cfgCommitEnabled,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
@@ -1194,16 +1202,6 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
-type CustomPromptOptions = Pick<
-	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
-> & {
-	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
-	keywordSource?: string;
-	queueChipText?: string;
-	queueOnly?: boolean;
-};
-
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1247,13 +1245,15 @@ const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
+/** How long an exit waits for a project move: one whose coordinator is gone never lets go of the session. */
+export const PROJECT_MOVE_EXIT_LIMIT_MS = 60_000;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
 /**
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
  * or `undefined` when the mode asks for no assertion at all.
  */
-export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system"): PowerAssertionOptions | undefined {
+export function powerAssertionOptions(mode: SleepPreventionMode): PowerAssertionOptions | undefined {
 	if (mode === "off") return undefined;
 	return {
 		reason: "omp agent session",
@@ -1530,6 +1530,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	/** Aborted by {@link abandonReloadWaits}. */
+	readonly #reloadWaitAbort = new AbortController();
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -1595,6 +1597,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
 	#turnSettledSinceUserInterrupt = false;
+	/** Background wakes compacting before their turn: an interrupt then stops the wake, not a settled turn. */
+	#wakeColdPasses = 0;
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
@@ -2491,6 +2495,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		delivery.commit();
 	}
 
+	/**
+	 * The cold-resume pass a background wake owes before its turn, or undefined when none is due. A failed
+	 * pass leaves the wake to go out uncompacted.
+	 */
+	#runWakeColdPass(): Promise<void> | undefined {
+		const generation = this.#promptGeneration;
+		const pass = this.#maintenance.runWakeColdResumeIfNeeded(() => this.#promptGeneration !== generation);
+		if (!pass) return undefined;
+		this.#wakeColdPasses++;
+		return pass
+			.then(
+				() => {},
+				error => logger.warn("Compaction before a background wake failed", { error: String(error) }),
+			)
+			.finally(() => {
+				this.#wakeColdPasses--;
+			});
+	}
+
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
 	#withPreludeGuide(delivered: AgentMessage[]): AgentMessage[] {
 		const guide = this.#tools.takeEvalPreludeGuide();
@@ -2592,15 +2615,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		const coldPass =
+			this.#workPoolYieldItems.length === 0 && !this.agent.state.isStreaming ? this.#runWakeColdPass() : undefined;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
-		void this.whenWorkPoolYieldSettled()
-			.then(() => {
+		void (coldPass ? coldPass.then(() => this.whenWorkPoolYieldSettled()) : this.whenWorkPoolYieldSettled())
+			.then(async () => {
+				if (coldPass) {
+					if (this.isSessionTransitioning) await this.waitForSessionTransition();
+					// The transcript these records were sent to was replaced: drop them with it.
+					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+					if (this.#promptGeneration !== generation) {
+						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						this.#irc.queueAside(records);
+						return;
+					}
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -3442,13 +3478,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
-				const observation =
-					this.#ircWakeTurnObserver && !this.#openTurnObservation
-						? this.#startTurnObservation(messages)
-						: undefined;
+				let observation: TurnObservation | undefined;
 				let turnError: unknown;
+				const promptGeneration = this.#promptGeneration;
+				const sessionGeneration = this.#sessionGeneration;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
+					const coldPass = this.#runWakeColdPass();
+					if (coldPass) {
+						await coldPass;
+						// Never wait for a transition here: its abort waits for this very flush. Disconnected
+						// (`/compact` is rewriting history), a fold would be neither saved nor drawn. Rejecting
+						// makes the job manager deliver again.
+						if (
+							this.#isDisposed ||
+							this.#unsubscribeAgent === undefined ||
+							this.isSessionTransitioning ||
+							this.#sessionGeneration !== sessionGeneration
+						) {
+							throw new Error("Session changed before the background delivery started its turn");
+						}
+						if (this.#promptGeneration !== promptGeneration) {
+							// Interrupted during the pass: keep the results for the next prompt.
+							this.#recordWithoutTurn(messages);
+							return;
+						}
+					}
+					if (this.#ircWakeTurnObserver && !this.#openTurnObservation) {
+						observation = this.#startTurnObservation(messages);
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -3926,6 +3984,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
+			printMode: config.printMode,
+			hasPendingPrintWake: () => cfgAsyncPrintWake.get(this.settings) && this.#wakeSources() !== undefined,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
@@ -4044,7 +4104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
-				this.#planReferenceSent = false;
+				this.resetPlanReferenceSent();
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
@@ -6940,7 +7000,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// continue from where it stopped. Replay would duplicate committed text
 				// and a trailing assistant prefill is rejected.
 				maintenanceRoute("committed-text-stream-stall-continued");
+				// `message_end` gave `msg` out as a snapshot; `agent_pause` carries the loop's own copy.
+				if (fallbackAssistant) fallbackAssistant.retryRecovery = msg.retryRecovery;
 				endLoop({ continuing: true });
+				await this.#recovery.persistContinuedTurn(msg);
 				return;
 			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
@@ -8514,12 +8577,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether {@link reloadAll} would wait before it starts, rather than run at once. */
 	get reloadWouldWait(): boolean {
+		return this.#queuedReload !== undefined || this.#reloadMustWait;
+	}
+
+	/** Whether the session is in no state for a reload to start: a turn, its aftermath, or another reload runs. */
+	get #reloadMustWait(): boolean {
 		return (
 			this.isStreaming ||
 			this.hasAdmittedSubmission ||
-			this.#postPromptTasks.size > 0 ||
 			this.#reloadGate !== undefined ||
-			this.#queuedReload !== undefined
+			this.#recovery.retryPromise !== undefined ||
+			this.#hasUnsettledWork
 		);
 	}
 
@@ -8541,6 +8609,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return promise;
 	}
 
+	/**
+	 * From now on, fails every {@link reloadAll} that would have to wait for the agent. For a host about to
+	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
+	 * A reload that already started, or finds the agent idle, finishes.
+	 */
+	abandonReloadWaits(): void {
+		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
+	}
+
 	async #runQueuedReload(
 		queued: { keepCache: boolean },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
@@ -8549,11 +8626,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
+			const dropped = this.#reloadWaitAbort.signal;
 			do {
-				await this.#reloadGate;
-				await this.waitForAdmittedSubmissions();
-				await this.waitForIdle();
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				// Dropping a reload cancels its wait, not one that can start right now.
+				if (dropped.aborted && !this.#reloadMustWait) break;
+				await untilAborted(dropped, async () => {
+					await this.#reloadGate;
+					await this.waitForAdmittedSubmissions();
+					await this.waitForIdle();
+				});
+			} while (this.#reloadMustWait);
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -9951,16 +10033,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainInFlightEventHandlers();
 			await this.#waitForPostPromptRecovery();
 			// An abort can finish (and schedule its drain) after the waits above returned.
-			if (
-				!this.agent.state.isStreaming &&
-				this.#inFlightEventHandlers.size === 0 &&
-				this.#abortUnwinds.size === 0 &&
-				this.#preparingSteers.size === 0 &&
-				this.#postPromptTasks.size === 0
-			) {
-				return;
-			}
+			if (!this.#hasUnsettledWork) return;
 		}
+	}
+
+	/** Whether {@link waitForIdle} still has a turn, or work a turn left behind, to wait for. */
+	get #hasUnsettledWork(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.#inFlightEventHandlers.size > 0 ||
+			this.#abortUnwinds.size > 0 ||
+			this.#preparingSteers.size > 0 ||
+			this.#postPromptTasks.size > 0
+		);
 	}
 	/** Stop todo reminders from starting extra turns in a single-shot print run. */
 	disableStopTimeTodoReminders(): void {
@@ -11119,6 +11204,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferenceSent = true;
 	}
 
+	/** Makes the approved plan due again: the next prompt carries it. */
+	resetPlanReferenceSent(): void {
+		this.#planReferenceSent = false;
+	}
+
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
@@ -11303,6 +11393,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get customCommands(): ReadonlyArray<LoadedCustomCommand> {
 		if (this.#mcpPromptCommands.length === 0) return this.#customCommands;
 		return [...this.#customCommands, ...this.#mcpPromptCommands];
+	}
+
+	/** Whether {@link prompt} runs `text` as an extension, custom, MCP prompt or file command, or a prompt template. */
+	hasSlashCommand(text: string): boolean {
+		const [name] = text.slice(1).split(" ", 1);
+		if (this.#extensionRunner?.getCommand(name)) return true;
+		if (this.customCommands.some(loaded => loaded.command.name === name)) return true;
+		if (this.#promptTemplates.some(template => template.name === name)) return true;
+		const file = parseFileSlashInvocation(text);
+		return file !== undefined && this.#slashCommands.some(command => command.name === file.name);
 	}
 
 	/** MCP prompt commands only, for command-list metadata. */
@@ -14134,6 +14234,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			const promptGeneration = this.#promptGeneration;
+			const coldPass = this.#runWakeColdPass();
+			if (coldPass) {
+				await coldPass;
+				if (this.#isDisposed) return false;
+				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
+					this.#requeueInterruptedWake(message, sessionGeneration);
+					return false;
+				}
+			}
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -14165,6 +14275,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
+	}
+
+	/**
+	 * Keep a message whose wake was interrupted before its turn: the stranded-aside path folds it into the
+	 * transcript after a user interrupt and wakes for it otherwise (once `/compact` reconnects). A session
+	 * transition settles first, detached because it may be waiting for the caller, and drops the message
+	 * when it replaced the transcript.
+	 */
+	#requeueInterruptedWake(message: CustomMessage, sessionGeneration: number): void {
+		if (!this.isSessionTransitioning && this.#sessionGeneration === sessionGeneration) {
+			// The caller's in-flight bracket drains it as it ends.
+			this.#irc.queueAside([message]);
+			return;
+		}
+		void (async () => {
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+			this.#irc.queueAside([message]);
+			this.#resumeStrandedIrcAsides();
+		})().catch(error => logger.warn("Requeueing an interrupted wake failed", { error: String(error) }));
 	}
 
 	/**
@@ -15757,7 +15887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun || this.#wakeColdPasses > 0) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
@@ -16475,6 +16605,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
 		this.#projectMoveScope?.adopt(paths);
+	}
+
+	/** Whether a project move holds this session, whose files must not be touched meanwhile. */
+	get isProjectMoving(): boolean {
+		return this.#projectMoveInput !== undefined;
+	}
+
+	/**
+	 * For a host about to exit: resolves once no project move holds this session. Rejects after a minute,
+	 * since a move whose coordinator is gone never lets go and must not keep the process alive.
+	 */
+	async waitForProjectMove(): Promise<void> {
+		while (this.#projectMoveInput) {
+			await withTimeout(
+				this.#projectMoveInput.promise,
+				PROJECT_MOVE_EXIT_LIMIT_MS,
+				"Timed out waiting for a project move to finish",
+			);
+		}
 	}
 
 	releaseProjectMoveInput(): void {

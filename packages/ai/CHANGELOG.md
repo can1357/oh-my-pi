@@ -11,6 +11,7 @@
 - A first Antigravity CLI request no longer fails with a setup timeout while a slow managed download is still progressing; the download now runs outside the ACP setup deadline and the deadline still applies to spawning and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
 - HTTP error messages keep the correct `type=`, `param=`, and `code=` labels when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat))
 - Fixed Antigravity CLI follow-up side requests failing on the 150,000-byte replay limit when an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat))
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 

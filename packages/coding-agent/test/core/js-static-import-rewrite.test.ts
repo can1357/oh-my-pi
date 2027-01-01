@@ -194,4 +194,15 @@ try { throw 0; } catch (ompCaught) { var ompCaught = 1; var ompAfterCatch = ompC
 				expect(indirectEval("readBranch()")).toBe(48);
 			},
 		));
+
+	it("keeps a top-level class name available to static initializers and later sync cells", async () => {
+		const wrapped = await wrapCode("class OmpSyncExample { static label = OmpSyncExample.name; }");
+		expect(wrapped.asyncWrapped).toBe(false);
+		try {
+			indirectEval(wrapped.source);
+			expect(indirectEval("OmpSyncExample.label")).toBe("OmpSyncExample");
+		} finally {
+			Reflect.deleteProperty(globalThis, "OmpSyncExample");
+		}
+	});
 });
