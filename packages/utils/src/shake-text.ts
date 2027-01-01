@@ -5,14 +5,19 @@ import { parseSpillUrl, spillUrl } from "./spill-url";
 const OPENING_XML = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
 const CLOSING_XML = /^<\/([a-z_-]+)>$/;
 const PLACEHOLDER = /\[shaken ~\d+ tokens(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\](?=\r?\n|$)/y;
+const WHOLE_PLACEHOLDER = /^\[shaken ~(\d+) tokens(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
 const COMPACT_FOOTER =
 	/\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\](?=\r?\n|$)/;
+const WHOLE_COMPACT_FOOTER =
+	/\[… (\d+) lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
 const SIGNAL_LINE =
 	/(?:^|\s)(?:error|fail(?:ed|ure)?|panic|exception|traceback|assertion|warn(?:ing)?)\b|^(?:@@\s|---\s|\+\+\+\s|#{1,3}\s|(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const|enum)\s|(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s|(?:async\s+)?def\s)/i;
 const DEFAULT_COMPACT_MAX_LINES = 20;
 const DEFAULT_COMPACT_HEAD_LINES = 6;
 const DEFAULT_COMPACT_TAIL_LINES = 4;
 const DEFAULT_COMPACT_MAX_LINE_CHARS = 240;
+/** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
+export const DEFAULT_PROSE_MIN_TOKENS = 600;
 
 /** Find complete, outermost blocks; spans include delimiter lines but not the final newline. */
 export function shakeBlockRanges(text: string): Array<{ start: number; end: number }> {
@@ -164,10 +169,13 @@ export function compactShakeText(text: string, options: CompactShakeTextOptions)
 	return candidate.length < text.length * 0.6 ? candidate : undefined;
 }
 
-/** Match unchanged text or in-place shake replacements of whole eligible blocks, never surrounding edits. */
-export function matchesShakenText(original: string, candidate: string): boolean {
-	if (original === candidate) return true;
-	if (!candidate.includes("[shaken ~") && !candidate.includes("compacted (~")) return false;
+function isValidSpillUrl(url: string | undefined): boolean {
+	if (url === undefined) return true;
+	const id = parseSpillUrl(url);
+	return id !== undefined && url === spillUrl(id);
+}
+
+function matchesShakenBlocks(original: string, candidate: string): boolean {
 	let start = 0;
 	let offset = 0;
 	const ranges = shakeBlockRanges(original);
@@ -182,20 +190,14 @@ export function matchesShakenText(original: string, candidate: string): boolean 
 			PLACEHOLDER.lastIndex = offset;
 			const match = PLACEHOLDER.exec(candidate);
 			if (match) {
-				if (match[1] !== undefined) {
-					const id = parseSpillUrl(match[1]);
-					if (id === undefined || match[1] !== spillUrl(id)) return false;
-				}
+				if (!isValidSpillUrl(match[1])) return false;
 				offset += match[0].length;
 			} else {
 				const nextLiteral =
 					i + 1 < ranges.length ? original.slice(range.end, ranges[i + 1].start) : original.slice(range.end);
 				const footerMatch = COMPACT_FOOTER.exec(candidate.slice(offset));
 				if (!footerMatch) return false;
-				if (footerMatch[1] !== undefined) {
-					const id = parseSpillUrl(footerMatch[1]);
-					if (id === undefined || footerMatch[1] !== spillUrl(id)) return false;
-				}
+				if (!isValidSpillUrl(footerMatch[1])) return false;
 				const endOfCompact = offset + footerMatch.index + footerMatch[0].length;
 				if (!candidate.startsWith(nextLiteral, endOfCompact)) return false;
 				offset = endOfCompact;
@@ -204,4 +206,28 @@ export function matchesShakenText(original: string, candidate: string): boolean 
 		start = range.end;
 	}
 	return candidate.length - offset === original.length - start && candidate.startsWith(original.slice(start), offset);
+}
+
+function matchesWholeProseShake(original: string, candidate: string): boolean {
+	const placeholderMatch = WHOLE_PLACEHOLDER.exec(candidate);
+	if (placeholderMatch) {
+		const claimedTokens = Number(placeholderMatch[1]);
+		if (claimedTokens < DEFAULT_PROSE_MIN_TOKENS || !isValidSpillUrl(placeholderMatch[2])) return false;
+		return Buffer.byteLength(original, "utf8") >= claimedTokens;
+	}
+	const footer = WHOLE_COMPACT_FOOTER.exec(candidate);
+	if (!footer || !isValidSpillUrl(footer[2])) return false;
+	// Shorten the original again: every retained line and the omitted count must come out the same.
+	const omittedLines = Number(footer[1]);
+	return compactShakeText(original, { footer: omitted => (omitted === omittedLines ? footer[0] : "") }) === candidate;
+}
+
+/**
+ * Match unchanged text or in-place shake replacements of whole eligible blocks or of the whole prose, never
+ * surrounding edits. Text shaken twice does not match.
+ */
+export function matchesShakenText(original: string, candidate: string): boolean {
+	if (original === candidate) return true;
+	if (!candidate.includes("[shaken ~") && !candidate.includes("compacted (~")) return false;
+	return matchesShakenBlocks(original, candidate) || matchesWholeProseShake(original, candidate);
 }

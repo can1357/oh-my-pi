@@ -37,7 +37,7 @@ import type {
 	UsageScope,
 	UsageWindow,
 } from "../usage";
-import { DAY_MS, parsePositiveTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { buildUsageAmount, DAY_MS, parsePositiveTimestamp, usageStatus, WEEK_MS } from "./shared";
 
 const PROVIDER = "devin";
 // Seat management lives on the Cascade backend, never on the `api.devin.ai`
@@ -114,6 +114,46 @@ function devinCreditLimit(bucket: DevinCreditBucket, window: UsageWindow, scope:
 		window,
 		amount,
 		status: usageStatus(usedFraction),
+	};
+}
+
+interface DevinPlanSpendSpec {
+	id: string;
+	label: string;
+	unit: "credits" | "usd";
+	consumed: number;
+	limit: number;
+	primaryLimit: number;
+}
+
+/** ACU or dollar spend against the plan-period cap for enterprise plans. */
+function devinPlanSpendLimit(
+	spec: DevinPlanSpendSpec,
+	window: UsageWindow,
+	scope: UsageScope,
+	overageFunded: boolean,
+): UsageLimit | undefined {
+	const used = Number.isFinite(spec.consumed) ? Math.max(0, spec.consumed) : 0;
+	const limit =
+		Number.isFinite(spec.limit) && spec.limit > 0
+			? spec.limit
+			: Number.isFinite(spec.primaryLimit) && spec.primaryLimit > 0
+				? spec.primaryLimit
+				: undefined;
+	if (limit === undefined && used === 0) return undefined;
+	const remaining = limit !== undefined ? Math.max(0, limit - used) : undefined;
+	// Both `credits` (ACU) and `usd` (dollars) are absolute units (unlike
+	// `devinCreditLimit`'s `unknown`), so the CLI renders `used / limit` and
+	// uncapped `used` totals instead of hiding them.
+	const amount = buildUsageAmount({ used, limit, remaining, unit: spec.unit });
+	const status = usageStatus(amount.usedFraction);
+	return {
+		id: spec.id,
+		label: spec.label,
+		scope: { ...scope, windowId: window.id },
+		window,
+		amount,
+		status: status === "exhausted" && overageFunded ? "warning" : status,
 	};
 }
 
@@ -198,13 +238,18 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const userStatus = response.userStatus;
 	if (!userStatus) return null;
 	const planStatus = userStatus.planStatus;
-	// `GetUserStatusResponse.plan_info` is the authoritative copy; the one nested
-	// under `plan_status` is the same message and only fills in for older servers.
+	// `GetUserStatusResponse.plan_info` is the authoritative top-level copy, while
+	// `user_status.plan_status.plan_info` fills in on older servers and also carries
+	// `devin_info` on current enterprise responses whose top-level `plan_info` omits
+	// it. Only `orgName` falls back to the nested `devin_info` so `orgId` stays
+	// aligned with existing OAuth credentials saved under `user_status.team_id`.
 	const plan = response.planInfo ?? planStatus?.planInfo;
+	const devinInfo = plan?.devinInfo;
+	const nestedDevinInfo = planStatus?.planInfo?.devinInfo;
 	const email = userStatus.email.trim() || undefined;
 	const accountId = userStatus.userId.trim() || undefined;
-	const orgId = plan?.devinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
-	const orgName = plan?.devinInfo?.accountDisplayName.trim() || undefined;
+	const orgId = devinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
+	const orgName = devinInfo?.accountDisplayName.trim() || nestedDevinInfo?.accountDisplayName.trim() || undefined;
 	const planName = plan?.planName.trim() || devinTierLabel(plan?.teamsTier ?? userStatus.teamsTier);
 	const teamsTier = plan?.teamsTier || userStatus.teamsTier;
 	const trialEnd = userStatus.windsurfProTrialEndTime ? timestampMs(userStatus.windsurfProTrialEndTime) : 0;
@@ -219,6 +264,7 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const limits: UsageLimit[] = [];
 	if (planStatus) {
 		const planWindow = devinPlanWindow(planStatus);
+		const overageFunded = planStatus.overageBalanceMicros > 0n;
 		const buckets: DevinCreditBucket[] = [
 			{
 				id: "prompt",
@@ -246,6 +292,34 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 			const limit = devinCreditLimit(bucket, planWindow, scope);
 			if (limit) limits.push(limit);
 		}
+		const acuLimit = devinPlanSpendLimit(
+			{
+				id: "devin:acu",
+				label: "ACU",
+				unit: "credits",
+				consumed: planStatus.acuConsumed,
+				limit: planStatus.acuLimit,
+				primaryLimit: planStatus.primaryAcuLimit,
+			},
+			planWindow,
+			scope,
+			overageFunded,
+		);
+		if (acuLimit) limits.push(acuLimit);
+		const dollarsLimit = devinPlanSpendLimit(
+			{
+				id: "devin:dollars",
+				label: "Spend",
+				unit: "usd",
+				consumed: planStatus.dollarsConsumed,
+				limit: planStatus.dollarsLimit,
+				primaryLimit: planStatus.primaryDollarsLimit,
+			},
+			planWindow,
+			scope,
+			overageFunded,
+		);
+		if (dollarsLimit) limits.push(dollarsLimit);
 		const quotas: DevinQuotaWindow[] = [
 			{
 				id: "daily",
@@ -266,7 +340,6 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 				hidden: plan?.hideWeeklyQuota === true,
 			},
 		];
-		const overageFunded = planStatus.overageBalanceMicros > 0n;
 		for (const quota of quotas) {
 			if (devinQuotaApplies(quota, plan)) limits.push(devinQuotaLimit(quota, scope, overageFunded));
 		}
@@ -341,7 +414,8 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 
 export const devinUsageProvider: UsageProvider = {
 	id: PROVIDER,
-	cacheVersion: 2,
+	// v4: plan-period dollar-billed enterprise accounts report devin:dollars.
+	cacheVersion: 4,
 	fetchUsage: fetchDevinUsage,
 	supports: params => params.provider === PROVIDER && devinCredential(params.credential) !== undefined,
 	validatesCredentials: true,

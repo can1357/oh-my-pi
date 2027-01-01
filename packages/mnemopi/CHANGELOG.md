@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Fixed recall failing for concurrent calls when the local embedding model could not load: they now fall back to full-text recall, as `noEmbeddings` does, instead of throwing ([#10241](https://github.com/can1357/oh-my-pi/issues/10241), [#19971](https://github.com/can1357/oh-my-pi/pull/19971) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Memory recall now finds names containing a tab or line break when the query uses the same spacing ([#24298](https://github.com/can1357/oh-my-pi/pull/24298) by [@jorgoose](https://github.com/jorgoose)).
 - Fixed gist participants leaving out names used mid-sentence when sentence openers like `The` or `It` filled the five slots first ([#16725](https://github.com/can1357/oh-my-pi/issues/16725), [#19979](https://github.com/can1357/oh-my-pi/pull/19979) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.12] - 2026-12-23

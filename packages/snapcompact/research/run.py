@@ -105,8 +105,8 @@ def load_prompt(name: str) -> str:
 
 def agent_prompt(name: str) -> str:
     text = (AGENT_PROMPTS / name).read_text()
-    # Drop unused Handlebars conditionals (no custom focus in this eval).
-    return re.sub(r"\{\{#if .*?\{\{/if\}\}\n?", "", text, flags=re.DOTALL)
+    # No custom focus in this eval: drop the block that would hold it.
+    return re.sub(r"\{% if additionalFocus %\}.*?\{% endif %\}\n?", "", text, flags=re.DOTALL)
 
 
 def cached_complete(api_key: str, model: str, messages: list[dict], fresh: bool, **kw) -> tuple[str, dict]:

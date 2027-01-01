@@ -30,8 +30,8 @@ const grep = tool("grep");
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 1 });
 
 /** Builds one request and returns its wire tools, input and the reply carrying the request's record. */
-function request(messages: Message[], tools: Tool[], model = gpt54, inactiveTools?: Tool[]) {
-	const context = { systemPrompt: [], messages, tools, inactiveTools } as Context;
+function request(messages: Message[], tools: Tool[], model = gpt54, inactiveTools?: Tool[], supersededTools?: Tool[]) {
+	const context = { systemPrompt: [], messages, tools, inactiveTools, supersededTools } as Context;
 	const built = buildParams(model, context, undefined, undefined);
 	const reply: AssistantMessage = assistantMessage(model, [{ type: "text", text: "ok" }], {
 		responsesToolControls: built.responsesToolControls,
@@ -75,6 +75,43 @@ describe("OpenAI Responses append-only tool declaration (additional_tools)", () 
 		expect(JSON.stringify(third.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
 		expect(third.additional.map(entry => entry.names)).toEqual([["grep"]]);
 		expect(third.built.responsesToolControls?.added).toEqual([]);
+	});
+
+	it("defines a changed tool again after the history when an item added it, keeping the prefix byte-stable", () => {
+		const reshaped: Tool = { ...bash, parameters: type({ command: "string" }) };
+		const first = request([user("one")], [read]);
+		const added = [user("one"), first.reply, user("two")];
+		const second = request(added, [read, bash]);
+		const history: Message[] = [...added, second.reply, user("three")];
+		const third = request(history, [read, reshaped], gpt54, undefined, [bash]);
+		expect(JSON.stringify(third.built.params.tools)).toBe(JSON.stringify(first.built.params.tools));
+		expect(JSON.stringify(third.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
+		expect(third.additional.map(entry => entry.names)).toEqual([["bash"], ["bash"]]);
+		expect(JSON.stringify(third.input.at(-1))).toContain("command");
+
+		const fourth = request([...history, third.reply, user("four")], [read, reshaped], gpt54, undefined, [bash]);
+		expect(JSON.stringify(fourth.input.slice(0, third.input.length))).toBe(JSON.stringify(third.input));
+		expect(fourth.additional).toHaveLength(2);
+	});
+
+	it("replays in place a tool that changed again before a request first sent it", () => {
+		const reshaped: Tool = { ...bash, parameters: type({ command: "string" }) };
+		const first = request([user("one")], [read]);
+		const history: Message[] = [user("one"), first.reply, user("two")];
+		const second = request(history, [read, reshaped], gpt54, undefined, [bash]);
+		history.push(second.reply, user("three"));
+		const third = request(history, [read, reshaped], gpt54, undefined, [bash]);
+
+		expect(third.additional).toEqual(second.additional);
+		expect(JSON.stringify(third.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
+	});
+
+	it("moves a changed top-level tool in the declaration, as the API ignores an item redefining it", () => {
+		const reshaped: Tool = { ...bash, parameters: type({ command: "string" }) };
+		const first = request([user("one")], [read, bash]);
+		const second = request([user("one"), first.reply, user("two")], [read, reshaped], gpt54, undefined, [bash]);
+		expect(second.additional).toEqual([]);
+		expect(JSON.stringify(second.built.params.tools)).toContain("command");
 	});
 
 	it("keeps a withdrawn tool declared so the prefix does not move", () => {

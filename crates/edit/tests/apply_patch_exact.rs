@@ -157,6 +157,44 @@ async fn matches_only_complete_lines_through_codex_normalization_passes() {
 }
 
 #[tokio::test]
+async fn loosely_matched_context_keeps_the_files_original_text() {
+	let mut mismatches = Vec::new();
+	for (before, body, after) in [
+		(
+			"def one():\n    return 1\n\ndef two():\n    return 2\n",
+			"@@\n-    return 1\n+    return 3\n@@\n     def two():",
+			"def one():\n    return 3\n\ndef two():\n    return 2\n",
+		),
+		(
+			"def record():\n        pass\n",
+			"@@\n     def record():\n-        pass\n+    pass",
+			"def record():\n    pass\n",
+		),
+		("old\nhead – one\n", "@@\n-old\n+new\n+extra\n head - one", "new\nextra\nhead – one\n"),
+		(
+			"label “a” and ‘b’\nold\n",
+			"@@\n label \"a\" and 'b'\n-old\n+new",
+			"label “a” and ‘b’\nnew\n",
+		),
+		("old\npart\u{a0}name\n", "@@\n-old\n+new\n part name", "new\npart\u{a0}name\n"),
+		("x\n    x\nold\n", "@@\n x\n x\n-old\n+new", "x\n    x\nnew\n"),
+		("    x\nx\n", "@@\n-x\n x", "x\n"),
+	] {
+		let workspace = common::Workspace::new(EditMode::ApplyPatch);
+		workspace.write("fixture.txt", before);
+		workspace
+			.apply_raw(&update(body), &common::DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{body:?}: {error}"));
+		let actual = workspace.read("fixture.txt");
+		if actual.as_deref() != Some(after) {
+			mismatches.push(format!("{body:?}: got {actual:?}, expected {after:?}"));
+		}
+	}
+	assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[tokio::test]
 async fn wrong_context_in_a_later_file_rejects_the_entire_envelope() {
 	let workspace = common::Workspace::new(EditMode::ApplyPatch);
 	workspace.write("first.txt", "before\n");
@@ -458,6 +496,44 @@ async fn a_near_miss_shows_only_the_rows_that_differ() {
 	assert!(!many.contains("record 29"), "{many}");
 	assert!(many.contains("11 of 100 lines differ"), "{many}");
 	assert!(many.ends_with("… 8 more; re-read lines 2-101"), "{many}");
+}
+
+/// Records with the same keys are alike. Failure mode: the message shows the
+/// record after the one the hunk names, because that one has its keys in the
+/// order the hunk expected.
+#[tokio::test]
+async fn a_near_miss_shows_the_record_the_hunk_names() {
+	let before = "{\n\"path\": \"src/bytes.ts\",\n\"version\": \"1\",\n\"commit\": \
+	              \"aa\"\n},\n{\n\"version\": \"1\",\n\"commit\": \"aa\",\n\"path\": \
+	              \"src/spill.ts\",\n\"blob\": \"b2\"\n},\n{\n\"path\": \
+	              \"src/split.ts\",\n\"version\": \"1\",\n\"commit\": \"aa\"\n}\n";
+	let error = mismatch(
+		before,
+		"@@\n \"path\": \"src/spill.ts\",\n-\"version\": \"1\",\n+\"version\": \"2\",",
+	)
+	.await;
+	assert_eq!(
+		error,
+		"Failed to find expected lines in fixture.txt:\nClosest match near line 9, 1 of 2 lines \
+		 differ:\n  line 10:\n    expected: \"version\": \"1\",\n    actual:   \"blob\": \"b2\""
+	);
+
+	// A line that is elsewhere does not outweigh a block that is off by less.
+	let before = "fn a() {\n\tlet x = 1;\n\tlet y = 2;\n}\nfn b() {\n\tlet z = 3;\n}\n";
+	let error = mismatch(before, "@@\n-fn a() {\n-\tlet z = 3;\n-\tlet y = 2;\n+fn a() {").await;
+	assert!(error.contains("near line 1, 1 of 3 lines differ:\n  line 2:"), "{error}");
+
+	let before =
+		"start();\nrun();\nend(1);\nstart();\nrun();\nend(3);\nother();\nlast();\nend(2);\n";
+	let error = mismatch(before, "@@\n-start();\n-run();\n-end(2);\n+start();").await;
+	assert!(error.contains("near line 1, 1 of 3 lines differ:\n  line 3:"), "{error}");
+
+	// Nor does one when the file has no such line as another: that is a slip in
+	// the right place.
+	let before = "fn load() {\n\tif (config.enabled) {\n\t\treturn undefined;\n\t}\n}\nfn other() \
+	              {\n\tconst total = 1;\n\treturn null;\n\t}\n}\n";
+	let error = mismatch(before, "@@\n-\tif (config.enable) {\n-\t\treturn null;\n-\t}\n+\t").await;
+	assert!(error.contains("near line 2, 2 of 3 lines differ:\n  line 2:"), "{error}");
 }
 
 #[tokio::test]
