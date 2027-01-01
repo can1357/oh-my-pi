@@ -87,6 +87,7 @@ describe("getRoleInfo", () => {
 		const registry = {
 			getAll: () => fixtures,
 			find: (provider: string, id: string) => fixtures.find(model => model.provider === provider && model.id === id),
+			hasProvider: (provider: string) => fixtures.some(model => model.provider === provider),
 			getProviderMediaJobs: () => ({
 				models: [],
 				submit: async () => ({ id: "1", model: "", status: "queued" as const }),

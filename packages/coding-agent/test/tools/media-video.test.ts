@@ -1725,6 +1725,51 @@ describe("media.video", () => {
 				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast", "fal/ovi"]);
 			});
 
+			it.each(["alibaba/wan", "Alibaba/Wan:high", "wan-2.7"])(
+				"runs the model a part of its id names: %s",
+				async value => {
+					const calls: OpenRouterCall[] = [];
+					const wanModel = catalogModel("openrouter", "alibaba/wan-2.7", "openrouter-video");
+					await env.run(
+						"gen",
+						{ prompt: "waves" },
+						{
+							available: OPENROUTER_ONLY,
+							models: [veo, wanModel],
+							settings: role(value),
+							fetch: openRouterFetch({ calls, submit: completed }),
+						},
+					);
+					expect(calls[0]?.body).toMatchObject({ model: "alibaba/wan-2.7" });
+				},
+			);
+
+			it("follows a chat role only to a video model", async () => {
+				const calls: OpenRouterCall[] = [];
+				const wanModel = catalogModel("openrouter", "alibaba/wan-2.7", "openrouter-video");
+				const options = { available: BOTH, models: [veo, wanModel] };
+				const settings = (smol: string) => Settings.isolated({ modelRoles: { video: "@smol", smol } });
+				const fetchImpl = openRouterFetch({ calls, submit: completed });
+				await env.run(
+					"gen",
+					{ prompt: "waves" },
+					{ ...options, settings: settings("alibaba/wan-2.7"), fetch: fetchImpl },
+				);
+				expect(calls[0]?.body).toMatchObject({ model: "alibaba/wan-2.7" });
+				await env.run("gen", { prompt: "waves" }, { ...options, settings: settings("absent/talk") });
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
+			});
+
+			it("ignores a chat role whose chain moves it to another provider", async () => {
+				const talk = catalogModel("openrouter", "vendor/talk", "openai-completions", "chat");
+				const settings = Settings.isolated({
+					modelRoles: { video: "openrouter/vendor/talk" },
+					"retry.fallbackChains": { video: ["google-vertex/*"] },
+				});
+				await env.run("gen", { prompt: "waves" }, { available: BOTH, models: [veo, talk], settings });
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
+			});
+
 			it("runs provider/id on that provider when an earlier one lists the same id", async () => {
 				const calls: OpenRouterCall[] = [];
 				const options = {

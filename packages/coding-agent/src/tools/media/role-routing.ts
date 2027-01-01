@@ -5,10 +5,10 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../../config/model-resolver";
 import {
 	imageEditRole,
+	mediaMatchPreferences,
 	type MediaRoleRegistry,
 	mediaRoleSelectors,
 	readMediaSelector,
-	rowsOf,
 } from "../../config/media-roles";
 import type { Settings } from "../../config/settings";
 import type { MediaKind } from "../../stencil/media-roster";
@@ -92,12 +92,15 @@ function routeSelector(
 	// Catalog video models speak OpenRouter's wire, which only generates.
 	if (!settings || kind === "audio" || kind === "3d" || (kind === "video" && op !== "video.gen")) return undefined;
 	const offline = cfgOffline.get(settings);
-	const pool = rowsOf(registry.getAvailable("all"), id).filter(model => {
+	const pool = registry.getAvailable("all").filter(model => {
 		if (offline && model.provider !== ctx.model?.provider && model.provider !== "local") return false;
 		const compatible = kind === "video" ? model.api === "openrouter-video" : modelKind(model) === kind;
 		return compatible && (model.provider === "local" || registry.hasConfiguredAuth(model));
 	});
-	const match = resolveModelRoleValue(id, pool, { settings }).model;
+	const match = resolveModelRoleValue(id, pool, {
+		settings,
+		matchPreferences: mediaMatchPreferences(registry),
+	}).model;
 	return match && { kind: "catalog", model: `${match.provider}/${match.id}` };
 }
 
