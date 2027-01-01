@@ -76,6 +76,35 @@ it("get_state reports where the session compacts, and nothing once automatic com
 	}
 }, 30_000);
 
+it("set_sleep_prevention changes the mode get_state reports, and keeps it across session changes", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-sleep-");
+	const client = clientFor(dir.path());
+	try {
+		await client.start();
+		expect((await client.getState()).sleepPrevention).toBe("idle");
+
+		// A turn writes the first session to disk, so it can be reopened below.
+		await client.promptAndWait("hi");
+		expect(await client.setSleepPrevention("off")).toBe("off");
+		const first = await client.getState();
+		expect(first.sleepPrevention).toBe("off");
+
+		await client.newSession();
+		const second = await client.getState();
+		expect(second.sessionId).not.toBe(first.sessionId);
+		expect(second.sleepPrevention).toBe("off");
+
+		// The scripted model cannot be restored from the session file, so the switch names a bundled one.
+		await client.switchSession(
+			{ sessionPath: first.sessionFile! },
+			{ provider: "anthropic", modelId: "claude-sonnet-4-5" },
+		);
+		expect(await client.getState()).toMatchObject({ sessionId: first.sessionId, sleepPrevention: "off" });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state follows a model preset switch", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-preset-");
 	const client = clientFor(dir.path(), ["model-preset"]);
