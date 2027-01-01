@@ -606,7 +606,7 @@ describe("focused subagent view slash commands", () => {
 				},
 			],
 		] as const)(
-			"leaves the new view's draft alone when a %s command comes back after a switch",
+			"leaves the new view's draft alone when a refused command (%s) comes back after a switch",
 			async (_kind, ctx, session) => {
 				const t = createLoading(ctx, session);
 				const sent = t.submit("/cmd run");
