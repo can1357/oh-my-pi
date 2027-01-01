@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 - Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.9.1] - 2026-12-30
