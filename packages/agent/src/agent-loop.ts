@@ -1569,6 +1569,12 @@ async function runLoopBody(
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
+			// The batch is a step like any other: asides reach the model call that answers it.
+			if (!signal?.aborted && !isDeadlineExceeded(config.deadline)) {
+				const asides = resolveAsides(await config.getAsideMessages?.("work"));
+				if (asides.length > 0) pendingMessages = [...pendingMessages, ...asides];
+				deliveryLaps.lap("asidesMs");
+			}
 		}
 
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop

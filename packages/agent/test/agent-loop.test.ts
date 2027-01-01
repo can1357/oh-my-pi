@@ -2970,6 +2970,32 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls[0].context.messages).toContainEqual(developer as Message);
 	});
 
+	it("delivers asides between a replayed tool tail and the next model call", async () => {
+		const tail = createAssistantMessage([call("echo", { value: "replay me" }, "tail-1")], "toolUse");
+		const mock = createMockModel({ responses: [DONE] });
+		const notice = createUserMessage("a job finished");
+		const stream = agentLoopContinue(
+			{ systemPrompt: [""], messages: [createUserMessage("start over"), tail], tools: [echoTool()] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async boundary => (boundary === "work" ? [() => notice] : []),
+			},
+			undefined,
+			mock.stream,
+		);
+		await stream.result();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0].context.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"user",
+		]);
+		expect(textOf(mock.calls[0].context.messages[3])).toBe("a job finished");
+	});
+
 	it("does not inject beforeToolCall context from blocked calls", async () => {
 		const { mock } = await runLoop({
 			tools: [echoTool()],

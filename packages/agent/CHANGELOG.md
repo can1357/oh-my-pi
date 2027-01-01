@@ -35,6 +35,10 @@
 - Soft compaction now preserves the original conversation when a history or turn summary is blank ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 - Shake and tool-output pruning presets now preserve answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
+### Fixed
+
+- Background notices waiting when a continued run re-runs cut-off tool calls now reach the model in its next request instead of a step later. ([#24343](https://github.com/can1357/oh-my-pi/pull/24343) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
