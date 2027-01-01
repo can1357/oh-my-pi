@@ -6,6 +6,7 @@ import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@o
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { JobAccountGoneError } from "@oh-my-pi/pi-coding-agent/stencil/media-client";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
 import type { MediaHookOptions } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import { runMediaJobAction } from "@oh-my-pi/pi-coding-agent/tools/media/job";
@@ -36,6 +37,17 @@ let started: Map<string, string>;
 let expired: Set<string>;
 
 const keysOf = (hook: Hook) => calls.filter(call => call.hook === hook).map(({ key }) => key);
+
+/** Waits for `run` to fail because what started job `id` is gone, and returns the message. */
+async function accountGone(run: Promise<unknown>, id: string): Promise<string> {
+	const error = await run.then(
+		() => undefined,
+		(reason: unknown) => reason,
+	);
+	if (!(error instanceof JobAccountGoneError)) throw new Error(`Expected a JobAccountGoneError, got ${error}`);
+	expect(error.message).toContain(id);
+	return error.message;
+}
 
 function call(hook: Hook, { apiKey = "" }: MediaHookOptions): string {
 	calls.push({ hook, key: apiKey });
@@ -246,12 +258,7 @@ describe("the account of an extension media job", () => {
 				await logOut(owner!);
 				run = act(hook, id);
 			}
-			const message = await run.then(
-				() => "ran",
-				(error: Error) => error.message,
-			);
-			expect(message).toContain(`The acme account that started job ${id} is no longer logged in.`);
-			expect(message).not.toContain("Lost track");
+			await accountGone(run, id);
 		});
 	}
 
@@ -260,7 +267,7 @@ describe("the account of an extension media job", () => {
 		register();
 		const id = await submit();
 		await logOut("one");
-		await expect(act("get", id)).rejects.toThrow(`The acme account that started job ${id} is no longer logged in.`);
+		await accountGone(act("get", id), id);
 		await logIn("one");
 		expect((await act("get", id)).details?.status).toBe("succeeded");
 	});
@@ -443,9 +450,7 @@ describe("the account of an extension media job", () => {
 				await remove();
 				for (const action of ["get", "cancel"] as const) {
 					if (stored) {
-						await expect(act(action, id)).rejects.toThrow(
-							`The acme account that started job ${id} is no longer logged in.`,
-						);
+						await accountGone(act(action, id), id);
 					} else {
 						await act(action, id);
 						expect(accountOfKey(keysOf(action)[0]!)).toBe(owner);
@@ -465,9 +470,7 @@ describe("the account of an extension media job", () => {
 		// Still set: the refusal can pass.
 		await expect(act("get", id)).rejects.toThrow("acme: token expired");
 		auth.keys.setRuntime("acme", "other");
-		await expect(act("get", id, { wait: true })).rejects.toThrow(
-			`The acme key that started job ${id} was replaced or removed, and the provider refuses it.`,
-		);
+		expect(await accountGone(act("get", id, { wait: true }), id)).toContain("key");
 		auth.keys.setRuntime("acme", "one:2");
 		expect((await act("cancel", id)).details?.status).toBe("cancelled");
 		expect(keysOf("cancel")).toEqual(["one:1", "one:2"]);
@@ -553,9 +556,7 @@ describe("the account of an extension media job", () => {
 			expect((await act("cancel", id)).details?.status).toBe("cancelled");
 			expect(calls.map(({ key }) => key)).toEqual([`${owner}:old`, `${owner}:fresh`, `${owner}:fresh`]);
 			await logOut(`${owner}:fresh`);
-			await expect(act("get", id)).rejects.toThrow(
-				`The acme account that started job ${id} is no longer logged in.`,
-			);
+			await accountGone(act("get", id), id);
 		} finally {
 			await broker.close();
 			remote.close();

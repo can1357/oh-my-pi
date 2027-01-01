@@ -530,6 +530,6 @@ describe("worker model registry mirror", () => {
 			.list(PROVIDER)
 			.find(({ credential }) => credential.type === "oauth" && credential.accountId === "b");
 		await authStorage.credentials.removeById(PROVIDER, row!.id);
-		expect(await get()).toContain(`account that started job ${id} is no longer logged in.`);
+		expect(await get()).toMatchObject({ error: "JobAccountGoneError", message: expect.stringContaining(id) });
 	});
 });

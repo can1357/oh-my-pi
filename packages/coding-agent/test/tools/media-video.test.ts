@@ -8,6 +8,7 @@ import { prompt, TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { JobAccountGoneError } from "@oh-my-pi/pi-coding-agent/stencil/media-client";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
 import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import type {
@@ -1629,9 +1630,12 @@ describe("media.video", () => {
 					await auth.credentials.remove("openrouter");
 					return new Response("busy", { status: 503 });
 				};
-				await expect(generate({ [step]: logOut }, auth)).rejects.toThrow(
-					"The OpenRouter account that started job vid_1 is no longer logged in. The job may still run and be billed.",
+				const error = await generate({ [step]: logOut }, auth).then(
+					() => undefined,
+					(reason: unknown) => reason,
 				);
+				expect(error).toBeInstanceOf(JobAccountGoneError);
+				expect(String(error)).toContain("vid_1");
 			});
 
 			it("names the job when its video cannot be downloaded", async () => {

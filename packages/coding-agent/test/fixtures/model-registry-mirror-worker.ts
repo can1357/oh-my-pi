@@ -64,14 +64,14 @@ export interface MirrorProbe {
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
 	/**
-	 * Runs one `media.job` action in this thread. Returns its details, or the message of its error.
+	 * Runs one `media.job` action in this thread. Returns its details, or the name and message of its error.
 	 */
 	mediaJob(
 		registry: ModelRegistry,
 		action: string,
 		params: Record<string, unknown>,
 		options?: MediaJobProbeOptions,
-	): Promise<Record<string, unknown> | string>;
+	): Promise<Record<string, unknown>>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -191,7 +191,7 @@ const probe: MirrorProbe = {
 		try {
 			return (await runMediaJobAction(action, params, ctx)).details ?? {};
 		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
+			return error instanceof Error ? { error: error.name, message: error.message } : { error: String(error) };
 		}
 	},
 };
