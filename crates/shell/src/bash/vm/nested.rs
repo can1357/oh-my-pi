@@ -66,7 +66,10 @@ pub fn in_subshell(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 /// script's own, and the script cannot know the host's names.
 pub fn host_preempts(cx: &mut Cx<'_>, vp: &Vproc, name: &BStr) -> bool {
 	cx.host.preempts_functions(name)
-		&& !matches!(state::record(cx.store, vp, Key::Misc(MiscKey::NestedShell)), Ok(Some(_)))
+		&& vp
+			.image
+			.as_ref()
+			.is_none_or(|image| image.get(Key::Misc(MiscKey::NestedShell)).is_none())
 }
 
 /// Finish the command with `bytes` written to its `fd` and `status`.
