@@ -22,4 +22,10 @@ regex.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 url = "2.5"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# Pure-Rust zstd decoder: zstd-sys's C archive is not linkable on wasm.
+ruzstd = "0.9"

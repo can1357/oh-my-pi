@@ -6168,6 +6168,7 @@ dependencies = [
  "memchr",
  "quick-xml",
  "regex",
+ "ruzstd",
  "serde_json",
  "smallvec",
  "stencil-encoding",
