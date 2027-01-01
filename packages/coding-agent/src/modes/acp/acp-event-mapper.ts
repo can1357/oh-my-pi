@@ -803,7 +803,7 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	return locations;
 }
 
-/** Emit a `diff` ToolCallContent for each per-file edit result that carries oldText/newText. */
+/** Emit a `diff` ToolCallContent for file results that carry oldText/newText. */
 function extractDiffToolCallContent(result: unknown): ToolCallContent[] {
 	if (typeof result !== "object" || result === null) return [];
 	const details = (result as { details?: unknown }).details;
@@ -820,10 +820,17 @@ function extractDiffToolCallContent(result: unknown): ToolCallContent[] {
 
 function buildDiffContent(entry: unknown): ToolCallContent | undefined {
 	if (typeof entry !== "object" || entry === null) return undefined;
-	const candidate = entry as { path?: unknown; oldText?: unknown; newText?: unknown; isError?: unknown };
+	const candidate = entry as {
+		path?: unknown;
+		resolvedPath?: unknown;
+		oldText?: unknown;
+		newText?: unknown;
+		isError?: unknown;
+	};
 	if (candidate.isError === true) return undefined;
-	const path = typeof candidate.path === "string" && candidate.path.length > 0 ? candidate.path : undefined;
-	if (!path) return undefined;
+	const path =
+		typeof candidate.path === "string" && candidate.path.length > 0 ? candidate.path : candidate.resolvedPath;
+	if (typeof path !== "string" || !path) return undefined;
 	const oldText = typeof candidate.oldText === "string" ? candidate.oldText : undefined;
 	const newText = typeof candidate.newText === "string" ? candidate.newText : undefined;
 	if (oldText === undefined && newText === undefined) return undefined;
