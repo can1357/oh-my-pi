@@ -1919,6 +1919,7 @@ export function buildParams(
 		providerSessionState?.additionalToolsRejected.has(additionalToolsScopeKey(strictToolsScope)) === true;
 	const toolPlan = planResponsesRequestTools(
 		sourceContext,
+		model,
 		sendsAdditionalTools(model) && !disableAdditionalTools && !additionalToolsLatched,
 		options?.toolChoice,
 		// `tool_choice` may only name a top-level tool. String-only hosts force by narrowing

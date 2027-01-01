@@ -1,4 +1,5 @@
-import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
+import type { Context, Message, Model, Tool } from "@oh-my-pi/pi-ai";
+import { sendsAdditionalTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 
 /**
  * Last wire definition this Agent sent for each tool name, so a provider that keeps
@@ -24,17 +25,18 @@ export class SentToolDefinitions {
 	}
 
 	/**
-	 * `context` with {@link Context.inactiveTools} set to the definitions for names the latest
+	 * `context` for `model` with {@link Context.inactiveTools} set to the definitions for names the latest
 	 * `requestControls.tools.declared` in its messages holds that are not in its `tools`; cleared when
-	 * there are none or the request declares no tools. A declared name this Agent never sent takes its
-	 * `standby` definition (a resumed transcript declares standby tools a fresh process has not sent);
+	 * there are none or the request declares no tools. A declared name takes its `standby` definition,
+	 * which the model's own head holds, before the one sent last, which may have gone to another model;
 	 * names with neither are skipped, and the provider drops them from the declaration. Before any
 	 * request declared tools, `standby` (minus active names) stands in, so the first declaration
-	 * already holds tools that may activate later.
+	 * already holds tools that may activate later. It also does for a model that takes `additional_tools`:
+	 * that provider picks the names its own record holds, which a `requestControls` record says nothing about.
 	 */
-	withInactiveTools(context: Context, standby?: readonly Tool[]): Context {
+	withInactiveTools(context: Context, model: Model, standby?: readonly Tool[]): Context {
 		const inactiveTools = context.tools?.length
-			? this.#inactiveFor(context.messages, context.tools, standby)
+			? this.#inactiveFor(sendsAdditionalTools(model) ? [] : context.messages, context.tools, standby)
 			: undefined;
 		if (!inactiveTools && !context.inactiveTools) return context;
 		return { ...context, inactiveTools };
@@ -54,7 +56,7 @@ export class SentToolDefinitions {
 		if (declared) {
 			for (const name of declared) {
 				if (activeNames.has(name)) continue;
-				const tool = this.#byName.get(name) ?? standby?.find(candidate => candidate.name === name);
+				const tool = standby?.find(candidate => candidate.name === name) ?? this.#byName.get(name);
 				if (tool) inactive.push(tool);
 			}
 		} else if (standby) {

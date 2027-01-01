@@ -7,7 +7,7 @@
  */
 
 import type { Type } from "@oh-my-pi/omptype";
-import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { isRecord, stableStringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import type { Tool, TSchema } from "../../types";
 import { upgradeJsonSchemaTo202012 } from "./draft";
 import { stamp } from "./stamps";
@@ -112,6 +112,7 @@ function arkJsonAstToWire(value: unknown): unknown {
 const kJsonWireSchema = Symbol("omp.schema.json.wire");
 const kArkWireSchema = Symbol("omp.schema.ark.wire");
 const kStrippedSchema = Symbol("omp.schema.descriptions.stripped");
+const kComparableSchema = Symbol("omp.schema.comparable");
 
 function postProcessJsonSchema(schema: Record<string, unknown>): Record<string, unknown> {
 	walk(schema);
@@ -615,7 +616,7 @@ export function toolWireSchema(tool: Tool): Record<string, unknown> {
  * draft-07 `items: []` are handled too). Covers the draft 2020-12 surface plus
  * the legacy `additionalItems` that may survive an incomplete upgrade.
  */
-const STRIP_SCHEMA_VALUE_KEYS = [
+const NESTED_SCHEMA_VALUE_KEYS = [
 	"additionalProperties",
 	"unevaluatedProperties",
 	"unevaluatedItems",
@@ -635,31 +636,44 @@ const STRIP_SCHEMA_VALUE_KEYS = [
 ] as const;
 
 /** Keywords whose value is a `{ name: Schema }` map — names are NOT annotations. */
-const STRIP_SCHEMA_MAP_KEYS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"] as const;
+const NESTED_SCHEMA_MAP_KEYS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"] as const;
 
 /**
- * Recursively strip human-readable `description` annotations from a JSON Schema,
- * descending only through schema-valued keywords so a property literally named
- * `"description"` inside a `properties`/`$defs` map keeps its schema (only its own
- * annotation is dropped), and data-bearing keywords (`default`/`const`/`examples`)
- * are never traversed. Mutates `node` in place — callers pass a clone.
+ * Calls `visit` on every schema in a JSON Schema, descending only through schema-valued
+ * keywords: a property literally named like a keyword (`"description"`, `"required"`) inside a
+ * `properties`/`$defs` map is a name, and data-bearing keywords (`default`/`const`/`examples`)
+ * are never traversed.
  */
-function stripSchemaDescriptionsInPlace(node: unknown): void {
+function visitSchemas(node: unknown, visit: (schema: Record<string, unknown>) => void): void {
 	if (Array.isArray(node)) {
-		for (const child of node) stripSchemaDescriptionsInPlace(child);
+		for (const child of node) visitSchemas(child, visit);
 		return;
 	}
 	if (!isRecord(node)) return;
-	delete node.description;
-	for (const key of STRIP_SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(node, key)) stripSchemaDescriptionsInPlace(node[key]);
+	visit(node);
+	for (const key of NESTED_SCHEMA_VALUE_KEYS) {
+		if (Object.hasOwn(node, key)) visitSchemas(node[key], visit);
 	}
-	for (const mapKey of STRIP_SCHEMA_MAP_KEYS) {
+	for (const mapKey of NESTED_SCHEMA_MAP_KEYS) {
 		const map = node[mapKey];
 		if (isRecord(map)) {
-			for (const key in map) stripSchemaDescriptionsInPlace(map[key]);
+			for (const key in map) visitSchemas(map[key], visit);
 		}
 	}
+}
+
+/**
+ * A tool's wire schema serialized for comparison only: equal for schemas that list the same keys or
+ * `required` names in another order. Never sent.
+ */
+export function comparableToolSchema(tool: Tool): string {
+	return stamp(toolWireSchema(tool), kComparableSchema, source => {
+		const clone = structuredClone(source);
+		visitSchemas(clone, schema => {
+			if (Array.isArray(schema.required)) schema.required.sort();
+		});
+		return stableStringifyJson(clone);
+	});
 }
 
 /**
@@ -671,7 +685,9 @@ function stripSchemaDescriptionsInPlace(node: unknown): void {
 export function stripSchemaDescriptions(schema: Record<string, unknown>): Record<string, unknown> {
 	return stamp(schema, kStrippedSchema, source => {
 		const clone = structuredClone(source);
-		stripSchemaDescriptionsInPlace(clone);
+		visitSchemas(clone, node => {
+			delete node.description;
+		});
 		return clone;
 	});
 }

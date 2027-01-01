@@ -1,7 +1,8 @@
-import type { AssistantMessage, Context, Message, ResponsesToolControls, ToolChoice } from "../types";
+import type { AssistantMessage, Context, Message, Model, ResponsesToolControls, ToolChoice } from "../types";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { OpenAIStrictToolsScope } from "./openai-shared";
+import { responsesToolControlsOf } from "../utils/tool-carry";
 import { declaredToolDefinitions, planToolChanges, type ToolTurn } from "../utils/tool-changes";
 
 /** Session-latch key for a model scope whose endpoint rejected `additional_tools` items. */
@@ -46,24 +47,26 @@ export function recordResponsesToolControls(
 
 /**
  * Keep top-level `tools` byte-stable across a transcript (`supportsAdditionalTools`): the
- * declaration the transcript's newest live record made stays, every tool enabled since rides a
+ * declaration `model`'s newest live record in the transcript made stays, every tool enabled since rides a
  * developer `additional_tools` item at the position it was first sent (replayed there on every
  * later request), and tools no longer enabled stay declared (the host refuses their calls). A tool
  * added that way and redefined since keeps its first definition there (`context.supersededTools`)
  * and is defined again by a later item (see `redefinableTools`).
- * Without a live record (first request, rewritten history) the request declares its tools as-is.
+ * Without a live record (the model's first request, rewritten history) the request declares its tools as-is.
  */
 export function planResponsesToolControls(
 	context: Context,
+	model: Model,
 	enabled: boolean,
 ): { context: Context; record: ResponsesToolControls | undefined } {
 	if (!enabled || !context.tools) return { context, record: undefined };
 	const turns: ToolTurn[] = [];
 	let latest: ResponsesToolControls | undefined;
 	context.messages.forEach((message, index) => {
-		if (message.role !== "assistant" || message.responsesToolControls?.messageIndex !== index) return;
-		latest = message.responsesToolControls;
-		turns.push({ index, added: latest.added, redefined: latest.redefined });
+		const controls = responsesToolControlsOf(message, model);
+		if (controls?.messageIndex !== index) return;
+		latest = controls;
+		turns.push({ index, added: controls.added, redefined: controls.redefined });
 	});
 	// Only a tool an item added can be redefined by another: a top-level one moves with the declaration.
 	const topLevel = new Set(latest?.declared);
@@ -109,11 +112,12 @@ export function planResponsesToolControls(
  */
 export function planResponsesRequestTools(
 	context: Context,
+	model: Model,
 	enabled: boolean,
 	toolChoice: ToolChoice | undefined,
 	keepsForcedChoice: (planned: Context) => boolean,
 ): { context: Context; record: ResponsesToolControls | undefined } {
-	const plan = planResponsesToolControls(context, enabled);
+	const plan = planResponsesToolControls(context, model, enabled);
 	if (plan.record && typeof toolChoice === "object" && !keepsForcedChoice(plan.context)) {
 		return { context, record: undefined };
 	}

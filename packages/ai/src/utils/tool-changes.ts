@@ -1,5 +1,6 @@
+import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { Context, Tool } from "../types";
-import { toolWireSchema } from "./schema";
+import { comparableToolSchema, toolWireSchema } from "./schema";
 
 /** What an earlier request in the transcript changed after its history, as recorded on its response. */
 export interface ToolTurn {
@@ -41,6 +42,17 @@ export function declaredToolDefinitions(context: Context, superseded: (name: str
 	for (const tool of context.tools ?? []) definitions.set(tool.name, tool);
 	for (const tool of context.supersededTools ?? []) if (superseded(tool.name)) definitions.set(tool.name, tool);
 	return definitions;
+}
+
+/** Whether two definitions of a tool say the same: schemas are compared as {@link comparableToolSchema}. */
+export function sameToolDefinition(left: Tool, right: Tool): boolean {
+	if (left === right) return true;
+	const { parameters: leftParameters, ...leftRest } = left;
+	const { parameters: rightParameters, ...rightRest } = right;
+	return (
+		stableStringifyJson(leftRest) === stableStringifyJson(rightRest) &&
+		(leftParameters === rightParameters || comparableToolSchema(left) === comparableToolSchema(right))
+	);
 }
 
 /**
@@ -103,12 +115,9 @@ export function planToolChanges(options: {
 			// A withdrawn tool comes back by value: a reference would leave which definition it means open.
 			const known = byValue.has(tool.name) && !offered.has(tool.name) ? undefined : told.get(tool.name);
 			if (known === tool) continue;
-			// Compared and kept with plain JSON schemas: a replayed definition comes back from a session file.
-			const plain: Tool = { ...tool, parameters: toolWireSchema(tool) };
-			if (known && JSON.stringify({ ...known, parameters: toolWireSchema(known) }) === JSON.stringify(plain)) {
-				continue;
-			}
-			redefined.push(plain);
+			if (known && sameToolDefinition(known, tool)) continue;
+			// Kept with a plain JSON schema: a replayed definition comes back from a session file.
+			redefined.push({ ...tool, parameters: toolWireSchema(tool) });
 		}
 	}
 	const names = live.tools.map(tool => tool.name);
