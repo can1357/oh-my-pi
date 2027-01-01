@@ -2125,12 +2125,16 @@ mod tests {
 	/// Runs `tar argv` in `cwd` with `stdin` and `TZ=UTC`.
 	fn run(argv: &[&str], stdin: impl Into<Vec<u8>>, cwd: &Path) -> (i32, Capture) {
 		let (mut host, capture) = Host::for_test("tar", stdin, cwd);
+		(run_in(&mut host, argv), capture)
+	}
+
+	/// Runs `tar argv` in `host` with `TZ=UTC`.
+	fn run_in(host: &mut Host, argv: &[&str]) -> i32 {
 		host.set_test_var("TZ", "UTC");
 		let argv: Vec<OsString> = std::iter::once("tar").chain(argv.iter().copied()).map(OsString::from).collect();
 		let argv = Tar::rewrite_argv(argv).expect("old-style options expand");
 		let parsed = Tar::try_parse_from(argv).expect("arguments parse");
-		let code = run_caught::<Tar>(parsed, &mut host);
-		(code, capture)
+		run_caught::<Tar>(parsed, host)
 	}
 
 	/// `src/a.txt` and `src/sub/b.txt` in a fresh directory.
@@ -2481,9 +2485,9 @@ mod tests {
 	}
 
 	/// Runs `tar argv` in `cwd` with `TZ=UTC`, cancelling it after `timeout`.
+	#[cfg(unix)]
 	fn run_with_timeout(argv: &[&str], cwd: &Path, timeout: Duration) -> (i32, Capture) {
 		let (mut host, capture) = Host::for_test("tar", "", cwd);
-		host.set_test_var("TZ", "UTC");
 		let cancel = host.cancel_flag();
 		let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 		let watchdog = std::thread::spawn(move || {
@@ -2491,10 +2495,7 @@ mod tests {
 				cancel.store(true, Ordering::Relaxed);
 			}
 		});
-		let argv: Vec<OsString> = std::iter::once("tar").chain(argv.iter().copied()).map(OsString::from).collect();
-		let argv = Tar::rewrite_argv(argv).expect("old-style options expand");
-		let parsed = Tar::try_parse_from(argv).expect("arguments parse");
-		let code = run_caught::<Tar>(parsed, &mut host);
+		let code = run_in(&mut host, argv);
 		drop(done_tx);
 		let _ = watchdog.join();
 		(code, capture)
