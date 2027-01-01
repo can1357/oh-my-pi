@@ -89,6 +89,11 @@ export interface SlashCommandRuntime {
 	keepTurnOpenUntilIdle?: () => Promise<void>;
 	/** Start a command operation without holding the host's prompt response (RPC: its prompt API returns immediately). */
 	runCommandInBackground?: (task: () => Promise<void>) => void;
+	/** Host wrapper around a builtin command that replaces the session (`/session delete`); ACP uses it to reconcile goal state. */
+	wrapSessionChange?: <T extends { cancelled: boolean }>(
+		change: () => Promise<T>,
+		options: { detachesRun: boolean },
+	) => Promise<T>;
 	/**
 	 * Reconnect one live-manager MCP server after its credentials changed (`/mcp reauth`) and report
 	 * its state; `undefined` when the host keeps no live manager for it. `selected` is the refreshed

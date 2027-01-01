@@ -517,7 +517,11 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// `drop` deletes the old file and keeps the successor lazy, so deleting
 			// never leaves an empty session behind.
 			try {
-				if (!(await session.newSession({ drop: true }))) return usage("Session deletion cancelled.", runtime);
+				const change = async () => ({ cancelled: !(await session.newSession({ drop: true })) });
+				const result = runtime.wrapSessionChange
+					? await runtime.wrapSessionChange(change, { detachesRun: true })
+					: await change();
+				if (result.cancelled) return usage("Session deletion cancelled.", runtime);
 			} catch (err) {
 				return usage(`Failed to start a new session: ${errorMessage(err)}`, runtime);
 			}

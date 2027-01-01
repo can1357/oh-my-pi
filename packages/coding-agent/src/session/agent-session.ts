@@ -11733,36 +11733,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// starts a turn. The epoch guard keeps an aborted prompt's finally
 		// from eating a later prompt's claim after #resetInFlight zeroed the
 		// count.
+		return await this.#withClientClaim(async () => {
+			const followUps = this.#createPromptFollowUps(options?.followUps);
+			try {
+				this.#rejectQueuedExtensionCommands(options?.followUps);
+				if (followUps) await this.#preparePromptFollowUps(followUps);
+				// Blocking compaction rewrites history before the next prompt. A prompt
+				// parked by a manual pass supersedes its interrupted-turn resume only if
+				// it claims the session.
+				// Locally handled commands and failed dispatches release that claim.
+				const release = await this.#maintenance.waitForMaintenanceCleanup();
+				const outcome: PromptDispatchOutcome = { sessionClaimed: false };
+				if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				try {
+					return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				} finally {
+					release(outcome.sessionClaimed);
+				}
+			} catch (error) {
+				// Setup threw before the prompt went live: its follow-ups go back with it.
+				if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
+				throw error;
+			}
+		});
+	}
+
+	/**
+	 * Hold the client-ownership reservation across `work`: claimed synchronously
+	 * before the first await so a steer landing in dispatch preprocessing parks
+	 * instead of being declined, and released when the dispatched turn settles
+	 * (or on paths that never start a turn). The epoch guard keeps an aborted
+	 * prompt's release from eating a later prompt's claim after #resetInFlight.
+	 */
+	async #withClientClaim<T>(work: () => Promise<T>): Promise<T> {
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
-			this.#rejectQueuedExtensionCommands(options?.followUps);
-			if (followUps) await this.#preparePromptFollowUps(followUps);
-			// Blocking compaction rewrites history before the next prompt. A prompt
-			// parked by a manual pass supersedes its interrupted-turn resume only if
-			// it claims the session.
-			// Locally handled commands and failed dispatches release that claim.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
-			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
-			} finally {
-				release(outcome.sessionClaimed);
-			}
-		} catch (error) {
-			// Setup threw before the prompt went live: its follow-ups go back with it.
-			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
-			throw error;
+			return await work();
 		} finally {
 			if (claimEpoch === this.#inFlightEpoch) {
 				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
-				// Dropped after the settle wake inside #endInFlight (this
-				// frame settles after #promptWithMessage returns): wake the
-				// parked steers again so they re-check against zero and
-				// refuse (keeping their content) instead of admitting after
-				// settle, mirroring #resetInFlight's wake.
 				if (this.#clientPromptInFlightCount === 0) {
 					this.#clientRunClaimed = false;
 					this.#wakeDispatchLiveWaiters();
@@ -12234,6 +12244,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
+		if (options?.clientOwned) {
+			return await this.#withClientClaim(() =>
+				this.#admitSubmission(() => this.#promptCustomMessage(message, options)),
+			);
+		}
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 

@@ -662,6 +662,8 @@ export type CustomPromptOptions = Pick<
 	keywordSource?: string;
 	queueChipText?: string;
 	queueOnly?: boolean;
+	/** Claim the turn as client-owned (a host-driven ACP goal continuation under its open client turn). */
+	clientOwned?: boolean;
 };
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
