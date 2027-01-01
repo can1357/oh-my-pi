@@ -247,6 +247,31 @@ describe("speech role", () => {
 		expect(requests).toEqual([]);
 	});
 
+	it.each(["fal/retired-tts, fal/f5-tts", "fal/retired-tts"])(
+		"clones on the next model when the schema of a listed one cannot be read: %s",
+		async speech => {
+			await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+			const clones = { text, audio_url: text };
+			hostedSchemas = { "fal/f5-tts": clones, "fal/chatterbox/text-to-speech": clones };
+			const speak = run("speak", { text: "Hi", referenceAudio: sample }, roles({ speech }), ["tts"]);
+			await expect(speak).rejects.toThrow();
+			const model = speech.includes("f5-tts") ? "fal/f5-tts" : "fal/chatterbox/text-to-speech";
+			expect(hostedJobs).toEqual([{ model, input: { text: "Hi", audio_url: sample } }]);
+		},
+	);
+
+	it("keeps the sample from Stencil Cloud when a listed extension cannot give its schema", async () => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		const [, hear] = jobs().models;
+		const schema = async () => {
+			throw Object.assign(new Error("schema is down"), { status: 503 });
+		};
+		register({ apiKey: "sk-acme", mediaJobs: jobs({ models: [hear!], schema }) });
+		const speak = run("speak", { text: "Hi", referenceAudio: sample }, roles({ speech: "acme/say" }), ["tts"]);
+		await expect(speak).rejects.toThrow(/schema is down/);
+		expect(requests).toEqual([]);
+	});
+
 	it("names why a listed job model cannot run instead of cloning on Stencil Cloud", async () => {
 		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
 		register({ mediaJobs: jobs() });

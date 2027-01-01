@@ -3345,10 +3345,20 @@ async function runSpeak(
 	let { targets } = chosen;
 	if (selector === undefined && opts.referenceAudio !== undefined) {
 		let cloning: SpeechTarget | undefined;
+		let { refusal } = chosen;
 		if (hasExplicitRole(settingsInstance, "speech")) {
 			for (const target of targets) {
 				if (target.kind !== "hosted") continue;
-				const field = cloneField(await getModelSchema(target.client ?? mediaClientFor(ctx), target.id, signal));
+				let schema: ModelSchemaEntry;
+				try {
+					schema = await getModelSchema(target.client ?? mediaClientFor(ctx), target.id, signal);
+				} catch (error) {
+					// Nothing was sent yet, so a model whose inputs cannot be read only loses its turn.
+					if (signal?.aborted || !(error instanceof ToolError)) throw error;
+					if (target.client) refusal ??= error;
+					continue;
+				}
+				const field = cloneField(schema);
 				if (field === undefined || (field === EMBEDDING_FIELD && !EMBEDDING_FILE.test(opts.referenceAudio)))
 					continue;
 				cloning = target;
@@ -3359,7 +3369,7 @@ async function runSpeak(
 			targets = [cloning];
 		} else {
 			// A listed extension that cannot run now says why: another service does not get its request.
-			if (chosen.refusal) throw chosen.refusal;
+			if (refusal) throw refusal;
 			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
 			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
 		}
