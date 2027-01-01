@@ -1,4 +1,4 @@
-import { errorMessage, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { gitlab, gitlabHostFromEnv } from "../utils/gitlab";
@@ -60,7 +60,7 @@ export async function assertGitlabHostTrustedForEnvToken(
 	if (trusted.has(host)) return;
 	try {
 		// The checkout's remote is the user's own; `glab repo view` already talks to it.
-		const ownProject = await resolveDefaultGitlabProjectMemoized(cwd, signal);
+		const ownProject = await resolveDefaultGitlabProjectFresh(cwd, signal);
 		if (ownProject.split("/")[0] === host) return;
 	} catch (err) {
 		if (signal?.aborted) throw new ToolAbortError();
@@ -73,12 +73,8 @@ export async function assertGitlabHostTrustedForEnvToken(
 
 const defaultProjectMemo = new CwdLookupMemo(resolveGitlabProjectFromCwd);
 
-async function resolveGitlabProjectFromCwd(cwd: string, signal?: AbortSignal): Promise<string> {
-	const view = await gitlab.json<{ web_url?: string; http_url_to_repo?: string }>(
-		cwd,
-		["repo", "view", "-F", "json"],
-		signal,
-	);
+async function resolveGitlabProjectFromCwd(cwd: string): Promise<string> {
+	const view = await gitlab.json<{ web_url?: string; http_url_to_repo?: string }>(cwd, ["repo", "view", "-F", "json"]);
 	const project =
 		parseGitlabProjectWebUrl(view.web_url ?? "") ??
 		parseGitlabProjectWebUrl(view.http_url_to_repo?.replace(/\.git$/, "") ?? "");
@@ -91,9 +87,10 @@ export function resolveDefaultGitlabProjectMemoized(cwd: string, signal?: AbortS
 	return defaultProjectMemo.get(cwd, signal);
 }
 
-/** `glab repo view` for `cwd`, bypassing the process-lifetime cwd memo. */
+/** `glab repo view` for `cwd`, bypassing the process-lifetime cwd memo; `signal` cancels only the wait, never `glab`. */
 export function resolveDefaultGitlabProjectFresh(cwd: string, signal?: AbortSignal): Promise<string> {
-	return resolveGitlabProjectFromCwd(cwd, signal);
+	// Never kill `glab` on caller abort: an OAuth refresh rotates GitLab's single-use refresh token before storing it.
+	return untilAborted(signal, resolveGitlabProjectFromCwd(cwd));
 }
 
 export function resetDefaultGitlabProjectMemoForTests(): void {
