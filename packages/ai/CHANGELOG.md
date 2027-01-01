@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A reply that repeats a cycle of up to four tool calls 16 times is now cut and continued, like a reply that repeats one call ([#25317](https://github.com/can1357/oh-my-pi/pull/25317) by [@nick-maderight](https://github.com/nick-maderight)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
