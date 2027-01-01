@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed eval's `sh()` reporting `undefineds`, `Nones`, or an uncapped timeout when a command times out; it now reports the timeout that actually expired ([#25122](https://github.com/can1357/oh-my-pi/pull/25122) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.2] - 2027-01-01
 
 ### Added
@@ -27,7 +31,6 @@
 
 ### Fixed
 
-- Fixed eval's `sh()` reporting `undefineds`, `Nones`, or an uncapped timeout when a command times out; it now reports the timeout that actually expired ([#25122](https://github.com/can1357/oh-my-pi/pull/25122) by [@eggpeat](https://github.com/eggpeat))
 - Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#25207](https://github.com/can1357/oh-my-pi/pull/25207) by [@eggpeat](https://github.com/eggpeat))
 - Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models, and failed or cancelled ones are released right away ([#25208](https://github.com/can1357/oh-my-pi/pull/25208) by [@Xytronix](https://github.com/Xytronix))
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
