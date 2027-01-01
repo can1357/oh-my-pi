@@ -5,6 +5,7 @@
 ### Fixed
 
 - Resumed Antigravity CLI turns with no new input now fail immediately instead of hanging until the stream timeout ([#25302](https://github.com/can1357/oh-my-pi/pull/25302) by [@eggpeat](https://github.com/eggpeat))
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 
