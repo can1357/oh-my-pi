@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- WebSocket streams no longer report an idle timeout or replay over SSE while already-received frames are still queued ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

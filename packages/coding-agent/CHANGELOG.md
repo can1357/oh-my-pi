@@ -2,107 +2,38 @@
 
 ## [Unreleased]
 
-### Removed
+### Added
 
-- Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
+- RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can show when an advisor is reviewing: each advisor in `get_state` has a `reviewing` flag, and an `advisor_reviewing_changed` event reports each change ([#25242](https://github.com/can1357/oh-my-pi/pull/25242) by [@pasquale95](https://github.com/pasquale95)).
+- RPC hosts can switch sleep prevention until omp exits, without changing the config: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can list the session's `local://` files (`get_local_files`) and get the path of one to open it (`resolve_local_file`), as `/local` does in the terminal. ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened ([#25233](https://github.com/can1357/oh-my-pi/pull/25233) by [@pasquale95](https://github.com/pasquale95)).
+- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again. ([#25253](https://github.com/can1357/oh-my-pi/pull/25253) by [@pasquale95](https://github.com/pasquale95))
+- `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent. ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
-- `tab.screenshot()` captures JPEG and WebP images in a single pass when you don't request change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
-- `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
-- In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
-- Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
-- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
-- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
-- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
-- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
-- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
-- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+- `/tan` and `/plan-review` are now built-in commands in RPC mode and take precedence over your own commands with those names; ACP and RPC hosts that cannot run them use your own command, or answer that they are not available instead of sending them to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
+- With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
+- Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
+- The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
 
 ### Fixed
 
 - Browser timeouts now keep the name `TimeoutError` in compiled builds, so waits that time out report a recognizable name instead of a mangled one like `Og` ([#24595](https://github.com/can1357/oh-my-pi/pull/24595) by [@eggpeat](https://github.com/eggpeat))
-- Chromium `tab.screenshot()` now captures the selected element even when scrolling it into view makes it stop matching the selector, including JPEG and WebP captures with change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
-- Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
-- Typing no longer lags more and more while a long-running `bash` loop calls tool commands; its card shows the latest 10 calls and counts the earlier ones
-- An aside or `/btw` follow-up no longer loses the earlier questions and answers of its side conversation after one of them fails or is stopped, or after a restart.
-- omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
-- `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
-- `ultrathink` and `chillax` now apply when a message sent while the agent works is passed on by the side conversation ([#24073](https://github.com/can1357/oh-my-pi/issues/24073))
-- Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
-- `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
-- When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
-- Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
-- Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
-- In Tern, the arrow, Page Up/Down, Home and End keys now scroll the answer in the `/btw` history, opening or sending a follow-up jumps to its end, and picking another question starts at its top ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
-- Fixed eval's `sh()` returning cut output as if complete when the shell stopped delivering it early; it now starts with the same notice as `bash` ([#24397](https://github.com/can1357/oh-my-pi/pull/24397) by [@will-bogusz](https://github.com/will-bogusz))
-- `task` now reports an error instead of success when the background job limit let none of its agents start ([#24383](https://github.com/can1357/oh-my-pi/pull/24383) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed Spotlight treating `tsc` errors and Bun's pass, fail, skip and todo counts as ordinary output when it shortened a long test log ([#24425](https://github.com/can1357/oh-my-pi/pull/24425) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `wait` saying a working subagent or `judge_batch` job had produced "no output since launch" under its progress line ([#24430](https://github.com/can1357/oh-my-pi/pull/24430) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
-- A prompt that fails because a stored login cannot be decrypted, as with a locked macOS keychain, now says so and how to unlock it instead of reporting a missing API key ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
-- `apply_patch` leaves unchanged context lines exactly as the file has them, even when the patch writes them with other indentation, dashes or quotes ([#24585](https://github.com/can1357/oh-my-pi/pull/24585) by [@alphastorm](https://github.com/alphastorm)).
-- Images from an eval cell that moved to the background now arrive with its result, and `wait` returns the images of the jobs it reports ([#24586](https://github.com/can1357/oh-my-pi/pull/24586) by [@alphastorm](https://github.com/alphastorm)).
-- Reading a web page that has content no longer returns a PDF it links instead of the page ([#24587](https://github.com/can1357/oh-my-pi/pull/24587) by [@alphastorm](https://github.com/alphastorm)).
-- rust-analyzer now finds definitions and references in a checkout that pins its own Rust toolchain when the session started in another repository ([#24588](https://github.com/can1357/oh-my-pi/pull/24588) by [@alphastorm](https://github.com/alphastorm)).
-- An empty `lsp` `definition`, `type_definition`, `implementation` or `references` lookup now says when rust-analyzer has loaded no crate that contains the file ([#24589](https://github.com/can1357/oh-my-pi/pull/24589) by [@alphastorm](https://github.com/alphastorm)).
-- `issue://`, `pr://` and other GitHub reads try once more when the connection to GitHub drops ([#24590](https://github.com/can1357/oh-my-pi/pull/24590) by [@alphastorm](https://github.com/alphastorm)).
-- `jobs` in a bash call that overlaps a running one no longer shows the session's running background jobs as `Killed: 9`: it lists them once they end, with their exit status and `(from another session)`, and `wait` and `kill` no longer treat them as dead ([#24596](https://github.com/can1357/oh-my-pi/pull/24596) by [@alphastorm](https://github.com/alphastorm)).
-- Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Fixed large tool results sent as images being dropped, text and all, to fit an image size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
-- `todo` `append` errors no longer tell the model to use `list`, which only `init` accepts; an `append` with a non-empty `list` is now rejected with the accepted shape instead of dropping those tasks ([#24286](https://github.com/can1357/oh-my-pi/issues/24286)).
-- For files on disk, `read` accepts audio clips starting at zero and clip or video frame times ending in `:00` instead of reporting an invalid line number ([#24613](https://github.com/can1357/oh-my-pi/pull/24613) by [@will-bogusz](https://github.com/will-bogusz))
-- Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
-- Background job results and `wait` progress no longer show what crosses a job's internal pipes, such as the unfiltered JSON in `echo "$json" | jq .field > /dev/null`; `proc://<id>/streams` still reads it on request ([#24279](https://github.com/can1357/oh-my-pi/issues/24279)).
-- A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Stop now stops the subagent you are viewing, keeps what you typed and returns messages still queued for it to the editor. It used to leave the view or clear your text while the agent kept working ([#24369](https://github.com/can1357/oh-my-pi/pull/24369) by [@Xytronix](https://github.com/Xytronix)).
-- Agents that run outside the session no longer offer Stop turn, which killed them. Kill still ends them ([#24369](https://github.com/can1357/oh-my-pi/pull/24369) by [@Xytronix](https://github.com/Xytronix)).
-- In `bash`, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
-- On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
-- In the bash tool, `bash script.sh`, `sh script.sh` and `zsh -o pathscript script.sh` now find a script that is only on `PATH` ([#24514](https://github.com/can1357/oh-my-pi/issues/24514)).
-- Fixed `read()` of a web URL in an eval cell returning only the first 300 lines or 50 KiB with no sign that the rest was cut, and line ranges ending in a note on how to continue ([#24385](https://github.com/can1357/oh-my-pi/pull/24385) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed a `bash` service that exits with an error before passing its `ready` check showing as a successful call ([#24384](https://github.com/can1357/oh-my-pi/pull/24384) by [@will-bogusz](https://github.com/will-bogusz))
-- On Chromium and cmux tabs, `tab.waitForText` now takes a `RegExp` instead of throwing, and finds a string in any case ([#24405](https://github.com/can1357/oh-my-pi/pull/24405) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `history://` and `session://` views with a `budget` returning no messages when one message at full detail was larger than the budget; only that message is dropped now ([#24421](https://github.com/can1357/oh-my-pi/pull/24421) by [@will-bogusz](https://github.com/will-bogusz))
-- Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
-- Browser refs from `tab.ariaSnapshot()` stay with their element when a later snapshot sees a changed page, instead of clicking or typing into whichever element took the number ([#24453](https://github.com/can1357/oh-my-pi/pull/24453) by [@will-bogusz](https://github.com/will-bogusz))
-- `tab.text()`, `tab.html()` and `tab.extract()` no longer return `null` or fail when called before a new page's `<body>` has arrived (Chromium, WebKit and Tern; frames in Chromium only) ([#24451](https://github.com/can1357/oh-my-pi/pull/24451) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `browser.open` on omp's WebKit browser closing a page that had arrived but never finished loading (a hung image, script or iframe): the tab now stays open to read, as on Chromium ([#24449](https://github.com/can1357/oh-my-pi/pull/24449) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `browser.open` in Tern closing a page that had arrived but never finished loading: the tab now stays open to read, as on Chromium and WebKit
-- On omp's WebKit browser and in Tern, `tab.goto` and a reopened tab no longer return the previous page as the new one when a frame on it had not finished loading ([#24493](https://github.com/can1357/oh-my-pi/pull/24493) by [@will-bogusz](https://github.com/will-bogusz))
-- On Chromium, `tab.screenshot()` of a page that can't draw yet, such as one whose stylesheet never arrives, no longer breaks every later screenshot in that tab, and its error names the cause ([#24492](https://github.com/can1357/oh-my-pi/pull/24492) by [@will-bogusz](https://github.com/will-bogusz))
-- On Chromium, a screenshot of a page that stopped drawing now says that it may be out of date, and that it shows the whole viewport when an element or the full page was asked for
-- On Chromium, a browser call that has finished no longer waits for a busy page before answering, which could end with its result lost and the tab closed ([#24516](https://github.com/can1357/oh-my-pi/pull/24516) by [@will-bogusz](https://github.com/will-bogusz))
-- `tab.expect()` right after a click or `tab.act()` no longer judges a Chromium page from before that step had landed, which returned `false` for steps that worked ([#24517](https://github.com/can1357/oh-my-pi/pull/24517) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed sessions that run many subagents re-reading their whole session file after each subagent finished, on the next subagent launch, `agent://` or `history://` read, or Agent Hub open ([#21921](https://github.com/can1357/oh-my-pi/pull/21921) by [@will-bogusz](https://github.com/will-bogusz))
-- Killing an `&` job or a subagent now tells the agent once how it ended, with its last output, instead of also listing it as running or completed and sending a completion notice later ([#24422](https://github.com/can1357/oh-my-pi/pull/24422) by [@will-bogusz](https://github.com/will-bogusz))
-- SnapCompact keeps background job results and matching output lines from jobs and services in archived history ([#23394](https://github.com/can1357/oh-my-pi/pull/23394) by [@will-bogusz](https://github.com/will-bogusz))
-- `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
-- An idle `wait` now returns after at most 10 minutes instead of 30 when the prompt cache lasts longer, so a stuck job is noticed sooner
-- Fixed `commit.draft()` in eval silently drafting the session directory's repository after a cell changed directory into another one; it now names both and asks for an absolute `repo` ([#24463](https://github.com/can1357/oh-my-pi/pull/24463) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed failed `lsp` lookups, file diagnostics, server reloads and code-action applies counting as successes. As shell commands they now exit 1 with the message on stderr ([#24393](https://github.com/can1357/oh-my-pi/pull/24393) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the browser tool's `tab.frame()` rejecting part of a frame's URL on Chromium, WebKit and Tern tabs: it matches a URL the way `waitForUrl` does, and refuses a part that fits several frames, listing them ([#21661](https://github.com/can1357/oh-my-pi/pull/21661) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the first browser call failing for models that look at a page with `tab.snapshot()`, as GPT-6.3 Astra does: it now returns the page's accessibility snapshot ([#24450](https://github.com/can1357/oh-my-pi/pull/24450) by [@will-bogusz](https://github.com/will-bogusz))
-### Fixed
-
-- The `perl` builtin runs loops, array access, sub calls and method calls several times faster
-- The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
-- The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
-- `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
-- `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
-
-### Breaking Changes
-
-- `generate_media` replaces the `generate_image` tool: turn on `generate_media.enabled` instead of `generate_image.enabled`, use the new name in tool lists and approval rules, and pass reference images as `images` instead of `input`
-- `generate_media` also replaces the `tts` tool, as its `speech` operation: turn on `generate_media.enabled` instead of `speechgen.enabled`, use the new name in tool lists and approval rules, and pass the voice as `voice` instead of `voice_id`
-- The package no longer exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry` and `ttsTool`; `mediaGenTool` builds the new tool
-### Changed
-
-- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).
+- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
+- In ACP, your own `/loop`, `/goal` and `/guided-goal` commands now run instead of being blocked by built-in commands that ACP does not support ([#25247](https://github.com/can1357/oh-my-pi/pull/25247)).
+- `/tan` is now refused in plan mode, where the background agent could have edited the working tree, and no longer starts after the session was cleared or switched while the agent was being named ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95)).
+- omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.9.1] - 2026-12-30
 
@@ -230,6 +161,7 @@
 
 ### Fixed
 
+- Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.

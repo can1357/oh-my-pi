@@ -492,7 +492,9 @@ export class ResponsesWebSocketConnection {
 				if (sawFirstEvent) {
 					if (timeouts.idleTimeoutMs !== undefined && timeouts.idleTimeoutMs > 0) {
 						timeoutMs = timeouts.idleTimeoutMs - (Date.now() - lastProgressAt);
-						if (timeoutMs <= 0) throw new ResponsesWebSocketTransportError("timeout", phase, reason);
+						if (timeoutMs <= 0 && this.#queue.length === 0) {
+							throw new ResponsesWebSocketTransportError("timeout", phase, reason);
+						}
 					}
 				} else if (timeouts.firstEventTimeoutMs !== undefined && timeouts.firstEventTimeoutMs > 0) {
 					timeoutMs = timeouts.firstEventTimeoutMs;
