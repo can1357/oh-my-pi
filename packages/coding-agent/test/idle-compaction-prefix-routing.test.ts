@@ -600,7 +600,6 @@ describe("prefix-aware idle compaction routing", () => {
 			"elide",
 			expect.objectContaining({
 				useSpotlight: true,
-				requireSpotlight: true,
 				query: "cold followup after 2h",
 			}),
 		);

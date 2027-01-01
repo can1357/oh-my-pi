@@ -427,6 +427,7 @@ export class SpotlightClient {
 		const started = performance.now();
 		const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let response: Response;
+		let text: string;
 		try {
 			requestSignal.throwIfAborted();
 			let body: string | Uint8Array = json;
@@ -445,6 +446,7 @@ export class SpotlightClient {
 				body,
 				signal: requestSignal,
 			});
+			text = await response.text();
 		} catch (error) {
 			const timedOut = deadline.aborted && !signal?.aborted;
 			throw new SpotlightError(
@@ -453,7 +455,6 @@ export class SpotlightClient {
 				timedOut ? "timeout" : "transport",
 			);
 		}
-		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
 		if (response.status !== 200) {
 			const { code, message } = refusalOf(response, text);
