@@ -125,8 +125,12 @@ export const DISABLE_AUTOMATION_CONTROLLED_ARG = "--disable-blink-features=Autom
  * stall. Unknown feature names are ignored, so builds without the feature are unaffected; Puppeteer
  * merges every `--disable-features` switch it is given.
  */
-export const RENDERER_PRIORITY_ARGS: readonly string[] =
-	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
+function rendererPriorityArgs(platform: NodeJS.Platform): readonly string[] {
+	return platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
+}
+
+/** {@link rendererPriorityArgs} for the platform omp runs on. */
+export const RENDERER_PRIORITY_ARGS = rendererPriorityArgs(process.platform);
 
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
 /** The language the stealth override claims first, which `Intl` must agree with. */
@@ -1010,8 +1014,10 @@ export function buildHeadlessLaunchArgs(
 		// Chromium 157 removed `WebMCPTesting`, which used to imply `WebMCP`.
 		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
 		`--window-size=${window.width},${window.height}`,
-		...RENDERER_PRIORITY_ARGS,
+		...rendererPriorityArgs(platform),
 	];
+	// Chromium 159 adds a search icon to the macOS menu bar for every running browser, headless included.
+	if (platform === "darwin") launchArgs.push("--disable-features=OmniboxEverywhere");
 	if (features.headless) launchArgs.push(headlessScreenInfo(window, platform));
 	// Unified headless Chrome still owns a hidden native window; some Windows
 	// builds compose it as a blank white window (Chromium 359921643). Park it
