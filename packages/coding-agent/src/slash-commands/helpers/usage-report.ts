@@ -23,7 +23,7 @@ import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
 
 /**
- * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
+ * Usage reports for opening `/usage`. With
  * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
  */
 export async function requestUsageReports(session: {
