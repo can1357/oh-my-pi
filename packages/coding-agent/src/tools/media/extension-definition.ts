@@ -118,6 +118,7 @@ export interface MediaJobsDefinition {
 		request: { model: string; input: Record<string, unknown> },
 		options: MediaHookOptions,
 	): Promise<ExtensionMediaJob>;
+	/** Gets the key of the account that submitted the job, as does `cancel`; 401, 403 or 404 when it is not known here. */
 	get(id: string, options: MediaHookOptions): Promise<ExtensionMediaJob>;
 	/** Without it `media.job.cancel` is refused. */
 	cancel?(id: string, options: MediaHookOptions): Promise<ExtensionMediaJob>;

@@ -107,8 +107,8 @@ function hostedClient(ctx: MediaContext): MediaClient {
 }
 
 /** The service of a model or job id: the extension `target` it belongs to, else Stencil Cloud. */
-function clientFor(target: ExtensionTarget | undefined, ctx: MediaContext): MediaJobClient {
-	return target ? extensionClient(target, ctx) : hostedClient(ctx);
+function clientFor(target: ExtensionTarget | undefined, ctx: MediaContext, jobId?: string): MediaJobClient {
+	return target ? extensionClient(target, ctx, jobId) : hostedClient(ctx);
 }
 
 function requireString(params: Record<string, unknown>, key: string, what: string): string {
@@ -330,7 +330,7 @@ export async function mediaJobGet(
 	const wait = jobOption(params.wait, "wait");
 	const outputPath = mediaOutputOption(params);
 	const cwd = ctx.sessionManager.getCwd();
-	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx, id);
 	const found = await client.findJob(id, signal);
 	if (wait || found.status === "succeeded") {
 		const job = await client.wait(found, signal);
@@ -366,7 +366,7 @@ export async function mediaJobCancel(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<JobHandle>> {
 	const id = requireString(params, "id", "job id");
-	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx, id);
 	const job = await client.cancel(id, signal);
 	const details: JobHandle = {
 		jobId: job.id,

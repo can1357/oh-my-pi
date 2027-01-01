@@ -126,6 +126,16 @@ export class MediaRefusal extends ToolError {
 	}
 }
 
+/** The login of the provider account that started a job is gone, so nobody here can ask about it. */
+export class JobAccountGoneError extends ToolError {
+	constructor(provider: string, jobId: string) {
+		super(
+			`The ${provider} account that started job ${jobId} is no longer logged in. The job may still run and be billed. Log in to that account again. ${jobFollowUp(jobId)}`,
+		);
+		this.name = "JobAccountGoneError";
+	}
+}
+
 async function refusalOf(response: Response): Promise<MediaRefusal> {
 	const text = await response.text();
 	let body: unknown;
@@ -172,7 +182,7 @@ export async function followJob(
 		try {
 			current = await poll();
 		} catch (error) {
-			if (signal?.aborted) throw error;
+			if (signal?.aborted || error instanceof JobAccountGoneError) throw error;
 			const permanent =
 				error instanceof MediaRefusal && error.status >= 400 && error.status < 500 && error.status !== 429;
 			if (permanent || ++failures === POLL_FAILURES_MAX) {
