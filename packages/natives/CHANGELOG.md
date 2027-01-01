@@ -76,6 +76,10 @@
 - Fixed cancelled or timed-out macOS computer calls still pressing controls, raising windows, or writing values after a slow app responded ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed macOS `el.press()` reporting success without activating controls in Electron 35–44 apps. `el.click()` now scrolls offscreen Chromium controls into view before clicking them ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Added
+
+- On Wayland, `computer` now sees every monitor shared in the screen-share dialog instead of only the first. Each is its own display (`wayland-portal-0`, `wayland-portal-1`, …), `active` follows the focused window when its position is known, and `all` combines monitors of different scales ([#24459](https://github.com/can1357/oh-my-pi/pull/24459) by [@tdortman](https://github.com/tdortman)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
