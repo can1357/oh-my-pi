@@ -43,10 +43,10 @@
  *    all the reasoning and the notice asks for a tool call instead. Gemini
  *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
  *    false` turns it off.
- * 5. **Repeated tool calls** — one identical call emitted over and over in one
- *    reply ({@link RepeatedToolCallDetector}, limit 16 in a row). The flood
- *    repeats none of the model's own words, so the cut keeps all of them. The
- *    check runs at every level except `off`.
+ * 5. **Repeated tool calls** — one call, or a cycle of up to four calls, emitted
+ *    over and over in one reply ({@link RepeatedToolCallDetector}, limit 16
+ *    times in a row). The flood repeats none of the model's own words, so the cut
+ *    keeps all of them. The check runs at every level except `off`.
  *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
@@ -502,23 +502,32 @@ export class GeminiHeaderRunDetector {
 	}
 }
 
-/** Identical consecutive tool calls in one reply that count as a loop. */
+/** Times in a row one reply may run a cycle of tool calls before it counts as a loop. */
 const TOOL_CALL_REPEAT_LIMIT = 16;
+/** Longest cycle of tool calls looked for. One repeated call is a cycle of one. */
+const TOOL_CALL_CYCLE_MAX = 4;
 
-/** Calls with the same key in a row. An empty key breaks the run. */
+/** The latest call keys, and for each cycle length the calls in a row that equal the call that far back. */
 interface CallRun {
-	key: string;
-	count: number;
+	keys: string[];
+	matches: number[];
 }
 
+/** Adds a call. Returns the length of the shortest cycle now run to the limit, or 0. An empty key breaks every cycle. */
 function extendRun(run: CallRun, key: string): number {
-	run.count = key !== "" && key === run.key ? run.count + 1 : 1;
-	run.key = key;
-	return run.count;
+	let cycle = 0;
+	for (let length = 1; length <= TOOL_CALL_CYCLE_MAX; length++) {
+		const matches = key !== "" && key === run.keys.at(-length) ? (run.matches[length - 1] ?? 0) + 1 : 0;
+		run.matches[length - 1] = matches;
+		if (!cycle && matches >= length * (TOOL_CALL_REPEAT_LIMIT - 1)) cycle = length;
+	}
+	run.keys.push(key);
+	if (run.keys.length > TOOL_CALL_CYCLE_MAX) run.keys.shift();
+	return cycle;
 }
 
 /**
- * Counts identical tool calls that follow each other inside one reply, in two separate runs.
+ * Counts tool calls that repeat inside one reply, one call or a short cycle of calls, in two separate runs.
  * The first compares streamed arguments when the next call starts. Chat-completions streams end
  * every call after the last one, and waiting for those ends would let the flood reach the output
  * limit. The second compares parsed arguments when a call ends. It covers calls that streamed no
@@ -527,8 +536,8 @@ function extendRun(run: CallRun, key: string): number {
 class RepeatedToolCallDetector {
 	#index: number | undefined;
 	#args = "";
-	readonly #streamed: CallRun = { key: "", count: 0 };
-	readonly #ended: CallRun = { key: "", count: 0 };
+	readonly #streamed: CallRun = { keys: [], matches: [] };
+	readonly #ended: CallRun = { keys: [], matches: [] };
 	/** Arguments arrived for a call after the next one started. Streamed arguments are incomplete when compared. */
 	#interleaved = false;
 	#cursorRan = false;
@@ -537,7 +546,7 @@ class RepeatedToolCallDetector {
 		event: Extract<AssistantMessageEvent, { type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }>,
 	): string | null {
 		if (this.#cursorRan) return null;
-		let count: number;
+		let cycle: number;
 		if (event.type === "toolcall_delta") {
 			if (event.contentIndex === this.#index) this.#args += event.delta;
 			else this.#interleaved = true;
@@ -546,16 +555,19 @@ class RepeatedToolCallDetector {
 		if (event.type === "toolcall_start") {
 			const block = this.#index === undefined ? undefined : event.partial.content[this.#index];
 			const complete = block?.type === "toolCall" && this.#args !== "" && !this.#interleaved;
-			count = extendRun(this.#streamed, complete ? `${block.name}\0${this.#args}` : "");
+			cycle = extendRun(this.#streamed, complete ? `${block.name}\0${this.#args}` : "");
 			this.#index = event.contentIndex;
 			this.#args = "";
 		} else {
-			count = extendRun(this.#ended, `${event.toolCall.name}\0${JSON.stringify(event.toolCall.arguments)}`);
+			cycle = extendRun(this.#ended, `${event.toolCall.name}\0${JSON.stringify(event.toolCall.arguments)}`);
 		}
-		if (count < TOOL_CALL_REPEAT_LIMIT) return null;
+		if (!cycle) return null;
 		// Cursor buffers output for calls it already ran, and a cut would strand that output.
 		this.#cursorRan = event.partial.content.some(block => block.type === "toolCall" && isCursorExecResolved(block));
-		return this.#cursorRan ? null : `${count} identical tool calls in a row`;
+		if (this.#cursorRan) return null;
+		return cycle === 1
+			? `${TOOL_CALL_REPEAT_LIMIT} identical tool calls in a row`
+			: `a cycle of ${cycle} tool calls repeated ${TOOL_CALL_REPEAT_LIMIT} times in a row`;
 	}
 }
 
