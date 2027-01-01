@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_forge_items` now refreshes the repository selection when `origin` changes, for both GitHub and GitLab ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.2] - 2027-01-01
 
 ### Added

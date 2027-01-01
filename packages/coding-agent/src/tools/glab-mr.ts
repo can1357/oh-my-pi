@@ -73,8 +73,12 @@ export async function assertGitlabHostTrustedForEnvToken(
 
 const defaultProjectMemo = new CwdLookupMemo(resolveGitlabProjectFromCwd);
 
-async function resolveGitlabProjectFromCwd(cwd: string): Promise<string> {
-	const view = await gitlab.json<{ web_url?: string; http_url_to_repo?: string }>(cwd, ["repo", "view", "-F", "json"]);
+async function resolveGitlabProjectFromCwd(cwd: string, signal?: AbortSignal): Promise<string> {
+	const view = await gitlab.json<{ web_url?: string; http_url_to_repo?: string }>(
+		cwd,
+		["repo", "view", "-F", "json"],
+		signal,
+	);
 	const project =
 		parseGitlabProjectWebUrl(view.web_url ?? "") ??
 		parseGitlabProjectWebUrl(view.http_url_to_repo?.replace(/\.git$/, "") ?? "");
@@ -85,6 +89,11 @@ async function resolveGitlabProjectFromCwd(cwd: string): Promise<string> {
 /** `glab repo view` for `cwd`, memoized per absolute cwd. */
 export function resolveDefaultGitlabProjectMemoized(cwd: string, signal?: AbortSignal): Promise<string> {
 	return defaultProjectMemo.get(cwd, signal);
+}
+
+/** `glab repo view` for `cwd`, bypassing the process-lifetime cwd memo. */
+export function resolveDefaultGitlabProjectFresh(cwd: string, signal?: AbortSignal): Promise<string> {
+	return resolveGitlabProjectFromCwd(cwd, signal);
 }
 
 export function resetDefaultGitlabProjectMemoForTests(): void {

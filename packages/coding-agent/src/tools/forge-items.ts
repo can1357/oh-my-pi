@@ -6,10 +6,10 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { ForgeCliError } from "../utils/forge-cli";
 import { github } from "../utils/github";
-import { resolveDefaultRepoMemoized } from "./gh-common";
+import { resolveDefaultRepoFresh } from "./gh-common";
 import { encodeProjectPath, glabApiPaginated, parseCanonicalGitlabProject } from "./gl-common";
 import type { GlIssueApi, GlMrApi } from "./gl-types";
-import { resolveDefaultGitlabProjectMemoized } from "./glab-mr";
+import { resolveDefaultGitlabProjectFresh } from "./glab-mr";
 import { ToolError } from "./tool-errors";
 
 export type ForgeItemFilter = "open" | "all";
@@ -96,11 +96,11 @@ async function resolveForge(
 	const isOn = (forge: string) => hosts.some(host => host === forge || host.endsWith(`.${forge}`));
 	const github = async (): Promise<ResolvedForge> => ({
 		forge: "github",
-		repo: await resolveDefaultRepoMemoized(cwd, signal),
+		repo: await resolveDefaultRepoFresh(cwd, signal),
 	});
 	const gitlab = async (): Promise<ResolvedForge> => ({
 		forge: "gitlab",
-		repo: await resolveDefaultGitlabProjectMemoized(cwd, signal),
+		repo: await resolveDefaultGitlabProjectFresh(cwd, signal),
 	});
 
 	// On a forge's own host, only its CLI can list the repository or say what is wrong.

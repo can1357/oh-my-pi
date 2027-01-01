@@ -234,6 +234,11 @@ export function resolveDefaultRepoMemoized(cwd: string, signal?: AbortSignal): P
 	return defaultRepoMemo.get(cwd, signal);
 }
 
+/** `gh repo view` for `cwd`, bypassing the process-lifetime cwd memo. */
+export function resolveDefaultRepoFresh(cwd: string, signal?: AbortSignal): Promise<string> {
+	return resolveRepoFromCwd(cwd, signal);
+}
+
 /** Cached cwd → `owner/repo`, `undefined` on any failure; for convenience fallbacks, not safety checks. */
 export function tryResolveCurrentRepo(cwd: string, signal: AbortSignal | undefined): Promise<string | undefined> {
 	return resolveDefaultRepoMemoized(cwd, signal).catch(() => undefined);
