@@ -243,6 +243,8 @@ export interface ComposerSlots {
 	readonly dictation?: JSXNode;
 	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
 	readonly hostChips?: () => readonly TspHostChip[];
+	/** The profile the host's chip names; no chip when unset or "". */
+	readonly profile?: () => string;
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -3579,6 +3581,7 @@ export class Composer {
 					align="center"
 					gap="sm"
 					hostChips={() => this.#slots().hostChips?.()}
+					profile={() => this.#slots().profile?.() ?? ""}
 				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}

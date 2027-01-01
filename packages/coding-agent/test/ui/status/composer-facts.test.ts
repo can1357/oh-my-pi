@@ -6,7 +6,7 @@
 import { expect, test } from "bun:test";
 import { createRoot, isUiNode, signal } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
-import type { StatusLineSegmentOptions } from "../../../src/modes/view-model/status-line/types";
+import type { StatusLineSegmentOptions, StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
 import type { ComposerPendingCompaction } from "../../../src/ui/composer/composer";
 import { composerFacts } from "../../../src/ui/status/composer-facts";
 import type { StatusFacts } from "../../../src/ui/status/facts";
@@ -161,6 +161,27 @@ test("the composer bar shows what composer.bar lists, in its order, and leaves o
 			expect(segs().map(seg => seg.key)).toEqual(["mode"]);
 			expect(cost()).toBeTruthy();
 			expect(hostChips()).toEqual(["place"]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("the composer names the profile for the host unless there is none or showProfile hides it", () => {
+	createRoot(dispose => {
+		try {
+			const { profile: _profile, ...unnamed } = corpusStatusFacts();
+			const facts = signal<StatusFacts>(unnamed);
+			const settings = signal<StatusLineSettings>({ preset: "default" });
+			const { profile } = composerFacts({ settings, facts });
+
+			expect(profile()).toBe("");
+			facts.set({ ...unnamed, profile: "work" });
+			expect(profile()).toBe("work");
+			settings.set({ preset: "default", segmentOptions: { pi: { showProfile: false } } });
+			expect(profile()).toBe("");
+			settings.set({ preset: "default" });
+			expect(profile()).toBe("work");
 		} finally {
 			dispose();
 		}

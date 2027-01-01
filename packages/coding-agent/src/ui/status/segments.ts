@@ -179,6 +179,11 @@ export function draftModeView(draft: ComposerDraftMode): SegView {
 	return { spans: [span(draft.kind, s)], look: { pieces: [{ icon, s, space: "none" }] }, icon };
 }
 
+/** The named profile the status line shows; "" without one or with `pi.showProfile` off. */
+export function shownProfile(facts: StatusFacts, options: StatusLineSegmentOptions): string {
+	return options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
+}
+
 /** The brand; a viewed subagent's ghost and id, else the draft's mode, take its place. */
 function piSeg(input: SegInput): SegView {
 	const { facts } = input;
@@ -195,7 +200,7 @@ function piSeg(input: SegInput): SegView {
 		);
 	}
 	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
-	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
+	const profile = shownProfile(facts, input.options);
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {
 		brand: working ? facts.turnStartedAt! : null,
