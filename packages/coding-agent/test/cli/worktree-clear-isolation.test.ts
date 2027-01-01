@@ -4,15 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
-import Worktree from "@oh-my-pi/pi-coding-agent/commands/worktree";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ISOLATION_OWNER_FILE,
 	RETAINED_BACKEND_FILE,
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
-import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
+import { isolatedCliEnv } from "../helpers/Ucodingagen29";
 
 // #6761: `omp worktree clear` (no `--all`) deletes only task-isolation sandboxes whose owner is gone;
 // a live owner's sandbox holds a running subagent's uncaptured work.
@@ -133,40 +134,35 @@ describe("worktree clear task-isolation ownership", () => {
 
 	// The path used to be parsed and dropped, so naming one sandbox deleted every orphan.
 	describe("with a path", () => {
-		let errors: string[];
-
-		beforeEach(() => {
-			errors = [];
-			vi.spyOn(console, "error").mockImplementation((...args) => void errors.push(args.join(" ")));
-			vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
-		});
-
-		afterEach(() => {
-			process.exitCode = 0;
-		});
-
-		const run = (...argv: string[]) =>
-			new Worktree(["clear", ...argv], { bin: "omp", version: "0.0.0", commands: new Map() }).run();
+		// Exercise argument parsing and exit codes without touching the test runner's exit status.
+		const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
+		async function run(...argv: string[]) {
+			await using home = await TempDir.create("omp-wt-cli-");
+			return await $`${process.execPath} ${cli} worktree clear ${argv}`
+				.cwd(home.path())
+				.env({ ...isolatedCliEnv(home.path()), OMP_WORKTREE_DIR: base })
+				.quiet()
+				.nothrow();
+		}
 
 		it("removes only the named orphan", async () => {
 			const named = await deadOwnedSandbox("tnamed08");
 			const other = await deadOwnedSandbox("tother09");
 
-			await run(`${named}${path.sep}`);
+			const result = await run(`${named}${path.sep}`);
 
+			expect(result.exitCode).toBe(0);
 			expect(await exists(named)).toBe(false);
 			expect(await exists(other)).toBe(true);
-			expect(process.exitCode ?? 0).toBe(0);
 		});
 
 		it("previews only the named orphan and removes nothing on a dry run", async () => {
 			const named = await deadOwnedSandbox("tnamed08");
 			const other = await deadOwnedSandbox("tother09");
-			const log = vi.spyOn(console, "log");
 
-			await run(named, "--dry-run", "--json");
+			const result = await run(named, "--dry-run", "--json");
 
-			expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual({ wouldRemove: [named] });
+			expect(result.json()).toEqual({ wouldRemove: [named] });
 			expect(await Promise.all([named, other].map(exists))).toEqual([true, true]);
 		});
 
@@ -176,10 +172,9 @@ describe("worktree clear task-isolation ownership", () => {
 			await writeIsolationOwner(live, "live0011");
 
 			for (const target of [path.join(base, "missing"), path.join(orphan, "m"), base, live]) {
-				process.exitCode = 0;
-				await run(target);
-				expect(process.exitCode).toBe(1);
-				expect(errors.at(-1)).toContain(target);
+				const result = await run(target);
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain(target);
 			}
 			expect(await Promise.all([orphan, live].map(exists))).toEqual([true, true]);
 		});
@@ -188,19 +183,47 @@ describe("worktree clear task-isolation ownership", () => {
 			const orphan = await deadOwnedSandbox("torphan10");
 			const other = await deadOwnedSandbox("tother09");
 
-			await expect(run(orphan, "--all")).rejects.toThrow("--all");
-			await expect(run(orphan, other)).rejects.toThrow(other);
-			await expect(run("")).rejects.toThrow("empty");
+			for (const [args, problem] of [
+				[[orphan, "--all"], "--all"],
+				[[orphan, other], other],
+				[[""], "empty"],
+			] as const) {
+				const result = await run(...args);
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain(problem);
+			}
 			expect(await Promise.all([orphan, other].map(exists))).toEqual([true, true]);
 		});
 
-		it.skipIf(process.platform === "win32")("removes a symlinked entry, not the entry it points to", async () => {
-			const target = await deadOwnedSandbox("ttarget12");
-			const link = path.join(base, "alink0013");
-			await fs.symlink(target, link);
+		it.skipIf(!SYMLINKS_USABLE)("keeps the named link distinct from its target through a parent alias", async () => {
+			await using dir = await TempDir.create("omp-wt-alias-");
+			const alias = dir.join("alias");
+			await fs.symlink(base, alias, "dir");
+			const target = await makeSandbox("checkout");
+			const link = path.join(base, "link");
+			await fs.symlink(target, link, "dir");
 
-			await run(link);
+			// Check both names so the test is independent of directory enumeration order.
+			const preview = await run(path.join(alias, "checkout"), "--dry-run", "--json");
+			expect(preview.json()).toEqual({ wouldRemove: [target] });
+			const result = await run(path.join(alias, "link"));
 
+			expect(result.exitCode).toBe(0);
+			expect(await Bun.file(path.join(target, "m", "work.txt")).text()).toBe("uncaptured\n");
+			expect(await fs.lstat(link).catch(() => null)).toBeNull();
+		});
+
+		it.skipIf(!SYMLINKS_USABLE)("unlinks a retained sandbox alias without stopping its mount", async () => {
+			const target = await makeSandbox("retained");
+			await writeRetainedBackend(target, natives.IsoBackendKind.Overlayfs);
+			const stop = vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
+			const link = path.join(base, "link");
+			await fs.symlink(target, link, "dir");
+
+			const { removed } = await clearWorktrees({ path: link, all: false, dryRun: false, json: true });
+
+			expect(removed).toBe(1);
+			expect(stop).not.toHaveBeenCalled();
 			expect(await fs.lstat(link).catch(() => null)).toBeNull();
 			expect(await Bun.file(path.join(target, "m", "work.txt")).exists()).toBe(true);
 		});

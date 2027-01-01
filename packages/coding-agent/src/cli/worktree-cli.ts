@@ -193,11 +193,13 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 
 function orphanedEntryAt(entries: ManagedWorktree[], target: string): ManagedWorktree {
 	const resolved = path.resolve(target);
-	const wanted = normalizePathForComparison(target);
-	// The spelled path wins: an entry that is a symlink to another entry resolves to the same directory.
-	const entry =
-		entries.find(candidate => candidate.path === resolved) ??
-		entries.find(candidate => normalizePathForComparison(candidate.path) === wanted);
+	// Resolve aliases of the parent only. A link and its target are distinct entries to clear.
+	const parent = normalizePathForComparison(path.dirname(resolved));
+	const name = path.basename(resolved);
+	const entry = entries.find(
+		candidate =>
+			path.basename(candidate.path) === name && normalizePathForComparison(path.dirname(candidate.path)) === parent,
+	);
 	if (!entry) {
 		throw new Error(`No agent-managed worktree at ${target}. Nothing was removed; see \`omp worktree list\`.`);
 	}
