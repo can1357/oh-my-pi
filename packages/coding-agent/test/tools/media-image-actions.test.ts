@@ -1590,9 +1590,14 @@ describe("media.image role-based providers", () => {
 		const EDIT = { images: `data:image/png;base64,${PNG_BASE64}`, prompt: "make it blue" };
 
 		/** Runs each action with `modelRoles`; the hosts that got a request, and the guide of the session. */
-		async function hosts(modelRoles: Record<string, string>, ...runs: Array<["gen" | "edit", string?]>) {
+		async function hosts(
+			modelRoles: Record<string, string>,
+			runs: Array<["gen" | "edit", string?]>,
+			fallbackChains: Record<string, string[]> = {},
+		) {
 			const requested: string[] = [];
-			const ctx = roleContext(Settings.isolated({ modelRoles }), models, async input => {
+			const settings = Settings.isolated({ modelRoles, "retry.fallbackChains": fallbackChains });
+			const ctx = roleContext(settings, models, async input => {
 				requested.push(new URL(String(input)).hostname);
 				return imageJsonResponse();
 			});
@@ -1607,23 +1612,25 @@ describe("media.image role-based providers", () => {
 
 		it("edits with imageEdit and generates with image", async () => {
 			const roles = { image: "maker/picture", imageEdit: "editor/retouch" };
-			const { requested } = await hosts(roles, ["gen"], ["edit"], ["edit", "maker/picture"]);
+			const { requested } = await hosts(roles, [["gen"], ["edit"], ["edit", "maker/picture"]]);
 			expect(requested).toEqual(["maker.example", "editor.example", "maker.example"]);
 		});
 
-		it.each<Record<string, string>>([
+		it.each<{ imageEdit?: string; default?: string; chain?: string[] }>([
 			{},
 			{ imageEdit: "talker/talk" },
+			{ imageEdit: "talker/talk", chain: ["editor/retouch"] },
 			{ imageEdit: "@task" },
 			{ imageEdit: "@vision", default: "talker/talk" },
 			{ imageEdit: "@smol:high" },
-		])("edits with image when imageEdit is %p", async extra => {
-			const { requested } = await hosts({ image: "maker/picture", ...extra }, ["gen"], ["edit"]);
+		])("edits with image when imageEdit is %p", async ({ chain, ...extra }) => {
+			const roles = { image: "maker/picture", ...extra };
+			const { requested } = await hosts(roles, [["gen"], ["edit"]], chain && { imageEdit: chain });
 			expect(requested).toEqual(["maker.example", "maker.example"]);
 		});
 
 		it("needs a model only for gen when just imageEdit is set", async () => {
-			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, ["edit"]);
+			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, [["edit"]]);
 			expect(requested).toEqual(["editor.example"]);
 			await expect(runImage("gen", { prompt: "a fox" }, available, ctx)).rejects.toThrow(/pass `model`/);
 		});

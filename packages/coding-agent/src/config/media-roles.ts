@@ -112,11 +112,16 @@ export function readMediaSelector(registry: MediaRoleRegistry, selector: string)
 }
 
 /**
- * The selectors of `role` and its fallback chain that are meant for its media work, with aliases followed. Leaves out
- * aliases of chat roles and catalog models of another kind. An unknown model, a job model and a model without a
- * credential stay, so a broken setup is not mistaken for a role the user has for something else.
+ * The entries of `selectors` that are meant for the media work of `role`, with aliases followed. Leaves out aliases of
+ * chat roles and catalog models of another kind. An unknown model, a job model and a model without a credential stay,
+ * so a broken setup is not mistaken for a role the user has for something else.
  */
-export function mediaRoleSelectors(role: string, settings: Settings, registry: MediaRoleRegistry): string[] {
+function mediaEntries(
+	role: string,
+	selectors: string | string[] | undefined,
+	settings: Settings,
+	registry: MediaRoleRegistry,
+): string[] {
 	const preferences = mediaMatchPreferences(registry);
 	const isCapable = (entry: string): boolean => {
 		const capable = registry.getAll("all").filter(model => modelKind(model) === ROLE_KINDS[role]);
@@ -140,14 +145,18 @@ export function mediaRoleSelectors(role: string, settings: Settings, registry: M
 			}
 			return Object.hasOwn(ROLE_KINDS, alias) ? [entry] : [];
 		});
+	return follow(selectors, [role]);
+}
+
+/** The selectors of `role`, then of its fallback chain, that are meant for its media work. */
+export function mediaRoleSelectors(role: string, settings: Settings, registry: MediaRoleRegistry): string[] {
 	// A `provider/*` entry of a chain moves a failing chat model to another provider. It names no media model.
-	const chain = normalizeModelPatternList(cfgRetryFallbackChains.get(settings)[role]);
+	const chain = normalizeModelPatternList(cfgRetryFallbackChains.get(settings)[role]).filter(
+		entry => !isRetryFallbackWildcardKey(entry),
+	);
 	return [
-		...follow(settings.getModelRole(role), [role]),
-		...follow(
-			chain.filter(entry => !isRetryFallbackWildcardKey(entry)),
-			[role],
-		),
+		...mediaEntries(role, settings.getModelRole(role), settings, registry),
+		...mediaEntries(role, chain, settings, registry),
 	];
 }
 
@@ -157,8 +166,11 @@ export function isCustomMediaRole(role: string, settings: Settings, registry: Me
 	return mediaRoleSelectors(role, settings, registry).length === 0;
 }
 
-/** The role that picks the model of an image edit: `imageEdit`, or `image` while that is unset or names no image model. */
+/**
+ * The role that picks the model of an image edit: `imageEdit`, or `image` while that is unset or names no image model.
+ * The fallback chain of `imageEdit` has no say, as it only follows a role that counts as set.
+ */
 export function imageEditRole(settings: Settings, registry: MediaRoleRegistry): "image" | "imageEdit" {
-	if (!settings.getModelRole("imageEdit")?.trim()) return "image";
-	return mediaRoleSelectors("imageEdit", settings, registry).length > 0 ? "imageEdit" : "image";
+	const entries = mediaEntries("imageEdit", settings.getModelRole("imageEdit"), settings, registry);
+	return entries.length > 0 ? "imageEdit" : "image";
 }
