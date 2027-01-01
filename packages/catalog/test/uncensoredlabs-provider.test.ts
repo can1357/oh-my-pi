@@ -4,10 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { isBareIdReferenceProvider } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { createReferenceResolver } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { uncensoredlabsModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -453,5 +455,11 @@ describe("UncensoredLabs provider", () => {
 			new Set(),
 		);
 		expect(merged).toEqual([]);
+	});
+
+	test("excludes UncensoredLabs rows from cross-provider bare-id references", () => {
+		const reference = createReferenceResolver<"openai-completions">(new Map())("deepseek-v4.1-flash-1214");
+		expect(isBareIdReferenceProvider("uncensoredlabs")).toBe(false);
+		expect(reference?.provider).not.toBe("uncensoredlabs");
 	});
 });

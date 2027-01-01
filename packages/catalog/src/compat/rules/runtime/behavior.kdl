@@ -66,8 +66,11 @@ behavior {
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
 	// Fireworks Nexus's `auto` is a router; another gateway's `auto` is not it.
+	// UncensoredLabs exposes host-specific limits, pricing, and explicit-only
+	// effort ladders under bare model ids (including dated snapshots), so its
+	// rows stay provider-local too.
 	// The web provider's standalone search engines are not chat model references.
-	reference-isolated-providers "cline-pass" "fireworks-nexus" "web"
+	reference-isolated-providers "cline-pass" "fireworks-nexus" "uncensoredlabs" "web"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
