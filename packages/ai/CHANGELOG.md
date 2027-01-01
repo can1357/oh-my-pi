@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `validateToolArguments(tool, call, { spilledArgs })` to collect the arguments found in in-band `<arg_key>` text, and the text with such tags that repair drops ([#24469](https://github.com/can1357/oh-my-pi/pull/24469) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

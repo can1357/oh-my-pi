@@ -660,9 +660,11 @@ import {
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
+import { listedParameters, staleCallRefusal } from "./redefined-tools";
 import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
+	LISTED_PARAMETERS_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
 	type ModelUsageEntry,
 	type NewSessionOptions,
@@ -7542,6 +7544,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * non-loop execution still emit there).
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
+		// The definition may have changed while the reply streamed.
+		const current = this.agent.state.tools.find(tool => tool.name === ctx.tool.name) ?? ctx.tool;
+		const stale = staleCallRefusal(this.sessionManager.getBranchView(), current, ctx.toolCall.arguments, ctx.tool);
+		if (stale) return { block: true, reason: stale };
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
@@ -10400,6 +10406,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
 		return this.#tools.proposeHeadRefresh(commitIf);
+	}
+
+	/**
+	 * Why a call made outside the agent loop must not run: see {@link staleCallRefusal}. Its result may carry another
+	 * tool's name, so the parameters that its error lists are recorded here.
+	 */
+	staleCallRefusal(tool: AgentTool, args: unknown): string | undefined {
+		const branch = this.sessionManager.getBranchView();
+		const refusal = staleCallRefusal(branch, tool, args);
+		const listed = listedParameters(branch, tool, args, refusal);
+		if (listed) this.sessionManager.appendCustomEntry(LISTED_PARAMETERS_CUSTOM_TYPE, listed);
+		return refusal;
 	}
 
 	/** Whether a head change is held for a warm cache, to land at the next fold. */

@@ -153,9 +153,10 @@ function tryCoerceForExpectedTypes(
 	value: unknown,
 	expectedTypes: string[],
 	allowLossy: boolean,
+	cut: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (typeof value === "string") {
-		const parsed = tryParseJsonForTypes(value, expectedTypes);
+		const parsed = tryParseJsonForTypes(value, expectedTypes, cut);
 		if (parsed.changed) return parsed;
 		return tryCoerceBoolean(value, expectedTypes);
 	}
@@ -169,10 +170,11 @@ function tryCoerceForExpectedTypes(
 	return tryCoerceString(value, expectedTypes, allowLossy);
 }
 
-function tryParseLeadingJsonContainer(value: string): unknown | undefined {
+/** End of the bracket-balanced object or array that `value` starts with; -1 when it starts with none. */
+function leadingJsonContainerEnd(value: string): number {
 	const firstChar = value[0];
 	const closingChar = firstChar === "{" ? "}" : firstChar === "[" ? "]" : undefined;
-	if (!closingChar) return undefined;
+	if (!closingChar) return -1;
 
 	let depth = 0;
 	let inString = false;
@@ -206,33 +208,34 @@ function tryParseLeadingJsonContainer(value: string): unknown | undefined {
 
 		if (char !== closingChar) continue;
 		depth -= 1;
-		if (depth !== 0) continue;
-
-		const prefix = value.slice(0, index + 1);
-		try {
-			return JSON.parse(prefix) as unknown;
-		} catch {
-			// LLMs sometimes emit literal `\n` or `\t` between JSON tokens
-			// (e.g. `[{...}\n]`). Convert these to real whitespace and retry.
-			const cleaned = cleanLiteralEscapes(prefix);
-			if (cleaned !== prefix) {
-				try {
-					return JSON.parse(cleaned) as unknown;
-				} catch {}
-			}
-			// Try escaping raw control chars that appear inside string literals.
-			const escapedControls = escapeRawControlsInJsonStrings(prefix);
-			if (escapedControls !== prefix) {
-				try {
-					return JSON.parse(escapedControls) as unknown;
-				} catch {}
-			}
-			// Also try single-char healing on the extracted prefix.
-			return tryHealMalformedJson(prefix);
-		}
+		if (depth === 0) return index + 1;
 	}
 
-	return undefined;
+	return -1;
+}
+
+function tryParseJsonContainer(prefix: string): unknown | undefined {
+	try {
+		return JSON.parse(prefix) as unknown;
+	} catch {
+		// LLMs sometimes emit literal `\n` or `\t` between JSON tokens
+		// (e.g. `[{...}\n]`). Convert these to real whitespace and retry.
+		const cleaned = cleanLiteralEscapes(prefix);
+		if (cleaned !== prefix) {
+			try {
+				return JSON.parse(cleaned) as unknown;
+			} catch {}
+		}
+		// Try escaping raw control chars that appear inside string literals.
+		const escapedControls = escapeRawControlsInJsonStrings(prefix);
+		if (escapedControls !== prefix) {
+			try {
+				return JSON.parse(escapedControls) as unknown;
+			} catch {}
+		}
+		// Also try single-char healing on the extracted prefix.
+		return tryHealMalformedJson(prefix);
+	}
 }
 
 /**
@@ -394,10 +397,14 @@ function tryHealMalformedJson(value: string): unknown | undefined {
 
 const MAX_NESTED_JSON_STRING_PARSE_DEPTH = 3;
 
+/** Collects the arguments that ran into another one (see `spilledArgs`); undefined when no one asked for them. */
+type CutPairs = SpilledArg[] | undefined;
+
 function acceptParsedJsonForTypes(
 	parsed: unknown,
 	source: string,
 	expectedTypes: string[],
+	cut: CutPairs,
 	depth: number,
 ): { value: unknown; changed: boolean } {
 	if (parsed === null && source.trim() === "null") {
@@ -407,7 +414,7 @@ function acceptParsedJsonForTypes(
 		return { value: parsed, changed: true };
 	}
 	if (typeof parsed === "string" && !expectedTypes.includes("string") && depth < MAX_NESTED_JSON_STRING_PARSE_DEPTH) {
-		return tryParseJsonForTypes(parsed, expectedTypes, depth + 1);
+		return tryParseJsonForTypes(parsed, expectedTypes, cut, depth + 1);
 	}
 	return { value: source, changed: false };
 }
@@ -445,8 +452,16 @@ function looksLikeJsonContainerString(value: unknown): boolean {
  * Returns `{ changed: true }` only if parsing succeeded AND the result
  * matches an expected type. This prevents false positives like parsing
  * the string `"123"` when the schema actually wants a string.
+ *
+ * Text after a leading container is discarded; `cut` receives the in-band
+ * `<arg_key>` pairs that were in it.
  */
-function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0): { value: unknown; changed: boolean } {
+function tryParseJsonForTypes(
+	value: string,
+	expectedTypes: string[],
+	cut: CutPairs,
+	depth = 0,
+): { value: unknown; changed: boolean } {
 	const trimmed = value.trim();
 	if (!trimmed) return { value, changed: false };
 
@@ -468,7 +483,7 @@ function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0)
 
 	try {
 		const parsed = JSON.parse(trimmed) as unknown;
-		const accepted = acceptParsedJsonForTypes(parsed, trimmed, expectedTypes, depth);
+		const accepted = acceptParsedJsonForTypes(parsed, trimmed, expectedTypes, cut, depth);
 		if (accepted.changed) return accepted;
 	} catch {
 		if (looksJsonObject || looksJsonArray) {
@@ -478,20 +493,24 @@ function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0)
 			if (escapedControls !== trimmed) {
 				try {
 					const parsed = JSON.parse(escapedControls) as unknown;
-					const accepted = acceptParsedJsonForTypes(parsed, escapedControls, expectedTypes, depth);
+					const accepted = acceptParsedJsonForTypes(parsed, escapedControls, expectedTypes, cut, depth);
 					if (accepted.changed) return accepted;
 				} catch {}
 			}
 			// Try extracting a valid JSON prefix (handles trailing junk after balanced container)
-			const leading = tryParseLeadingJsonContainer(trimmed);
+			const end = leadingJsonContainerEnd(trimmed);
+			const leading = end === -1 ? undefined : tryParseJsonContainer(trimmed.slice(0, end));
 			if (leading !== undefined) {
-				const accepted = acceptParsedJsonForTypes(leading, trimmed, expectedTypes, depth);
-				if (accepted.changed) return accepted;
+				const accepted = acceptParsedJsonForTypes(leading, trimmed, expectedTypes, cut, depth);
+				if (accepted.changed) {
+					noteDiscardedArgs(trimmed.slice(end), cut);
+					return accepted;
+				}
 			}
 			// Try healing single-character bracket errors near the end of the string
 			const healed = tryHealMalformedJson(trimmed);
 			if (healed !== undefined) {
-				const accepted = acceptParsedJsonForTypes(healed, trimmed, expectedTypes, depth);
+				const accepted = acceptParsedJsonForTypes(healed, trimmed, expectedTypes, cut, depth);
 				if (accepted.changed) return accepted;
 			}
 		}
@@ -499,6 +518,12 @@ function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0)
 	}
 
 	return { value, changed: false };
+}
+
+/** The array or object that argument repair reads from `text` where one of `types` is declared; undefined for none. */
+export function parseContainerText(text: string, types: ("array" | "object")[]): object | undefined {
+	const { value, changed } = tryParseJsonForTypes(text, types, undefined);
+	return changed && typeof value === "object" && value !== null ? value : undefined;
 }
 
 // ============================================================================
@@ -712,6 +737,7 @@ function normalizeOptionalNullsForSchema(
 	root: unknown = schema,
 	insideContent = false,
 	speculativeUnion = false,
+	cut?: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (value === null || value === undefined) return { value, changed: false };
 	if (schema === null || typeof schema !== "object") return { value, changed: false };
@@ -721,6 +747,12 @@ function normalizeOptionalNullsForSchema(
 	const normalizeAnyOfLike = (keyword: "anyOf" | "oneOf"): { value: unknown; changed: boolean } => {
 		const branches = schemaObject[keyword];
 		if (!Array.isArray(branches)) return { value, changed: false };
+
+		// A branch that is not taken cuts nothing off.
+		const cutBefore = cut?.length ?? 0;
+		const forgetCut = () => {
+			if (cut) cut.length = cutBefore;
+		};
 
 		// Prefer an already matching branch before trying repairs against other
 		// alternatives. Normalize each match independently: a closed sibling can
@@ -735,6 +767,7 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion,
+				cut,
 			);
 			if (
 				branchMatchesSchema(branch, normalized.value, root) &&
@@ -742,6 +775,7 @@ function normalizeOptionalNullsForSchema(
 			) {
 				return normalized;
 			}
+			forgetCut();
 		}
 
 		const selectedBranch = getTagSelectedUnionBranch(branches, value);
@@ -755,6 +789,7 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion || selectedBranch !== branch,
+				cut,
 			);
 			if (!normalized.changed) continue;
 
@@ -772,10 +807,19 @@ function normalizeOptionalNullsForSchema(
 			// Diagnose against the enclosing union to retain authoritative vs.
 			// speculative issue provenance, but normalize only this candidate's
 			// branch. Failed candidates never escape to a sibling.
-			const repaired = runCoercionPasses(branchContext, normalized.value, result, isRoot, insideContent);
+			const repaired = runCoercionPasses(
+				branchContext,
+				normalized.value,
+				result,
+				isRoot,
+				insideContent,
+				undefined,
+				cut,
+			);
 			if (repaired.result.success && branchMatchesSchema(branch, repaired.args, root)) {
 				return { value: repaired.args, changed: true };
 			}
+			forgetCut();
 		}
 
 		// Never adopt a destructive repair from a branch that still rejects it.
@@ -790,7 +834,7 @@ function normalizeOptionalNullsForSchema(
 
 	if (Array.isArray(schemaObject.allOf)) {
 		const allOf = normalizeAllOf(schemaObject.allOf, value, (branch, current) =>
-			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion),
+			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion, cut),
 		);
 		if (allOf.changed) return allOf;
 	}
@@ -801,7 +845,7 @@ function normalizeOptionalNullsForSchema(
 			return { value, changed: false };
 		}
 		return normalizeArrayItems(value, item =>
-			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion),
+			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion, cut),
 		);
 	}
 
@@ -873,6 +917,7 @@ function normalizeOptionalNullsForSchema(
 			root,
 			insideContent || Object.hasOwn(CONTENT_CARRYING_KEYS, key),
 			speculativeUnion,
+			cut,
 		);
 		if (!normalized.changed) continue;
 
@@ -900,6 +945,7 @@ function normalizeOptionalNullsForSchema(
 			if (knownKeys.has(key)) continue;
 			const v = nextValue[key];
 			if (v !== null && v !== "null") continue;
+			noteDiscardedArgs(key, cut);
 			if (!changed) {
 				nextValue = { ...nextValue };
 				changed = true;
@@ -1361,7 +1407,11 @@ function singleRequiredStringKey(schema: unknown): string | undefined {
  * argument depending only on JSON key order. Such a payload is returned
  * unchanged so validation fails and the model sees its own arguments back.
  */
-function normalizeSingleStringField(schema: unknown, value: unknown): { value: unknown; changed: boolean } {
+function normalizeSingleStringField(
+	schema: unknown,
+	value: unknown,
+	cut: CutPairs,
+): { value: unknown; changed: boolean } {
 	const key = singleRequiredStringKey(schema);
 	if (key === undefined) return { value, changed: false };
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return { value, changed: false };
@@ -1379,6 +1429,7 @@ function normalizeSingleStringField(schema: unknown, value: unknown): { value: u
 		adopted = candidate;
 	}
 	if (ambiguous || adopted === undefined) return { value, changed: false };
+	noteDiscardedArgs(adopted, cut);
 	const next = { ...record, [key]: record[adopted] };
 	delete next[adopted];
 	return { value: next, changed: true };
@@ -1472,7 +1523,12 @@ function parseFlattenedPath(key: string): ParsedFlattenedPath | null {
  * partial state — the caller aborts the whole normalization on that) when an
  * existing node has a shape that contradicts the path.
  */
-function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathStep[], value: unknown): boolean {
+function buildFlattenedPath(
+	root: Record<string, unknown>,
+	steps: FlattenedPathStep[],
+	value: unknown,
+	cut: CutPairs,
+): boolean {
 	let node: unknown = root;
 	for (let i = 0; i < steps.length - 1; i++) {
 		const step = steps[i];
@@ -1520,6 +1576,7 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
 	if (last.kind === "prop") {
 		const obj = node as Record<string, unknown>;
 		if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return false;
+		if (cut && Object.hasOwn(obj, last.name!)) noteDiscardedArgs(obj[last.name!], cut);
 		Object.defineProperty(obj, last.name!, {
 			value,
 			writable: true,
@@ -1530,6 +1587,7 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
 		const arr = node;
 		if (!Array.isArray(arr)) return false;
 		while (arr.length <= last.index) arr.push(undefined);
+		noteDiscardedArgs(arr[last.index], cut);
 		arr[last.index] = value;
 	}
 	return true;
@@ -1539,23 +1597,30 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
  * Rebuild nested arrays/objects from LLM-emitted flattened property paths.
  * See https://github.com/can1357/oh-my-pi/issues/8886.
  */
-function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; changed: boolean } {
+function normalizeFlattenedArrayProperties(value: unknown, cut: CutPairs): { value: unknown; changed: boolean } {
 	if (!isRecord(value)) return { value, changed: false };
 	const source = value as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
 	let changed = false;
+	const cutBefore = cut?.length ?? 0;
 	for (const [key, entry] of Object.entries(source)) {
 		const parsed = parseFlattenedPath(key);
 		if (!parsed) {
 			// Preserve non-flattened sibling keys. A plain key colliding with an
 			// already-built path is ambiguous — bail to the safer failure path so
 			// genuine schema mistakes still surface.
-			if (Object.hasOwn(out, key)) return { value, changed: false };
+			if (Object.hasOwn(out, key)) {
+				if (cut) cut.length = cutBefore;
+				return { value, changed: false };
+			}
 			Object.defineProperty(out, key, { value: entry, writable: true, enumerable: true, configurable: true });
 			continue;
 		}
 		if (entry === undefined) continue;
-		if (!buildFlattenedPath(out, parsed.steps, entry)) return { value, changed: false };
+		if (!buildFlattenedPath(out, parsed.steps, entry, cut)) {
+			if (cut) cut.length = cutBefore;
+			return { value, changed: false };
+		}
 		changed = true;
 	}
 	if (!changed) return { value, changed: false };
@@ -1594,7 +1659,8 @@ interface FlatIssue {
 function coerceArgsFromIssues(
 	args: unknown,
 	issues: FlatIssue[],
-	droppedRootKeys?: Map<string, unknown>,
+	droppedRootKeys: Map<string, unknown> | undefined,
+	cut: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (issues.length === 0) return { value: args, changed: false };
 
@@ -1615,6 +1681,10 @@ function coerceArgsFromIssues(
 				const dropped = segments.length === 1 ? getValueAtPointer(nextArgs, issue.instancePath) : undefined;
 				if (dropped !== undefined) droppedRootKeys.set(segments[0]!, dropped);
 			}
+			if (cut) {
+				noteDiscardedArgs(getValueAtPointer(nextArgs, issue.instancePath), cut);
+				noteDiscardedArgs(decodeJsonPointer(issue.instancePath).at(-1), cut);
+			}
 			const previous = nextArgs;
 			nextArgs = deleteValueAtPointer(nextArgs, issue.instancePath);
 			if (nextArgs !== previous) changed = true;
@@ -1624,7 +1694,7 @@ function coerceArgsFromIssues(
 		if (issue.expectedTypes.length === 0) continue;
 
 		const currentValue = getValueAtPointer(nextArgs, issue.instancePath);
-		const result = tryCoerceForExpectedTypes(currentValue, issue.expectedTypes, true);
+		const result = tryCoerceForExpectedTypes(currentValue, issue.expectedTypes, true, cut);
 		let coercedValue = result.changed ? result.value : undefined;
 		if (
 			coercedValue === undefined &&
@@ -1635,7 +1705,7 @@ function coerceArgsFromIssues(
 		) {
 			const objectCoercion =
 				typeof currentValue === "string"
-					? tryParseJsonForTypes(currentValue, ["object"])
+					? tryParseJsonForTypes(currentValue, ["object"], cut)
 					: { value: currentValue, changed: false };
 			if (objectCoercion.changed || !looksLikeJsonContainerString(currentValue)) {
 				coercedValue = [objectCoercion.changed ? objectCoercion.value : currentValue];
@@ -1925,6 +1995,23 @@ function splitSpilledValue(text: string): SpillSplit | null {
 }
 
 /**
+ * Adds `discarded`, which repair does not keep, to `cut` as text if arguments can have run into it. It is not read
+ * here: it can be malformed or encoded in any way, and what is not understood would hide an argument.
+ */
+function noteDiscardedArgs(discarded: unknown, cut: CutPairs): void {
+	if (!cut || discarded === undefined) return;
+	if (typeof discarded === "string") {
+		if (discarded.includes("arg_key")) cut.push(discarded);
+		return;
+	}
+	// A call from `eval` can send a bigint, which JSON has no form for.
+	const json = JSON.stringify(discarded, (_key, value) => (typeof value === "bigint" ? String(value) : value));
+	if (!json.includes("arg_key")) return;
+	// The escapes that JSON adds were not sent, and the letter of one would read as a name.
+	cut.push(json.replace(/\\(?:u[\da-f]{4}|.)/g, escape => JSON.parse(`"${escape}"`) as string));
+}
+
+/**
  * Repairs native tool-call arguments contaminated by in-band
  * `<arg_key>`/`<arg_value>` syntax. Some providers parse owned tool-call
  * formats server-side; when the model mistypes or omits an `</arg_value>`
@@ -1937,8 +2024,9 @@ function splitSpilledValue(text: string): SpillSplit | null {
  *
  * Only invoked after validation and every coercion pass fail, so valid calls
  * whose string content legitimately contains tag-like text are never touched.
+ * `cut` receives every swallowed pair, also one that is not restored.
  */
-function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean } {
+function healInbandArgSpill(value: unknown, cut: CutPairs): { value: unknown; changed: boolean } {
 	if (!isRecord(value)) return { value, changed: false };
 	let changed = false;
 	const out: Record<string, unknown> = { ...value };
@@ -1954,8 +2042,10 @@ function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean 
 		changed = true;
 	}
 	if (!changed) return { value, changed: false };
+	cut?.push(...recovered);
 	for (const [key, entry] of recovered) {
 		if (!(key in out)) out[key] = entry;
+		else noteDiscardedArgs(entry, cut);
 	}
 	return { value: out, changed: true };
 }
@@ -1994,6 +2084,9 @@ function truncateArgsForError(value: unknown): unknown {
 	return value;
 }
 
+/** An argument found in the text of another one, or the text itself where repair discards it. */
+export type SpilledArg = [name: string, value: string] | string;
+
 /** Options for {@link validateToolArguments}. */
 export interface ValidateToolArgumentsOptions {
 	/**
@@ -2003,6 +2096,13 @@ export interface ValidateToolArgumentsOptions {
 	 * fields the model sent rather than run without them.
 	 */
 	keepUnknownRootKeys?: boolean;
+	/**
+	 * Receives the name and text of each argument that repair found in another one as in-band `<arg_key>` text, in the
+	 * order found, also when validation then fails. A name can occur more than once, and the validated arguments may
+	 * lack it. Text with such a tag that repair discards (what follows an array or object sent as JSON text, undeclared
+	 * fields, replaced names, overwritten values) is added as it is, as JSON without added escapes if it was no string.
+	 */
+	spilledArgs?: SpilledArg[];
 }
 
 /**
@@ -2016,7 +2116,11 @@ export function validateToolArguments(
 	toolCall: ToolCall,
 	options: ValidateToolArgumentsOptions = {},
 ): ToolCall["arguments"] {
-	const originalArgs = toolCall.arguments;
+	let originalArgs = toolCall.arguments;
+	// Rebuilding a flattened path writes into the arrays and objects beside it, which are the caller's.
+	if (isRecord(originalArgs) && Object.keys(originalArgs).some(key => key.includes("["))) {
+		originalArgs = structuredCloneJSON(originalArgs);
+	}
 	if (originalArgs && typeof originalArgs === "object" && "__parseError" in originalArgs) {
 		const parseError = originalArgs.__parseError;
 		const truncatedRawJson = boundRawToolArguments(String(originalArgs.__rawJson ?? ""));
@@ -2062,13 +2166,14 @@ export function validateToolArguments(
 	// providers emit instead of real arrays (`questions[0].id`, ...). Runs
 	// after key unwrapping but before any schema pass so the validator sees the
 	// structurally correct payload.
-	const flattenedArgs = normalizeFlattenedArrayProperties(normalizedArgs);
+	const flattenedArgs = normalizeFlattenedArrayProperties(normalizedArgs, options.spilledArgs);
 	if (flattenedArgs.changed) {
 		normalizedArgs = flattenedArgs.value;
 		changed = true;
 	}
 
-	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs);
+	const cut: CutPairs = options.spilledArgs;
+	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs, true, json, false, false, cut);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
 		changed = true;
@@ -2109,7 +2214,7 @@ export function validateToolArguments(
 	// string under a different key, adopt the sole string field as that key. Two
 	// or more candidates are ambiguous, so they are left alone and validation
 	// fails, and the model sees its own arguments back.
-	const singleStringNorm = normalizeSingleStringField(json, normalizedArgs);
+	const singleStringNorm = normalizeSingleStringField(json, normalizedArgs, cut);
 	if (singleStringNorm.changed) {
 		normalizedArgs = singleStringNorm.value;
 		changed = true;
@@ -2119,7 +2224,7 @@ export function validateToolArguments(
 	if (result.success) return result.value as ToolCall["arguments"];
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
@@ -2129,13 +2234,13 @@ export function validateToolArguments(
 	// and a mistyped/missing `</arg_value>` closer inlines the remaining pairs
 	// into one string argument. Gated on validation failure so valid calls
 	// with tag-like string content are never rewritten.
-	const spillHeal = healInbandArgSpill(normalizedArgs);
+	const spillHeal = healInbandArgSpill(normalizedArgs, cut);
 	if (spillHeal.changed) {
 		normalizedArgs = spillHeal.value;
 		changed = true;
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}
@@ -2213,6 +2318,7 @@ function runCoercionPasses(
 	isRoot = true,
 	insideContent = false,
 	droppedRootKeys?: Map<string, unknown>,
+	cut?: CutPairs,
 ): { args: unknown; result: ContextValidationResult; changed: boolean } {
 	const { json } = ctx;
 	const root = ctx.kind === "json" ? (ctx.root ?? json) : json;
@@ -2221,7 +2327,7 @@ function runCoercionPasses(
 	let changed = false;
 	for (let pass = 0; pass < MAX_COERCION_PASSES; pass += 1) {
 		if (result.success) break;
-		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, droppedRootKeys);
+		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, droppedRootKeys, cut);
 		let passChanged = coercion.changed;
 		normalizedArgs = coercion.value;
 
@@ -2246,6 +2352,7 @@ function runCoercionPasses(
 			root,
 			insideContent,
 			speculativeUnion,
+			cut,
 		);
 		if (nullNormalization.changed) {
 			normalizedArgs = nullNormalization.value;
@@ -2287,7 +2394,7 @@ function runCoercionPasses(
 		// unwrapped a JSON-stringified root object, exposing a mislabelled lone
 		// string field the initial pre-pass could not see.
 		if (isRoot && !(ctx.kind === "json" && ctx.union)) {
-			const singleStringNormPass = normalizeSingleStringField(json, normalizedArgs);
+			const singleStringNormPass = normalizeSingleStringField(json, normalizedArgs, cut);
 			if (singleStringNormPass.changed) {
 				normalizedArgs = singleStringNormPass.value;
 				passChanged = true;

@@ -1,7 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { ToolCall } from "@oh-my-pi/pi-ai/types";
-import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import type { Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import {
+	type SpilledArg,
+	type ValidateToolArgumentsOptions,
+	validateToolArguments,
+} from "@oh-my-pi/pi-ai/utils/validation";
 
 type Props = Record<string, unknown>;
 type Case = [title: string, schema: unknown, args: unknown, expected: unknown];
@@ -905,5 +909,113 @@ describe("property names shadowing Object.prototype", () => {
 	it("rejects a present key whose dependency is an absent inherited name", () => {
 		const schema = { ...open({ to: str }, []), dependentRequired: { to: ["toString"] } };
 		expect(errorOf(() => run(schema, { to: "now" }))).toContain('toString: is required when "to" is present');
+	});
+});
+
+it("does not change the arguments it is given when it rebuilds a flattened path", () => {
+	const args = { list: [{ a: "1" }], "list[0]": { a: "2" }, "list[0].b": "3" };
+	const sent = structuredClone(args);
+	const item = open({ a: str, b: str }, []);
+	expect(run(open({ list: { type: "array", items: item } }), args)).toEqual({ list: [{ a: "2", b: "3" }] });
+	expect(args).toEqual(sent);
+});
+
+describe("spilledArgs", () => {
+	const unclosed = "</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true";
+	const spill = `${unclosed}</arg_value>`;
+	const emptyCopy = "\n<arg_key>dryRun</arg_key>\n<arg_value></arg_value>";
+	const inUnion = (opts: Props, required: string[]) => ({
+		type: "object",
+		properties: { opts, n: { type: "number" }, kind: { type: "string" } },
+		required,
+	});
+	const schema = {
+		type: "object",
+		properties: {
+			list: { type: "array", items: { type: "string" } },
+			record: {
+				type: "object",
+				properties: { note: { type: "string" }, tags: { type: "array", items: { type: "string" } } },
+			},
+			either: { type: ["string", "array"], items: { type: "string" } },
+			count: { type: "number" },
+			edits: { type: "array", items: { type: "object", properties: { old: { type: "string" } } } },
+			parsed: { anyOf: [inUnion({ type: "object" }, []), { type: "number" }] },
+			// Repair tries the first branch, which stays invalid, and then takes the second.
+			kept: { anyOf: [inUnion({ type: "object" }, ["kind"]), inUnion({ type: "string" }, [])] },
+		},
+		additionalProperties: false,
+	};
+	const validated = (args: Record<string, unknown>) => {
+		const tool = { name: "t", description: "", parameters: schema } as Tool;
+		const call: ToolCall = { type: "toolCall", id: "c", name: "t", arguments: args };
+		const spilledArgs: SpilledArg[] = [];
+		const value = validateToolArguments(tool, call, { spilledArgs });
+		expect(validateToolArguments(tool, call)).toEqual(value);
+		return { value, spilledArgs };
+	};
+
+	it.each([
+		["an array", { list: `["a"]${spill}` }, { list: ["a"] }],
+		["an object", { record: `{"note":"b"}${spill}` }, { record: { note: "b" } }],
+		["an array, without its opener", { list: '["a"]\n\ndryRun</arg_key><arg_value>true' }, { list: ["a"] }],
+		["an array that holds a closing tag", { list: `["</arg_key>"]${spill}` }, { list: ["</arg_key>"] }],
+		[
+			"an object that holds a whole pair",
+			{ record: `{"note":"<arg_key>a</arg_key><arg_value>1"}${spill}` },
+			{ record: { note: "<arg_key>a</arg_key><arg_value>1" } },
+		],
+		[
+			"an array beside an argument recovered later",
+			{ list: `["a"]${spill}`, count: "3</arg_key>" },
+			{ list: ["a"], count: 3 },
+		],
+		["an item under a flattened key", { "edits[0]": `{"old":"a"}${spill}` }, { edits: [{ old: "a" }] }],
+		["a later item", { edits: [{ old: "b" }, `{"old":"a"}${spill}`] }, { edits: [{ old: "b" }, { old: "a" }] }],
+		["a lone item sent for an array", { edits: `{"old":"a"}${spill}` }, { edits: [{ old: "a" }] }],
+		["an array encoded twice", { list: JSON.stringify(`["a"]${spill}`) }, { list: ["a"] }],
+		["an object in a union", { parsed: { opts: `{"x":1}${spill}`, n: null } }, { parsed: { opts: { x: 1 } } }],
+		[
+			"an array in an argument that was itself recovered",
+			{
+				count: `3</arg_key>\n<arg_key>record</arg_key>\n<arg_value>${JSON.stringify({ tags: `["a"]${unclosed}` })}`,
+			},
+			{ count: 3, record: { tags: ["a"] } },
+		],
+		["an array, when an empty copy follows", { list: `["a"]${spill}${emptyCopy}` }, { list: ["a"] }],
+	])("reports pairs that JSON repair cuts off after %s", (_name, args, value) => {
+		const result = validated(args);
+		expect(result.value).toEqual(value);
+		expect(result.spilledArgs).toContainEqual(expect.stringContaining("dryRun</arg_key>"));
+	});
+
+	it("reports discarded text as it is, however malformed", () => {
+		const text = "</arg_value>\\n<arg_key>dryRun\n</arg_k";
+		expect(validated({ list: `["a"]${text}` }).spilledArgs).toEqual([text]);
+		// The value of a field that a closed schema drops is discarded as well.
+		expect(validated({ list: ["a"], other: text }).spilledArgs).toEqual([text]);
+		// The JSON of a value that is no string adds no escapes to the text in it.
+		for (const sent of [text, 'line\r\n\t\u0001"<arg_key>c:\\d']) {
+			expect(validated({ list: ["a"], other: [{ deep: sent }] }).spilledArgs).toEqual([`[{"deep":"${sent}"}]`]);
+		}
+	});
+
+	it("reports a recovered pair that an argument sent on its own replaces", () => {
+		const result = validated({ count: "3</arg_key>\n<arg_key>either</arg_key>\n<arg_value>b", either: "a" });
+		expect(result).toEqual({ value: { count: 3, either: "a" }, spilledArgs: [["either", "b"]] });
+	});
+
+	it.each([
+		["inside a JSON string", { record: JSON.stringify({ note: `b${spill}` }) }],
+		[
+			"inside a JSON string, unclosed",
+			{ record: '{"note":"b</arg_key><arg_key>dryRun</arg_key><arg_value>true"} x' },
+		],
+		["in an argument that stays text", { either: `["a"]${spill}` }],
+		["in text kept as the only item", { list: `[a]${spill}` }],
+		["in discarded text without a tag", { list: '["a"] dryRun: true' }],
+		["cut only in a union branch that was not taken", { kept: { opts: `{"x":1}${spill}`, n: null } }],
+	])("reports nothing for pairs %s", (_name, args) => {
+		expect(validated(args).spilledArgs).toEqual([]);
 	});
 });

@@ -1648,6 +1648,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		strict: tool.strict,
 		mcpServerName: tool.mcpServerName,
 		mcpToolName: tool.mcpToolName,
+		mcpInputSchema: tool.mcpInputSchema,
 		mcpReadOnlyHint: tool.mcpReadOnlyHint,
 		// Forwarded so MCP tools renamed by the digit-keeping mint keep honoring
 		// legacy `deny`/`prompt` policies; RegisteredToolAdapter re-exposes it.
@@ -3063,6 +3064,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return currentCostGate();
 			},
 			isToolActive: name => activeToolNames.has(name),
+			staleCallRefusal: (tool, args) => session?.staleCallRefusal(tool, args),
 			setActiveToolNames,
 			toolRegistry,
 			hasUI: options.hasUI ?? false,
@@ -4873,6 +4875,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
+				staleCallRefusal: (tool, args) => session.staleCallRefusal(tool, args),
 				getTodoPhases: () => session.getTodoPhases(),
 				commitTodoPhases: phases => session.commitTodoPhases(phases),
 				// `pi_grep` carries its own context width and match cap, which the
@@ -6186,6 +6189,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Each slate binds its own predicate in `create`. The primary's active
 			// set, and the callback that mutates it, are not advisor state.
 			isToolActive: undefined,
+			staleCallRefusal: undefined,
 			setActiveToolNames: undefined,
 		});
 		// Advisor rosters build synchronously; `task` is the one built-in that
