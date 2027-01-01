@@ -32,6 +32,8 @@
 - In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - In ACP, your own `/loop`, `/goal` and `/guided-goal` commands now run instead of being blocked by built-in commands that ACP does not support ([#25247](https://github.com/can1357/oh-my-pi/pull/25247)).
 - `/tan` is now refused in plan mode, where the background agent could have edited the working tree, and no longer starts after the session was cleared or switched while the agent was being named ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95)).
+- Ctrl+C in a terminal command (`pty`) no longer ends the command when a program that had just started handles the interrupt itself.
+- A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.9.1] - 2026-12-30
