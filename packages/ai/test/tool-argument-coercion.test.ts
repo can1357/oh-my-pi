@@ -790,6 +790,35 @@ describe("Missing-argument errors", () => {
 	});
 });
 
+describe("Enum and const errors", () => {
+	const conditions = { type: "array", items: open({ op: { enum: ["eq", "gte", 5, null] } }) };
+
+	it("names the allowed values of a nested enum so a retry can pick one", () => {
+		const message = errorOf(() => run(open({ conditions }), { conditions: [{ op: ">=" }] }));
+		expect(message).toContain('conditions/0/op: must be one of: "eq", "gte", 5, null\n');
+	});
+
+	it("names the value a const requires", () => {
+		expect(errorOf(() => run(open({ version: { const: "v2" } }), { version: "v1" }))).toContain(
+			'version: must equal "v2"\n',
+		);
+	});
+
+	it("cuts a large enum short and says how many values it left out", () => {
+		const values = Array.from({ length: 5000 }, (_, i) => `region-${i}`);
+		const message = errorOf(() => run(open({ region: { enum: values } }), { region: "nowhere" }));
+		const listed = message.match(/"region-\d+"/g) ?? [];
+		expect(listed[0]).toBe('"region-0"');
+		expect(message).toContain(`, and ${values.length - listed.length} more\n`);
+		expect(message.length).toBeLessThan(1000);
+	});
+
+	it("does not repeat an allowed value too long to list", () => {
+		const message = errorOf(() => run(open({ blob: { enum: ["x".repeat(5000)] } }), { blob: "y" }));
+		expect(message).toContain("blob: must be one of the allowed enum values\n");
+	});
+});
+
 describe("In-band arg spill healing", () => {
 	const todoSchema = type({
 		op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
