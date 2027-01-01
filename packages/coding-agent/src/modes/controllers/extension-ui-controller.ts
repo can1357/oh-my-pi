@@ -1011,7 +1011,7 @@ export class ExtensionUiController {
 				() =>
 					HtmlFormDialog({
 						model,
-						media,
+						media: media.states,
 						now: askClock(timeout),
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
@@ -1053,6 +1053,7 @@ export class ExtensionUiController {
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
+				media.release();
 			};
 		});
 	}
@@ -1088,7 +1089,7 @@ export class ExtensionUiController {
 				() =>
 					SwipeDeckDialog({
 						model,
-						media,
+						media: media.states,
 						now: askClock(timeout),
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
@@ -1105,6 +1106,7 @@ export class ExtensionUiController {
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
+				media.release();
 			};
 		});
 	}

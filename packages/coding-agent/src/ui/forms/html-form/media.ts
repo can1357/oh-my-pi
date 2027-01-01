@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
@@ -103,7 +103,8 @@ export interface FormMediaOptions {
 
 /**
  * The pictures of `form` by content key (`c<section>.<block>`, and `k<card>.<block>` in its cards), loading in
- * the background.
+ * the background: `states` follows them, `release` gives up their bytes once the form is done with (a load
+ * that lands afterwards gives its bytes up at once).
  */
 export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions = {}) {
 	const states = signal<ReadonlyMap<string, MediaState>>(new Map());
@@ -111,6 +112,21 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 		const next = new Map(states.peek());
 		next.set(key, state);
 		states.set(next);
+	};
+	let done = false;
+	/** The registrations this form's pictures hold, by blob id: each is released once. */
+	const owned = new Map<string, number>();
+	/** Count `id` (just registered) as held by this form, or drop it at once when the form is already done. */
+	const hold = (id: string): string => {
+		if (done) releaseBlob(id);
+		else owned.set(id, (owned.get(id) ?? 0) + 1);
+		return id;
+	};
+	/** Release every blob this form's pictures registered; loads still running keep nothing. */
+	const release = (): void => {
+		done = true;
+		for (const [id, count] of owned) for (let n = 0; n < count; n++) releaseBlob(id);
+		owned.clear();
 	};
 	/** Ready `state` gains the pixels of `bytes`; one that does not decode keeps none (the card shows its alt). */
 	const decode = (key: string, state: ReadyMedia, bytes: Uint8Array | undefined): void => {
@@ -129,14 +145,14 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 			const svg = standaloneSvg(block.markup, currentTheme());
 			const ready = {
 				kind: "ready",
-				blob: registerBlob(new TextEncoder().encode(svg), "image/svg+xml"),
+				blob: hold(registerBlob(new TextEncoder().encode(svg), "image/svg+xml")),
 				mime: "image/svg+xml",
 			} as const;
 			set(key, ready);
 			void trackFigureWork(
 				rasterizeFigure(svg, options.cell ?? DEFAULT_FIGURE_CELL, options.maxRows).then(
 					raster => {
-						const rastered = { ...ready, raster };
+						const rastered = { ...ready, raster: { ...raster, blob: hold(raster.blob) } };
 						set(key, rastered);
 						if (pixels) decode(key, rastered, getBlob(raster.blob)?.bytes);
 					},
@@ -151,7 +167,7 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 						const size = readImageHeaderDimensions(bytes);
 						const ready: ReadyMedia = {
 							kind: "ready",
-							blob: registerBlob(bytes, mime),
+							blob: hold(registerBlob(bytes, mime)),
 							mime,
 							...(size ? { w: size.width, h: size.height } : {}),
 						};
@@ -168,5 +184,5 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 		section.blocks.forEach((block, b) => load(`c${s}.${b}`, block, { pixels: false })),
 	);
 	form.cards.forEach((card, k) => card.blocks.forEach((block, b) => load(`k${k}.${b}`, block, { pixels: true })));
-	return states;
+	return { states, release };
 }

@@ -13,6 +13,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { diagnosticOrder, type FileDiagnostics, type ParsedDiagnostic, parseDiagnostic } from "../../tools/file-common";
 import { fileUriForTerminal } from "../../../utils/file-links";
 import { imageLinkTarget, READ_IMAGE_ROLE, RESULT_IMAGE_ROLE } from "../../transcript/image-links";
+import type { ImagePart } from "../../transcript/messages/image";
 import { expandHint } from "./frame";
 import { toolProps } from "./look";
 
@@ -41,15 +42,17 @@ export function fileLink(
 /**
  * An image's placeholder `text` linked (OSC 8) to the file the image opens:
  * `source` when it was read from one, else a blob copy of the bytes
- * registered as `blob` (written only on a terminal that draws links).
+ * registered as `blob` (or `fallback` when the blob was evicted; written only
+ * on a terminal that draws links).
  */
 export function imageLink(
 	cx: Pick<PaintContext, "hyperlinks">,
 	text: string,
 	blob: string | undefined,
 	source?: string,
+	fallback?: ImagePart,
 ): string {
-	return cx.hyperlinks ? fileLink(cx, text, imageLinkTarget(blob, source)) : text;
+	return cx.hyperlinks ? fileLink(cx, text, imageLinkTarget(blob, source, fallback)) : text;
 }
 
 /**

@@ -6,6 +6,7 @@
 
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Streaming SVG figures, ask previews, replaced embeds, closed forms and closed image views (reads, shell results, messages, gallery thumbnails and draft attachments) no longer leave their drawn pictures in memory, while open views keep theirs even under cache pressure ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.2] - 2027-01-01
 
@@ -168,6 +169,8 @@
 - Opt in to sending a summary of omp’s CPU hotspots and stalls to your own service every 12 hours. Reporting requires `dev.perfSampling`, `dev.perfPush.endpoint`, and `dev.perfPush.token`, and excludes extension, project, and eval code.
 
 ### Changed
+
+### Fixed
 
 - OpenAI headline-only reasoning summaries appear as one flowing paragraph in the terminal, with the current headline highlighted while the model thinks.
 - Shell activity rows are left-aligned, with timing, annotations, status, and the selection marker on the right. Effect indicators are dimmed while another step runs.

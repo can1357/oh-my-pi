@@ -10,6 +10,7 @@ import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
+import type { ImagePart } from "./messages/image";
 
 /**
  * Terminal role (`term.role`) of the result images a tool block appends under its view's body
@@ -57,19 +58,22 @@ export function setImageBlobWriter(next: ImageBlobWriter): () => void {
 
 /**
  * The file the image registered as `blob` opens: `source` when it was read
- * from one, else a blob copy written through the host. Undefined when neither
- * exists (no writer, unknown blob, a failed write).
+ * from one, else a blob copy written through the host (using `fallback` bytes
+ * when the registry no longer holds `blob`). Undefined when none exists (no
+ * writer, unknown blob without fallback, a failed write).
  */
-export function imageLinkTarget(blob: string | undefined, source?: string): string | undefined {
+export function imageLinkTarget(blob: string | undefined, source?: string, fallback?: ImagePart): string | undefined {
 	if (source) return source;
 	if (!blob || !writer) return undefined;
 	const cached = written.get(blob);
 	if (cached) return cached;
 	const entry = getBlob(blob);
-	if (!entry) return undefined;
+	if (!entry && !fallback) return undefined;
+	const bytes = entry ? Buffer.from(entry.bytes) : Buffer.from(fallback!.data, "base64");
+	const mime = entry?.mime ?? fallback!.mimeType;
 	try {
-		const extension = blobExtensionForImageMimeType(entry.mime);
-		const { displayPath } = writer(Buffer.from(entry.bytes), { ...(extension ? { extension } : {}), hash: blob });
+		const extension = blobExtensionForImageMimeType(mime);
+		const { displayPath } = writer(bytes, { ...(extension ? { extension } : {}), hash: blob });
 		if (written.size >= WRITTEN_LIMIT) {
 			const oldest = written.keys().next();
 			if (!oldest.done) written.delete(oldest.value);
@@ -78,7 +82,7 @@ export function imageLinkTarget(blob: string | undefined, source?: string): stri
 		return displayPath;
 	} catch (error) {
 		logger.warn("Failed to write a transcript image blob", {
-			mime: entry.mime,
+			mime,
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return undefined;

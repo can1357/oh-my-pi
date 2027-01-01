@@ -72,7 +72,7 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 		const picture = pictures[index];
 		const drawn = picture && imageRows(picture, cx, label);
 		if (drawn && drawn.state !== "fallback") rows.push(...drawn.rows);
-		else rows.push(...padded(imageLink(cx, label, term.imageBlobs?.[index])));
+		else rows.push(...padded(imageLink(cx, label, term.imageBlobs?.[index], undefined, term.imageParts?.[index])));
 	});
 	if (!running) {
 		const parts: string[] = [];

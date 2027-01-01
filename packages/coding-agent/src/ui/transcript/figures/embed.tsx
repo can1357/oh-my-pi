@@ -27,7 +27,7 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { holdSettle } from "../../shell/transcript";
@@ -188,7 +188,12 @@ export function EmbedFigure(
 		const from = link();
 		const page = embed.kind === "iframe" ? url() : undefined;
 		const controller = new AbortController();
-		onCleanup(() => controller.abort());
+		/** The blob this run put in `loaded`; released when the run is replaced or its scope ends. */
+		let held: string | undefined;
+		onCleanup(() => {
+			controller.abort();
+			if (held !== undefined) releaseBlob(held);
+		});
 		const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
 		untrack(() => {
 			loaded.set({ status: "pending" });
@@ -211,7 +216,14 @@ export function EmbedFigure(
 			void trackFigureWork(
 				load().then(
 					next => {
-						if (!controller.signal.aborted) loaded.set(next);
+						// Aborted: the run that asked for this is over, so nothing shows these bytes.
+						if (controller.signal.aborted) {
+							const blob = loadedBlob(next);
+							if (blob !== undefined) releaseBlob(blob);
+							return;
+						}
+						held = loadedBlob(next);
+						loaded.set(next);
 					},
 					error => {
 						if (controller.signal.aborted) return;
@@ -292,6 +304,12 @@ export function EmbedFigure(
 			);
 		});
 	};
+}
+
+/** The blob a loaded embed registered, if any. */
+function loadedBlob(state: Loaded): string | undefined {
+	if (state.status === "image") return state.raster.blob;
+	return state.status === "svg" ? state.blob : undefined;
 }
 
 /** A loaded picture registered as a blob, or undefined when its size cannot be read. */

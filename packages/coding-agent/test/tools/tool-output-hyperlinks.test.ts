@@ -6,6 +6,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { getBlob, registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -18,7 +19,7 @@ import { printRows } from "../../src/ui/print-rows";
 import { lspPresenter } from "../../src/ui/tools/lsp";
 import { ExecRun, ExecRunBlock } from "../../src/ui/transcript/exec-run";
 import { EmbedFigure } from "../../src/ui/transcript/figures";
-import { setImageBlobWriter } from "../../src/ui/transcript/image-links";
+import { imageLinkTarget, setImageBlobWriter } from "../../src/ui/transcript/image-links";
 import { AssistantMessageBlock } from "../../src/ui/transcript/messages/assistant-message";
 import { SkillMessage } from "../../src/ui/transcript/messages/skill-message";
 import { UserMessage } from "../../src/ui/transcript/messages/user-message";
@@ -269,10 +270,12 @@ it.each([
 describe("image placeholders", () => {
 	const blob = "blobs/image.png";
 	let writes = 0;
+	const writeBytes: Buffer[] = [];
 	let dispose: () => void;
 	beforeAll(() => {
-		dispose = setImageBlobWriter(() => {
+		dispose = setImageBlobWriter(data => {
 			writes++;
+			writeBytes.push(data);
 			return { displayPath: absolute(blob) };
 		});
 	});
@@ -303,6 +306,20 @@ describe("image placeholders", () => {
 		const rows = imageCard("custom_tool", undefined, true, { type: "image", data, mimeType: "image/jpeg" });
 		expect(rows).toContain("1200x600");
 		expect(links(rows)).toContain(uri(blob));
+	});
+
+	it("writes the fallback payload when its blob is no longer registered", () => {
+		const bytes = Buffer.concat([Buffer.from(png, "base64"), Buffer.from("tool-output-fallback")]);
+		const data = bytes.toString("base64");
+		const id = registerBlob(bytes, "image/png");
+		releaseBlob(id);
+		expect(getBlob(id)).toBeUndefined();
+		const before = writes;
+		writeBytes.length = 0;
+		const part = { type: "image" as const, data, mimeType: "image/png" };
+		expect(imageLinkTarget(id, undefined, part)).toBe(absolute(blob));
+		expect(writes).toBe(before + 1);
+		expect(writeBytes[0]?.equals(bytes)).toBe(true);
 	});
 
 	it("links image placeholders in user executions and assistant messages", () => {

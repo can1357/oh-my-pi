@@ -21,7 +21,7 @@ import { FALLBACK_AUDIO_WAVEFORM, formatAudioDuration } from "../../utils/audio"
 import type { ChipCardTerm } from "../styles/composer/chips";
 import type { OverlayHandle, Overlays } from "../shell/overlays";
 import type { PositionedAttachment } from "./atom-doc";
-import { type DraftImage, draftImageBlob, type PixelSize, pictureDraftImage } from "./attachments";
+import { type DraftImage, holdDraftImageBlob, type PixelSize, pictureDraftImage } from "./attachments";
 import type { Composer } from "./composer";
 
 /** Lines of a text chip's preview. */
@@ -254,26 +254,31 @@ function chipPreview(atom: PositionedAttachment, chip: () => UiNode | undefined,
 					peaks={data.waveform && data.waveform.length > 0 ? data.waveform : FALLBACK_AUDIO_WAVEFORM}
 				/>
 			) : atom.image ? (
-				<image
-					key="body"
-					blob={() => {
+				(() => {
+					const blob = computed(() => {
 						const image = shown().image;
-						return image && draftImageBlob(image);
-					}}
-					w={() => size()?.w}
-					h={() => size()?.h}
-					alt={atom.label}
-					max={PREVIEW_IMAGE_MAX}
-					actions={annotate && (() => (annotate.enabled() ? ANNOTATE_ACTIONS : undefined))}
-					title={annotate && (() => (annotate.enabled() ? "Annotate" : undefined))}
-					onChange={
-						annotate &&
-						(event => {
-							const picture = pictureDraftImage(event.value);
-							if (picture) annotate.replace(picture.image, picture.size);
-						})
-					}
-				/>
+						return image && holdDraftImageBlob(image);
+					});
+					return (
+						<image
+							key="body"
+							blob={blob}
+							w={() => size()?.w}
+							h={() => size()?.h}
+							alt={atom.label}
+							max={PREVIEW_IMAGE_MAX}
+							actions={annotate && (() => (annotate.enabled() ? ANNOTATE_ACTIONS : undefined))}
+							title={annotate && (() => (annotate.enabled() ? "Annotate" : undefined))}
+							onChange={
+								annotate &&
+								(event => {
+									const picture = pictureDraftImage(event.value);
+									if (picture) annotate.replace(picture.image, picture.size);
+								})
+							}
+						/>
+					);
+				})()
 			) : null}
 		</overlay>
 	);
@@ -342,7 +347,7 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment, popover?:
 				<meter style="wave" value={null} peaks={audioPeaks} />
 			) : atom.image ? (
 				<image
-					blob={draftImageBlob(atom.image)}
+					blob={holdDraftImageBlob(atom.image)}
 					w={size?.w}
 					h={size?.h}
 					alt={atom.label}

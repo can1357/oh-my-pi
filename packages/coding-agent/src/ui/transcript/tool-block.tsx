@@ -61,7 +61,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { holdImageBlob, imageBlobId, type ImagePart, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -937,6 +937,8 @@ export interface ImagePlaceholderLink {
 	readonly blob: string;
 	/** The file the image was read from. */
 	readonly source?: string;
+	/** Original image payload, used if the blob was evicted before its link is written. */
+	readonly image?: ImagePart;
 }
 
 /** A result image the transcript shows. */
@@ -971,20 +973,23 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 	return images;
 }
 
-/** The blob a result image draws from. */
-function resultImageBlob(image: ResultImage): string {
-	return imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png", original: image.original });
+/** The image payload a result image draws from. */
+function resultImagePart(image: ResultImage): ImagePart {
+	return { data: image.data, mimeType: image.mimeType ?? "image/png", original: image.original };
 }
 
 /** The placeholders of a result's images, in order, with the images they link to. */
 function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly ImagePlaceholderLink[] | undefined {
 	if (!result) return undefined;
 	const source = readMediaPath(result.details);
-	const links = resultImages(result).map(image => ({
-		text: imagePlaceholder(image),
-		blob: resultImageBlob(image),
-		...(source ? { source } : {}),
-	}));
+	const links = resultImages(result).map(image => {
+		const part = resultImagePart(image);
+		return {
+			text: imagePlaceholder(image),
+			blob: imageBlobId(part),
+			...(source ? { source } : { image: part }),
+		};
+	});
 	return links.length > 0 ? links : undefined;
 }
 
@@ -1077,7 +1082,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const blob = resultImageBlob(image);
+		const blob = holdImageBlob(resultImagePart(image));
 		const { bytes, mime } = getBlob(blob)!;
 		const size = imageSize(bytes);
 		return (
