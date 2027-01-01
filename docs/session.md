@@ -86,7 +86,8 @@ Session files are JSONL: one JSON object per line. Current files physically begi
 	"parentSession": "optional lineage marker",
 	"forkTrigger": "optional: what made this session from parentSession",
 	"forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
-	"branchOf": "optional (rewind/edit/retry): session id it branches off"
+	"branchOf": "optional (rewind/edit/retry): session id it branches off",
+	"threadId": "optional: id of the client (ACP) thread it belongs to, when not its own"
 }
 ```
 
@@ -103,6 +104,7 @@ Notes:
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
 - `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `collab`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `threadId` is set on sessions started inside an ACP thread after its first one (`ctx.newSession`, branch, a move to a sibling file). An ACP session ID names the thread: `session/list` shows one row per thread, and load, resume, fork and rename use its most recently started session that is not empty.
 - `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
@@ -692,11 +694,11 @@ Before persisting entries:
 - Strings over 500,000 characters are truncated with `"[Session persistence truncated large content]"`, except signed/encrypted provider blocks, signature fields, validated Anthropic native web/tool-search history blocks, Anthropic server-compaction replay carriers, OpenAI remote-compaction items in `preserveData.openaiRemoteCompaction` (`compactionItem` and `replacementHistory` items of type `compaction` or `compaction_summary` with non-empty `encrypted_content`), and Cursor server records (`cursorHistory` payloads), which must remain byte-exact for replay. Ordinary compaction summaries remain capped.
 - Transient `jsonlEvents` is removed.
 - If an object has both string `content` and numeric `lineCount`, line count is recomputed after truncation.
-- Image data URLs in `image_url` fields are always content-addressed in the blob store and replaced with `blob:sha256:<hash>`, regardless of length. Base64 payloads at least 1,024 characters are externalized in image `content` blocks, `images[]`, snapcompact `frames[]`, and image-generation results.
+- Image data URLs in `image_url` fields are always content-addressed in the blob store and replaced with `blob:sha256:<hash>`, regardless of length. Base64 payloads at least 1,024 characters are externalized in image `content` blocks, the `image` and `audio` of mentioned files, `images[]`, snapcompact `frames[]`, and image-generation results.
 - Redundant OpenAI Responses `thinkingSignature` copies are omitted when the authoritative reasoning item already exists in `providerPayload`.
 - Spilled MCP tool results omit duplicate `details.structuredContent` when the rendered structured output already lives in their truncation artifact.
 
-These projections leave the live entries unchanged. On load, ordinary persisted image references are resolved back to inline payloads. Snapcompact frames stay lazy until context reconstruction selects them. Archives with frames truncated by older persistence code fall back to their retained text or undamaged frames.
+These projections leave the live entries unchanged. On load, ordinary persisted image references are resolved back to inline payloads. Snapcompact frames stay lazy until context reconstruction selects them. Archives with frames truncated by older persistence code fall back to their retained text or undamaged frames. Mentioned images and audio truncated the same way are dropped, and the mention keeps its text.
 
 ## Storage Abstractions
 
