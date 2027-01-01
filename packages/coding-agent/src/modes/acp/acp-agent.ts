@@ -464,6 +464,14 @@ type ManagedSessionRecord = {
 	lifetimeUnsubscribe: (() => void) | undefined;
 	/** The title this client was last sent: `undefined` while it has none from us, `null` once it must be sent again. */
 	publishedTitle: string | null | undefined;
+	/** Last `usage_update` payload emitted for this ACP session (deduplicated across events). */
+	lastUsageUpdate: { size: number; used: number; cost: number | undefined } | undefined;
+	/** Monotonic sequence counter for `usage_update` samples. */
+	usageUpdateSeq: number;
+	/** Highest `usage_update` sequence already committed or queued onto the wire. */
+	lastEmittedUsageSeq: number;
+	/** Serializes `usage_update` wire delivery per ACP session. */
+	usageUpdateChain: Promise<void>;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
@@ -1644,6 +1652,10 @@ export class AcpAgent implements Agent {
 				}
 				return;
 			}
+			if (this.#canDeliver(record, promptTurn)) {
+				await this.#emitUsageUpdate(record, promptTurn);
+			}
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
@@ -2273,6 +2285,10 @@ export class AcpAgent implements Agent {
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
 			publishedTitle: undefined,
+			lastUsageUpdate: undefined,
+			usageUpdateSeq: 0,
+			lastEmittedUsageSeq: 0,
+			usageUpdateChain: Promise.resolve(),
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
@@ -2301,6 +2317,9 @@ export class AcpAgent implements Agent {
 					tokensBefore: event.result?.tokensBefore,
 				},
 			};
+			if (event.result !== undefined && record.lifetimeUpdatesReady && !record.closedError) {
+				this.#trackLifetimeDelivery(record, "usage_update", this.#emitUsageUpdate(record));
+			}
 		} else if (event.type === "auto_retry_start") {
 			notification = {
 				method: "_omp/retry/start",
@@ -2325,6 +2344,13 @@ export class AcpAgent implements Agent {
 			};
 		} else {
 			if (
+				event.type === "manual_compaction_end" &&
+				event.result !== undefined &&
+				record.lifetimeUpdatesReady &&
+				!record.closedError
+			) {
+				this.#trackLifetimeDelivery(record, "usage_update", this.#emitUsageUpdate(record));
+			} else if (
 				record.lifetimeUpdatesReady &&
 				(event.type === "thinking_level_changed" || event.type === "model_changed")
 			) {
@@ -2481,6 +2507,10 @@ export class AcpAgent implements Agent {
 			record.toolArgsById.delete(event.toolCallId);
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
+
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			await this.#emitUsageUpdate(record, promptTurn);
+		}
 
 		if (event.type === "agent_end") {
 			await this.#flushMissedFinalAssistantText(record, event);
@@ -3250,6 +3280,10 @@ export class AcpAgent implements Agent {
 		// A client loading an open session rebuilds its view, so the title is sent again.
 		const opened = this.#sessions.get(sessionId);
 		if (opened?.publishedTitle !== undefined) opened.publishedTitle = null;
+		if (opened) {
+			opened.lastUsageUpdate = undefined;
+			opened.lastEmittedUsageSeq = ++opened.usageUpdateSeq;
+		}
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
 				return;
@@ -3331,27 +3365,78 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
-		const sessionId = record.protocolSessionId;
+	/**
+	 * Sample context usage synchronously, resolve session-tree cost, drop stale
+	 * out-of-order resolutions, suppress unchanged `(used, size, cost)` frames,
+	 * and serialize wire delivery per ACP session.
+	 */
+	async #emitUsageUpdate(record: ManagedSessionRecord, promptTurn?: PromptTurnState): Promise<void> {
+		const canDeliver = () =>
+			promptTurn ? this.#canDeliver(record, promptTurn) : record.lifetimeUpdatesReady && !record.closedError;
+		if (!canDeliver()) return;
 
 		const contextUsage = record.session.getContextUsage();
-		if (contextUsage) {
-			const cost = await this.#sessionTreeCost(record);
-			if (!this.#canDeliver(record, promptTurn)) return;
-			await this.#connection.sessionUpdate({
-				sessionId,
-				update: {
-					sessionUpdate: "usage_update",
-					size: contextUsage.contextWindow,
-					used: contextUsage.tokens ?? 0,
-					cost: cost > 0 ? { amount: cost, currency: "USD" } : undefined,
-				},
+		if (!contextUsage) return;
+
+		const seq = ++record.usageUpdateSeq;
+		const size = contextUsage.contextWindow;
+		const used = contextUsage.tokens ?? 0;
+		const rawCost = await this.#sessionTreeCost(record);
+		const cost = rawCost > 0 ? rawCost : undefined;
+
+		if (!canDeliver() || seq < record.lastEmittedUsageSeq) return;
+
+		const send = record.usageUpdateChain
+			.catch(() => {})
+			.then(async () => {
+				if (!canDeliver() || seq < record.lastEmittedUsageSeq) return;
+				const prev = record.lastUsageUpdate;
+				if (prev && prev.size === size && prev.used === used && prev.cost === cost) {
+					record.lastEmittedUsageSeq = seq;
+					return;
+				}
+				const prevSeq = record.lastEmittedUsageSeq;
+				record.lastEmittedUsageSeq = seq;
+				record.lastUsageUpdate = { size, used, cost };
+				try {
+					await this.#connection.sessionUpdate({
+						sessionId: record.protocolSessionId,
+						update: {
+							sessionUpdate: "usage_update",
+							size,
+							used,
+							cost: cost !== undefined ? { amount: cost, currency: "USD" } : undefined,
+						},
+					});
+				} catch (error) {
+					if (record.lastEmittedUsageSeq === seq) {
+						record.lastUsageUpdate = prev;
+						record.lastEmittedUsageSeq = prevSeq;
+					}
+					throw error;
+				}
+			});
+		record.usageUpdateChain = send;
+		await send;
+	}
+
+	async #emitSessionSwitchUsageUpdate(record: ManagedSessionRecord): Promise<void> {
+		try {
+			await this.#emitUsageUpdate(record);
+		} catch (error) {
+			logger.warn("Failed to deliver ACP usage_update after session switch", {
+				acpSessionId: record.protocolSessionId,
+				error,
 			});
 		}
+	}
+
+	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		await this.#emitUsageUpdate(record, promptTurn);
 
 		if (!this.#canDeliver(record, promptTurn)) return;
 		await this.#connection.sessionUpdate({
-			sessionId,
+			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "session_info_update",
 				updatedAt: new Date().toISOString(),
@@ -3732,18 +3817,30 @@ export class AcpAgent implements Agent {
 					if (success && options?.setup) {
 						await options.setup(record.session.sessionManager);
 					}
+					if (success) {
+						await this.#emitSessionSwitchUsageUpdate(record);
+					}
 					return { cancelled: !success };
 				},
 				branch: async entryId => {
 					const result = await record.session.branch(entryId);
+					if (!result.cancelled) {
+						await this.#emitSessionSwitchUsageUpdate(record);
+					}
 					return { cancelled: result.cancelled };
 				},
 				navigateTree: async (targetId, options) => {
 					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
+					if (!result.cancelled) {
+						await this.#emitSessionSwitchUsageUpdate(record);
+					}
 					return { cancelled: result.cancelled };
 				},
 				switchSession: async sessionPath => {
 					const success = await record.session.switchSession(sessionPath);
+					if (success) {
+						await this.#emitSessionSwitchUsageUpdate(record);
+					}
 					return { cancelled: !success };
 				},
 				reload: async () => {

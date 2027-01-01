@@ -2312,6 +2312,265 @@ describe("ACP agent", () => {
 		}
 	});
 
+	const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+		const deadline = Date.now() + timeoutMs;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
+			await Bun.sleep(5);
+		}
+	};
+
+	it("emits usage_update on assistant message_end mid-turn before agent_end (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finish = holdPromptStreaming(session);
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 120 });
+
+		const pending = promptText(harness, sessionId, "run tool");
+		await waitFor(() => session.isStreaming);
+		session.emit({
+			type: "message_end",
+			message: {
+				...makeAssistantMessage("calling tool"),
+				stopReason: "toolUse",
+			},
+		});
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
+		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 120 }),
+		]);
+
+		finish();
+		await pending;
+		// Unchanged usage at agent_end is deduplicated.
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+	});
+
+	it("suppresses duplicate usage_update frames when (used, size, cost) are unchanged (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 150 });
+		session.sessionManager.appendMessage(costing(0.25));
+		scriptPrompt(session, () => {
+			session.emit({ type: "message_end", message: makeAssistantMessage("first") });
+			session.emit({ type: "message_end", message: makeAssistantMessage("second") });
+			session.finishTurn();
+		});
+		await promptText(harness, sessionId, "ping");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 260 });
+		scriptPrompt(session, () => {
+			session.emit({ type: "message_end", message: makeAssistantMessage("third") });
+			session.finishTurn();
+		});
+		await promptText(harness, sessionId, "pong");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(2);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 1000, used: 260, cost: { amount: 0.25, currency: "USD" } }),
+		);
+	});
+
+	it("drops stale out-of-order usage_update resolutions (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finish = holdPromptStreaming(session);
+		const firstCost = Promise.withResolvers<void>();
+		let callCount = 0;
+		const hydrateSpy = spyOn(session, "hydratePersistedSubagents").mockImplementation(async () => {
+			callCount += 1;
+			if (callCount === 1) await firstCost.promise;
+		});
+		try {
+			const pending = promptText(harness, sessionId, "race");
+			await waitFor(() => session.isStreaming);
+
+			session.getContextUsage = () => ({ contextWindow: 1000, tokens: 100 });
+			session.emit({ type: "message_end", message: makeAssistantMessage("old") });
+			await waitFor(() => callCount === 1);
+
+			session.getContextUsage = () => ({ contextWindow: 1000, tokens: 250 });
+			session.sessionManager.appendMessage(costing(0.4));
+			session.emit({ type: "message_end", message: makeAssistantMessage("new") });
+			await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
+
+			firstCost.resolve();
+			await Bun.sleep(10);
+			finish();
+			await pending;
+		} finally {
+			hydrateSpy.mockRestore();
+		}
+
+		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([
+			expect.objectContaining({ size: 1000, used: 250, cost: { amount: 0.4, currency: "USD" } }),
+		]);
+	});
+
+	it("emits usage_update on auto_compaction_end only when result is present (#25116)", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		vi.useRealTimers();
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 80 });
+
+		session.emit({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: undefined,
+			aborted: false,
+			willRetry: true,
+		});
+		session.emit({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: undefined,
+			aborted: true,
+			willRetry: false,
+		});
+		session.emit({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+			skipped: true,
+		});
+		await Bun.sleep(10);
+		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([]);
+
+		session.emit({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: { summary: "compacted", firstKeptEntryId: "entry-1", tokensBefore: 900 },
+			aborted: false,
+			willRetry: false,
+		});
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
+		expect(updatesOf(harness, "usage_update", sessionId)[0]).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 80 }),
+		);
+	});
+
+	it("emits refreshed usage_update after newSession (post-setup), switchSession, branch, and navigateTree (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
+		const stored = await storeSession(harness, [userMessage("other"), makeAssistantMessage("reply")]);
+		const storedFile = stored.sessionManager.getSessionFile()!;
+		await stored.dispose();
+
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 500 });
+		session.sessionManager.appendMessage(costing(0.5));
+		await promptText(harness, sessionId, "initial");
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 1000, used: 500, cost: { amount: 0.5, currency: "USD" } }),
+		);
+
+		const cmd = session.extensionRunner!.createCommandContext();
+		const events: string[] = [];
+		const newRes = await cmd.newSession({
+			setup: async () => {
+				events.push("setup");
+				expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+				session.getContextUsage = () => ({ contextWindow: 1000, tokens: 15 });
+			},
+		});
+		expect(newRes.cancelled).toBe(false);
+		expect(events).toEqual(["setup"]);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 1000, used: 15, cost: undefined }),
+		);
+
+		const origSwitch = session.switchSession.bind(session);
+		session.switchSession = async (sessionPath: string) => {
+			const ok = await origSwitch(sessionPath);
+			session.getContextUsage = () => ({ contextWindow: 2000, tokens: 220 });
+			return ok;
+		};
+		expect((await cmd.switchSession(storedFile)).cancelled).toBe(false);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 2000, used: 220 }),
+		);
+
+		session.branch = async () => ({ cancelled: true });
+		const countBeforeCancelledBranch = updatesOf(harness, "usage_update", sessionId).length;
+		expect((await cmd.branch("entry-x")).cancelled).toBe(true);
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(countBeforeCancelledBranch);
+
+		session.branch = async () => {
+			session.getContextUsage = () => ({ contextWindow: 2000, tokens: 90 });
+			return { cancelled: false };
+		};
+		expect((await cmd.branch("entry-1")).cancelled).toBe(false);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 2000, used: 90 }),
+		);
+
+		session.navigateTree = async () => ({ cancelled: true });
+		const countBeforeCancelledNav = updatesOf(harness, "usage_update", sessionId).length;
+		expect((await cmd.navigateTree("entry-y")).cancelled).toBe(true);
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(countBeforeCancelledNav);
+
+		session.navigateTree = async () => {
+			session.getContextUsage = () => ({ contextWindow: 2000, tokens: 60 });
+			return { cancelled: false };
+		};
+		expect((await cmd.navigateTree("entry-2")).cancelled).toBe(false);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ size: 2000, used: 60 }),
+		);
+	});
+
+	it("emits usage_update on manual_compaction_end only when result is present (#25116)", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		vi.useRealTimers();
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 75 });
+
+		session.emit({ type: "manual_compaction_end", aborted: false, skipped: true });
+		session.emit({ type: "manual_compaction_end", aborted: true });
+		await Bun.sleep(10);
+		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([]);
+
+		session.emit({
+			type: "manual_compaction_end",
+			result: { summary: "manual", firstKeptEntryId: "entry-1", tokensBefore: 850 },
+			aborted: false,
+		});
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
+		expect(updatesOf(harness, "usage_update", sessionId)[0]).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 75 }),
+		);
+	});
+
+	it("emits usage_update when a consumed builtin /compact command finishes (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 600 });
+		await promptText(harness, sessionId, "initial");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+
+		session.compact = async () => {
+			session.getContextUsage = () => ({ contextWindow: 1000, tokens: 180 });
+		};
+		await promptText(harness, sessionId, "/compact");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(2);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 180 }),
+		);
+	});
+
+	it("resets usage_update deduplication when loadSession reloads an already-open session (#25116)", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 300 });
+		await promptText(harness, sessionId, "initial");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+
+		// Same values while open remain deduplicated.
+		await promptText(harness, sessionId, "repeat");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
+
+		// Reloading the open session clears lastUsageUpdate so identical usage re-emits.
+		await loadSession(harness, sessionId);
+		await promptText(harness, sessionId, "after reload");
+		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(2);
+		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 300 }),
+		);
+	});
+
 	it("loads a session stored under a legacy/hashed project directory (#7779)", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("legacy hello"), makeAssistantMessage("legacy reply")]);
