@@ -86,6 +86,7 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
@@ -670,9 +671,7 @@ export class SelectorController {
 				}
 			},
 			refresh: async () => {
-				const { session } = this.ctx;
-				await session.modelRegistry.authStorage.usage.invalidate();
-				const refreshed = await session.fetchUsageReports();
+				const refreshed = await requestUsageReports(this.ctx.session, { fresh: true });
 				return refreshed && dashboardData(refreshed);
 			},
 			terminalRows: () => size().rows,
