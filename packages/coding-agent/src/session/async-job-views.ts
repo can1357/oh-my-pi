@@ -9,13 +9,34 @@ import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
-import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJobTree } from "./agent-session-types";
+import type {
+	AsyncJobInspection,
+	AsyncJobSnapshot,
+	AsyncJobSnapshotItem,
+	AsyncJobTree,
+	AsyncJobUsage,
+} from "./agent-session-types";
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
-	const completionPercent =
-		job.type === "task" && job.status === "running"
-			? agentProgress(job.latestDetails, job.agentId ?? job.id)?.completionPercent
+	const progress = job.type === "task" ? agentProgress(job.latestDetails, job.agentId ?? job.id) : undefined;
+	const completionPercent = job.status === "running" ? finiteNumber(progress?.completionPercent) : undefined;
+	const tokens = finiteNumber(progress?.tokens);
+	const contextTokens = finiteNumber(progress?.contextTokens);
+	const contextWindow = finiteNumber(progress?.contextWindow);
+	const cost = finiteNumber(progress?.cost);
+	const usage: AsyncJobUsage | undefined =
+		tokens !== undefined
+			? {
+					tokens,
+					...(contextTokens !== undefined ? { contextTokens } : {}),
+					...(contextWindow !== undefined ? { contextWindow } : {}),
+					...(cost !== undefined ? { cost } : {}),
+				}
 			: undefined;
 	return {
 		id: job.id,
@@ -29,7 +50,8 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		endTime: job.endTime,
 		agentId: job.agentId,
 		ownerId: job.ownerId,
-		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),
+		...(completionPercent !== undefined ? { completionPercent } : {}),
+		...(usage !== undefined ? { usage } : {}),
 	};
 }
 
