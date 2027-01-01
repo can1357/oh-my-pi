@@ -1597,6 +1597,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
 	#turnSettledSinceUserInterrupt = false;
+	/** Background wakes compacting before their turn: an interrupt then stops the wake, not a settled turn. */
+	#wakeColdPasses = 0;
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
@@ -2493,6 +2495,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		delivery.commit();
 	}
 
+	/**
+	 * The cold-resume pass a background wake owes before its turn, or undefined when none is due. A failed
+	 * pass leaves the wake to go out uncompacted.
+	 */
+	#runWakeColdPass(): Promise<void> | undefined {
+		const generation = this.#promptGeneration;
+		const pass = this.#maintenance.runWakeColdResumeIfNeeded(() => this.#promptGeneration !== generation);
+		if (!pass) return undefined;
+		this.#wakeColdPasses++;
+		return pass
+			.then(
+				() => {},
+				error => logger.warn("Compaction before a background wake failed", { error: String(error) }),
+			)
+			.finally(() => {
+				this.#wakeColdPasses--;
+			});
+	}
+
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
 	#withPreludeGuide(delivered: AgentMessage[]): AgentMessage[] {
 		const guide = this.#tools.takeEvalPreludeGuide();
@@ -2594,15 +2615,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		const coldPass =
+			this.#workPoolYieldItems.length === 0 && !this.agent.state.isStreaming ? this.#runWakeColdPass() : undefined;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
-		void this.whenWorkPoolYieldSettled()
-			.then(() => {
+		void (coldPass ? coldPass.then(() => this.whenWorkPoolYieldSettled()) : this.whenWorkPoolYieldSettled())
+			.then(async () => {
+				if (coldPass) {
+					if (this.isSessionTransitioning) await this.waitForSessionTransition();
+					// The transcript these records were sent to was replaced: drop them with it.
+					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+					if (this.#promptGeneration !== generation) {
+						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						this.#irc.queueAside(records);
+						return;
+					}
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -3444,13 +3478,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
-				const observation =
-					this.#ircWakeTurnObserver && !this.#openTurnObservation
-						? this.#startTurnObservation(messages)
-						: undefined;
+				let observation: TurnObservation | undefined;
 				let turnError: unknown;
+				const promptGeneration = this.#promptGeneration;
+				const sessionGeneration = this.#sessionGeneration;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
+					const coldPass = this.#runWakeColdPass();
+					if (coldPass) {
+						await coldPass;
+						// Never wait for a transition here: its abort waits for this very flush. Disconnected
+						// (`/compact` is rewriting history), a fold would be neither saved nor drawn. Rejecting
+						// makes the job manager deliver again.
+						if (
+							this.#isDisposed ||
+							this.#unsubscribeAgent === undefined ||
+							this.isSessionTransitioning ||
+							this.#sessionGeneration !== sessionGeneration
+						) {
+							throw new Error("Session changed before the background delivery started its turn");
+						}
+						if (this.#promptGeneration !== promptGeneration) {
+							// Interrupted during the pass: keep the results for the next prompt.
+							this.#recordWithoutTurn(messages);
+							return;
+						}
+					}
+					if (this.#ircWakeTurnObserver && !this.#openTurnObservation) {
+						observation = this.#startTurnObservation(messages);
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -14178,6 +14234,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			const promptGeneration = this.#promptGeneration;
+			const coldPass = this.#runWakeColdPass();
+			if (coldPass) {
+				await coldPass;
+				if (this.#isDisposed) return false;
+				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
+					this.#requeueInterruptedWake(message, sessionGeneration);
+					return false;
+				}
+			}
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -14209,6 +14275,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
+	}
+
+	/**
+	 * Keep a message whose wake was interrupted before its turn: the stranded-aside path folds it into the
+	 * transcript after a user interrupt and wakes for it otherwise (once `/compact` reconnects). A session
+	 * transition settles first, detached because it may be waiting for the caller, and drops the message
+	 * when it replaced the transcript.
+	 */
+	#requeueInterruptedWake(message: CustomMessage, sessionGeneration: number): void {
+		if (!this.isSessionTransitioning && this.#sessionGeneration === sessionGeneration) {
+			// The caller's in-flight bracket drains it as it ends.
+			this.#irc.queueAside([message]);
+			return;
+		}
+		void (async () => {
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+			this.#irc.queueAside([message]);
+			this.#resumeStrandedIrcAsides();
+		})().catch(error => logger.warn("Requeueing an interrupted wake failed", { error: String(error) }));
 	}
 
 	/**
@@ -15801,7 +15887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun || this.#wakeColdPasses > 0) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
