@@ -473,12 +473,14 @@ record reopens as `Interrupted` and is never automatically resubmitted.
 History remains attached to the session artifacts and follows operations that
 copy or remove those artifacts; it does not move the conversation leaf.
 
-The existing inline `b` action promotes a completed single-turn answer to a chat
-branch only when the original session/leaf is unchanged and the main session is
-idle. Focused-subagent answers cannot be promoted to a main-session branch.
-Multi-turn side conversations remain in BTW history; promoting only their
-latest pair would discard earlier context. History browsing does not promote
-answers or relax these branch guards.
+Branching (`b` under an inline answer or in history; in Tern, the branch button or
+menu entry on the card) forks the session at the message where the topic was asked
+and adds the topic's answered turns to the new chat. The main session may have moved
+on since, and topics saved by earlier runs work too. The cut keeps the results of
+tool calls that were still running when the question was asked. The added answers
+carry no usage, because the original session already recorded it. Branching switches
+to the new chat, so the main session must be idle. Focused-subagent answers, and
+topics asked before the chat's first message, cannot be branched.
 
 ## 12) Bundled command note: `/annotate`
 

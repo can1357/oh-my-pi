@@ -197,6 +197,8 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			// Main never holds the entry a subagent's question was asked at.
+			getEntry: (id: string) => (id === "worker-leaf" ? undefined : { id }),
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
@@ -655,11 +657,50 @@ describe("BtwController", () => {
 		expect(controller.handlesBranchKey()).toBe(false);
 		const note = noteIn(ctx.shell);
 		expect(note.menu).toContain("btw-branch");
+		expect(note.clicks("btw-branch")).toEqual(["omp.btw.aside.tool"]);
 		note.press("btw-branch");
 		const result = branch.mock.results[0];
 		if (result?.type !== "return") throw new Error("expected the branch operation to return a promise");
 		expect(await result.value).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
+	});
+
+	it("in Tern branches a topic with its follow-ups, and one saved by an earlier run", async () => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()));
+			setNative(ctx.shell, true);
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const leafId = manager.appendMessage({ role: "user", content: "First", timestamp: 1_000 });
+			manager.appendMessage(assistantMessage("Reply", { timestamp: 3_000 }));
+			await manager.ensureOnDisk();
+			const saved = {
+				question: "Saved?",
+				answer: "Yes.",
+				status: "complete",
+				createdAt: 500,
+				updatedAt: 500,
+			} as const;
+			const followUps = [{ ...saved, question: "Sure?" }];
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			await store.upsert({ ...saved, id: "saved", leafId, followUps });
+
+			await controller.placeNotes();
+			noteIn(ctx.shell).press("btw-branch");
+			await vi.waitFor(() => expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1));
+			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, [
+				expect.objectContaining({ question: "Saved?", answer: "Yes." }),
+				expect.objectContaining({ question: "Sure?", answer: "Yes." }),
+			]);
+		});
+	});
+
+	it("branches where the question was asked after the main session moved on", async () => {
+		const { ctx, controller } = await ask();
+		ctx.setTestLeafId("leaf-2");
+		expect(controller.canBranch()).toBe(true);
+		expect(await controller.handleBranch()).toBe(true);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [expect.objectContaining({ question: "Question?" })]);
 	});
 
 	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
@@ -732,17 +773,10 @@ describe("BtwController", () => {
 			await drain();
 			return { ctx, controller };
 		},
-		"after the session leaf moved": async () => {
+		"in a chat without the message it was asked at": async () => {
 			const fixture = await ask();
 			expect(fixture.controller.canBranch()).toBe(true);
-			fixture.ctx.setTestLeafId("leaf-2");
-			return fixture;
-		},
-		// A resumed/branched session keeps the entry id, so only the session id gates the promotion.
-		"after the loaded session changed under the same leaf id": async () => {
-			const fixture = await ask();
-			expect(fixture.controller.canBranch()).toBe(true);
-			fixture.ctx.setTestSessionId("session-2");
+			vi.spyOn(fixture.ctx.sessionManager, "getEntry").mockReturnValue(undefined);
 			return fixture;
 		},
 		"while the main turn streams": () => ask({ session: fakeSession(answering(), { isStreaming: true }) }),
@@ -754,8 +788,7 @@ describe("BtwController", () => {
 		["errored", undefined],
 		["cancelled", undefined],
 		["without an originating leaf", true],
-		["after the session leaf moved", undefined],
-		["after the loaded session changed under the same leaf id", true],
+		["in a chat without the message it was asked at", true],
 		["while the main turn streams", true],
 	])("refuses branch when %s", async (state, branchKey) => {
 		const { ctx, controller } = await refused[state]();
@@ -1039,31 +1072,8 @@ describe("BtwController", () => {
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
 	});
 
-	it("sends the question's images and branches the sanitized reply without native replay metadata", async () => {
-		const message = assistantMessage(
-			[
-				{
-					type: "thinking",
-					thinking: "Keep this reasoning.",
-					thinkingSignature: "native-signature",
-					itemId: "rs_1",
-				},
-				{ type: "redactedThinking", data: "encrypted-ephemeral-thinking" },
-				{ type: "text", text: "raw repeated repeated repeated" },
-				{ type: "text", text: "raw duplicate tail" },
-			],
-			{
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				model: "gpt-5-codex",
-				providerPayload: {
-					type: "openaiResponsesHistory",
-					provider: "openai-codex",
-					dt: true,
-					items: [{ type: "reasoning", encrypted_content: "raw-ephemeral-output" }],
-				},
-			},
-		);
+	it("sends the question's images and branches the reply as shown", async () => {
+		const message = assistantMessage("raw repeated repeated repeated");
 		const turn: Turn = vi.fn(async () => ({
 			replyText: "sanitized",
 			assistantMessage: message,
@@ -1074,20 +1084,9 @@ describe("BtwController", () => {
 
 		expect(controller.canBranch()).toBe(true);
 		expect(await controller.handleBranch()).toBe(true);
-		expect(ctx.handleBtwBranch).toHaveBeenCalledWith(
-			"Question?",
-			{
-				...message,
-				content: [
-					{ type: "thinking", thinking: "Keep this reasoning." },
-					{ type: "text", text: "sanitized" },
-				],
-				providerPayload: undefined,
-			},
-			"leaf-1",
-			"session-1",
-			[screenshot],
-		);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [
+			expect.objectContaining({ question: "Question?", answer: "sanitized", images: [screenshot] }),
+		]);
 	});
 
 	it("copies the sanitized visible reply text after a complete non-empty reply", async () => {

@@ -567,7 +567,6 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.controller.hasActiveRequest()).toBe(true);
 		await h.complete("Visible completed answer");
 		expect(h.controller.canCopy()).toBe(true);
-		expect(h.controller.canBranch()).toBe(false);
 	});
 
 	it("opens the just-completed inline topic directly for follow-up without launching a request", async () => {
