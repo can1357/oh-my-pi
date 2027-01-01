@@ -44,6 +44,7 @@
 
 import type { SessionEntry as WireSessionEntry } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { copyColdField } from "../session/cold-store";
 import type { SessionEntry } from "../session/session-entries";
 
 /**
@@ -183,13 +184,6 @@ interface WalkFrame {
 	keys: readonly (string | number)[];
 	depth: number;
 	index: number;
-	/**
-	 * Dictionary destination: keys must be defined explicitly (PR #11999
-	 * review) — a plain-assignment `dst[key]` on a `{}` destination routes an
-	 * own `__proto__` key through the inherited setter, mutating the clone's
-	 * prototype and silently dropping persisted extension metadata.
-	 */
-	safe: boolean;
 }
 
 /**
@@ -198,7 +192,7 @@ interface WalkFrame {
  * elided. Iterative by construction: recursion is what used to turn a deep
  * entry into a `RangeError` instead of an oversized payload.
  */
-function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unknown {
+function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number, snapshot?: SnapshotSize): unknown {
 	const stack: WalkFrame[] = [];
 	// Containers on the current path. The previous recursive walk threw on a
 	// cycle; an iterative walk would instead loop forever, so a repeated
@@ -206,10 +200,20 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 	const ancestors = new WeakSet<object>();
 
 	const visit = (value: unknown, depth: number): unknown => {
-		if (typeof value === "string") return clipString(value, stringCap);
+		if (typeof value === "string") {
+			if (snapshot) {
+				snapshot.minimumBytes += value.length;
+				snapshot.retainedBytes += Buffer.byteLength(value);
+			}
+			return clipString(value, stringCap);
+		}
 		if (value === null || typeof value !== "object") return value;
-		if (depth >= MAX_REPLICATED_DEPTH) return DEPTH_ELISION_MARKER;
-		if (ancestors.has(value)) return CYCLE_ELISION_MARKER;
+		if (!snapshot && depth >= MAX_REPLICATED_DEPTH) return DEPTH_ELISION_MARKER;
+		if (ancestors.has(value)) {
+			if (snapshot) snapshot.unserializable = true;
+			return CYCLE_ELISION_MARKER;
+		}
+		if (snapshot) snapshot.retainedBytes += 48;
 
 		if (Array.isArray(value)) {
 			const keep = Math.min(value.length, arrayLimit);
@@ -228,7 +232,6 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 					keys,
 					depth: depth + 1,
 					index: 0,
-					safe: false,
 				});
 			}
 			return out;
@@ -259,7 +262,6 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 				keys,
 				depth: depth + 1,
 				index: 0,
-				safe: true,
 			});
 		}
 		return out;
@@ -276,21 +278,34 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 		}
 		const key = frame.keys[frame.index++];
 		if (key === undefined) continue;
-		const child = visit(frame.src[key], frame.depth);
-		if (frame.safe) {
-			// Explicit define (never a plain assignment): keeps own `__proto__`
-			// keys as data on the null-prototype destination.
-			Object.defineProperty(frame.dst, key, {
-				value: child,
-				writable: true,
-				enumerable: true,
-				configurable: true,
-			});
-		} else {
-			frame.dst[key] = child;
+		if (snapshot) {
+			snapshot.retainedBytes += 8;
+			if (typeof key === "string") {
+				snapshot.retainedBytes += key.length;
+				const bytes = copyColdField(frame.src, key, frame.dst);
+				if (bytes) {
+					snapshot.minimumBytes += bytes;
+					continue;
+				}
+			}
 		}
+		// Object destinations have no prototype: an own `__proto__` stays data.
+		frame.dst[key] = visit(frame.src[key], frame.depth);
 	}
 	return result;
+}
+
+/** Queue charge for the captured shape and hot strings, and a lower bound on raw JSON including cold slots. */
+export interface SnapshotSize {
+	retainedBytes: number;
+	minimumBytes: number;
+	unserializable: boolean;
+}
+
+/** Capture mutable containers now, sharing immutable strings and leaving cold payloads on disk.
+ * Do not apply shrink limits until serialization: deep but encodable metadata must survive. */
+export function captureReplicatedEntry(entry: ReplicatedEntry, size: SnapshotSize): ReplicatedEntry {
+	return shrinkWalk(entry, Infinity, Infinity, size) as ReplicatedEntry;
 }
 
 /**

@@ -23,6 +23,7 @@ import {
 	serializeReplicatedEvent,
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
@@ -212,6 +213,23 @@ describe("collab snapshot trains over a real relay", () => {
 		expect(JSON.stringify(shipped)).toContain("deeper levels elided for collab session");
 		expectBounded(shipped);
 		expect(replicaBranch(entries)).toEqual(["small-1", "deep-1"]);
+	});
+
+	it("streams cold content in order without warming the host journal", async () => {
+		const store = ColdStore.open(process.cwd())!;
+		const history = Array.from({ length: 16 }, (_, i) => {
+			const entry = userMessage(`m${i}`, i ? `m${i - 1}` : null, `${i}:${"x".repeat(80_000)}`);
+			if (entry.type !== "message") throw new Error("expected message");
+			expect(store.stow(entry.message, "content")).toBe(true);
+			return entry;
+		});
+		const { frames, entries } = await snapshotTrain(history);
+		expect(frames.filter(frame => frame.t === "snapshot-chunk").length).toBeGreaterThan(1);
+		expect(entries.map(entry => entry.id)).toEqual(history.map(entry => entry.id));
+		for (const [i, entry] of history.entries()) {
+			expect(Object.getOwnPropertyDescriptor(entry.message, "content")?.get).toBeFunction();
+			expect(entries[i]).toMatchObject({ message: { content: `${i}:${"x".repeat(80_000)}` } });
+		}
 	});
 
 	it("strips images from the guest's snapshot without touching the host's live entry", async () => {

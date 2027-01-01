@@ -41,7 +41,9 @@ async function quietHost() {
 	const send = spyOn(socket, "send").mockImplementation(() => true);
 	spyOn(socket, "broadcastAdvisory").mockImplementation(frame => socket.send(frame));
 	spyOn(socket, "sendBatch").mockImplementation((frames, peer) => {
-		for (const frame of frames) socket.send(frame, peer);
+		for (const frame of frames) {
+			if (frame !== undefined) socket.send(frame, peer);
+		}
 		return true;
 	});
 	// Pre-serialized broadcasts lead with their frame tag.

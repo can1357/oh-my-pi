@@ -86,6 +86,22 @@ export function readColdTransiently<T>(read: () => T): T {
 	}
 }
 
+/**
+ * Pin a still-stowed field in a snapshot without reading it. The accessor closes over an
+ * immutable append-only slot; loading or replacing it on either object leaves the other alone.
+ * A previously loaded field has a data descriptor and must instead be copied from memory.
+ */
+export function copyColdField(source: object, key: string, target: object): number {
+	const record = (source as ColdHolder)[kCold];
+	if (!record) return 0;
+	const slot = record.slots.find(candidate => candidate.key === key);
+	if (!slot) return 0;
+	const descriptor = Object.getOwnPropertyDescriptor(source, key);
+	if (!descriptor?.get) return 0;
+	Object.defineProperty(target, key, descriptor);
+	return slot.bytes;
+}
+
 /** Append-only spill file of one session's stowed fields; see the module docs. */
 export class ColdStore {
 	readonly #fd: number;
