@@ -316,12 +316,11 @@ function parseStartTag(
 function closeOptionalElements(stack: Element[], incoming: string): void {
 	const current = stack[stack.length - 1];
 	if (!current) return;
-	if (current.localName === "p" && P_CLOSERS[incoming]) {
+	if (current.localName === "p" && Object.hasOwn(P_CLOSERS, incoming)) {
 		stack.pop();
 		return;
 	}
-	const closeable = CLOSE_ON_OPEN[incoming];
-	if (closeable?.includes(current.localName)) stack.pop();
+	if (Object.hasOwn(CLOSE_ON_OPEN, incoming) && CLOSE_ON_OPEN[incoming].includes(current.localName)) stack.pop();
 }
 
 /** Parse markup, appending the resulting nodes to `root` (a document, fragment, or element). */
