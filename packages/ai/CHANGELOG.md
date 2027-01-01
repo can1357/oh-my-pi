@@ -4,8 +4,15 @@
 
 ### Fixed
 
-- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed `400 string_above_max_length` on GPT models (targets that limit tool-call ID length, also settable as `compat.maxToolCallIdLength` in models.yml) after switching models mid-session: longer tool-call IDs from the other model are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
+- Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
 
 ## [19.9.1] - 2026-12-30
 
