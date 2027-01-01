@@ -365,7 +365,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
 		acpInputHint: "[on|off|prompt]",
-		hostFeature: "plan",
+		hostFeature: "setPlanMode",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -413,6 +413,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Re-open the plan review for the latest plan (plan mode only)",
 		getTuiAutocompleteDescription: runtime =>
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
+		hostFeature: "reviewPlan",
+		handle: async (_command, runtime) => {
+			const { reviewPlan } = runtime;
+			if (!reviewPlan) return usage("Plan review is not available in this mode.", runtime);
+			const run = async () => {
+				try {
+					await reviewPlan();
+				} catch (error) {
+					await runtime.output(errorMessage(error));
+				}
+			};
+			// The review waits for the user; the host's input queue must not.
+			if (runtime.runCommandInBackground) runtime.runCommandInBackground(run);
+			else await run();
+		},
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
 	{
@@ -459,7 +474,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
-		hostFeature: "goal",
+		hostFeature: "runGoalCommand",
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -488,7 +503,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
-		hostFeature: "goal",
+		hostFeature: "startGuidedGoal",
 		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
@@ -510,7 +525,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
-		hostFeature: "loop",
+		hostFeature: "runLoopCommand",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
