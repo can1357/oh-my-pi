@@ -1402,6 +1402,50 @@ describe("native pacing and transport", () => {
 		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "resumed transcript" } }]);
 	});
 
+	for (const recovery of ["resync", "reopen"]) {
+		it(`keeps the focused composer in the first frame of a split ${recovery}`, async () => {
+			const chunk = "x".repeat(300 * 1024);
+			const { h } = await stalled([<text text={chunk} />, <text text={chunk} />]);
+			h.press("a", "a");
+			h.tern.ackAll();
+			if (recovery === "reopen") {
+				h.tern.docs.delete("s:t");
+				h.fire({ ev: "gone", ids: ["s:t"] });
+			} else h.fire({ ev: "error", msg: "malformed f body" });
+			// The next batch needs an ack. Tern must not draw an empty dock or drop the prediction here.
+			expect(h.doc().nodes.get("dock/0")?.p.text).toBe("a");
+			expect(h.doc().focus).toBe("dock/0");
+			h.press("b", "b");
+			h.tern.ackAll();
+			h.settle();
+			expect(h.doc().nodes.get("dock/0")?.p.text).toBe("ab");
+		});
+
+		it(`focuses a sheet hoisted from the dock after adding it on a ${recovery}`, async () => {
+			let field!: UiNode;
+			const h = await mount(() => ({
+				main: <text>transcript</text>,
+				dock: (
+					<col>
+						<editor text="" />
+						<overlay key="sheet" modal={true}>
+							<input ref={n => (field = n)} text="" />
+						</overlay>
+					</col>
+				),
+			}));
+			h.run(() => h.surface.focus(field));
+			if (recovery === "reopen") {
+				h.tern.docs.delete("s:t");
+				h.fire({ ev: "gone", ids: ["s:t"] });
+			} else h.fire({ ev: "error", msg: "malformed f body" });
+			expect(h.doc().shape("layer")).toEqual([
+				{ k: "overlay", p: { modal: true }, c: [{ k: "input", p: { text: "" } }] },
+			]);
+			expect(h.doc().focus).toBe(h.backend.idOf(field)!);
+		});
+	}
+
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
 		const text = signal("streamed");
 		const h = await mount(() => ({ main: <text>{text}</text> }));

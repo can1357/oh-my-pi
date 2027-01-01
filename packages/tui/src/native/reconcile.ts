@@ -408,6 +408,13 @@ export class Reconciler {
 		return rec.id;
 	}
 
+	/** Whether `node` is described below `dock` itself, not hoisted from it into `layer`. */
+	#inDock(node: UiNode): boolean {
+		let rec = this.#byNode.get(node);
+		while (rec?.parent) rec = rec.parent;
+		return rec === this.#dock;
+	}
+
 	/** Compute the ops that bring the terminal's document to the surface's current state. */
 	reconcile(): NativeFrame {
 		this.#frame++;
@@ -419,11 +426,16 @@ export class Reconciler {
 		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
 		this.#staleRegions = [];
 		// A document starts as its root alone; the regions are the program's to add.
+		const fresh = this.#missingRegions === REGION_IDS;
 		for (const id of this.#missingRegions) this.#ops.push(["add", id, this.#root, null, { id, k: "col" }]);
 		this.#missingRegions = [];
 		untrack(() => {
+			// A long transcript spans acknowledged frames. On a fresh document the dock has no
+			// moves from main to wait for; give Tern the field and its focus before the transcript.
+			if (fresh) this.#visit(this.#dock);
+			const dockEnd = this.#ops.length;
 			this.#visit(this.#main);
-			this.#visit(this.#dock);
+			if (!fresh) this.#visit(this.#dock);
 			const hoists = [...this.#main.hoists, ...this.#dock.hoists];
 			if (!sameHoists(hoists, this.#layerHoists)) {
 				this.#layerHoists = hoists;
@@ -447,7 +459,9 @@ export class Reconciler {
 			const id = field ? (this.idOf(field) ?? null) : null;
 			if (id !== this.#sentFocus) {
 				this.#sentFocus = id;
-				this.#late.push(["focus", id]);
+				// A sheet declared in the dock hangs off `layer`, described last: its focus must follow it.
+				if (fresh && field && this.#inDock(field)) this.#ops.splice(dockEnd, 0, ["focus", id]);
+				else this.#late.push(["focus", id]);
 			}
 		});
 		const ops = this.#ops;
