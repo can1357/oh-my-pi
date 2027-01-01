@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp find` falling back to lexical search when OpenRouter judgments returned 404 through a `pi-native` auth gateway ([#25212](https://github.com/can1357/oh-my-pi/pull/25212) by [@gradiuscypher](https://github.com/gradiuscypher))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

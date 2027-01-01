@@ -196,6 +196,8 @@ Class, provider/`on`, `on-api`, and family values are compared exactly and case-
 
 An `on-api` nested inside `on` under a class requires both the selected provider and request adapter; values within each selector remain alternatives.
 
+`on-api` accepts `transport="pi-native"` to restrict the rule to models routed through an omp gateway. Without it the rule matches both direct and gateway connections. For example, `openrouter-decisions` needs `judgment-base-path "/alpha"` only through the gateway: direct OpenRouter base URLs already include `/alpha`.
+
 A `models` string without `*` is an exact, case-sensitive match against the provider-relative model identifier. A string containing `*` is an anchored, ASCII-case-insensitive wildcard match. Prefer taxonomy ranks; retain exact/glob lists only when they isolate the census member set exactly, and keep a `// residue:` comment explaining why ranks do not.
 
 A row whose own id classifies as `unknown` but whose `requestModelId` does not resolves under the wire id: classification and `models` matching both use it, so the model the row sends gets its own rules.
@@ -328,7 +330,7 @@ Rules resolve independently per axis. A matching rule is ranked by:
 The tuple is compared lexicographically, greatest first:
 
 - model exactness is `2` when any matching `models` selector is exact, `1` when the best matching selector is a glob or token, and `0` when the rule has no `models` selector;
-- dimension count is the number of present dimensions among class, provider/`on`, API/`on-api`, family, revision, and models;
+- dimension count is the number of present dimensions among class, provider/`on`, API/`on-api`, transport, family, revision, and models;
 - priority is the local block's `priority`, defaulting to `0`.
 
 The highest-ranked matching assignment wins for that axis. Two distinct rules that tie on all three components and assign the same axis are an ambiguity error even if their values are equal. File and declaration order never resolve the tie; add an explicit priority only after confirming the overlap is intentional.

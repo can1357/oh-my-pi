@@ -5,7 +5,15 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, InputModality, KindApiKind, ModelTokenizer, ThinkingControlMode, TokenCost } from "../types";
+import type {
+	Api,
+	CatalogPolicyInputs,
+	InputModality,
+	KindApiKind,
+	ModelTokenizer,
+	ThinkingControlMode,
+	TokenCost,
+} from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -219,6 +227,8 @@ export interface CompiledRule {
 	providers?: string[];
 	/** Request adapter identifiers matched by an `on-api` selector. */
 	apis?: string[];
+	/** Optional transport constraint on the request adapter. */
+	transport?: CatalogPolicyInputs["transport"];
 	family?: string;
 	revision?: CompiledRevisionTerm[];
 	models?: CompiledSelector[];
@@ -901,6 +911,8 @@ export interface ResolveTarget {
 	provider: string;
 	/** Request adapter used to serialize the model. */
 	api: string;
+	/** Unset for a direct connection. */
+	transport?: CatalogPolicyInputs["transport"];
 	/** Centrally classified vendor lineage. */
 	class: string;
 	/** Classified product family within the class, when known. */

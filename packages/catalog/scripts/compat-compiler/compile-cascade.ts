@@ -32,16 +32,22 @@ interface RuleScope {
 	class?: string;
 	providers?: string[];
 	apis?: string[];
+	transport?: CompiledRule["transport"];
 	family?: string;
 	revision?: CompiledRule["revision"];
 	models?: CompiledSelector[];
 }
 
-/** `priority=` (and `token=` on `models`) are the only named entries selectors accept. */
-function nodePriority(node: KdlNodeView): number {
+/** Apply selector constraints to this scope; priority is local and never inherited. */
+function parseSelectorProperties(node: KdlNodeView, scope: RuleScope): number {
 	let priority: number | undefined;
 	for (const prop of node.props) {
 		if (node.name === "models" && prop.name === "token") continue;
+		if (node.name === "on-api" && prop.name === "transport") {
+			if (scope.transport !== undefined || prop.value !== "pi-native") malformed(node);
+			scope.transport = prop.value;
+			continue;
+		}
 		if (prop.name !== "priority" || priority !== undefined) malformed(node);
 		if (typeof prop.value !== "number" || !Number.isSafeInteger(prop.value)) malformed(node);
 		priority = prop.value;
@@ -79,7 +85,7 @@ function stringArguments(node: KdlNodeView): string[] {
 }
 
 function parseScope(node: KdlNodeView, scope: RuleScope, allowed: number, rules: CompiledRule[]): void {
-	const priority = nodePriority(node);
+	const priority = parseSelectorProperties(node, scope);
 	const axes: RuleAxes = { wire: {}, thinking: {}, catalog: {} };
 	// Catalog-entry nodes (`default-model`, `env`, `seed`, …) and the
 	// `endpoint-type` marker share the root provider block with the cascade;
@@ -161,6 +167,7 @@ function parseScope(node: KdlNodeView, scope: RuleScope, allowed: number, rules:
 	if (scope.class !== undefined) rule.class = scope.class;
 	if (scope.providers !== undefined) rule.providers = scope.providers;
 	if (scope.apis !== undefined) rule.apis = scope.apis;
+	if (scope.transport !== undefined) rule.transport = scope.transport;
 	if (scope.family !== undefined) rule.family = scope.family;
 	if (scope.revision !== undefined) rule.revision = scope.revision;
 	if (scope.models !== undefined) rule.models = scope.models;

@@ -146,6 +146,7 @@ function indexCompiledRule(compiled: CompiledRule, order: number, layer: number)
 		Number(compiled.class !== undefined) +
 		Number(compiled.providers !== undefined) +
 		Number(compiled.apis !== undefined) +
+		Number(compiled.transport !== undefined) +
 		Number(compiled.family !== undefined) +
 		Number(compiled.revision !== undefined) +
 		Number(compiled.models !== undefined);
@@ -287,7 +288,7 @@ function rankRelevantRules(index: RuleIndex, prepared: PreparedTarget): RankedRu
 
 /**
  * Distinct identity keys held per rule set. A catalog-wide pass sees a few
- * thousand (provider, api, class, family, revision) combinations at most;
+ * thousand (provider, api, transport, class, family, revision) combinations at most;
  * each entry is an array of shared rule references.
  */
 const IDENTITY_PLANS_MAX = 4096;
@@ -297,6 +298,7 @@ function identityKey(target: ResolveTarget): string {
 	return (
 		keyPart(target.provider) +
 		keyPart(target.api) +
+		keyPart(target.transport) +
 		keyPart(target.class) +
 		keyPart(target.family) +
 		keyPart(target.revision)
@@ -356,6 +358,7 @@ function identityMatches(rule: IndexedRule, prepared: PreparedTarget): boolean {
 	const { compiled } = rule;
 	const { target } = prepared;
 	if (compiled.apis !== undefined && !compiled.apis.includes(target.api)) return false;
+	if (compiled.transport !== undefined && compiled.transport !== target.transport) return false;
 	if (compiled.family !== undefined && compiled.family !== target.family) return false;
 	if (rule.revision !== undefined) {
 		const revision = targetRevision(prepared);
@@ -521,18 +524,6 @@ function keyPart(value: string | undefined): string {
 	return value === undefined ? "-1:" : `${value.length}:${value}`;
 }
 
-function targetKey(target: ResolveTarget): string {
-	return (
-		keyPart(target.provider) +
-		keyPart(target.api) +
-		keyPart(target.class) +
-		keyPart(target.family) +
-		keyPart(target.revision) +
-		keyPart(target.model) +
-		(target.reasoning ? "1" : "0")
-	);
-}
-
 function cloneAxisValue(value: unknown): unknown {
 	if (value === null || typeof value !== "object") return value;
 	if (Array.isArray(value)) return value.map(cloneAxisValue);
@@ -585,7 +576,7 @@ export function resolveCascadeWireAxis(target: ResolveTarget, axis: string): unk
 function canonicalAxes(target: ResolveTarget): ResolvedAxes {
 	if (cascadeMemoBypassDepth > 0)
 		return resolveRanked(target, rankRelevantRules(getRuleIndex(), prepareTarget(target)));
-	const key = targetKey(target);
+	const key = identityKey(target) + keyPart(target.model) + (target.reasoning ? "1" : "0");
 	const cached = resolveCache.get(key);
 	if (cached) return cached;
 	const resolved = resolveRanked(target, rankPlannedRules(getRuleIndex(), prepareTarget(target)));

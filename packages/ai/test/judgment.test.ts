@@ -851,6 +851,21 @@ describe("NativeJudge", () => {
 		expect(imageHeader(sent[0])).toBeNull();
 	});
 
+	it("keeps direct and pi-native Decisions URLs separate for the same OpenRouter model", async () => {
+		const { sent, fetch } = recorder();
+		const direct = createNativeJudge(openrouterJev, { apiKey: "test-key", fetch });
+		const gateway = createNativeJudge(
+			{ ...openrouterJev, transport: "pi-native", baseUrl: "https://gateway.example/omp/" },
+			{ apiKey: "test-key", fetch },
+		);
+		await direct.judge(request);
+		await gateway.judge(request);
+		expect(sent.map(call => call.url)).toEqual([
+			"https://openrouter.ai/api/alpha/decisions",
+			"https://gateway.example/omp/alpha/decisions",
+		]);
+	});
+
 	it("posts OpenRouter decisions with the model's compat routing and extraBody, carrying the billed cost", async () => {
 		const pin = { only: ["typesafe"], allow_fallbacks: false, data_collection: "deny" };
 		// A relay base URL: the Decisions API is OpenRouter's own, so routing applies off openrouter.ai too.

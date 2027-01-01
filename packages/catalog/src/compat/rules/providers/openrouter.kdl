@@ -340,3 +340,8 @@ provider "openrouter" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
 }
+
+// Direct Decisions URLs already include /alpha. pi-native models keep the gateway root.
+on-api "openrouter-decisions" transport="pi-native" {
+	judgment-base-path "/alpha"
+}
