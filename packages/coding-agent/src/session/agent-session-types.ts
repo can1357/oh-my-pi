@@ -653,6 +653,17 @@ export interface PromptOptions {
 	followUps?: readonly PromptFollowUp[];
 }
 
+/** Options of `promptCustomMessage()`. */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
+
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
  *  setup), so it was never persisted to the session. A prompt carrying
