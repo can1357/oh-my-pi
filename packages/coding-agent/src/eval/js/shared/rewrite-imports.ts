@@ -89,6 +89,7 @@ type BindingAssignmentEdit = {
 	end: number;
 	names: string[];
 	children: BindingAssignmentEdit[];
+	leadingSemi?: boolean;
 };
 
 type BabelProgramNode = BabelImportDeclaration | BabelLexicalDecl | BabelExpressionStatement | { type: string };
@@ -111,8 +112,10 @@ export async function loadBabelParser(): Promise<typeof BabelParser> {
 	return babelParser;
 }
 
+type BabelDirective = { start: number; end: number; value?: { value?: string } };
+
 type ParsedProgram = {
-	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<{ start: number; end: number }> };
+	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<BabelDirective> };
 };
 
 async function tryParseProgram(
@@ -377,14 +380,41 @@ function applySourceEdits(code: string, edits: SourceEdit[]): string {
 	return result;
 }
 
-/** `text` on its own line after the program's leading directives (`"use strict"`), which must stay first to take effect. */
-function insertAfterDirectives(code: string, body: ReadonlyArray<BabelProgramNode>, text: string): string {
-	let directiveEnd = 0;
-	for (const node of body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
+const STRICT_ERROR_CODES = new Set([
+	"ParamDupe",
+	"StrictDelete",
+	"StrictEvalArguments",
+	"StrictEvalArgumentsBinding",
+	"StrictFunction",
+	"StrictNumericEscape",
+	"StrictOctalLiteral",
+	"StrictWith",
+]);
+
+function hasUseStrictDirective(directives: ReadonlyArray<BabelDirective> | undefined): boolean {
+	return directives?.some(directive => directive.value?.value === "use strict") === true;
+}
+
+function hasStrictSyntaxError(recovered: readonly unknown[], allowAwaitIdentifier: boolean): boolean {
+	for (const err of recovered) {
+		if (!err || typeof err !== "object") continue;
+		const { reasonCode, details } = err as { reasonCode?: unknown; details?: { reservedWord?: unknown } };
+		if (typeof reasonCode !== "string") continue;
+		if (STRICT_ERROR_CODES.has(reasonCode)) return true;
+		if (reasonCode === "UnexpectedReservedWord" && (!allowAwaitIdentifier || details?.reservedWord !== "await")) {
+			return true;
+		}
 	}
+	return false;
+}
+
+/** `text` on its own line after the program's leading directives (`"use strict"`), which must stay first to take effect. */
+function insertAfterDirectives(
+	code: string,
+	directives: ReadonlyArray<BabelDirective> | undefined,
+	text: string,
+): string {
+	const directiveEnd = directives?.at(-1)?.end ?? 0;
 	const separator = directiveEnd > 0 ? "\n" : "";
 	return `${code.slice(0, directiveEnd)}${separator}${text}\n${code.slice(directiveEnd)}`;
 }
@@ -555,17 +585,24 @@ function renderGlobalVariableDeclaration(
 		const value = code.slice(declaration.init.start, declaration.init.end);
 		const name = declaration.id.type === "Identifier" ? declaration.id.name : undefined;
 		if (typeof name === "string" && !options.catchParams?.has(name)) {
-			assignments.push(`this[${JSON.stringify(name)}] = (${value})`);
+			assignments.push(`${name} = (${value})`);
 		} else {
 			assignments.push(`(${target} = (${value}))`);
 		}
 	}
-	return options.inForInit ? assignments.join(", ") : assignments.map(assignment => `${assignment};`).join("\n");
+	// Wrap generated declaration statements in `void` so a pending promise initializer does not
+	// become the script completion value and hang the runtime, and so leading `(` in destructuring
+	// cannot attach to a previous semicolon-free statement as a function call.
+	return options.inForInit
+		? assignments.join(", ")
+		: assignments
+				.map(assignment => (assignment.startsWith("(") ? `void ${assignment};` : `void (${assignment});`))
+				.join("\n");
 }
 
 function globalizeTopLevelDeclarations(
 	code: string,
-	ast: { program: { body: ReadonlyArray<BabelProgramNode> } },
+	ast: ParsedProgram,
 	targets: ReadonlyArray<{ node: BabelPublishableDecl }>,
 	nestedVars: readonly NestedVarDeclaration[],
 	bindingNames: readonly string[],
@@ -586,14 +623,14 @@ function globalizeTopLevelDeclarations(
 			const idStart = node.id.start - node.start;
 			const idEnd = node.id.end - node.start;
 			const expression = segment.slice(0, idStart) + segment.slice(idEnd);
-			functions.push(`this[${JSON.stringify(node.id.name)}] = (${expression});`);
+			functions.push(`void (${node.id.name} = (${expression}));`);
 			edits.push({ start: node.start, end: node.end, text: "" });
 			continue;
 		}
 		edits.push({
 			start: node.start,
 			end: node.end,
-			text: `this[${JSON.stringify(node.id.name)}] = (${segment});`,
+			text: `void (${node.id.name} = (${segment}));`,
 		});
 	}
 	for (const nested of nestedVars) {
@@ -606,7 +643,7 @@ function globalizeTopLevelDeclarations(
 
 	const result = applySourceEdits(code, edits);
 	const initialization = [...prelude, ...functions].join("\n");
-	return initialization ? insertAfterDirectives(result, ast.program.body, initialization) : result;
+	return initialization ? insertAfterDirectives(result, ast.program.directives, initialization) : result;
 }
 
 function addBindingNames(pattern: unknown, names: Set<string>): void {
@@ -675,10 +712,15 @@ function collectBindingAssignmentEdits(
 	shadowed: ReadonlySet<string>,
 	out: BindingAssignmentEdit[],
 	parent?: BindingAssignmentEdit,
+	inStatementList = false,
+	statementStart?: number,
 ): void {
 	if (!value || typeof value !== "object") return;
 	if (Array.isArray(value)) {
-		for (const item of value) collectBindingAssignmentEdits(item, tracked, shadowed, out, parent);
+		const itemStatementStart = inStatementList ? undefined : statementStart;
+		for (const item of value) {
+			collectBindingAssignmentEdits(item, tracked, shadowed, out, parent, inStatementList, itemStatementStart);
+		}
 		return;
 	}
 
@@ -698,7 +740,19 @@ function collectBindingAssignmentEdits(
 	}
 	if (type === "BlockStatement") {
 		const blockShadows = withLexicalShadows(shadowed, node.body);
-		collectBindingAssignmentEdits(node.body, tracked, blockShadows, out, parent);
+		collectBindingAssignmentEdits(node.body, tracked, blockShadows, out, parent, true);
+		return;
+	}
+	if (type === "ExpressionStatement") {
+		collectBindingAssignmentEdits(
+			node.expression,
+			tracked,
+			shadowed,
+			out,
+			parent,
+			false,
+			inStatementList && typeof node.start === "number" ? node.start : undefined,
+		);
 		return;
 	}
 	if (type === "CatchClause") {
@@ -750,7 +804,7 @@ function collectBindingAssignmentEdits(
 				if (!item || typeof item !== "object") continue;
 				const switchCase = item as Record<string, unknown>;
 				collectBindingAssignmentEdits(switchCase.test, tracked, switchShadows, out, parent);
-				collectBindingAssignmentEdits(switchCase.consequent, tracked, switchShadows, out, parent);
+				collectBindingAssignmentEdits(switchCase.consequent, tracked, switchShadows, out, parent, true);
 			}
 		}
 		return;
@@ -768,6 +822,7 @@ function collectBindingAssignmentEdits(
 				end: assignment.end,
 				names,
 				children: [],
+				leadingSemi: statementStart !== undefined && assignment.start === statementStart,
 			};
 			if (parent) parent.children.push(edit);
 			else out.push(edit);
@@ -778,7 +833,7 @@ function collectBindingAssignmentEdits(
 	for (const key in node) {
 		if (key === "loc" || key === "extra" || key === "range") continue;
 		if (key === "leadingComments" || key === "trailingComments" || key === "innerComments") continue;
-		collectBindingAssignmentEdits(node[key], tracked, shadowed, out, currentParent);
+		collectBindingAssignmentEdits(node[key], tracked, shadowed, out, currentParent, false, statementStart);
 	}
 }
 
@@ -809,19 +864,16 @@ function renderBindingAssignmentEdit(
 			expression.slice(0, child.start - edit.start) + replacement + expression.slice(child.end - edit.start);
 	}
 	const publications = edit.names.map(name => `${globalName}[${JSON.stringify(name)}] = ${name}`).join(", ");
-	return `(${valueName} = (${expression}), ${publications}, ${valueName})`;
+	const prefix = edit.leadingSemi ? ";" : "";
+	return `${prefix}(${valueName} = (${expression}), ${publications}, ${valueName})`;
 }
 
-function instrumentBindingAssignments(
-	code: string,
-	ast: { program: { body: ReadonlyArray<BabelProgramNode> } },
-	names: readonly string[],
-): string {
+function instrumentBindingAssignments(code: string, ast: ParsedProgram, names: readonly string[]): string {
 	if (names.length === 0) return code;
 	const edits: BindingAssignmentEdit[] = [];
 	const tracked = new Set(names);
 	for (const node of ast.program.body) {
-		collectBindingAssignmentEdits(node, tracked, new Set(), edits);
+		collectBindingAssignmentEdits(node, tracked, new Set(), edits, undefined, true);
 	}
 	if (edits.length === 0) return code;
 
@@ -836,7 +888,7 @@ function instrumentBindingAssignments(
 			text: renderBindingAssignmentEdit(code, assignment, valueName, globalName),
 		})),
 	);
-	return insertAfterDirectives(result, ast.program.body, `var ${valueName}, ${globalName} = this;`);
+	return insertAfterDirectives(result, ast.program.directives, `var ${valueName}, ${globalName} = this;`);
 }
 
 /**
@@ -849,26 +901,36 @@ function instrumentBindingAssignments(
  *   let { a, b } = obj;      -> var { a, b } = obj;
  *   class Foo extends Bar {} -> var Foo = class extends Bar {};
  *
- * When the source must run inside the async wrapper (top-level `await`), local declarations
- * would die with the cell and published functions would keep closing over stale wrapper
- * variables. In that mode declarations become assignments on the wrapper's lexical `this`
- * (the worker global object), while function declarations are installed at wrapper entry to
- * preserve hoisting. Bare references — including references captured by persisted functions —
- * then resolve the same retained global binding that later cells update.
+ * When the source must run inside the async wrapper (top-level `await`) or begins with a
+ * `"use strict"` directive, `var` and function declarations stay scoped to the cell instead
+ * of landing on the worker global object. In those modes declarations become assignments on
+ * the cell's lexical `this` (the worker global object), while function declarations are
+ * installed right after leading directives to preserve hoisting and strict mode. Bare
+ * references — including references captured by persisted functions — then resolve the same
+ * retained global binding that later cells update.
  *
  * `var` inside top-level control flow belongs to the cell's function scope and is
  * published too; function-local variables and block-scoped `let`/`const` stay local.
  */
 async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: boolean } = {}): Promise<string> {
-	const publishGlobals = options.publishGlobals === true;
-	const fastPath = publishGlobals ? /\b(?:const|let|class|var|function)\b/ : /\b(?:const|let|class)\b/;
+	const asyncPublishGlobals = options.publishGlobals === true;
+	const fastPath =
+		asyncPublishGlobals || /["']use strict["']/.test(code)
+			? /\b(?:const|let|class|var|function)\b/
+			: /\b(?:const|let|class)\b/;
 	if (!fastPath.test(code)) return code;
 
-	const ast = await parseProgram(code);
-	if (!ast) {
+	const parsed = await tryParseProgram(code);
+	if (!("ast" in parsed)) {
+		return code;
+	}
+	const { ast, recovered } = parsed;
+	const isStrict = hasUseStrictDirective(ast.program.directives);
+	if (isStrict && hasStrictSyntaxError(recovered, !asyncPublishGlobals)) {
 		return code;
 	}
 
+	const publishGlobals = asyncPublishGlobals || isStrict;
 	const targets: Array<{ node: BabelPublishableDecl; demote: boolean }> = [];
 	for (const node of ast.program.body) {
 		if (node.type === "VariableDeclaration") {
