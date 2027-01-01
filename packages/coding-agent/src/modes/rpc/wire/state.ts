@@ -15,6 +15,10 @@ export const stateDefs = {
 	StreamingBehavior: "'steer' | 'followUp'",
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
+	SleepPreventionMode: doc(
+		"'off' | 'idle' | 'display' | 'system'",
+		"Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.",
+	),
 	MessageUpdates: doc(
 		"'full' | 'delta'",
 		"`set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.",
@@ -147,8 +151,15 @@ export const stateDefs = {
 				"AdvisorModel",
 				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
 			),
+			reviewing: absentAs(
+				doc(
+					"boolean",
+					"A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.",
+				),
+				false,
+			),
 		},
-		"One configured advisor: its name, runtime status, and resolved model.",
+		"One configured advisor: its name, runtime status, resolved model, and whether it is reviewing.",
 	),
 	ModelPresetsState: doc(
 		{ names: "string[]", active: "string | null" },
@@ -193,6 +204,10 @@ export const stateDefs = {
 				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
 			),
 			false,
+		),
+		"sleepPrevention?": doc(
+			"SleepPreventionMode",
+			"Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.",
 		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
@@ -247,6 +262,13 @@ export const stateDefs = {
 		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
+		paused: absentAs(
+			doc(
+				"boolean",
+				"The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.",
+			),
+			false,
+		),
 	},
 
 	PublishedShellJob: {
@@ -454,6 +476,34 @@ export const stateDefs = {
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
 	},
+	ForgeItemFilter: "'open' | 'all'",
+	ForgeItemKind: doc("'pr' | 'mr' | 'issue'", "`pr` on GitHub, `mr` on GitLab, `issue` on both."),
+	ForgeItemState: "'open' | 'closed' | 'merged'",
+	Forge: "'github' | 'gitlab'",
+	ForgeItem: doc(
+		{
+			kind: "ForgeItemKind",
+			number: "number.integer",
+			title: "string",
+			state: "ForgeItemState",
+			isDraft: "boolean",
+			"author?": doc("string", "Login of the author; absent when the forge names none."),
+			updatedAt: doc("string", "ISO 8601 time of the last update."),
+			url: doc("string", "Web page of the item."),
+		},
+		"One issue, pull request or merge request.",
+	),
+	ForgeItemList: doc(
+		{
+			forge: "Forge",
+			repo: doc(
+				"string",
+				"`[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.",
+			),
+			items: doc("ForgeItem[]", "Newest update first."),
+		},
+		"Issues and pull (or merge) requests of the session's repository.",
+	),
 	ContextCategory:
 		"'system-prompt' | 'instruction-files' | 'skills' | 'built-in-tools' | 'custom-tools' | 'user-messages' | 'assistant-messages' | 'assistant-thinking' | 'tool-calls' | 'tool-output'",
 	ContextCategoryUsage: { id: "ContextCategory", label: "string", tokens: "number.integer" },
@@ -474,6 +524,15 @@ export const stateDefs = {
 		},
 		"Context usage by the categories of the `/context` panel.",
 	),
+	LocalFile: doc(
+		{
+			name: doc("string", "Path inside the session's `local://` folder, separated by `/`."),
+			url: doc("string", "Its `local://` address, encoded for `resolve_local_file`."),
+			size: doc("number.integer", "Bytes."),
+			mtimeMs: doc("number", "Last change, in epoch milliseconds."),
+		},
+		"A file in the session's `local://` folder.",
+	),
 	MessagesPage: {
 		messages: "AgentMessage[]",
 		totalMessages: "number.integer",
@@ -490,7 +549,12 @@ export const stateDefs = {
 		source: "SlashCommandSource",
 	},
 	SessionEntries: doc(
-		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },
+		{
+			entries: `${JSON_OBJECT}[]`,
+			leafId: "string | null",
+			"hasMore?": doc("boolean", "Older entries remain before this page; set only on paged reads."),
+			"truncated?": doc("boolean", "The page's only entry was too large for one response, so its content was cut."),
+		},
 		"OMP-native session entries in append order.",
 	),
 	SessionTree: doc({ tree: `${JSON_OBJECT}[]`, leafId: "string | null" }, "Raw session tree roots."),

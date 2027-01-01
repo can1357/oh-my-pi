@@ -1559,6 +1559,7 @@ export class SessionMaintenance {
 	#idleShakeConfig(contextTokens: number): ShakeConfig {
 		return {
 			...AGGRESSIVE_SHAKE_CONFIG,
+			protectUnread: true,
 			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
 			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
 		};
@@ -3962,8 +3963,8 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
-	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * The cold-resume idle gate for a user submission or background wake on `model`, shared by the composer
+	 * preview ({@link getPendingColdCompaction}) and the pre-request runs so all decide alike. Passes the
 	 * model's own compaction trigger when its threshold pass would compact this context, so a
 	 * switched submission runs the prefix-free methods first even below the idle threshold.
 	 */
@@ -4097,6 +4098,26 @@ export class SessionMaintenance {
 		});
 	}
 
+	/**
+	 * The cold-resume pass a background wake (a job result, a peer message) owes before its request: the run
+	 * stayed open while it waited, so no idle timer ran and the cache may have expired. A model switch and a
+	 * cancelled chip stay for the user's next submission. Returns undefined when no pass is due, so the caller
+	 * can claim the agent without yielding. `cancelled` is read after the access probe, when no compaction
+	 * exists yet for an abort to cancel.
+	 */
+	runWakeColdResumeIfNeeded(cancelled: () => boolean): Promise<boolean> | undefined {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0 || this.isCompacting) return undefined;
+		const settings = this.#compactionSettings;
+		if (!settings.idleEnabled || this.#isColdCompactionSuppressed() || this.#compactionFailed()) return undefined;
+		const decision = this.#evaluateColdResume(model, contextWindow, settings, false);
+		// Only a missing method can change with the access probe still in flight.
+		if (!decision.shouldRun && !(decision.reason === "no-eligible-methods" && this.#spotlightProbe)) return undefined;
+		const cold = { modelSwitched: false, suppressed: false };
+		return this.#runColdResumePass(model, contextWindow, cold, undefined, undefined, cancelled);
+	}
+
 	/** Settle the model switch and chip cancellation a user submission consumes, whether or not a pass runs. */
 	#takeColdCompactionState(model: Model | undefined): { modelSwitched: boolean; suppressed: boolean } {
 		const modelSwitched = this.#hasOutstandingModelSwitch(model);
@@ -4123,6 +4144,7 @@ export class SessionMaintenance {
 			context: AgentTurnEndContext | undefined;
 			signal: AbortSignal | undefined;
 		},
+		cancelled?: () => boolean,
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
 		const skip = (reason: IdleCompactionGateSkipReason | "dismissed" | "compaction-failed"): false => {
@@ -4143,6 +4165,7 @@ export class SessionMaintenance {
 		const probe = this.#spotlightProbe;
 		if (probe) {
 			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
+			if (cancelled?.()) return false;
 			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		}
 		if (!decision.shouldRun) return skip(decision.reason);
@@ -8802,7 +8825,7 @@ export class SessionMaintenance {
 					? idleConfig
 					: action === "spotlight"
 						? { ...idleConfig, minSavings: 0 }
-						: DEFAULT_SHAKE_CONFIG;
+						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
