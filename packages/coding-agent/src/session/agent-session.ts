@@ -759,6 +759,7 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
+	type SleepPreventionMode,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
 	cfgPrewalkFrom,
@@ -1245,7 +1246,7 @@ const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
  * or `undefined` when the mode asks for no assertion at all.
  */
-export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system"): PowerAssertionOptions | undefined {
+export function powerAssertionOptions(mode: SleepPreventionMode): PowerAssertionOptions | undefined {
 	if (mode === "off") return undefined;
 	return {
 		reason: "omp agent session",

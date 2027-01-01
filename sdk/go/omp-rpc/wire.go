@@ -2052,6 +2052,29 @@ func (v *CacheWarmingMode) UnmarshalJSON(data []byte) error {
 	return unknownValue("CacheWarmingMode", s)
 }
 
+// Sleep the host machine is kept from while a turn runs; each mode includes the ones before it.
+type SleepPreventionMode string
+
+const (
+	SleepPreventionModeOff     SleepPreventionMode = "off"
+	SleepPreventionModeIdle    SleepPreventionMode = "idle"
+	SleepPreventionModeDisplay SleepPreventionMode = "display"
+	SleepPreventionModeSystem  SleepPreventionMode = "system"
+)
+
+func (v *SleepPreventionMode) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SleepPreventionMode")
+	if err != nil {
+		return err
+	}
+	switch value := SleepPreventionMode(s); value {
+	case SleepPreventionModeOff, SleepPreventionModeIdle, SleepPreventionModeDisplay, SleepPreventionModeSystem:
+		*v = value
+		return nil
+	}
+	return unknownValue("SleepPreventionMode", s)
+}
+
 // `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.
 type MessageUpdates string
 
@@ -2908,6 +2931,8 @@ type SessionState struct {
 	ComputerActive bool `json:"computerActive"`
 	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	DictationAvailable bool `json:"dictationAvailable"`
+	// Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	SleepPrevention *SleepPreventionMode `json:"sleepPrevention,omitempty"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2971,6 +2996,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
 	d.defaulted("dictationAvailable", &out.DictationAvailable, `false`)
+	d.optional("sleepPrevention", &out.SleepPrevention)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
@@ -8570,6 +8596,25 @@ func (v *SetCacheWarmingResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type SetSleepPreventionResult struct {
+	Mode SleepPreventionMode `json:"mode"`
+}
+
+func (v *SetSleepPreventionResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetSleepPreventionResult", v.decodeFrom)
+}
+
+func (v *SetSleepPreventionResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetSleepPreventionResult
+	d := fieldDecoder{raw: raw, owner: "SetSleepPreventionResult"}
+	d.required("mode", &out.Mode)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type GetSessionLeaseResult struct {
 	Held    []string `json:"held"`
 	Unknown []string `json:"unknown"`
@@ -9350,6 +9395,18 @@ type SetCacheWarmingCommand struct {
 func (c Commands) SetCacheWarming(ctx context.Context, p SetCacheWarmingCommand) (CacheWarmingMode, error) {
 	var out SetCacheWarmingResult
 	err := c.call(ctx, "set_cache_warming", p, 0, &out)
+	return out.Mode, err
+}
+
+// SetSleepPreventionCommand holds the parameters of "set_sleep_prevention".
+type SetSleepPreventionCommand struct {
+	Mode SleepPreventionMode `json:"mode"`
+}
+
+// SetSleepPrevention sends "set_sleep_prevention": Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.
+func (c Commands) SetSleepPrevention(ctx context.Context, p SetSleepPreventionCommand) (SleepPreventionMode, error) {
+	var out SetSleepPreventionResult
+	err := c.call(ctx, "set_sleep_prevention", p, 0, &out)
 	return out.Mode, err
 }
 

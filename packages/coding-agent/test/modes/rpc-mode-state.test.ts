@@ -76,6 +76,27 @@ it("get_state reports where the session compacts, and nothing once automatic com
 	}
 }, 30_000);
 
+it("set_sleep_prevention changes the mode get_state reports, and refuses an unknown one", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-sleep-");
+	const client = clientFor(dir.path());
+	try {
+		await client.start();
+		expect((await client.getState()).sleepPrevention).toBe("idle");
+
+		expect(await client.setSleepPrevention("off")).toBe("off");
+		expect((await client.getState()).sleepPrevention).toBe("off");
+
+		// A refused mode leaves the last one in place.
+		expect(await client.setSleepPrevention("display")).toBe("display");
+		await expect(client.setSleepPrevention("always" as never)).rejects.toThrow(
+			"Invalid sleep prevention mode: always",
+		);
+		expect((await client.getState()).sleepPrevention).toBe("display");
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state follows a model preset switch", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-preset-");
 	const client = clientFor(dir.path(), ["model-preset"]);

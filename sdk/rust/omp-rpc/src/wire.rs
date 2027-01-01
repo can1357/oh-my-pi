@@ -2866,6 +2866,31 @@ impl CacheWarmingMode {
 	}
 }
 
+/// Sleep the host machine is kept from while a turn runs; each mode includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SleepPreventionMode {
+	#[serde(rename = "off")]
+	Off,
+	#[serde(rename = "idle")]
+	Idle,
+	#[serde(rename = "display")]
+	Display,
+	#[serde(rename = "system")]
+	System,
+}
+
+impl SleepPreventionMode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Off => "off",
+			Self::Idle => "idle",
+			Self::Display => "display",
+			Self::System => "system",
+		}
+	}
+}
+
 /// `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageUpdates {
@@ -3411,6 +3436,9 @@ pub struct SessionState {
 	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
 	pub dictation_available: bool,
+	/// Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	#[serde(rename = "sleepPrevention", default, skip_serializing_if = "Option::is_none")]
+	pub sleep_prevention: Option<SleepPreventionMode>,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -6203,6 +6231,16 @@ pub struct SetCacheWarmingResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionParams {
+	pub mode: SleepPreventionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionResult {
+	pub mode: SleepPreventionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetAutoRetryParams {
 	pub enabled: bool,
 }
@@ -7793,6 +7831,22 @@ impl Command for SetCacheWarmingCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<SetCacheWarmingResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.mode)
+	}
+}
+
+/// Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionCommand {
+	pub mode: SleepPreventionMode,
+}
+
+impl Command for SetSleepPreventionCommand {
+	const NAME: &'static str = "set_sleep_prevention";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SleepPreventionMode;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetSleepPreventionResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.mode)
 	}
 }
 

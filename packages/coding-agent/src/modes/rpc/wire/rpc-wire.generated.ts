@@ -410,6 +410,9 @@ export type QueuedMessageQueue = "steering" | "followUp";
 
 export type CacheWarmingMode = "off" | "streaming" | "idle";
 
+/** Sleep the host machine is kept from while a turn runs; each mode includes the ones before it. */
+export type SleepPreventionMode = "off" | "idle" | "display" | "system";
+
 /** `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches. */
 export type MessageUpdates = "full" | "delta";
 
@@ -602,6 +605,8 @@ export interface SessionState {
 	computerActive?: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable?: boolean;
+	/** Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -2095,6 +2100,14 @@ export interface SetCacheWarmingResult {
 	mode: CacheWarmingMode;
 }
 
+export interface SetSleepPreventionParams {
+	mode: SleepPreventionMode;
+}
+
+export interface SetSleepPreventionResult {
+	mode: SleepPreventionMode;
+}
+
 export interface SetAutoRetryParams {
 	enabled: boolean;
 }
@@ -2296,6 +2309,7 @@ export interface RpcWireCommands {
 	compact: { params: CompactParams; result: CompactionResult };
 	set_auto_compaction: { params: SetAutoCompactionParams; result: undefined };
 	set_cache_warming: { params: SetCacheWarmingParams; result: SetCacheWarmingResult };
+	set_sleep_prevention: { params: SetSleepPreventionParams; result: SetSleepPreventionResult };
 	set_auto_retry: { params: SetAutoRetryParams; result: undefined };
 	abort_retry: { params: undefined; result: undefined };
 	bash: { params: BashParams; result: BashResult };

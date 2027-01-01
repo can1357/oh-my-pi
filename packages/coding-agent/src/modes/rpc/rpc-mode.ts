@@ -72,6 +72,7 @@ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
+import { cfgPowerSleepPrevention, SLEEP_PREVENTION_MODES } from "../../session/settings";
 import {
 	assertSessionIdFormat,
 	findMostRecentNonEmptySession,
@@ -2874,6 +2875,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						session.modelRegistry,
 						session.model?.provider,
 					),
+					sleepPrevention: cfgPowerSleepPrevention.get(session.settings),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
@@ -3225,6 +3227,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				const mode = session.setCacheWarmingMode(command.mode);
 				return success(id, "set_cache_warming", { mode });
+			}
+
+			// =================================================================
+			// Sleep prevention
+			// =================================================================
+
+			case "set_sleep_prevention": {
+				if (!SLEEP_PREVENTION_MODES.includes(command.mode)) {
+					return error(id, "set_sleep_prevention", `Invalid sleep prevention mode: ${String(command.mode)}`);
+				}
+				cfgPowerSleepPrevention.override(session.settings, command.mode);
+				return success(id, "set_sleep_prevention", { mode: cfgPowerSleepPrevention.get(session.settings) });
 			}
 
 			// =================================================================

@@ -220,6 +220,19 @@ effective mode after applying the override:
 
 The TypeScript client exposes `setCacheWarming(mode): Promise<CacheWarmingMode>`.
 
+### Sleep prevention
+
+- `{ id?, type: "set_sleep_prevention", mode: "off" | "idle" | "display" | "system" }` → `data: { mode }`
+
+Sets `power.sleepPrevention` for this omp process without writing `config.yml`. The
+mode stays after `new_session` and `switch_session`, until omp exits. omp keeps the
+machine it runs on awake only while a turn runs; a change during a turn applies at
+once, also to its subagents. Invalid modes return the usual
+`success: false` response. `sleepPrevention` in `get_state` reports the mode in
+effect, so a client that switches it off can later restore the mode it had.
+
+The TypeScript client exposes `setSleepPrevention(mode): Promise<SleepPreventionMode>`.
+
 ### Retry
 
 - `{ id?, type: "set_auto_retry", enabled: boolean }`
@@ -580,6 +593,7 @@ changes; re-read `get_state`.
 	"extendedContextEnabled": false,
 	"computerActive": false,
 	"dictationAvailable": false,
+	"sleepPrevention": "off|idle|display|system",
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
