@@ -719,16 +719,26 @@ pi.on("spotlight_plan", event => {
 ```
 
 The event includes `tokensBefore`, `targetTokens`, optional `query` and `signal`,
-and detached `results` outside the protected tail. Each eligible single-text
-result has `entryId`, `toolCallId`, `toolName`, `text`, `tokens`, and a Spotlight
-`score`. Honor cancellation and do not await another compaction inside the handler.
+and detached `results` with `entryId`, `toolCallId`, `toolName`, `text`, `tokens`,
+and a Spotlight `score`. OMP offers only ranked results with one unsigned text
+block outside the protected tail. It excludes errors, results with provider
+metadata, and previously compacted results. Honor cancellation and do not
+await another compaction inside the handler.
 
-The first handler to return a proposal supplies the entire plan. List each
-selected entry once. `keepLines` must be a strictly increasing subset of
-one-based line numbers. An empty array omits all lines. Unlisted entries stay
-intact. OMP renders the original lines, prices the result, and handles recovery
-and persistence. Invalid selections, replacements that save no tokens, or plans
-that miss the target or minimum savings fall back to the built-in plan.
+OMP handles two groups itself: non-error results marked `useless` even inside
+the protected tail, and superseded reads outside it. It never offers them to
+handlers. It replaces them with recovery links when that saves tokens and
+counts the savings toward the proposal's budget.
+
+The first handler to return a proposal supplies the plan. List each selected
+entry once. `keepLines` must contain strictly increasing one-based line numbers.
+An empty array omits every line. Unlisted selectable entries stay intact.
+OMP renders the original lines and stores the originals in document order.
+
+Return `undefined` to decline silently. OMP falls back to the built-in plan
+and logs a warning for malformed proposals or replacements that save no tokens.
+For budget or minimum-savings misses, the debug log records `tokensAfter`,
+`targetTokens`, `tokensFreed`, and `minSavings`.
 
 Cancelable pre-events:
 
