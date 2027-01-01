@@ -644,6 +644,29 @@ describe("GitlabTool CI pipelines & jobs", () => {
 		);
 	});
 
+	it.each([
+		[
+			"GITLAB_HOST matches no remote",
+			"nomatch.org",
+			"none of the git remotes configured for this repository correspond to the GITLAB_HOST environment variable. Try adding a matching remote or unsetting the variable.",
+			"nomatch.org",
+		],
+		[
+			"the checkout is hosted elsewhere",
+			undefined,
+			"none of the git remotes configured for this repository point to a known GitLab host. Please use `glab auth login` to authenticate and configure a new host for glab.",
+			"gitlab.com",
+		],
+	])("searches the whole host when %s", async (_label, envHost, stderr, host) => {
+		setEnv("GITLAB_HOST", envHost);
+		git(tempDir, "init");
+		vi.spyOn(gitlab, "run").mockImplementation(async (_cwd, args) =>
+			args[0] === "repo" ? { exitCode: 1, stdout: "", stderr } : { exitCode: 0, stdout: "[]", stderr: "" },
+		);
+		const result = await run(createTool(), { op: "search_issues", repo: undefined, query: "crash" });
+		expect(result.text).toContain(`Scope: ${host} (global)`);
+	});
+
 	it("preserves relative date timestamps, passes assignee_username[], rejects multi-reviewer, and includes project_id in search_commits", async () => {
 		const now = new Date("2026-06-15T18:30:00Z");
 		expect(toGitlabIsoDateBound("12h", "start", now)).toBe("2026-06-15T06:30:00.000Z");
