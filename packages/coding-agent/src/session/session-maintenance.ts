@@ -602,10 +602,13 @@ function handoffSummaryFromDocument(
 }
 
 type AutoCompactionOptions = NonNullable<Parameters<SessionMaintenance["runAutoCompaction"]>[2]>;
+type SpeculationOptions = { startIfIdle: boolean };
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
+	printMode?: boolean;
+	hasPendingPrintWake(): boolean;
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -1556,6 +1559,7 @@ export class SessionMaintenance {
 	#idleShakeConfig(contextTokens: number): ShakeConfig {
 		return {
 			...AGGRESSIVE_SHAKE_CONFIG,
+			protectUnread: true,
 			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
 			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
 		};
@@ -3020,7 +3024,7 @@ export class SessionMaintenance {
 	 * A turn that jumps past the threshold before a run armed is handled by
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
-	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
+	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number, options?: SpeculationOptions): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
 		if (this.#compactionFailed()) {
@@ -3031,7 +3035,7 @@ export class SessionMaintenance {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
 		}
-		if (!this.#allowsSpeculation(settings)) return;
+		if (options?.startIfIdle === false || !this.#allowsSpeculation(settings)) return;
 		if (this.isCompacting || this.isBackgroundCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
@@ -3197,8 +3201,8 @@ export class SessionMaintenance {
 	 * the threshold pass keeps serving the user instead of blocking on a
 	 * synchronous summarization — the speculation finishes in the background
 	 * and the next maintenance boundary splices it in for free. Returns true
-	 * while deferral is in effect (a run was live, or one was started here);
-	 * the caller MUST skip its blocking compaction then.
+	 * while deferral is in effect; the caller MUST skip its blocking compaction
+	 * then. With `startIfIdle` off, a fresh run waits for the next prompt.
 	 *
 	 * Deferral ends — and the blocking pass resumes — once context grows past
 	 * `threshold + lead`, clamped to keep {@link SPECULATION_LEAD_MIN_TOKENS}
@@ -3210,7 +3214,11 @@ export class SessionMaintenance {
 	 * has failed: each turn end then owes the configured pass again, and
 	 * automatic follow-up turns stay blocked until one gets under the trigger.
 	 */
-	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
+	deferThresholdCompactionToSpeculation(
+		contextTokens: number,
+		contextWindow: number,
+		options?: SpeculationOptions,
+	): boolean {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
@@ -3243,7 +3251,7 @@ export class SessionMaintenance {
 			}
 			return true; // still summarizing in the background
 		}
-		this.#startSpeculationRun(contextTokens, method);
+		if (options?.startIfIdle !== false) this.#startSpeculationRun(contextTokens, method);
 		return true;
 	}
 
@@ -3950,8 +3958,8 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
-	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * The cold-resume idle gate for a user submission or background wake on `model`, shared by the composer
+	 * preview ({@link getPendingColdCompaction}) and the pre-request runs so all decide alike. Passes the
 	 * model's own compaction trigger when its threshold pass would compact this context, so a
 	 * switched submission runs the prefix-free methods first even below the idle threshold.
 	 */
@@ -4085,6 +4093,26 @@ export class SessionMaintenance {
 		});
 	}
 
+	/**
+	 * The cold-resume pass a background wake (a job result, a peer message) owes before its request: the run
+	 * stayed open while it waited, so no idle timer ran and the cache may have expired. A model switch and a
+	 * cancelled chip stay for the user's next submission. Returns undefined when no pass is due, so the caller
+	 * can claim the agent without yielding. `cancelled` is read after the access probe, when no compaction
+	 * exists yet for an abort to cancel.
+	 */
+	runWakeColdResumeIfNeeded(cancelled: () => boolean): Promise<boolean> | undefined {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0 || this.isCompacting) return undefined;
+		const settings = this.#compactionSettings;
+		if (!settings.idleEnabled || this.#isColdCompactionSuppressed() || this.#compactionFailed()) return undefined;
+		const decision = this.#evaluateColdResume(model, contextWindow, settings, false);
+		// Only a missing method can change with the access probe still in flight.
+		if (!decision.shouldRun && !(decision.reason === "no-eligible-methods" && this.#spotlightProbe)) return undefined;
+		const cold = { modelSwitched: false, suppressed: false };
+		return this.#runColdResumePass(model, contextWindow, cold, undefined, undefined, cancelled);
+	}
+
 	/** Settle the model switch and chip cancellation a user submission consumes, whether or not a pass runs. */
 	#takeColdCompactionState(model: Model | undefined): { modelSwitched: boolean; suppressed: boolean } {
 		const modelSwitched = this.#hasOutstandingModelSwitch(model);
@@ -4111,6 +4139,7 @@ export class SessionMaintenance {
 			context: AgentTurnEndContext | undefined;
 			signal: AbortSignal | undefined;
 		},
+		cancelled?: () => boolean,
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
 		const skip = (reason: IdleCompactionGateSkipReason | "dismissed" | "compaction-failed"): false => {
@@ -4131,6 +4160,7 @@ export class SessionMaintenance {
 		const probe = this.#spotlightProbe;
 		if (probe) {
 			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
+			if (cancelled?.()) return false;
 			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		}
 		if (!decision.shouldRun) return skip(decision.reason);
@@ -4983,13 +5013,22 @@ export class SessionMaintenance {
 			shouldCompact: shouldThresholdCompact,
 			contextPromotionEnabled: cfgContextPromotionEnabled.get(this.#host.settings) === true,
 		});
+		// A holding job can wake print before its follow-up has reached the agent queue.
+		const terminalTextAnswer = isTerminalTextAssistantAnswer(assistantMessage);
+		const finalPrintAnswer =
+			this.#host.printMode === true &&
+			terminalTextAnswer &&
+			!this.#host.agent.hasQueuedMessages() &&
+			!(this.#goalModeState?.enabled && this.#goalModeState.goal.status === "active") &&
+			!this.#host.hasPendingPrintWake();
+		const speculation = finalPrintAnswer ? { startIfIdle: false } : undefined;
 		if (shouldThresholdCompact) {
 			// Grace band: a live (or just-started) background speculation absorbs
 			// the blocking summarization; the session stays responsive and the
 			// armed result lands at the next boundary. Deferral delays promotion
 			// by at most the band — the eventual real pass still promotes first.
-			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow)) {
-				logger.debug("Post-turn threshold deferred to speculative compaction", {
+			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow, speculation)) {
+				logger.debug("Post-turn threshold deferred", {
 					postMaintenanceContextTokens,
 					contextWindow,
 				});
@@ -5002,7 +5041,7 @@ export class SessionMaintenance {
 					autoContinue,
 					triggerContextTokens: postMaintenanceContextTokens,
 					phase: "pre_turn",
-					terminalTextAnswer: isTerminalTextAssistantAnswer(assistantMessage),
+					terminalTextAnswer,
 				});
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
@@ -5011,7 +5050,7 @@ export class SessionMaintenance {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
 		} else {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow, speculation);
 		}
 		return COMPACTION_CHECK_NONE;
 	}
@@ -8781,7 +8820,7 @@ export class SessionMaintenance {
 					? idleConfig
 					: action === "spotlight"
 						? { ...idleConfig, minSavings: 0 }
-						: DEFAULT_SHAKE_CONFIG;
+						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
