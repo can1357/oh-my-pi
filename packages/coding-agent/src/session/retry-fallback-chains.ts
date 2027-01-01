@@ -330,6 +330,11 @@ export function validateRetryFallbackChains(
 			report(`Fallback chain for ${keyKind} '${key}' must be an array of selector strings.`);
 			continue;
 		}
+		if (key === "imageEdit" && chain.length > 0 && !settings.getModelRole(key)?.trim()) {
+			report(
+				"retry.fallbackChains.imageEdit is ignored while modelRoles.imageEdit is unset: edits use the image role and its chain.",
+			);
+		}
 		// Compatibility is a catalog property, independent of credentials and enabled providers.
 		const kindRole = keyKind === "role" && isKindRole(key) ? getRoleInfo(key, settings) : undefined;
 		// Media roles also take the job models of extensions and Stencil Cloud, which are no catalog rows.

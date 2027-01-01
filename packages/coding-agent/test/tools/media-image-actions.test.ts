@@ -1371,6 +1371,21 @@ describe("media.image extension providers", () => {
 		expect(jobs).toHaveLength(1);
 	});
 
+	it("uses a job model in the image chain while both image roles are unset", async () => {
+		const ctx = await extensionContext(Settings.isolated({ "retry.fallbackChains": { image: ["acme/still"] } }));
+		const available: MediaAvailability = { ...HOSTED_ONLY, extensionJobs: ["image"] };
+		const gen = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, available, ctx);
+		const edit = await runImage(
+			"edit",
+			{ images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() },
+			available,
+			ctx,
+		);
+		expect([gen.details.model, edit.details.model]).toEqual(["acme/still", "acme/still"]);
+		expect(jobs).toHaveLength(2);
+		expect(seen).toHaveLength(0);
+	});
+
 	it("lets an explicit model win over the role in both directions", async () => {
 		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
 		const params = { prompt: "a fox", outputPath: outputPath() };

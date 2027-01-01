@@ -408,6 +408,12 @@ describe("retry fallback kind-role validation", () => {
 		expect(warningsFor({ music: ["studio/gone"], judge: ["studio/song", "fal/lyria2"] })).toHaveLength(3);
 	});
 
+	it("warns that an imageEdit chain does nothing while imageEdit itself is unset", () => {
+		const chains = { imageEdit: ["fal/flux-2-pro/edit"] };
+		expect(warningsFor(chains)).toEqual([expect.stringContaining("modelRoles.imageEdit")]);
+		expect(warningsFor(chains, { imageEdit: "fal/flux-2-pro/edit" })).toEqual([]);
+	});
+
 	it("validates provider-qualified kind-role entries without composing the full catalog", () => {
 		let fullCatalogReads = 0;
 		const countingRegistry = {

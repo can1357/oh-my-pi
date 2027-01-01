@@ -101,6 +101,24 @@ describe("media role dispatch", () => {
 		expect(() => select("audio.music", "studio/object")).toThrow(/audio/);
 	});
 
+	it("uses the fallback chain of a role that is unset", () => {
+		const { select } = session(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					music: ["Studio/audio/song"],
+					sfx: ["absent/foley", "studio/audio/foley"],
+					mesh: ["absent/object"],
+					videoEdit: ["@smol"],
+				},
+			}),
+		);
+		expect(select("audio.music")).toMatchObject({ kind: "extension", model: "studio/audio/song" });
+		expect(select("audio.sfx")?.model).toBe("studio/audio/foley");
+		expect(() => select("mesh.gen")).toThrow(/retry\.fallbackChains\.mesh/);
+		expect(select("video.edit")).toBeUndefined();
+		expect(select("video.gen")).toBeUndefined();
+	});
+
 	describe("selector forms", () => {
 		const row = {
 			name: "Row",

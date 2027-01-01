@@ -121,7 +121,7 @@ export function roleRoutes(
 	return { routes, refusal };
 }
 
-/** No model and no matching role means the existing input-sensitive default is still in charge. */
+/** No model, no matching role and no fallback chain of it means the input-sensitive default is still in charge. */
 export function resolveMediaRoute(
 	op: string,
 	params: Record<string, unknown>,
@@ -131,13 +131,14 @@ export function resolveMediaRoute(
 	const { settings, modelRegistry: registry } = ctx;
 	const explicit = typeof params.model === "string" ? params.model.trim() : "";
 	const role = mediaRole(op, ctx);
-	if (!explicit && !(role && settings?.getModelRole(role)?.trim())) return undefined;
+	if (!explicit && !(role && settings)) return undefined;
 	const kind = mediaKind(op);
 	const selectors =
 		!explicit && role && settings
 			? mediaRoleSelectors(role, settings, registry)
 			: resolveConfiguredModelPatterns(explicit, settings);
-	// The user has the name for other work, such as `video` for a chat model that answers questions about videos.
+	// Nothing is set, or the user has the name for other work, such as `video` for a chat model that answers questions
+	// about videos.
 	if (!explicit && selectors.length === 0) return undefined;
 	// Keep the native catalog's local voice, dictation and image fallback policies intact.
 	const catalogRole = kind === "image" || kind === "tts" || kind === "stt";
@@ -162,5 +163,6 @@ export function resolveMediaRoute(
 		else if (route) return route;
 		else if (explicit && named === "hosted") return undefined; // Keep the action's own login and offline diagnostics.
 	}
-	throw unavailable ?? new ToolError(`No available ${kind} model matches ${explicit || `modelRoles.${role}`}.`);
+	const source = role && !settings?.getModelRole(role)?.trim() ? `retry.fallbackChains.${role}` : `modelRoles.${role}`;
+	throw unavailable ?? new ToolError(`No available ${kind} model matches ${explicit || source}.`);
 }

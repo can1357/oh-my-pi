@@ -57,6 +57,8 @@ An explicit `model` wins. Otherwise the matching role can name one selector or a
 
 When no listed entry can run, `video` uses the default model of a provider the role names, `dictation` the on-device model, and `speech` the built-in defaults: the on-device voice, and xAI, which comes first when you ask for a format other than WAV. Both also follow a provider's error. An explicit `retry.fallbackChains` list for those two roles replaces the built-in defaults. `image` tries the other image models of the catalog, whichever provider they belong to, then the hosted `fal/` default; if it lists a job model of a loaded extension or of `fal/`, it fails instead. `imageEdit` does the same and never turns to the entries of `image`. `videoEdit`, `music`, `sfx` and `mesh` fail. `/model` lists catalog models only, so set those four roles, and any extension or `fal/` job model, in `config.yml`. `referenceAudio` uses the first job model of the `speech` role that can clone a voice, else a hosted cloning model.
 
+A `retry.fallbackChains` list also works while its role is unset. `speech` and `dictation` then try their default model first; the other roles start with the list. The exception is `imageEdit`, whose list is ignored, with a warning at startup, until you set the role.
+
 A `video`, `videoEdit`, `music`, `sfx`, `mesh` or `imageEdit` role that names only catalog models for other work, such as `video` set to a chat model that answers questions about videos, or only aliases of chat roles such as `@smol`, counts as unset here. In a mixed list those entries are skipped. A `speech` or `dictation` role like that also falls back to its built-in defaults, but still counts as set: speech in other languages then starts on the on-device voice instead of xAI. An `imageEdit` like that leaves edits to `image`. So an edit uses the first of these that applies:
 
 1. The explicit `model`.
@@ -66,7 +68,7 @@ A `video`, `videoEdit`, `music`, `sfx`, `mesh` or `imageEdit` role that names on
 
 Steps 3 and 4 do not apply when the list in step 2 has a job model of a loaded extension or of `fal/`.
 
-With no role, the existing input-based defaults apply:
+With no role and no fallback chain for it, the existing input-based defaults apply:
 
 - `media.image.gen(prompt)` and `media.image.edit(images, prompt)` use the image role, the active provider's image candidates and configured fallbacks. For multiple references, identify `Image 1`, `Image 2`, etc. in the prompt. Dedicated operations like `removeBg(image)` use hosted models. `edit` with a `mask` uses inpainting.
 - `media.speech.speak(text)` uses the speech role, including local Phonon (English WAV), xAI, Xiaomi and OpenAI-compatible voices. `voice` and `speed` override local settings. For hosted speech, both `tts` and `audio` catalog entries can speak, including `fal/gemini-tts` and `fal/elevenlabs/tts/eleven-v3`. `transcribe(audio)` supports on-device dictation, compatible transcription providers and hosted recognizers. It returns `text` and available timing data. Spoken replies and `omp say` do not require eval.
