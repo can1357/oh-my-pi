@@ -261,7 +261,12 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
-import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import {
+	expandSlashCommand,
+	type FileSlashCommand,
+	loadSlashCommands,
+	parseFileSlashInvocation,
+} from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
@@ -759,6 +764,7 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
+	type SleepPreventionMode,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
 	cfgPrewalkFrom,
@@ -1239,13 +1245,15 @@ const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
+/** How long an exit waits for a project move: one whose coordinator is gone never lets go of the session. */
+export const PROJECT_MOVE_EXIT_LIMIT_MS = 60_000;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
 /**
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
  * or `undefined` when the mode asks for no assertion at all.
  */
-export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system"): PowerAssertionOptions | undefined {
+export function powerAssertionOptions(mode: SleepPreventionMode): PowerAssertionOptions | undefined {
 	if (mode === "off") return undefined;
 	return {
 		reason: "omp agent session",
@@ -1522,6 +1530,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	/** Aborted by {@link abandonReloadWaits}. */
+	readonly #reloadWaitAbort = new AbortController();
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -4038,7 +4048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
-				this.#planReferenceSent = false;
+				this.resetPlanReferenceSent();
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
@@ -8511,12 +8521,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether {@link reloadAll} would wait before it starts, rather than run at once. */
 	get reloadWouldWait(): boolean {
+		return this.#queuedReload !== undefined || this.#reloadMustWait;
+	}
+
+	/** Whether the session is in no state for a reload to start: a turn, its aftermath, or another reload runs. */
+	get #reloadMustWait(): boolean {
 		return (
 			this.isStreaming ||
 			this.hasAdmittedSubmission ||
-			this.#postPromptTasks.size > 0 ||
 			this.#reloadGate !== undefined ||
-			this.#queuedReload !== undefined
+			this.#recovery.retryPromise !== undefined ||
+			this.#hasUnsettledWork
 		);
 	}
 
@@ -8538,6 +8553,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return promise;
 	}
 
+	/**
+	 * From now on, fails every {@link reloadAll} that would have to wait for the agent. For a host about to
+	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
+	 * A reload that already started, or finds the agent idle, finishes.
+	 */
+	abandonReloadWaits(): void {
+		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
+	}
+
 	async #runQueuedReload(
 		queued: { keepCache: boolean },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
@@ -8546,11 +8570,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
+			const dropped = this.#reloadWaitAbort.signal;
 			do {
-				await this.#reloadGate;
-				await this.waitForAdmittedSubmissions();
-				await this.waitForIdle();
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				// Dropping a reload cancels its wait, not one that can start right now.
+				if (dropped.aborted && !this.#reloadMustWait) break;
+				await untilAborted(dropped, async () => {
+					await this.#reloadGate;
+					await this.waitForAdmittedSubmissions();
+					await this.waitForIdle();
+				});
+			} while (this.#reloadMustWait);
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -9948,16 +9977,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainInFlightEventHandlers();
 			await this.#waitForPostPromptRecovery();
 			// An abort can finish (and schedule its drain) after the waits above returned.
-			if (
-				!this.agent.state.isStreaming &&
-				this.#inFlightEventHandlers.size === 0 &&
-				this.#abortUnwinds.size === 0 &&
-				this.#preparingSteers.size === 0 &&
-				this.#postPromptTasks.size === 0
-			) {
-				return;
-			}
+			if (!this.#hasUnsettledWork) return;
 		}
+	}
+
+	/** Whether {@link waitForIdle} still has a turn, or work a turn left behind, to wait for. */
+	get #hasUnsettledWork(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.#inFlightEventHandlers.size > 0 ||
+			this.#abortUnwinds.size > 0 ||
+			this.#preparingSteers.size > 0 ||
+			this.#postPromptTasks.size > 0
+		);
 	}
 	/** Stop todo reminders from starting extra turns in a single-shot print run. */
 	disableStopTimeTodoReminders(): void {
@@ -11116,6 +11148,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferenceSent = true;
 	}
 
+	/** Makes the approved plan due again: the next prompt carries it. */
+	resetPlanReferenceSent(): void {
+		this.#planReferenceSent = false;
+	}
+
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
@@ -11300,6 +11337,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get customCommands(): ReadonlyArray<LoadedCustomCommand> {
 		if (this.#mcpPromptCommands.length === 0) return this.#customCommands;
 		return [...this.#customCommands, ...this.#mcpPromptCommands];
+	}
+
+	/** Whether {@link prompt} runs `text` as an extension, custom, MCP prompt or file command, or a prompt template. */
+	hasSlashCommand(text: string): boolean {
+		const [name] = text.slice(1).split(" ", 1);
+		if (this.#extensionRunner?.getCommand(name)) return true;
+		if (this.customCommands.some(loaded => loaded.command.name === name)) return true;
+		if (this.#promptTemplates.some(template => template.name === name)) return true;
+		const file = parseFileSlashInvocation(text);
+		return file !== undefined && this.#slashCommands.some(command => command.name === file.name);
 	}
 
 	/** MCP prompt commands only, for command-list metadata. */
@@ -16472,6 +16519,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
 		this.#projectMoveScope?.adopt(paths);
+	}
+
+	/** Whether a project move holds this session, whose files must not be touched meanwhile. */
+	get isProjectMoving(): boolean {
+		return this.#projectMoveInput !== undefined;
+	}
+
+	/**
+	 * For a host about to exit: resolves once no project move holds this session. Rejects after a minute,
+	 * since a move whose coordinator is gone never lets go and must not keep the process alive.
+	 */
+	async waitForProjectMove(): Promise<void> {
+		while (this.#projectMoveInput) {
+			await withTimeout(
+				this.#projectMoveInput.promise,
+				PROJECT_MOVE_EXIT_LIMIT_MS,
+				"Timed out waiting for a project move to finish",
+			);
+		}
 	}
 
 	releaseProjectMoveInput(): void {
