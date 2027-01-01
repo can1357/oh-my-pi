@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Changed
 
 - Claude Haiku 5.5 judgments over Anthropic's Messages API send the answer schema as a forced strict tool on the first attempt, and fall back to keyword replies when the provider rejects that schema; judges on other APIs keep keyword replies ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
