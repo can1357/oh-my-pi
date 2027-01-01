@@ -101,71 +101,172 @@ describe("media role dispatch", () => {
 		expect(() => select("audio.music", "studio/object")).toThrow(/audio/);
 	});
 
-	it("treats a role that names only models for other work as unset", () => {
-		registry.registerProvider(
-			"router",
-			{
-				apiKey: "sk-router",
-				baseUrl: "https://router.invalid/v1",
-				api: "openai-completions",
-				models: [
-					{
-						id: "talk",
-						name: "Talk",
-						input: ["text"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 1000,
-						maxTokens: 1000,
-					},
-				],
-			},
-			"test-media-role",
-		);
-		const chatRole = (role: string, ...others: string[]) =>
-			session(
-				Settings.isolated({
-					modelRoles: { [role]: "router/talk" },
-					"retry.fallbackChains": { [role]: others },
-				}),
-			);
-		for (const [op, role] of [
-			["video.gen", "video"],
-			["video.edit", "videoEdit"],
-			["audio.music", "music"],
-			["audio.sfx", "sfx"],
-			["mesh.gen", "mesh"],
-		] as const) {
-			expect(chatRole(role).select(op)).toBeUndefined();
-			// Meant for the job, so a broken setup never moves to a default another account pays for.
-			expect(() => chatRole(role, "missing/model").select(op)).toThrow(role);
-			expect(() => chatRole(role, "fal/some-model").select(op)).toThrow(role);
-		}
-		const [video] = registry.getAll("video");
-		expect(() => chatRole("video", `${video!.provider}/${video!.id}`).select("video.gen")).toThrow(
-			/modelRoles\.video/,
-		);
-		expect(chatRole("music", "studio/audio/song").select("audio.music")?.model).toBe("studio/audio/song");
-	});
+	describe("selector forms", () => {
+		const row = {
+			name: "Row",
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1000,
+			maxTokens: 1000,
+		};
+		const never = async () => {
+			throw new Error("routing must not run a job");
+		};
+		const song = (id: string) => ({ id, kind: "audio" as const, name: id, inputSchema: { type: "object" } });
 
-	it("treats a role set to an alias of a chat role as unset, whatever the alias expands to", () => {
-		const routes = (modelRoles: Record<string, string>) => session(Settings.isolated({ modelRoles }));
-		for (const [op, role] of [
-			["video.gen", "video"],
-			["video.edit", "videoEdit"],
-			["audio.music", "music"],
-			["audio.sfx", "sfx"],
-			["mesh.gen", "mesh"],
-		] as const) {
-			for (const alias of ["@task", "@vision", "@smol", "pi/slow:high", "@helper"]) {
-				expect(routes({ [role]: alias, helper: "@smol" }).select(op)).toBeUndefined();
-			}
-			// The broken entry next to the alias is still meant for the job.
-			expect(() => routes({ [role]: "@smol, missing/model" }).select(op)).toThrow(role);
-			expect(() => routes({ [role]: "@helper", helper: "missing/model" }).select(op)).toThrow(role);
+		/** `router` only chats; `both` chats and runs jobs, with a `schema` hook for unlisted ids if `hook`. */
+		function register(hook: boolean): void {
+			const api = { apiKey: "sk-test", baseUrl: "https://chat.invalid/v1", api: "openai-completions" as const };
+			registry.registerProvider(
+				"router",
+				{
+					...api,
+					models: [
+						{ id: "talk", ...row },
+						{ id: "both/remote", ...row },
+						{ id: "elsewhere/remote", ...row },
+					],
+				},
+				"test-media-role",
+			);
+			registry.registerProvider(
+				"both",
+				{
+					...api,
+					models: [
+						{ id: "chat", ...row },
+						{ id: "chat:high", ...row },
+						{ id: "talker", ...row },
+					],
+					mediaJobs: {
+						models: [song("song"), song("take:high"), song("song:v2"), song("chat:max")],
+						submit: never,
+						get: never,
+						...(hook && { schema: never }),
+					},
+				},
+				"test-media-role",
+			);
 		}
-		expect(() => routes({ video: "@videoEdit" }).select("video.gen")).toThrow(/modelRoles\.video/);
-		expect(routes({ music: "@task, studio/audio/song" }).select("audio.music")?.model).toBe("studio/audio/song");
-		expect(routes({ image: "@task" }).select("image.gen")).toBeUndefined();
+
+		type Value = string | string[];
+		const UNSET = "unset";
+		const FAILS = "fails";
+		// The role's value, its fallback chain, and what runs: nothing of the role, a job model, or an error.
+		// A fourth value is what runs when `both` also has a schema hook.
+		const forms: Array<[Value, string[], string, string?]> = [
+			// Chat models, in every spelling.
+			["talk", [], UNSET],
+			["talk:high", [], UNSET],
+			["router/talk", [], UNSET],
+			["router/talk:high", [], UNSET],
+			["router/talk:auto", [], UNSET],
+			["elsewhere/remote", [], UNSET],
+			["elsewhere/remote:high", [], UNSET],
+			["both/talker", [], UNSET],
+			["both/talker:high", [], UNSET],
+			["both/talker:max", [], UNSET],
+			["both/talker:fast", [], UNSET],
+			["both/talker:high:fast", [], UNSET],
+			["both/chat:high", [], UNSET],
+			["both/remote", [], UNSET],
+			["both/remote:low", [], UNSET],
+			["default", [], UNSET],
+			// Job models: a level means nothing to them, a colon in a listed id does.
+			["both/song", [], "both/song"],
+			["both/song:high", [], "both/song"],
+			["both/take:high", [], "both/take:high"],
+			["both/song:v2", [], "both/song:v2"],
+			["both/song:v2:low", [], "both/song:v2"],
+			["both/chat:max", [], "both/chat:max"],
+			// Nothing known: meant for the job, so it never moves to a default another account pays for.
+			["no-such-song", [], FAILS],
+			["absent/song", [], FAILS],
+			["absent/song:high", [], FAILS],
+			["router/undiscovered", [], FAILS],
+			["router/tal", [], FAILS],
+			["both/undiscovered", [], FAILS, "both/undiscovered"],
+			["both/undiscovered:v3", [], FAILS, "both/undiscovered:v3"],
+			["both/talker:v3", [], UNSET, "both/talker:v3"],
+			["fal/some-model", [], FAILS],
+			// Aliases, also of roles that are unset or refer to themselves.
+			["@smol", [], UNSET],
+			["@vision", [], UNSET],
+			["pi/slow:high", [], UNSET],
+			["@chatty", [], UNSET],
+			["@nested:high", [], UNSET],
+			["@singer", [], "both/song"],
+			["@singer:high", [], "both/song"],
+			["@singers", [], "both/song"],
+			["@lost", [], FAILS],
+			["@music", [], FAILS],
+			["@sfx", [], FAILS],
+			// Lists and fallback chains.
+			["router/talk, both/talker:high", [], UNSET],
+			["router/talk, both/song:high", [], "both/song"],
+			[["both/talker:high", "both/song"], [], "both/song"],
+			[["router/talk", "absent/song"], [], FAILS],
+			["@smol, absent/song", [], FAILS],
+			["router/talk", ["both/talker:low"], UNSET],
+			["router/talk", ["both/song"], "both/song"],
+			["absent/song", ["@singer"], "both/song"],
+			["both/talker:high", ["absent/song"], FAILS],
+		];
+		const aliases = {
+			chatty: "both/talker:high",
+			nested: "@chatty",
+			singer: "both/song",
+			singers: "@chatty, @singer",
+			lost: "absent/song",
+		};
+
+		it.each([false, true])("tells job models, chat models and unknown ones apart (schema hook: %p)", hook => {
+			register(hook);
+			const outcome = (value: Value, chain: string[]) => {
+				const { select } = session(
+					Settings.isolated({
+						modelRoles: { ...aliases, music: value },
+						"retry.fallbackChains": { music: chain },
+					}),
+				);
+				try {
+					return select("audio.music")?.model ?? UNSET;
+				} catch {
+					return FAILS;
+				}
+			};
+			const label = (value: Value, chain: string[]) => JSON.stringify([value, ...chain]);
+			expect(
+				Object.fromEntries(forms.map(([value, chain]) => [label(value, chain), outcome(value, chain)])),
+			).toEqual(
+				Object.fromEntries(
+					forms.map(([value, chain, expected, hooked]) => [label(value, chain), (hook && hooked) || expected]),
+				),
+			);
+		});
+
+		it("applies to every media job role, and to an explicit model", () => {
+			register(false);
+			const route = (op: string, role: string, value: string) =>
+				session(Settings.isolated({ modelRoles: { [role]: value } })).select(op);
+			for (const [op, role] of [
+				["video.gen", "video"],
+				["video.edit", "videoEdit"],
+				["audio.music", "music"],
+				["audio.sfx", "sfx"],
+				["mesh.gen", "mesh"],
+			] as const) {
+				expect(route(op, role, "both/talker:high")).toBeUndefined();
+				expect(() => route(op, role, "both/talker:high, absent/model")).toThrow(role);
+			}
+			const [video] = registry.getAll("video");
+			expect(() => route("video.gen", "video", `${video!.provider}/${video!.id}:high`)).toThrow(/modelRoles\.video/);
+			expect(route("image.gen", "image", "both/talker:high")).toBeUndefined();
+			const { select } = session(Settings.isolated());
+			expect(select("audio.music", "both/talker:high")).toBeUndefined();
+			expect(select("audio.music", "both/song:high")?.model).toBe("both/song");
+			expect(select("audio.music", "both/take:high")?.model).toBe("both/take:high");
+		});
 	});
 
 	it.each([false, true])("leaves catalog ids that start with the extension's name alone (schema hook: %p)", hook => {

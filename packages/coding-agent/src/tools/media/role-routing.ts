@@ -3,12 +3,18 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../../config/model-resolver";
-import { imageEditRole, isCustomMediaRole, jobTarget, roleSelectors } from "../../config/media-roles";
+import {
+	imageEditRole,
+	type MediaRoleRegistry,
+	mediaRoleSelectors,
+	readMediaSelector,
+	rowsOf,
+} from "../../config/media-roles";
 import type { Settings } from "../../config/settings";
 import type { MediaKind } from "../../stencil/media-roster";
 import { ToolError } from "../tool-errors";
 import { type ExtensionMediaClient, extensionClient } from "./extension-client";
-import { type MediaAvailability, type MediaContext, normalizeHostedModelId } from "./types";
+import type { MediaAvailability, MediaContext } from "./types";
 
 /** A generation role never takes over a different operation such as stem separation or upscaling. */
 const ROLES: Readonly<Record<string, string>> = {
@@ -42,13 +48,12 @@ function mediaKind(op: string): MediaKind {
 	return "audio";
 }
 
-/** Providers `role` names, except by entries to `skip`: a default model there bills an account the user chose for the role. */
-export function roleProviders(role: string, settings: Settings, skip: (id: string) => boolean): Set<string> {
+/** Providers `role` names for its media work: a default model there bills an account the user chose for the role. */
+export function roleProviders(role: string, settings: Settings, registry: MediaRoleRegistry): Set<string> {
 	const providers = new Set<string>();
-	for (const selector of roleSelectors(role, settings)) {
-		if (skip(selector)) continue;
+	for (const selector of mediaRoleSelectors(role, settings, registry)) {
 		const slash = selector.indexOf("/");
-		if (normalizeHostedModelId(selector).startsWith("fal/")) providers.add(STENCIL_PROVIDER);
+		if (readMediaSelector(registry, selector).kind === "hosted") providers.add(STENCIL_PROVIDER);
 		else if (slash > 0) providers.add(selector.slice(0, slash));
 	}
 	return providers;
@@ -63,19 +68,19 @@ function routeSelector(
 ): MediaRoute | ToolError | undefined {
 	const { settings, modelRegistry: registry } = ctx;
 	const kind = mediaKind(op);
-	const normalized = normalizeHostedModelId(id);
-	if (normalized.startsWith("fal/")) {
+	const named = readMediaSelector(registry, id);
+	if (named.kind === "hosted") {
 		const offered = available.kinds.includes(kind) || (kind === "tts" && available.kinds.includes("audio"));
-		return offered ? { kind: "hosted", model: normalized } : undefined;
+		return offered ? { kind: "hosted", model: named.model } : undefined;
 	}
-	const target = jobTarget(registry, id);
-	if (target) {
-		const entry = target.jobs.models.find(model => model.id === target.id);
+	if (named.kind === "job") {
+		const { target, model } = named;
+		const entry = target.jobs.models.find(({ id }) => id === target.id);
 		if (entry ? entry.kind !== kind : !target.jobs.schema) {
-			return new ToolError(`Media model ${id} is not registered for ${kind}.`);
+			return new ToolError(`Media model ${model} is not registered for ${kind}.`);
 		}
 		try {
-			return { kind: "extension", model: id, client: extensionClient(target, ctx), provider: target.provider };
+			return { kind: "extension", model, client: extensionClient(target, ctx), provider: target.provider };
 		} catch (error) {
 			if (error instanceof ToolError) return error;
 			throw error;
@@ -84,9 +89,8 @@ function routeSelector(
 	// Catalog video models speak OpenRouter's wire, which only generates.
 	if (!settings || kind === "audio" || kind === "3d" || (kind === "video" && op !== "video.gen")) return undefined;
 	const offline = cfgOffline.get(settings);
-	const pool = registry.getAvailable("all").filter(model => {
+	const pool = rowsOf(registry.getAvailable("all"), id).filter(model => {
 		if (offline && model.provider !== ctx.model?.provider && model.provider !== "local") return false;
-		if (id.includes("/") && !id.startsWith(`${model.provider}/`) && id !== model.id) return false;
 		const compatible = kind === "video" ? model.api === "openrouter-video" : modelKind(model) === kind;
 		return compatible && (model.provider === "local" || registry.hasConfiguredAuth(model));
 	});
@@ -106,7 +110,7 @@ export function roleRoutes(
 	const role = mediaRole(op, ctx);
 	const routes: MediaRoute[] = [];
 	let refusal: ToolError | undefined;
-	for (const id of role && ctx.settings ? roleSelectors(role, ctx.settings) : []) {
+	for (const id of role && ctx.settings ? mediaRoleSelectors(role, ctx.settings, ctx.modelRegistry) : []) {
 		const route = routeSelector(op, id, available, ctx);
 		if (route instanceof ToolError) refusal ??= route;
 		else if (route && !routes.some(({ model }) => model === route.model)) routes.push(route);
@@ -125,34 +129,35 @@ export function resolveMediaRoute(
 	const explicit = typeof params.model === "string" ? params.model.trim() : "";
 	const role = mediaRole(op, ctx);
 	if (!explicit && !(role && settings?.getModelRole(role)?.trim())) return undefined;
-	// The user has the name for other work, such as `video` for a chat model that answers questions about videos.
-	if (!explicit && role && settings && isCustomMediaRole(role, settings, registry)) return undefined;
 	const kind = mediaKind(op);
 	const selectors =
 		!explicit && role && settings
-			? roleSelectors(role, settings)
+			? mediaRoleSelectors(role, settings, registry)
 			: resolveConfiguredModelPatterns(explicit, settings);
+	// The user has the name for other work, such as `video` for a chat model that answers questions about videos.
+	if (!explicit && selectors.length === 0) return undefined;
 	// Keep the native catalog's local voice, dictation and image fallback policies intact.
 	const catalogRole = kind === "image" || kind === "tts" || kind === "stt";
 	if (
 		catalogRole &&
-		!selectors.some(
-			id =>
-				jobTarget(registry, id) ||
-				(normalizeHostedModelId(id).startsWith("fal/") &&
-					!(kind === "image" && registry.find("stencil", id.replace(/^stencil\//, "")))),
-		)
+		!selectors.some(id => {
+			const named = readMediaSelector(registry, id);
+			return (
+				named.kind === "job" ||
+				(named.kind === "hosted" && !(kind === "image" && registry.find(STENCIL_PROVIDER, named.model)))
+			);
+		})
 	) {
 		return undefined;
 	}
 	let unavailable: ToolError | undefined;
 	for (const id of selectors) {
-		const hosted = normalizeHostedModelId(id).startsWith("fal/");
-		if (explicit && !explicit.startsWith("@") && !hosted && !jobTarget(registry, id)) return undefined;
+		const named = readMediaSelector(registry, id).kind;
+		if (explicit && !explicit.startsWith("@") && named === "catalog") return undefined;
 		const route = routeSelector(op, id, available, ctx);
 		if (route instanceof ToolError) unavailable = route;
 		else if (route) return route;
-		else if (explicit && hosted) return undefined; // Keep the action's own login and offline diagnostics.
+		else if (explicit && named === "hosted") return undefined; // Keep the action's own login and offline diagnostics.
 	}
 	throw unavailable ?? new ToolError(`No available ${kind} model matches ${explicit || `modelRoles.${role}`}.`);
 }

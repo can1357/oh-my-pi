@@ -83,11 +83,15 @@ describe("getRoleInfo", () => {
 	});
 
 	test("a media role that names a chat model lists chat models", () => {
-		const settings = Settings.isolated({ modelRoles: { video: "fixture/chat", music: "studio/composer" } });
+		const settings = Settings.isolated({ modelRoles: { video: "fixture/chat:high", music: "studio/composer" } });
 		const registry = {
 			getAll: () => fixtures,
 			find: (provider: string, id: string) => fixtures.find(model => model.provider === provider && model.id === id),
-			getProviderMediaJobs: () => undefined,
+			getProviderMediaJobs: () => ({
+				models: [],
+				submit: async () => ({ id: "1", model: "", status: "queued" as const }),
+				get: async () => ({ id: "1", model: "", status: "queued" as const }),
+			}),
 		};
 		const { getRoleInfo: info } = createModelBrowserSource(settings, undefined, registry);
 		expect(info("video").section).toBe("chat");

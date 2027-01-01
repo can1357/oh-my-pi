@@ -123,6 +123,8 @@ describe("extension media jobs", () => {
 		});
 		const handle = await runMediaJobAction("submit", { model: "acme/clip", input: { Prompt: "waves" } }, context());
 		expect(handle.details).toMatchObject({ jobId: "acme/7", model: "acme/clip", status: "queued" });
+		const described = await runMediaJobAction("schema", { model: "acme/clip:high" }, context());
+		expect(described.details).toMatchObject({ model: "acme/clip", kind: "video" });
 		expect(submitted).toEqual([{ model: "clip", input: { prompt: "waves" } }]);
 		expect(keys).toEqual(["sk-acme"]);
 
@@ -289,6 +291,7 @@ describe("extension media jobs", () => {
 		});
 		const run = (model: string) => runMediaJobAction("run", { model, input: { prompt: "waves" } }, context());
 		await expect(run("acme/reel")).rejects.toThrow(/Stencil/);
+		await expect(run("acme/reel:high")).rejects.toThrow(/Stencil/);
 		expect(asked).toEqual([]);
 		expect((await run("acme/unlisted")).details).toMatchObject({ provider: "acme" });
 		expect(asked).toEqual(["unlisted"]);

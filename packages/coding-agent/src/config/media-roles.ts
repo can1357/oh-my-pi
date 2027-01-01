@@ -1,87 +1,122 @@
-/** What the entries of a media role name: job models, catalog models, or models meant for something else. */
-import { modelKind } from "@oh-my-pi/pi-catalog/types";
+/** What media selectors and the entries of media roles name: job models, catalog models, or models for other work. */
+import { type Model, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { cfgRetryFallbackChains } from "../session/settings";
-import { type ExtensionTarget, extensionModelTarget } from "../tools/media/extension-definition";
+import { type ExtensionTarget, extensionTarget } from "../tools/media/extension-definition";
 import { normalizeHostedModelId } from "../tools/media/types";
 import type { ModelRegistry } from "./model-registry";
-import {
-	normalizeModelPatternList,
-	resolveConfiguredModelPatterns,
-	resolveExplicitModelRole,
-	resolveModelRoleValue,
-} from "./model-resolver";
+import { normalizeModelPatternList, resolveExplicitModelRole, resolveModelRoleValue } from "./model-resolver";
 import { CHAT_MODEL_ROLE_IDS, isMediaJobRole } from "./model-roles";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitSpeedSuffix, splitThinkingSuffix } from "./model-selector";
 import type { Settings } from "./settings";
 
 /** The parts of the registry that say what a selector names. */
-export type MediaRoleRegistry = Pick<ModelRegistry, "getAll" | "find" | "getProviderMediaJobs">;
+export type MediaRoleRegistry = Pick<ModelRegistry, "getAll" | "getProviderMediaJobs">;
 
-/** The selectors `role` names, then those of its fallback chain. */
-export function roleSelectors(role: string, settings: Settings): string[] {
-	return [settings.getModelRole(role), cfgRetryFallbackChains.get(settings)[role]].flatMap(value =>
-		resolveConfiguredModelPatterns(value, settings),
+/** What a selector names. `model` of a job is its id without a thinking level, which no media job has. */
+export type MediaSelector =
+	| { kind: "hosted"; model: string }
+	| { kind: "job"; model: string; target: ExtensionTarget }
+	| { kind: "catalog" };
+
+/** What each media role makes. The catalog lists no `audio` and no `3d` models. */
+const ROLE_KINDS: Readonly<Record<string, ModelKind | "audio" | "3d">> = {
+	image: "image",
+	imageEdit: "image",
+	video: "video",
+	videoEdit: "video",
+	music: "audio",
+	sfx: "audio",
+	mesh: "3d",
+	speech: "tts",
+	dictation: "stt",
+};
+
+/** The rows of `models` that `selector` can name, whatever suffixes it has: a provider it does not know names none. */
+export function rowsOf(models: Model[], selector: string): Model[] {
+	if (!selector.includes("/")) return models;
+	return models.filter(
+		({ provider, id }) =>
+			selector.startsWith(`${provider}/`) ||
+			(selector.startsWith(id) && (selector.length === id.length || /[:@]/.test(selector[id.length]!))),
 	);
 }
 
-/** The extension target of a job model; undefined for an id of the catalog, which can hold the provider's own rows. */
-export function jobTarget(registry: MediaRoleRegistry, id: string): ExtensionTarget | undefined {
-	const target = extensionModelTarget(registry, id);
-	if (!target || target.jobs.models.some(model => model.id === target.id)) return target;
-	return registry.find(target.provider, target.id) ? undefined : target;
+/**
+ * The extension provider of `selector`, and the catalog model the selector names instead of a listed job model: a
+ * provider can have rows of its own, and OpenRouter's ids start with a vendor's name, which can also be a provider's.
+ */
+function locate(registry: MediaRoleRegistry, selector: string): { target?: ExtensionTarget; row?: Model } {
+	const target = extensionTarget(registry, selector);
+	if (!target) return {};
+	const listed = (id: string) => target.jobs.models.some(model => model.id === id);
+	if (listed(target.id)) return { target };
+	const id = `${target.provider}/${target.id}`;
+	const rows = rowsOf(registry.getAll("all"), id);
+	// An id can really end like a thinking level, so a literal one wins.
+	const { base } = splitThinkingSuffix(target.id, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	if (listed(base) && !rows.some(row => row.id === id || `${row.provider}/${row.id}` === id)) {
+		return { target: { ...target, id: base } };
+	}
+	const { model, warning } = resolveModelRoleValue(splitSpeedSuffix(id).base, rows);
+	// Only a schema hook can know an id with a suffix that means nothing here.
+	return { target, row: warning && target.jobs.schema ? undefined : model };
+}
+
+/** The extension target of a model passed to `media.job`, where a provider's own rows are jobs too. */
+export function extensionModelTarget(registry: MediaRoleRegistry, selector: string): ExtensionTarget | undefined {
+	const { target, row } = locate(registry, selector);
+	if (!target || !row) return target;
+	return row.provider === target.provider ? { ...target, id: row.id } : undefined;
+}
+
+/** Reads one selector, for every media action and role. */
+export function readMediaSelector(registry: MediaRoleRegistry, selector: string): MediaSelector {
+	const hosted = normalizeHostedModelId(selector);
+	if (hosted.startsWith("fal/")) {
+		return { kind: "hosted", model: splitThinkingSuffix(hosted, -1, MAX_THINKING_SUFFIX_OPTIONS).base };
+	}
+	const { target, row } = locate(registry, selector);
+	return target && !row ? { kind: "job", model: `${target.provider}/${target.id}`, target } : { kind: "catalog" };
 }
 
 /**
- * Whether the user has a media job role's name for something else, such as a chat model for questions about videos:
- * each entry is a catalog model of another kind or an alias of a chat role. An unknown model, a job model and a video
- * model without a credential are meant for the job, so a broken setup is not mistaken for this.
+ * The selectors of `role` and its fallback chain that are meant for its media work, with aliases followed. Leaves out
+ * aliases of chat roles and catalog models of another kind. An unknown model, a job model and a model without a
+ * credential stay, so a broken setup is not mistaken for a role the user has for something else.
  */
+export function mediaRoleSelectors(role: string, settings: Settings, registry: MediaRoleRegistry): string[] {
+	const makes = ROLE_KINDS[role];
+	const isOther = (entry: string): boolean => {
+		if (entry === "default" || entry === "inherit") return true;
+		if (readMediaSelector(registry, entry).kind !== "catalog") return false;
+		const rows = rowsOf(registry.getAll("all"), entry);
+		const capable = rows.filter(model => modelKind(model) === makes);
+		if (resolveModelRoleValue(entry, capable, { settings }).model) return false;
+		return resolveModelRoleValue(entry, rows, { settings }).model !== undefined;
+	};
+	const follow = (value: string | string[] | undefined, seen: readonly string[]): string[] =>
+		normalizeModelPatternList(value).flatMap(entry => {
+			const alias = resolveExplicitModelRole(entry, settings);
+			if (alias === undefined) return isOther(entry) ? [] : [entry];
+			if (CHAT_MODEL_ROLE_IDS.some(id => id === alias)) return [];
+			if (seen.includes(alias)) return [entry];
+			const configured = settings.getModelRole(alias)?.trim();
+			if (configured) return follow(configured, [...seen, alias]);
+			return Object.hasOwn(ROLE_KINDS, alias) ? [entry] : [];
+		});
+	return [settings.getModelRole(role), cfgRetryFallbackChains.get(settings)[role]].flatMap(value =>
+		follow(value, [role]),
+	);
+}
+
+/** Whether the user has a media job role's name for something else, such as a chat model for questions about videos. */
 export function isCustomMediaRole(role: string, settings: Settings, registry: MediaRoleRegistry): boolean {
 	if (!isMediaJobRole(role) || !settings.getModelRole(role)?.trim()) return false;
-	return namesOtherKinds(role, role === "video" || role === "videoEdit" ? "video" : undefined, settings, registry);
+	return mediaRoleSelectors(role, settings, registry).length === 0;
 }
 
 /** The role that picks the model of an image edit: `imageEdit`, or `image` while that is unset or names no image model. */
 export function imageEditRole(settings: Settings, registry: MediaRoleRegistry): "image" | "imageEdit" {
-	const set = settings.getModelRole("imageEdit")?.trim();
-	return set && !namesOtherKinds("imageEdit", "image", settings, registry) ? "imageEdit" : "image";
-}
-
-/** Whether every entry of `role` is meant for something else than the kind `makes`. */
-function namesOtherKinds(
-	role: string,
-	makes: "image" | "video" | undefined,
-	settings: Settings,
-	registry: MediaRoleRegistry,
-): boolean {
-	const isSibling = (alias: string) =>
-		makes === "image" ? alias === "image" || alias === "imageEdit" : isMediaJobRole(alias);
-	// Judges what the user wrote: an alias can expand to nothing, or to built-in patterns no catalog model matches.
-	const allOther = (entries: string[], seen: readonly string[]): boolean =>
-		entries.length > 0 && entries.every(entry => isOther(entry, seen));
-	const isOther = (entry: string, seen: readonly string[]): boolean => {
-		const alias = resolveExplicitModelRole(entry, settings);
-		if (alias === undefined) return namesOtherKind(entry, makes, settings, registry);
-		if (CHAT_MODEL_ROLE_IDS.some(id => id === alias)) return true;
-		if (seen.includes(alias)) return false;
-		const configured = normalizeModelPatternList(settings.getModelRole(alias));
-		return configured.length > 0 ? allOther(configured, [...seen, alias]) : !isSibling(alias);
-	};
-	const chain = cfgRetryFallbackChains.get(settings)[role];
-	return allOther([settings.getModelRole(role), chain].flatMap(normalizeModelPatternList), [role]);
-}
-
-/** Whether `id` names a known catalog model that is neither a job model nor of the kind `makes`. */
-export function namesOtherKind(
-	id: string,
-	makes: "image" | "video" | undefined,
-	settings: Settings,
-	registry: MediaRoleRegistry,
-): boolean {
-	if (normalizeHostedModelId(id).startsWith("fal/") || jobTarget(registry, id)) return false;
-	const pool = registry
-		.getAll("all")
-		.filter(model => !id.includes("/") || id.startsWith(`${model.provider}/`) || id === model.id);
-	const capable = makes ? pool.filter(model => modelKind(model) === makes) : [];
-	if (capable.length > 0 && resolveModelRoleValue(id, capable, { settings }).model) return false;
-	return resolveModelRoleValue(id, pool, { settings }).model !== undefined;
+	if (!settings.getModelRole("imageEdit")?.trim()) return "image";
+	return mediaRoleSelectors("imageEdit", settings, registry).length > 0 ? "imageEdit" : "image";
 }

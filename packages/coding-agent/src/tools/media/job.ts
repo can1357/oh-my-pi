@@ -2,6 +2,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord, truncate } from "@oh-my-pi/pi-utils";
+import { extensionModelTarget } from "../../config/media-roles";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { settings as globalSettings } from "../../config/settings";
 import { peekStencilAuth } from "../../stencil/credential";
@@ -10,7 +11,7 @@ import { MEDIA_KINDS, type MediaKind } from "../../stencil/media-roster";
 import type { MediaContext } from "../media-context";
 import { renderError, ToolError } from "../tool-errors";
 import { extensionClient, listExtensionModels } from "./extension-client";
-import { extensionModelTarget, type ExtensionTarget, extensionTarget } from "./extension-definition";
+import { type ExtensionTarget, extensionTarget } from "./extension-definition";
 import { deliverHostedJob, prepareHostedInput, runHostedJob } from "./job-runner";
 import { getModelSchema } from "./schema-cache";
 import { formatAdjustmentsLine, type MediaActionOutcome, mediaOutputOption } from "./types";
@@ -114,6 +115,13 @@ function requireString(params: Record<string, unknown>, key: string, what: strin
 	const value = params[key];
 	if (typeof value !== "string" || value.trim() === "") throw new ToolError(`${what} is required.`);
 	return value;
+}
+
+/** The call's `model` as its provider knows it, and the client that runs it. */
+function requireModel(params: Record<string, unknown>, ctx: MediaContext): { client: MediaJobClient; model: string } {
+	const model = requireString(params, "model", "model");
+	const target = extensionModelTarget(ctx.modelRegistry, model);
+	return { client: clientFor(target, ctx), model: target ? `${target.provider}/${target.id}` : model };
 }
 
 function requireInput(params: Record<string, unknown>): Record<string, unknown> {
@@ -241,8 +249,7 @@ export async function mediaJobSchema(
 	ctx: MediaContext,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ModelDescription>> {
-	const model = requireString(params, "model", "model");
-	const client = clientFor(extensionModelTarget(ctx.modelRegistry, model), ctx);
+	const { client, model } = requireModel(params, ctx);
 	const entry = await getModelSchema(client, model, signal);
 	const details: ModelDescription = {
 		model: entry.id,
@@ -264,8 +271,7 @@ async function startJob(
 	mode: "run" | "submit",
 	signal?: AbortSignal,
 ) {
-	const model = requireString(params, "model", "model");
-	const client = clientFor(extensionModelTarget(ctx.modelRegistry, model), ctx);
+	const { client, model } = requireModel(params, ctx);
 	const cwd = ctx.sessionManager.getCwd();
 	const heal = jobOption(params.heal, "heal");
 	const prepared = await prepareHostedInput(client, model, requireInput(params), { heal }, cwd, signal);

@@ -196,11 +196,11 @@ describe("per-call model advertisement", () => {
 
 	it("grants and advertises the chat models of a role named like a media job, not its job models", () => {
 		const settings = Settings.isolated({
-			modelRoles: { video: "mock/target", music: "studio/composer", image: "mock/painter", mesh: "target" },
+			modelRoles: { video: "mock/target:high", music: "studio/composer", image: "mock/painter", mesh: "target" },
 		});
 		expect(approved(target, { settings, agentName: "worker" })).toBe(true);
 		expect(getPerCallModelAdvertisement(settings, undefined, chatRegistry).roles).toEqual([
-			{ role: "video", patterns: ["mock/target"] },
+			{ role: "video", patterns: ["mock/target:high"] },
 			{ role: "mesh", patterns: ["mock/target"] },
 		]);
 		// A model discovered later is advertised without a settings change.

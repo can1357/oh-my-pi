@@ -14,8 +14,7 @@ import {
 	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole, isMediaJobRole } from "../config/model-roles";
-import { jobTarget } from "../config/media-roles";
-import { normalizeHostedModelId } from "../tools/media/types";
+import { readMediaSelector } from "../config/media-roles";
 
 import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -336,9 +335,10 @@ export function validateRetryFallbackChains(
 		// Media roles also take the job models of extensions and Stencil Cloud, which are no catalog rows.
 		const mediaRole = keyKind === "role" && (isMediaJobRole(key) || (kindRole && key !== "web" && key !== "judge"));
 		const isMediaJob = (pattern: string): boolean => {
-			if (normalizeHostedModelId(pattern).startsWith("fal/")) return true;
-			const target = jobTarget(modelRegistry, pattern);
-			return !!target && (!!target.jobs.schema || target.jobs.models.some(model => model.id === target.id));
+			const named = readMediaSelector(modelRegistry, pattern);
+			if (named.kind !== "job") return named.kind === "hosted";
+			const { jobs, id } = named.target;
+			return !!jobs.schema || jobs.models.some(model => model.id === id);
 		};
 		// Provider-qualified selectors are checked against their providers' slices
 		// first; the full catalog (expensive to compose) only backs a failed check,

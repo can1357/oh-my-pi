@@ -404,7 +404,7 @@ describe("retry fallback kind-role validation", () => {
 	});
 
 	it("accepts media job models, which are no catalog rows, for media roles only", () => {
-		expect(warningsFor({ music: ["studio/song", "fal/lyria2"] })).toEqual([]);
+		expect(warningsFor({ music: ["studio/song", "studio/song:high", "fal/lyria2"] })).toEqual([]);
 		expect(warningsFor({ music: ["studio/gone"], judge: ["studio/song", "fal/lyria2"] })).toHaveLength(3);
 	});
 
