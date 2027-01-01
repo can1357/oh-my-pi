@@ -265,6 +265,103 @@ pi.registerProvider("google-generative-ai", {
 
 These overrides last only while the registration is active. Unregistering the provider or unloading the extension restores the built-in behavior. Subagents in worker threads run these hooks on the main thread. Thread-local stream state, such as `providerSessionState`, stays in the worker.
 
+#### Media jobs and speech
+
+`mediaJobs` and `speech` let a provider generate media itself. Users pick its models with `model` or [`modelRoles`](./tools/media.md#selecting-models). Both last only while the registration is active.
+
+`mediaJobs` runs generation jobs for `media.job` and the `media.*` actions:
+
+```ts
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
+
+type HookOptions = { apiKey?: string; fetch: FetchImpl; signal?: AbortSignal };
+
+async function call(url: string, { apiKey, fetch, signal }: HookOptions, body?: unknown): Promise<any> {
+	const response = await fetch(url, {
+		method: body ? "POST" : "GET",
+		headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+		body: body ? JSON.stringify(body) : undefined,
+		signal,
+	});
+	// omp reads `status` to tell a refusal from a job that may have started.
+	if (!response.ok) throw Object.assign(new Error(await response.text()), { status: response.status });
+	return response.json();
+}
+
+pi.registerProvider("studio", {
+	apiKey: process.env.STUDIO_API_KEY ? "STUDIO_API_KEY" : undefined,
+	mediaJobs: {
+		models: [
+			{
+				id: "clip",
+				name: "Studio Clip",
+				kind: "video", // image, video, audio, tts, stt or 3d
+				inputSchema: {
+					type: "object",
+					required: ["prompt"],
+					properties: { prompt: { type: "string" }, duration: { type: "integer", minimum: 1, maximum: 10 } },
+				},
+			},
+		],
+		submit: async ({ model, input }, options) => {
+			const { id } = await call("https://studio.example.com/jobs", options, { model, input });
+			return { id, model, status: "queued" };
+		},
+		get: async (id, options) => {
+			const job = await call(`https://studio.example.com/jobs/${id}`, options);
+			return { id, model: job.model, status: job.status, outputs: job.urls.map((url: string) => ({ url })) };
+		},
+	},
+});
+```
+
+- **Ids:** hooks see the provider's own ids. Everyone else sees `<provider>/<id>`, here `studio/clip`, for models and jobs. The provider name cannot contain `/` or be `fal`, `fal-ai` or `stencil`.
+- **Input:** omp fits options such as `duration` to `inputSchema`. Instead of `inputSchema`, a provider can have `schema(model, options)`, called when a model is first inspected or run. It also lets users name models missing from `models`.
+- **Jobs:** `status` is `queued`, `running`, `succeeded`, `failed` or `cancelled`. Each output has a public `url`, or `data` bytes when the download needs a key. A model without files returns `result`; a failed job says why in `error`.
+- **Optional hooks:** `upload(file, options)` returns the address to send for a local file; without it only URLs are accepted. Without `cancel(id, options)`, `media.job.cancel` is refused.
+- **Credentials:** models are offered only once the provider has a credential, unless `keyless: true` is set. Any registered `apiKey` counts as one, even the name of an unset variable, which would then be sent as the key itself. So pass `apiKey` only when the variable is set, as above. A provider that defines `models`, like the one below, must have an `apiKey` or `oauth`: register it only when the variable is set.
+- **Accounts:** with several logins, `get` and `cancel` use the one that submitted the job, and `submit` the one that took its uploads, also when `--api-key`, a configured key or another login comes first by then. Throw 401 to have that login refreshed or a configured command run again. If the login is gone, or the key was replaced and is refused, the error says so and names the job. While omp waits for a job, a 403 or 429 is retried; a 404 ends the wait. After a restart omp asks each login and configured key for the job, so answer 401, 403 or 404 when it belongs to another one.
+- **Billing:** omp sends `submit` once, without `signal`. Only an error with `status: 401` repeats it, with a refreshed or, if no file was uploaded, another key, so throw 401 only if nothing ran. Any other 4xx except 408 also means nothing ran. After any other error, or no answer within two minutes, the agent is told that the job may still run and be billed, and no other model is tried.
+
+`speech` synthesizes the provider's `kind: "tts"` models, whose `api` can then be any string:
+
+```ts
+pi.registerProvider("studio-voice", {
+	baseUrl: "https://voice.example.com/v1",
+	apiKey: "STUDIO_API_KEY",
+	api: "studio-voice-api",
+	speech: {
+		capabilities: { formats: ["mp3", "wav"], options: ["voice", "speed"], speed: [0.5, 2] },
+		async synthesize(model, { text, format, voice, speed }, { apiKey, fetch, signal }) {
+			const response = await fetch(`${model.baseUrl}/speak`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ model: model.id, text, format, voice, speed }),
+				signal,
+			});
+			if (!response.ok) throw Object.assign(new Error(await response.text()), { status: response.status });
+			return { audio: await response.bytes(), format };
+		},
+	},
+	models: [
+		{
+			id: "narrator",
+			name: "Narrator",
+			kind: "tts",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 0,
+			maxTokens: 0,
+		},
+	],
+});
+```
+
+- `capabilities.formats` lists what it can return, its default first. `options` names what it reads out of `voice`, `language`, `speed`, `sampleRate`, `bitRate` and `instructions`; omp drops the rest and tells the agent. `maxChars` caps the text of one request.
+- After an error with a numeric `status`, the next model of the `speech` role, its fallback chain or the built-in defaults is tried, even if the provider billed the failed request; 401 first refreshes the key. An error without `status` ends the request.
+- Only `media.speech.speak` uses this hook.
+
 #### Lending credentials
 
 `credentials` adds OAuth logins that something else keeps fresh, such as a CLIProxyAPI server or a vault, to a provider's pool. They sit beside the logins omp stores or its auth broker serves and are selected, rotated, and rate-limited the same way:

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pick a model per media task with the `imageEdit`, `video`, `videoEdit`, `music`, `sfx` and `mesh` entries of `modelRoles` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- Extensions can add media jobs and speech synthesis with `pi.registerProvider()` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
@@ -9,12 +14,15 @@
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
 - Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
 - The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
+- `media.video.gen` now uses `modelRoles.video` even when Stencil Cloud video is available, unless the role names only chat models, and fails when no listed model can run ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- `referenceAudio` now clones on the first model of `modelRoles.speech` that can clone a voice, if there is one ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- An OpenRouter video job is now followed and downloaded with the login that submitted it, and a passing refusal no longer loses it ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.1] - 2026-12-30
 

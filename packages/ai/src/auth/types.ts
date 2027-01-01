@@ -542,6 +542,15 @@ export type AuthApiKeyOptions = {
 	recordAffinity?: boolean;
 };
 
+/** Options of `oauth.accessById`. */
+export type OAuthAccessByIdOptions = AuthApiKeyOptions & {
+	/**
+	 * Resolve the row even while a runtime or config key overrides the provider's OAuth. For work that already belongs
+	 * to this account, such as a remote job it started; new requests must honor the override.
+	 */
+	ignoreOverrides?: boolean;
+};
+
 /**
  * Identity that multi-account discovery records in `Model.accountAccess` and
  * that {@link AuthApiKeyOptions.accountIds} selection matches: the provider
@@ -1306,12 +1315,12 @@ export interface OAuthApi {
 	 * for operations whose provenance and policy boundary are tied to one workspace.
 	 *
 	 * Returns `undefined` when the row does not exist for `provider` or an
-	 * explicit runtime/config API-key override suppresses OAuth.
+	 * explicit runtime/config API-key override suppresses OAuth and `ignoreOverrides` is not set.
 	 */
 	accessById(
 		provider: string,
 		credentialId: number,
-		options?: AuthApiKeyOptions,
+		options?: OAuthAccessByIdOptions,
 	): Promise<OAuthAccessResolution | undefined>;
 	/**
 	 * Read-only list of stored OAuth accounts for `provider` in stable storage

@@ -38,7 +38,37 @@ print(transcript["text"])
 
 ## Selecting models
 
-`model` pins a catalog selector (`provider/model-id`) or a hosted `fal/<slug>` model. Otherwise:
+Set `modelRoles` in `config.yml` to choose providers independently. Replace these example IDs with models your providers offer. An extension registers a job provider's models and their kinds, see [Media jobs and speech](../extensions.md#media-jobs-and-speech); a URL alone does not teach omp a new wire format.
+
+```yaml
+modelRoles:
+  image: studio/illustration
+  imageEdit: studio/retouch
+  video: studio/video
+  videoEdit: studio/video-edit
+  music: sound/music
+  sfx: sound/effects
+  mesh: studio/mesh
+  speech: local/phonon-31m
+  dictation: studio/transcribe
+```
+
+An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Entries that cannot run now are skipped. Once a media job was submitted, no other entry is tried, because the job may be billed. Catalog image, speech and dictation models send no job: when a provider answers with an error, the next one is tried, for `image` and `imageEdit` also one the role does not name. A `speech` or `dictation` role that lists only catalog models runs the first entry that matches, then its fallback chain; once it lists a job model or an extension's voice, every entry is tried in order. Media jobs ignore a thinking level such as `:high` in a selector. `image` applies to `media.image.gen` and `media.image.edit`, or only to `gen` once you set `imageEdit`; an `edit` with a `mask` uses neither. `music` applies only to `media.audio.music`, `sfx` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`.
+
+When no listed entry can run, `dictation` uses the on-device model, and `speech` the built-in defaults: the on-device voice, and xAI, which comes first when you ask for a format other than WAV. Both also follow a provider's error. An explicit `retry.fallbackChains` list for those two roles replaces the built-in defaults. `image` tries the other image models of the catalog, whichever provider they belong to, then the hosted `fal/` default; if it lists a job model of a loaded extension or of `fal/`, it fails instead. `imageEdit` does the same and never turns to the entries of `image`. `video`, `videoEdit`, `music`, `sfx` and `mesh` fail. `/model` lists catalog models only, so set the last four roles, and any extension or `fal/` job model, in `config.yml`. `referenceAudio` uses the first job model of the `speech` role that can clone a voice, else a hosted cloning model. If a listed extension model cannot run or its inputs cannot be read, and no other listed model can clone, the request fails, so your voice sample does not go to another service.
+
+A `retry.fallbackChains` list also works while its role is unset. `speech` and `dictation` then try their default model first; the other roles start with the list. The exception is `imageEdit`, whose list is ignored, with a warning at startup, until you set the role. A `provider/*` entry moves a failing chat model to another provider, so media actions skip it.
+
+A `video`, `videoEdit`, `music`, `sfx`, `mesh` or `imageEdit` role that names only catalog models for other work, such as `video` set to a chat model that answers questions about videos, or only aliases of chat roles such as `@smol` that name no model for the task, counts as unset here. In a mixed list those entries are skipped. A `speech` or `dictation` role like that also falls back to its built-in defaults, but still counts as set: speech in other languages then starts on the on-device voice instead of xAI. An `imageEdit` like that leaves edits to `image`. So an edit uses the first of these that applies:
+
+1. The explicit `model`.
+2. The entries of `imageEdit`, then of `retry.fallbackChains.imageEdit`. When `imageEdit` is unset or names only models for other work, the same two lists of `image` instead.
+3. The active provider's image model, then the other default image models of the catalog.
+4. The hosted `fal/` default.
+
+Steps 3 and 4 do not apply when the list in step 2 has a job model of a loaded extension or of `fal/`.
+
+With no role and no fallback chain for it, the existing input-based defaults apply:
 
 - `media.image.gen(prompt)` and `media.image.edit(images, prompt)` use the image role, the active provider's image candidates and configured fallbacks. For multiple references, identify `Image 1`, `Image 2`, etc. in the prompt. Dedicated operations like `removeBg(image)` use hosted models. `edit` with a `mask` uses inpainting.
 - `media.speech.speak(text)` uses the speech role, including local Phonon (English WAV), xAI, Xiaomi and OpenAI-compatible voices. `voice` and `speed` override local settings. For hosted speech, both `tts` and `audio` catalog entries can speak, including `fal/gemini-tts` and `fal/elevenlabs/tts/eleven-v3`. `transcribe(audio)` supports on-device dictation, compatible transcription providers and hosted recognizers. It returns `text` and available timing data. Spoken replies and `omp say` do not require eval.
@@ -47,7 +77,7 @@ print(transcript["text"])
 
 ## Hosted jobs
 
-Hosted actions need a Stencil login and a model available on the omp pass. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other methods use write approval under `media`.
+`fal/<slug>` and `stencil/fal/<slug>` use the Stencil login and omp pass. Extension jobs use the named provider's own credentials and billing. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other methods use write approval under `media`.
 
 ```js
 const page = await media.job.models("flux", { category: "text-to-image" });

@@ -15,18 +15,19 @@ import {
 	synthesizeSpeech,
 } from "@oh-my-pi/pi-ai/speech";
 import { isTranscriptionApi, type TranscriptionResult, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
-import { roleCandidatePool } from "../../config/model-roles";
+import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { settings as defaultSettings, type Settings } from "../../config/settings";
 import { cfgRetryFallbackChains } from "../../session/settings";
 import { sttClient } from "../../stt/asr-client";
 import { getSttModelSpec, isSttModelKey } from "../../stt/models";
-import { MediaClient } from "../../stencil/media-client";
+import { MediaClient, type MediaJobClient } from "../../stencil/media-client";
 import type { MediaKind } from "../../stencil/media-roster";
 import {
 	TTS_LOCAL_VOICES,
@@ -44,7 +45,9 @@ import { mediaDestination, type SavedMedia } from "../media-files";
 import { withJobFollowUp } from "../media-job";
 import { MAX_SPEECH_CHARS, resolveSpeechCandidates } from "../media-speech";
 import { formatPathRelativeToCwd, resolveReadPath, resolveToCwd } from "../path-utils";
-import { ToolError, throwIfAborted } from "../tool-errors";
+import { renderError, ToolError, throwIfAborted } from "../tool-errors";
+import { callMediaHook, hookErrorStatus, hookSignal } from "./extension-client";
+import type { ExtensionSpeechRequest, ExtensionSpeechResult, SpeechDefinition } from "./extension-definition";
 import {
 	clampNumber,
 	type HealResult,
@@ -57,7 +60,8 @@ import {
 	snapToNumericEnum,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import type { ModelSchemaEntry } from "./schema-cache";
+import { type MediaRoute, resolveMediaRoute, roleRoutes } from "./role-routing";
+import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
 	type MediaActionDetails,
@@ -81,6 +85,16 @@ const MODEL_TEXT_CAPS: Readonly<Record<string, number>> = {
 };
 const HOSTED_TTS_FALLBACK = ["fal/elevenlabs/tts/eleven-v3", "fal/gemini-tts"] as const;
 const HOSTED_CLONE_FALLBACK = ["fal/chatterbox/text-to-speech", "fal/f5-tts", "fal/zonos2"] as const;
+/** Schema fields that take the voice sample to clone, preferred first. */
+const REFERENCE_FIELDS = ["reference_audio_url", "ref_audio_url", "audio_url"] as const;
+/** Takes a speaker embedding made from a voice sample, not the sample itself. */
+const EMBEDDING_FIELD = "speaker_voice_embedding_file_url";
+const EMBEDDING_FILE = /\.safetensors(?:$|[?#])/i;
+const CHATTERBOX_MULTILINGUAL = "fal/chatterbox/text-to-speech/multilingual";
+const VOICE_DESIGN_MODELS: Readonly<Record<string, true>> = {
+	"fal/minimax/voice-design": true,
+	"fal/qwen-3-tts/voice-design/1.7b": true,
+};
 const HOSTED_DIALOGUE_FALLBACK = [
 	"fal/elevenlabs/text-to-dialogue/eleven-v3",
 	"fal/gemini-tts",
@@ -1210,6 +1224,16 @@ async function cleanupMaterialized(files: readonly MaterializedFile[]): Promise<
 	}
 }
 
+/** The input field through which a model clones the voice of `referenceAudio`; undefined when it cannot. */
+function cloneField({ id, parsed: { fields } }: ModelSchemaEntry): string | undefined {
+	const modelId = normalizeHostedModelId(id);
+	if (Object.hasOwn(VOICE_DESIGN_MODELS, modelId)) return undefined;
+	if (modelId === CHATTERBOX_MULTILINGUAL) return "voice";
+	if (fields[EMBEDDING_FIELD] !== undefined) return EMBEDDING_FIELD;
+	if (fields.speakers !== undefined && fields.script !== undefined) return "speakers";
+	return REFERENCE_FIELDS.find(key => fields[key] !== undefined);
+}
+
 function buildHostedSpeak(
 	entry: ModelSchemaEntry,
 	text: string,
@@ -1232,8 +1256,8 @@ function buildHostedSpeak(
 		);
 	};
 	const isMinimax = has("voice_setting") && has("audio_setting");
-	const isChatterboxMulti = modelId === "fal/chatterbox/text-to-speech/multilingual";
-	const isVoiceDesign = modelId === "fal/minimax/voice-design" || modelId === "fal/qwen-3-tts/voice-design/1.7b";
+	const isChatterboxMulti = modelId === CHATTERBOX_MULTILINGUAL;
+	const isVoiceDesign = Object.hasOwn(VOICE_DESIGN_MODELS, modelId);
 	const isDialogueInputs = has("inputs");
 	const isVibevoiceMulti = has("speakers") && has("script");
 	const textField = ["text", "gen_text", "preview_text", "script", "prompt", "inputs"].find(has);
@@ -1265,36 +1289,22 @@ function buildHostedSpeak(
 	}
 
 	if (!isDialogueInputs) raw[textField] = text;
-	const referenceField = has("reference_audio_url")
-		? "reference_audio_url"
-		: has("ref_audio_url")
-			? "ref_audio_url"
-			: has("audio_url")
-				? "audio_url"
-				: undefined;
-	const requiresReference = schema.required.some(
-		key => key === "reference_audio_url" || key === "ref_audio_url" || key === "audio_url",
-	);
+	const referenceField = cloneField(entry);
+	const requiresReference = REFERENCE_FIELDS.some(key => schema.required.includes(key));
 	if (referenceAudio !== undefined) {
-		if (isChatterboxMulti) {
-			raw.voice = referenceAudio;
-			fileHints.push("voice");
-		} else if (has("speaker_voice_embedding_file_url")) {
-			if (!/\.safetensors(?:$|[?#])/i.test(opts.referenceAudio ?? referenceAudio)) {
-				throw new ToolError(
-					`${modelId} takes a .safetensors speaker embedding as referenceAudio, not audio. Run fal/qwen-3-tts/clone-voice/1.7b via media.job.run, or use a one-step cloning model such as fal/chatterbox/text-to-speech or fal/f5-tts.`,
-				);
-			}
-			raw.speaker_voice_embedding_file_url = referenceAudio;
-		} else if (isVibevoiceMulti) {
-			// Handled with the speakers array.
-		} else if (referenceField) {
-			raw[referenceField] = referenceAudio;
-		} else {
+		if (referenceField === undefined) {
 			throw new ToolError(
 				`${modelId} does not accept referenceAudio (zero-shot voice cloning). Use fal/chatterbox/text-to-speech, fal/f5-tts, or fal/zonos2, or omit referenceAudio.`,
 			);
 		}
+		if (referenceField === EMBEDDING_FIELD && !EMBEDDING_FILE.test(opts.referenceAudio ?? referenceAudio)) {
+			throw new ToolError(
+				`${modelId} takes a .safetensors speaker embedding as referenceAudio, not audio. Run fal/qwen-3-tts/clone-voice/1.7b via media.job.run, or use a one-step cloning model such as fal/chatterbox/text-to-speech or fal/f5-tts.`,
+			);
+		}
+		// The speakers array is built with the voices below.
+		if (referenceField !== "speakers") raw[referenceField] = referenceAudio;
+		if (isChatterboxMulti) fileHints.push("voice");
 	} else if (requiresReference) {
 		throw new ToolError(
 			`${modelId} needs referenceAudio (a voice sample audio file or https URL) for zero-shot cloning.`,
@@ -1919,9 +1929,11 @@ function buildHostedStt(entry: ModelSchemaEntry, audioUrl: string, options: SttO
 	const modelId = normalizeHostedModelId(entry.id);
 	const schema = entry.parsed;
 	const fields = schema.fields;
-	const raw: Record<string, unknown> = { audio_url: audioUrl };
-	const notes: string[] = [];
 	const has = (key: string): boolean => fields[key] !== undefined;
+	const audioField = ["audio_url", "audio", "audio_file", "input_audio", "file_url", "file", "url"].find(has);
+	if (!audioField) throw new ToolError(`${modelId} has no audio input field.`);
+	const raw: Record<string, unknown> = { [audioField]: audioUrl };
+	const notes: string[] = [];
 
 	if (options.language !== undefined) {
 		const parsed = parseLanguage(options.language);
@@ -1993,7 +2005,7 @@ function buildHostedStt(entry: ModelSchemaEntry, audioUrl: string, options: SttO
 	}
 	if (options.temperature !== undefined) notes.push(`temperature not supported by ${modelId}; dropped`);
 	for (const key in options.extra) notes.push(`dropped unsupported field '${key}' for ${modelId}`);
-	return finalizeHosted(schema, modelId, raw, notes, options.extra);
+	return finalizeHosted(schema, modelId, raw, notes, options.extra, [audioField]);
 }
 
 interface TranscriptSegment {
@@ -2558,12 +2570,101 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 	return actionOutcome(details, lines);
 }
 
+/** Speak through an extension's `speech` hook, sending only the options its provider declared. */
+async function speakExtensionModel(model: Model, speech: SpeechDefinition, run: SpeakRun): Promise<MediaActionOutcome> {
+	const { capabilities } = speech;
+	const { opts, ctx } = run;
+	const label = `${model.provider}/${model.id}`;
+	if (opts.referenceAudio !== undefined) {
+		throw new ToolError(`${label} does not support referenceAudio (zero-shot voice cloning).`);
+	}
+	if (capabilities.maxChars !== undefined && run.text.length > capabilities.maxChars) {
+		throw new ToolError(
+			`text is ${run.text.length} characters; ${label} accepts at most ${capabilities.maxChars}. Split it into several calls.`,
+		);
+	}
+	const supported = capabilities.options ?? [];
+	const notes: string[] = [];
+	noteDroppedKnobs(opts, label, notes, [...supported, "format"]);
+	dropUnsupportedCloudExtras(opts.extra, label, notes);
+
+	const request: ExtensionSpeechRequest = { text: run.text, format: opts.format ?? capabilities.formats[0]! };
+	if (!capabilities.formats.includes(request.format)) {
+		request.format = capabilities.formats[0]!;
+		notes.push(`format '${opts.format}' not supported by ${label}; using '${request.format}'`);
+	}
+	if (supported.includes("voice")) {
+		const voice = opts.voice ?? model.voice;
+		if (voice !== undefined) request.voice = voice;
+	} else if (opts.voice !== undefined) {
+		notes.push(`voice '${opts.voice}' not supported by ${label}; dropped`);
+	}
+	if (opts.language !== undefined) {
+		if (supported.includes("language")) {
+			const { value, adjustment } = resolveLanguageForField("language_code", undefined, opts.language);
+			if (adjustment) notes.push(adjustment);
+			if (typeof value === "string") request.language = value;
+		} else {
+			notes.push(`language '${opts.language}' not supported by ${label}; dropped`);
+		}
+	}
+	if (opts.speed !== undefined && supported.includes("speed")) {
+		request.speed = capabilities.speed ? clampNumber(opts.speed, ...capabilities.speed) : opts.speed;
+		if (request.speed !== opts.speed) notes.push(`speed clamped to ${request.speed} (${label})`);
+	}
+	if (opts.sampleRate !== undefined && supported.includes("sampleRate")) request.sampleRate = opts.sampleRate;
+	if (opts.bitRate !== undefined && supported.includes("bitRate")) request.bitRate = bitRateToBps(opts.bitRate);
+	if (opts.instructions !== undefined && supported.includes("instructions")) {
+		request.instructions = opts.instructions;
+	}
+
+	let result: ExtensionSpeechResult;
+	try {
+		result = await callMediaHook(
+			ctx,
+			ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
+			options => speech.synthesize(model, request, options),
+			{ signal: hookSignal(run.signal) },
+		);
+	} catch (error) {
+		const status = hookErrorStatus(error);
+		if (status === undefined || error instanceof ProviderHttpError) throw error;
+		throw new ProviderHttpError(`${label}: ${renderError(error)}`, status, { cause: error });
+	}
+	if (!(result?.audio instanceof Uint8Array) || result.audio.length === 0) {
+		throw new ToolError(`${label} returned no audio.`);
+	}
+	if (!SPEECH_FORMATS.includes(result.format)) {
+		throw new ToolError(`${label} returned audio of unknown format '${result.format}'.`);
+	}
+	const file = await saveAudioFile(result.audio, `.${result.format}`, run.outputPath, run.cwd, run.callId);
+	const lines = [
+		`Model: ${label}${request.voice === undefined ? "" : ` (voice ${request.voice})`}`,
+		`Saved ${formatPathRelativeToCwd(file.path, run.cwd)} (${file.contentType}, ${formatBytes(file.size)})`,
+	];
+	const details: MediaActionDetails = {
+		files: [file],
+		model: label,
+		provider: model.provider,
+		text: lines.join("\n"),
+		...(notes.length > 0 && { adjustments: notes }),
+		...(result.usage !== undefined && { raw: { usage: result.usage } }),
+	};
+	return actionOutcome(details, lines);
+}
+
 async function speakCatalogModel(model: Model, run: SpeakRun): Promise<MediaActionOutcome> {
+	const speech = run.ctx.modelRegistry.getProviderSpeech(model.provider);
+	if (speech) return speakExtensionModel(model, speech, run);
 	if (model.api === "local-inference") return speakLocalModel(model, run);
 	return speakCloudModel(model, run);
 }
 
-async function speakHostedModel(modelId: string, run: SpeakRun): Promise<MediaActionOutcome> {
+async function speakHostedModel(
+	modelId: string,
+	run: SpeakRun,
+	client: MediaJobClient = mediaClientFor(run.ctx),
+): Promise<MediaActionOutcome> {
 	const cap = MODEL_TEXT_CAPS[modelId];
 	if (cap !== undefined && run.text.length > cap) {
 		throw new ToolError(
@@ -2572,13 +2673,12 @@ async function speakHostedModel(modelId: string, run: SpeakRun): Promise<MediaAc
 	}
 	const materialized: MaterializedFile[] = [];
 	try {
-		const client = mediaClientFor(run.ctx);
 		let materializedReference: string | undefined;
 		const rawReference = run.opts.referenceAudio;
 		if (rawReference !== undefined) {
 			const isEmbedding =
 				modelId.startsWith("fal/qwen-3-tts/text-to-speech/") &&
-				/\.safetensors(?:$|[?#])/i.test(rawReference) &&
+				EMBEDDING_FILE.test(rawReference) &&
 				!/^https?:\/\//i.test(rawReference) &&
 				!/^data:/i.test(rawReference);
 			if (isEmbedding) {
@@ -2847,11 +2947,12 @@ async function transcribeHostedModel(
 	cwd: string,
 	ctx: MediaContext,
 	signal: AbortSignal | undefined,
+	client: MediaJobClient = mediaClientFor(ctx),
 ): Promise<MediaActionOutcome> {
 	const materialized = await materializeHostedFile(audioValue, cwd);
 	try {
 		const outcome = await runBoundHostedJob(
-			mediaClientFor(ctx),
+			client,
 			modelId,
 			entry => buildHostedStt(entry, materialized.value, options),
 			{ cwd, signal },
@@ -2955,7 +3056,11 @@ function assertNotVoiceArtifact(modelId: string): void {
 	);
 }
 
-type SpeechTarget = { kind: "model"; model: Model } | { kind: "hosted"; id: string };
+/** A hosted target runs as a media job: on Stencil Cloud, or on the extension provider behind `client`. */
+type SpeechTarget = { kind: "model"; model: Model } | { kind: "hosted"; id: string; client?: MediaJobClient };
+
+const targetLabel = (target: SpeechTarget): string =>
+	target.kind === "model" ? `${target.model.provider}/${target.model.id}` : target.id;
 
 function resolveCatalogSpeechModel(
 	selector: string,
@@ -3000,12 +3105,92 @@ function resolveCatalogSpeechModel(
 		throw new ToolError(`${model.provider}/${model.id} is not the active session provider in offline mode.`);
 	}
 	if (action === "speak") {
-		if (model.api !== "local-inference" && !isSpeechApi(model.api))
+		const synthesized = modelKind(model) === "tts" && ctx.modelRegistry.getProviderSpeech(model.provider);
+		if (!synthesized && model.api !== "local-inference" && !isSpeechApi(model.api))
 			throw new ToolError(`${model.provider}/${model.id} cannot synthesize speech.`);
 	} else if (model.api !== "local-inference" && !isTranscriptionApi(model.api)) {
 		throw new ToolError(`${model.provider}/${model.id} cannot transcribe audio.`);
 	}
 	return model;
+}
+
+/** The one target `selector` names among the catalog and hosted models. */
+function selectTarget(
+	selector: string,
+	action: "speak" | "transcribe",
+	available: MediaAvailability,
+	ctx: MediaContext,
+	settingsInstance: Settings,
+): SpeechTarget {
+	const speak = action === "speak";
+	let hostedId = splitHostedSelector(selector);
+	if (hostedId) {
+		if (speak) assertNotVoiceArtifact(hostedId);
+	} else {
+		const role = speak ? "speech" : "dictation";
+		const model = resolveCatalogSpeechModel(selector, role, ctx, settingsInstance, action);
+		if (model.provider !== STENCIL_PROVIDER || !model.id.startsWith("fal/")) return { kind: "model", model };
+		hostedId = model.id;
+	}
+	const what = `Hosted ${speak ? "speech" : "transcription"} model '${hostedId}'`;
+	requireHostedKinds(available, speak ? ["tts", "audio"] : ["stt"], what, ctx);
+	return { kind: "hosted", id: hostedId };
+}
+
+/**
+ * What to try for a request, best first: only an explicit `selector`, else `defaults`, which follow the role and its
+ * fallback chain among the catalog models. When those name a job model or an extension's voice, every entry comes
+ * first. `refusal` is why a job model among the entries cannot run.
+ */
+function chooseTargets(
+	selector: string | undefined,
+	action: "speak" | "transcribe",
+	available: MediaAvailability,
+	ctx: MediaContext,
+	settingsInstance: Settings,
+	defaults: () => SpeechTarget[],
+): { targets: SpeechTarget[]; refusal?: ToolError } {
+	const op = `speech.${action}`;
+	const routeCtx = { ...ctx, settings: settingsInstance };
+	const toTarget = (route: MediaRoute): SpeechTarget =>
+		route.kind === "extension"
+			? { kind: "hosted", id: route.model, client: route.client }
+			: selectTarget(route.model, action, available, ctx, settingsInstance);
+	if (selector !== undefined) {
+		const route = resolveMediaRoute(op, { model: selector }, available, routeCtx);
+		return { targets: [toTarget(route ?? { kind: "catalog", model: selector })] };
+	}
+	const role = action === "speak" ? "speech" : "dictation";
+	const { routes, refusal } = roleRoutes(op, available, routeCtx);
+	const beyondCatalog = routes.some(
+		({ kind, model }) =>
+			kind !== "catalog" || ctx.modelRegistry.getProviderSpeech(model.slice(0, model.indexOf("/"))) !== undefined,
+	);
+	if (!refusal && !beyondCatalog) return { targets: defaults() };
+	// The fallback chain of an unset role follows the default model it is a fallback for, even when it lists that model.
+	if (routes.length > 0 && !settingsInstance.getModelRole(role)?.trim()) {
+		routes.unshift({ kind: "catalog", model: formatModelRoleAlias(role) });
+	}
+	const listed = new Map<string, SpeechTarget>();
+	for (const route of routes) {
+		try {
+			const target = toTarget(route);
+			listed.set(targetLabel(target), target);
+		} catch (error) {
+			// An entry this action cannot use, such as a cloud model in offline mode, is passed over.
+			if (!(error instanceof ToolError)) throw error;
+		}
+	}
+	const others = defaults().filter(target => !listed.has(targetLabel(target)));
+	return { targets: [...listed.values(), ...others], refusal };
+}
+
+function noTargetError(role: "speech" | "dictation", settingsInstance: Settings): ToolError {
+	const what = role === "speech" ? "speech" : "transcription";
+	const configured = settingsInstance.getModelRole(role)?.trim();
+	return new ToolError(
+		`No ${what} model can run with the current settings${configured ? ` (modelRoles.${role}: ${configured})` : ""}.`,
+	);
 }
 
 function defaultSpeakTargets(
@@ -3141,29 +3326,42 @@ async function runSpeak(
 	const text = textValue;
 	const opts = parseCommonOptions(params, outputPath);
 	const selector = readString(params, "model");
-	let targets: SpeechTarget[];
-	if (selector !== undefined) {
-		const hostedId = splitHostedSelector(selector);
-		if (hostedId) {
-			assertNotVoiceArtifact(hostedId);
-			requireHostedKinds(available, ["tts", "audio"], `Hosted speech model '${hostedId}'`, ctx);
-			targets = [{ kind: "hosted", id: hostedId }];
-		} else {
-			const model = resolveCatalogSpeechModel(selector, "speech", ctx, settingsInstance, "speak");
-			if (model.provider === STENCIL_PROVIDER && model.id.startsWith("fal/")) {
-				requireHostedKinds(available, ["tts", "audio"], `Hosted speech model '${model.id}'`, ctx);
-				targets = [{ kind: "hosted", id: model.id }];
-			} else {
-				targets = [{ kind: "model", model }];
+	const chosen = chooseTargets(selector, "speak", available, ctx, settingsInstance, () =>
+		defaultSpeakTargets(settingsInstance, ctx, opts, available),
+	);
+	let { targets } = chosen;
+	if (selector === undefined && opts.referenceAudio !== undefined) {
+		let cloning: SpeechTarget | undefined;
+		let { refusal } = chosen;
+		if (hasExplicitRole(settingsInstance, "speech")) {
+			for (const target of targets) {
+				if (target.kind !== "hosted") continue;
+				let schema: ModelSchemaEntry;
+				try {
+					schema = await getModelSchema(target.client ?? mediaClientFor(ctx), target.id, signal);
+				} catch (error) {
+					// Nothing was sent yet, so a model whose inputs cannot be read only loses its turn.
+					if (signal?.aborted || !(error instanceof ToolError)) throw error;
+					if (target.client) refusal ??= error;
+					continue;
+				}
+				const field = cloneField(schema);
+				if (field === undefined || (field === EMBEDDING_FIELD && !EMBEDDING_FILE.test(opts.referenceAudio)))
+					continue;
+				cloning = target;
+				break;
 			}
 		}
-	} else if (opts.referenceAudio !== undefined) {
-		requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
-		targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
-	} else {
-		targets = defaultSpeakTargets(settingsInstance, ctx, opts, available);
+		if (cloning) {
+			targets = [cloning];
+		} else {
+			// A listed extension that cannot run now says why: another service does not get its request.
+			if (refusal) throw refusal;
+			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
+			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
+		}
 	}
-	if (targets.length === 0) throw new ToolError("No speech model can run with the current settings.");
+	if (targets.length === 0) throw chosen.refusal ?? noTargetError("speech", settingsInstance);
 	const first = targets[0]!;
 	const cap =
 		selector !== undefined
@@ -3177,7 +3375,7 @@ async function runSpeak(
 		throw new ToolError(`text is ${text.length} characters; the limit is ${cap}. Split it into several calls.`);
 	const failures: string[] = [];
 	for (const target of targets) {
-		const label = target.kind === "model" ? `${target.model.provider}/${target.model.id}` : target.id;
+		const label = targetLabel(target);
 		const run: SpeakRun = {
 			text,
 			opts,
@@ -3191,7 +3389,7 @@ async function runSpeak(
 		try {
 			return target.kind === "model"
 				? await speakCatalogModel(target.model, run)
-				: await speakHostedModel(target.id, run);
+				: await speakHostedModel(target.id, run, target.client);
 		} catch (error) {
 			recordCandidateFailure(
 				error,
@@ -3227,34 +3425,28 @@ async function runTranscribe(
 	}
 	const options = parseSttOptions(params);
 	const selector = readString(params, "model");
-	let targets: SpeechTarget[];
-	if (selector !== undefined) {
-		const hostedId = splitHostedSelector(selector);
-		if (hostedId) {
-			requireHostedKinds(available, ["stt"], `Hosted transcription model '${hostedId}'`, ctx);
-			targets = [{ kind: "hosted", id: hostedId }];
-		} else {
-			const model = resolveCatalogSpeechModel(selector, "dictation", ctx, settingsInstance, "transcribe");
-			if (model.provider === STENCIL_PROVIDER && model.id.startsWith("fal/")) {
-				requireHostedKinds(available, ["stt"], `Hosted transcription model '${model.id}'`, ctx);
-				targets = [{ kind: "hosted", id: model.id }];
-			} else {
-				targets = [{ kind: "model", model }];
-			}
-		}
-	} else {
-		targets = defaultTranscribeTargets(settingsInstance, ctx, options, available);
-	}
-	if (targets.length === 0) throw new ToolError("No transcription model can run with the current settings.");
+	const { targets, refusal } = chooseTargets(selector, "transcribe", available, ctx, settingsInstance, () =>
+		defaultTranscribeTargets(settingsInstance, ctx, options, available),
+	);
+	if (targets.length === 0) throw refusal ?? noTargetError("dictation", settingsInstance);
 	const failures: string[] = [];
 	const skipped: string[] = [];
 	let decodeError: string | undefined;
 	for (const target of targets) {
-		const label = target.kind === "model" ? `${target.model.provider}/${target.model.id}` : target.id;
+		const label = targetLabel(target);
 		try {
 			let outcome: MediaActionOutcome;
 			if (target.kind === "hosted") {
-				outcome = await transcribeHostedModel(target.id, audioValue, options, outputPath, cwd, ctx, signal);
+				outcome = await transcribeHostedModel(
+					target.id,
+					audioValue,
+					options,
+					outputPath,
+					cwd,
+					ctx,
+					signal,
+					target.client,
+				);
 			} else if (target.model.api === "local-inference") {
 				try {
 					outcome = await transcribeLocalModel(target.model, audioValue, options, outputPath, cwd, ctx, signal);

@@ -107,6 +107,11 @@ import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
 import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
+import {
+	type MediaJobsDefinition,
+	type SpeechDefinition,
+	validateMediaDefinitions,
+} from "../tools/media/extension-definition";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
@@ -771,6 +776,10 @@ export class ModelRegistry {
 	#lastModelModifierWarnings: Map<string, string> = new Map();
 	/** Extension web searches by provider ({@link ProviderConfigInput.webSearch}). */
 	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
+	/** Extension speech synthesis by provider ({@link ProviderConfigInput.speech}). */
+	#runtimeSpeech = new Map<string, SpeechDefinition>();
+	/** Extension media jobs by provider ({@link ProviderConfigInput.mediaJobs}). */
+	#runtimeMediaJobs = new Map<string, MediaJobsDefinition>();
 	/** Extension discovery by built-in provider ({@link ProviderConfigInput.discoverModels}). */
 	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
@@ -5754,6 +5763,17 @@ export class ModelRegistry {
 		return isCommandConfigValue(keyConfig);
 	}
 
+	/**
+	 * The provider's configured API key, even while a login or runtime key outranks it. `rerun` runs its command again
+	 * instead of using the cached result.
+	 */
+	async getConfiguredApiKey(provider: string, { rerun = false } = {}): Promise<string | undefined> {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
+		if (keyConfig === undefined) return undefined;
+		if (rerun) this.#invalidateProviderCommandConfigs(provider);
+		return resolveConfigValue(keyConfig);
+	}
+
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		return this.#discoverableProviders
@@ -6034,6 +6054,21 @@ export class ModelRegistry {
 		return this.#runtimeWebSearches.get(provider);
 	}
 
+	/** The extension speech synthesis registered for `provider`'s speech models. */
+	getProviderSpeech(provider: string): SpeechDefinition | undefined {
+		return this.#runtimeSpeech.get(provider);
+	}
+
+	/** The extension media jobs registered for `provider`, even while settings disable it. */
+	getProviderMediaJobs(provider: string): MediaJobsDefinition | undefined {
+		return this.#runtimeMediaJobs.get(provider);
+	}
+
+	/** Enabled providers with extension media jobs, in registration order. */
+	getMediaJobProviders(): string[] {
+		return [...this.#runtimeMediaJobs.keys()].filter(provider => !this.#isProviderDisabled(provider));
+	}
+
 	/** Whether a model uses OAuth credentials. Kept separate from subscription billing for cache-tier decisions. */
 	isUsingOAuth(model: Model<Api>): boolean {
 		return this.authStorage.credentials.hasOAuth(model.provider);
@@ -6075,6 +6110,8 @@ export class ModelRegistry {
 		// Hooks and rules are per-thread module state: a mirror drops its own copies too.
 		setProviderHooks(providerName, undefined);
 		this.#runtimeWebSearches.delete(providerName);
+		const spoke = this.#runtimeSpeech.delete(providerName);
+		if (this.#runtimeMediaJobs.delete(providerName) || spoke) this.#queueCatalogLanded();
 		this.#runtimeDiscoveries.delete(providerName);
 		setRuntimeProviderRule(providerName, undefined);
 		if (this.#owner) return;
@@ -6224,6 +6261,7 @@ export class ModelRegistry {
 				api: config.api,
 				type: config.type,
 				oauthConfigured: Boolean(config.oauth),
+				synthesizesSpeech: config.speech !== undefined,
 				models: (config.models ?? []) as ProviderValidationModel[],
 			},
 			"runtime-register",
@@ -6231,6 +6269,7 @@ export class ModelRegistry {
 		const rules = ruleDirectives(providerName, config);
 		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
 		if (rules) compileRuleDirectives(rules);
+		validateMediaDefinitions(providerName, config);
 
 		// A takeover drops everything the previous source registered, so it comes before this source's own state.
 		let sourceHandoff = false;
@@ -6276,6 +6315,10 @@ export class ModelRegistry {
 			setProviderHooks(providerName, hooks);
 		}
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
+		if (config.speech) this.#runtimeSpeech.set(providerName, config.speech);
+		if (config.mediaJobs) this.#runtimeMediaJobs.set(providerName, config.mediaJobs);
+		// Sessions cache which media they offer until the catalog changes.
+		if (config.speech || config.mediaJobs) this.#queueCatalogLanded();
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
 		if (rules) setRuntimeProviderRule(providerName, rules);
@@ -6469,7 +6512,8 @@ export class ModelRegistry {
 						);
 						if (!overlay) continue;
 						// Static registrations fail validation on this mismatch; a live row is dropped instead.
-						if (overlay.kind !== undefined && !apiServesKind(overlay.api, overlay.kind)) {
+						const hooked = overlay.kind === "tts" && config.speech !== undefined;
+						if (overlay.kind !== undefined && !hooked && !apiServesKind(overlay.api, overlay.kind)) {
 							logger.warn("fetchDynamicModels row dropped: its api does not serve its kind", {
 								provider: providerName,
 								model: overlay.id,
@@ -6886,6 +6930,13 @@ export interface ProviderConfigInput {
 	discoverModels?(context: ProviderDiscoveryContext): Promise<readonly ModelSpec<Api>[] | null>;
 	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
+	/**
+	 * Synthesizes speech with this provider's `kind: "tts"` models, whose `api` may then be any. Held by this registry,
+	 * so only `media.speech.speak` reaches it.
+	 */
+	speech?: SpeechDefinition;
+	/** Generation jobs `media.job` runs on this provider, under the model ids `<provider>/<id>`. */
+	mediaJobs?: MediaJobsDefinition;
 	/**
 	 * Rule directives for every model of this provider, as a KDL `provider` block sets them
 	 * (`{ "requires-native-tools": true }`). An unknown directive fails the registration.

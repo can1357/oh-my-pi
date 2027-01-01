@@ -16,8 +16,8 @@ export const XAI_BUILTIN_VOICES = ["ara", "eve", "leo", "rex", "sal"] as const;
 /** One request may fall through every model in the chain, so the cap is their shared floor, not xAI's own 60,000. */
 export const MAX_SPEECH_CHARS = 15_000;
 
-/** What synthesizes speech: the on-device model, or a cloud wire. */
-export type SpeechBackend = "local-inference" | SpeechApi;
+/** What synthesizes speech: the on-device model, a cloud wire, or the `speech` hook of an extension's provider. */
+export type SpeechBackend = "local-inference" | "extension" | SpeechApi;
 
 /** Resolve speech candidates while preserving every explicitly configured slot. */
 export function resolveSpeechCandidates(
@@ -58,8 +58,10 @@ export function speechAvailability(
 	const backends = new Set<SpeechBackend>();
 	const consider = (model: Model): void => {
 		if (offline && model.provider !== sessionModel?.provider) return;
-		if (!canSpeak(model)) return;
-		backends.add(model.api === "local-inference" ? "local-inference" : (model.api as SpeechApi));
+		if (registry.getProviderSpeech(model.provider)) backends.add("extension");
+		else if (canSpeak(model)) {
+			backends.add(model.api === "local-inference" ? "local-inference" : (model.api as SpeechApi));
+		}
 	};
 	for (const { model } of candidates) consider(model);
 	for (const model of pool) consider(model);

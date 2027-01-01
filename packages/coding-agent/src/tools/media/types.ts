@@ -42,6 +42,8 @@ export interface MediaActionOutcome extends AgentToolResult<MediaActionDetails> 
 /** What the session can run across all media namespaces right now. */
 export interface MediaAvailability {
 	readonly image: "default" | "explicit" | undefined;
+	/** The same for `edit`, when the `imageEdit` role picks its model. */
+	readonly imageEdit?: "default" | "explicit";
 	/** Speech-synthesis backends available to the session. */
 	readonly speechTts: readonly SpeechBackend[];
 	/** Speech-to-text backends available to the session. */
@@ -50,6 +52,8 @@ export interface MediaAvailability {
 	readonly openrouterVideo: boolean;
 	/** Hosted Stencil fal kinds reachable by the session's login. */
 	readonly kinds: readonly MediaKind[];
+	/** Kinds `media.job` runs on the providers of extensions; absent when there are none. */
+	readonly extensionJobs?: readonly MediaKind[];
 }
 
 /** Whether any media namespace can run in this session. */
@@ -59,16 +63,17 @@ export function offersMedia(available: MediaAvailability): boolean {
 		available.speechTts.length > 0 ||
 		available.speechStt.length > 0 ||
 		available.openrouterVideo ||
-		available.kinds.length > 0
+		available.kinds.length > 0 ||
+		!!available.extensionJobs?.length
 	);
 }
 
-/** Hosted model id without the `stencil/` selector prefix and with `fal-ai/` normalized to `fal/`. */
+/** Hosted model id without the `stencil/` selector prefix and with `fal-ai/` normalized to `fal/`, prefixes in any case. */
 export function normalizeHostedModelId(model: string): string {
 	const trimmed = model.trim();
 	const prefix = `${STENCIL_PROVIDER}/`;
-	const bare = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
-	return bare.startsWith("fal-ai/") ? `fal/${bare.slice("fal-ai/".length)}` : bare;
+	const bare = trimmed.slice(0, prefix.length).toLowerCase() === prefix ? trimmed.slice(prefix.length) : trimmed;
+	return bare.replace(/^fal(?:-ai)?\//i, "fal/");
 }
 
 /** Unwrap a file input (string, `{ path }`, `{ url }`) to its path or URL string. */

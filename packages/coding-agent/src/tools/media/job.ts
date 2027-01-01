@@ -1,10 +1,17 @@
-/** `media.job`: discover and run any hosted Cloud model directly by schema. */
+/** `media.job`: discover and run any hosted Cloud model, or a model of an extension's provider, directly by schema. */
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord, truncate } from "@oh-my-pi/pi-utils";
-import { MediaClient, type MediaJob, type MediaModel } from "../../stencil/media-client";
+import { extensionModelTarget } from "../../config/media-roles";
+import { cfgOffline } from "../../config/auxiliary-model-policy";
+import { settings as globalSettings } from "../../config/settings";
+import { peekStencilAuth } from "../../stencil/credential";
+import { MediaClient, type MediaJob, type MediaJobClient, type MediaModel } from "../../stencil/media-client";
 import { MEDIA_KINDS, type MediaKind } from "../../stencil/media-roster";
 import type { MediaContext } from "../media-context";
-import { ToolError } from "../tool-errors";
+import { renderError, ToolError } from "../tool-errors";
+import { extensionClient, listExtensionModels } from "./extension-client";
+import { type ExtensionTarget, extensionTarget } from "./extension-definition";
 import { deliverHostedJob, prepareHostedInput, runHostedJob } from "./job-runner";
 import { getModelSchema } from "./schema-cache";
 import { formatAdjustmentsLine, type MediaActionOutcome, mediaOutputOption } from "./types";
@@ -33,7 +40,8 @@ export type ModelDescription = Omit<MediaModel, "id"> & {
 	schema: Record<string, unknown>;
 };
 
-type ModelPage = { models: MediaModel[]; nextCursor?: string };
+/** `note` says what is missing from `models`. */
+type ModelPage = { models: MediaModel[]; nextCursor?: string; note?: string };
 
 function jobOption(value: unknown, name: string): boolean {
 	if (value == null || value === true || value === 1) return true;
@@ -82,7 +90,15 @@ const KIND_ALIASES: Readonly<Record<string, MediaKind>> = {
 	vid: "video",
 };
 
-function clientFor(ctx: MediaContext): MediaClient {
+/** Whether offline mode keeps this session from Stencil Cloud. Extension models can offer `media.job` without it. */
+function hostedOffline(ctx: MediaContext): boolean {
+	return cfgOffline.get(ctx.settings ?? globalSettings) && ctx.model?.provider !== STENCIL_PROVIDER;
+}
+
+function hostedClient(ctx: MediaContext): MediaClient {
+	if (hostedOffline(ctx)) {
+		throw new ToolError("Hosted media models cannot run in offline mode for this session provider.");
+	}
 	return new MediaClient({
 		authStorage: ctx.modelRegistry.authStorage,
 		sessionId: ctx.sessionManager.getSessionId(),
@@ -90,10 +106,22 @@ function clientFor(ctx: MediaContext): MediaClient {
 	});
 }
 
+/** The service of a model or job id: the extension `target` it belongs to, else Stencil Cloud. */
+function clientFor(target: ExtensionTarget | undefined, ctx: MediaContext, jobId?: string): MediaJobClient {
+	return target ? extensionClient(target, ctx, jobId) : hostedClient(ctx);
+}
+
 function requireString(params: Record<string, unknown>, key: string, what: string): string {
 	const value = params[key];
 	if (typeof value !== "string" || value.trim() === "") throw new ToolError(`${what} is required.`);
 	return value;
+}
+
+/** The call's `model` as its provider knows it, and the client that runs it. */
+function requireModel(params: Record<string, unknown>, ctx: MediaContext): { client: MediaJobClient; model: string } {
+	const model = requireString(params, "model", "model");
+	const target = extensionModelTarget(ctx.modelRegistry, model);
+	return { client: clientFor(target, ctx), model: target ? `${target.provider}/${target.id}` : model };
 }
 
 function requireInput(params: Record<string, unknown>): Record<string, unknown> {
@@ -160,26 +188,59 @@ function applySilent(outcome: MediaActionOutcome, silent: boolean): MediaActionO
 	return { ...outcome, content: outcome.content.filter(block => block.type !== "text") };
 }
 
-/** Search hosted models with healed kind/category filters and a clamped limit. */
+/** Cursor into the extension models, which are listed before the hosted ones. */
+const EXTENSION_CURSOR = /^extension:(\d+)$/;
+
+/** Search extension and hosted models with healed kind/category filters and a clamped limit. */
 export async function mediaJobModels(
 	params: Record<string, unknown>,
 	ctx: MediaContext,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ModelPage>> {
-	const client = clientFor(ctx);
 	const query = typeof params.query === "string" && params.query.trim() !== "" ? params.query : undefined;
 	const cursor = typeof params.cursor === "string" && params.cursor !== "" ? params.cursor : undefined;
-	const { models, nextCursor } = await client.listModels(
-		{
-			query,
-			kind: healKind(params.kind),
-			category: healCategory(params.category),
-			cursor,
-			limit: healLimit(params.limit),
-		},
-		signal,
+	const filter = { query, kind: healKind(params.kind), category: healCategory(params.category) };
+	const limit = healLimit(params.limit);
+	const models: MediaModel[] = [];
+	let nextCursor: string | undefined;
+	let hostedCursor = cursor;
+	let hosted = true;
+	const start = cursor === undefined ? "0" : EXTENSION_CURSOR.exec(cursor)?.[1];
+	if (start !== undefined) {
+		hostedCursor = undefined;
+		const registry = ctx.modelRegistry;
+		// Without an extension provider, a missing login is reported by the request itself.
+		hosted =
+			registry.getMediaJobProviders().length === 0 ||
+			(!hostedOffline(ctx) && peekStencilAuth(registry.authStorage).status !== "missing");
+		const own = listExtensionModels(filter, ctx);
+		const end = Number(start) + limit;
+		models.push(...own.slice(Number(start), end));
+		if (own.length > end || (hosted && models.length === limit)) {
+			nextCursor = `extension:${Math.min(end, own.length)}`;
+			hosted = false;
+		}
+	}
+	let note: string | undefined;
+	if (hosted) {
+		try {
+			const page = await hostedClient(ctx).listModels(
+				{ ...filter, cursor: hostedCursor, limit: limit - models.length },
+				signal,
+			);
+			models.push(...page.models);
+			nextCursor = page.nextCursor;
+		} catch (error) {
+			if (models.length === 0 || signal?.aborted) throw error;
+			note = `Stencil Cloud models could not be listed: ${renderError(error)}`;
+		}
+	}
+	const listing = modelListing(models, nextCursor);
+	return jobOutcome(
+		{ models, nextCursor, ...(note !== undefined && { note }) },
+		note === undefined ? listing : `${listing}\n${note}`,
+		params.silent === true,
 	);
-	return jobOutcome({ models, nextCursor }, modelListing(models, nextCursor), params.silent === true);
 }
 
 /** Inspect and summarize a hosted model's input schema (cached in memory). */
@@ -188,8 +249,7 @@ export async function mediaJobSchema(
 	ctx: MediaContext,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ModelDescription>> {
-	const client = clientFor(ctx);
-	const model = requireString(params, "model", "model");
+	const { client, model } = requireModel(params, ctx);
 	const entry = await getModelSchema(client, model, signal);
 	const details: ModelDescription = {
 		model: entry.id,
@@ -211,8 +271,7 @@ async function startJob(
 	mode: "run" | "submit",
 	signal?: AbortSignal,
 ) {
-	const model = requireString(params, "model", "model");
-	const client = clientFor(ctx);
+	const { client, model } = requireModel(params, ctx);
 	const cwd = ctx.sessionManager.getCwd();
 	const heal = jobOption(params.heal, "heal");
 	const prepared = await prepareHostedInput(client, model, requireInput(params), { heal }, cwd, signal);
@@ -271,7 +330,7 @@ export async function mediaJobGet(
 	const wait = jobOption(params.wait, "wait");
 	const outputPath = mediaOutputOption(params);
 	const cwd = ctx.sessionManager.getCwd();
-	const client = clientFor(ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx, id);
 	const found = await client.findJob(id, signal);
 	if (wait || found.status === "succeeded") {
 		const job = await client.wait(found, signal);
@@ -307,7 +366,7 @@ export async function mediaJobCancel(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<JobHandle>> {
 	const id = requireString(params, "id", "job id");
-	const client = clientFor(ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx, id);
 	const job = await client.cancel(id, signal);
 	const details: JobHandle = {
 		jobId: job.id,

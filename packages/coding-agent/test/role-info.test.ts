@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 
 function makeModel(id: string, metadata: Partial<Pick<Model, "api" | "kind" | "webSearch">> = {}): Model {
 	return buildModel({
@@ -27,6 +28,7 @@ const fixtures = [
 	...(["tiny", "image", "search", "tts", "judge"] as const).map(kind => makeModel(kind, { kind })),
 	makeModel("local-dictation", { api: "local-inference", kind: "stt" }),
 	makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" }),
+	makeModel("video", { api: "openrouter-video", kind: "video" }),
 ];
 const chatKinds = ["chat", "explicit-chat", "grounded-chat"];
 
@@ -47,6 +49,22 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("judge", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny", "judge"]);
 	});
 
+	test("media job roles never offer chat models, and those without catalog models stay out of the browser", () => {
+		const settings = Settings.isolated({
+			modelRoles: { music: "studio/composer", video: "studio/video" },
+			modelTags: { music: { name: "Songs", color: "success" } },
+		});
+		const { knownRoleIds, getRoleInfo: info } = createModelBrowserSource(settings);
+		const shown = knownRoleIds.filter(role => !info(role).hidden);
+		for (const role of ["music", "sfx", "mesh", "videoEdit"]) {
+			expect(acceptedIds(role, settings)).toEqual([]);
+			expect(shown).not.toContain(role);
+		}
+		expect(acceptedIds("video", settings)).toEqual(["video"]);
+		expect(shown).toContain("video");
+		expect(info("video").section).toBe("kind");
+	});
+
 	test("custom metadata overrides presentation without widening model acceptance", () => {
 		const settings = Settings.isolated({
 			modelTags: {
@@ -62,6 +80,24 @@ describe("getRoleInfo", () => {
 		const custom = getRoleInfo("custom", settings);
 		expect(custom).toMatchObject({ name: "My Custom Tag", color: "error", hidden: true, section: "chat" });
 		expect(acceptedIds("custom", settings)).toEqual(chatKinds);
+	});
+
+	test("a media role that names a chat model lists chat models", () => {
+		const settings = Settings.isolated({ modelRoles: { video: "fixture/chat:high", music: "studio/composer" } });
+		const registry = {
+			getAll: () => fixtures,
+			find: (provider: string, id: string) => fixtures.find(model => model.provider === provider && model.id === id),
+			hasProvider: (provider: string) => fixtures.some(model => model.provider === provider),
+			getProviderMediaJobs: () => ({
+				models: [],
+				submit: async () => ({ id: "1", model: "", status: "queued" as const }),
+				get: async () => ({ id: "1", model: "", status: "queued" as const }),
+			}),
+		};
+		const { getRoleInfo: info } = createModelBrowserSource(settings, undefined, registry);
+		expect(info("video").section).toBe("chat");
+		expect(fixtures.filter(info("video").accepts).map(model => model.id)).toContain("chat");
+		expect(info("music").hidden).toBe(true);
 	});
 
 	test("kind roles remain in the kind section when their presentation is overridden", () => {

@@ -4,11 +4,20 @@
  * and delegates the hosted job to the shared job runner.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { MediaClient } from "../../stencil/media-client";
+import { MediaClient, type MediaJobClient } from "../../stencil/media-client";
 import { ToolError } from "../tool-errors";
 import {
+	adaptSeconds,
+	assertHostedModel,
+	type ExtensionOption,
+	fitExtensionInput,
+	locateFields,
+} from "./extension-form";
+import {
+	isArrayNode,
 	type HealResult,
 	isNullable,
+	isNumericNode,
 	leaves,
 	nonNullLeaves,
 	parseDurationSeconds,
@@ -16,6 +25,7 @@ import {
 	type SchemaNode,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
+import { resolveMediaRoute } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
@@ -860,11 +870,24 @@ function fallbackContainerFormat(requested: string, allowed: readonly string[]):
 	return allowed[0];
 }
 
-function applyEncoding(state: BuildState, request: EncodingRequest): void {
+/** Schema paths of the encoding options, best first. */
+interface EncodingPaths {
+	format: readonly string[];
+	bitrate: readonly string[];
+	sampleRate: readonly string[];
+}
+
+const HOSTED_ENCODING_PATHS: EncodingPaths = {
+	format: ["output_format", "audio_format", "audio_setting.format"],
+	bitrate: ["bitrate", "output_bitrate", "audio_setting.bitrate"],
+	sampleRate: ["sample_rate", "audio_setting.sample_rate"],
+};
+
+function applyEncoding(state: BuildState, request: EncodingRequest, paths = HOSTED_ENCODING_PATHS): void {
 	const { schema, model, raw, notes } = state;
-	const fmtPath = findSchemaPath(schema, ["output_format", "audio_format", "audio_setting.format"]);
-	const brPath = findSchemaPath(schema, ["bitrate", "output_bitrate", "audio_setting.bitrate"]);
-	const srPath = findSchemaPath(schema, ["sample_rate", "audio_setting.sample_rate"]);
+	const fmtPath = findSchemaPath(schema, paths.format);
+	const brPath = findSchemaPath(schema, paths.bitrate);
+	const srPath = findSchemaPath(schema, paths.sampleRate);
 
 	const bitrateBps = request.bitrateRaw !== undefined ? parseBitrate(request.bitrateRaw) : undefined;
 	if (request.bitrateRaw !== undefined && bitrateBps === undefined) {
@@ -916,9 +939,11 @@ function applyEncoding(state: BuildState, request: EncodingRequest): void {
 				const enumValues = numericEnumOf(node);
 				const stringValues = stringEnumOf(node);
 				if (enumValues && enumValues.length > 0) {
-					const snapped = nearestNumber(bitrateBps, enumValues);
+					// Choices this low are kilobits.
+					const unit = Math.max(...enumValues) <= 1000 ? 1000 : 1;
+					const snapped = nearestNumber(bitrateBps / unit, enumValues);
 					setRawPath(raw, brPath, snapped);
-					if (snapped !== bitrateBps) {
+					if (snapped * unit !== bitrateBps) {
 						notes.push(`snapped bitrate ${formatKbps(bitrateBps)} to ${snapped} on ${model}`);
 					}
 				} else if (stringValues && stringValues.length > 0) {
@@ -936,6 +961,9 @@ function applyEncoding(state: BuildState, request: EncodingRequest): void {
 							notes.push(`snapped bitrate ${formatKbps(bitrateBps)} to '${target.value}' on ${model}`);
 						}
 					}
+				} else if (isNumericNode(node)) {
+					const unit = (numericRangeOf(node).max ?? Number.POSITIVE_INFINITY) <= 1000 ? 1000 : 1;
+					setRawPath(raw, brPath, clampToRange(node, bitrateBps / unit, "bitrate", model, notes));
 				} else {
 					const formatted = formatKbps(bitrateBps);
 					setRawPath(raw, brPath, formatted);
@@ -2131,9 +2159,210 @@ function attachStems(outcome: MediaActionOutcome): MediaActionOutcome {
 	return { ...outcome, details: { ...details, stems } };
 }
 
+// ---------------------------------------------------------------------------
+// Models of extension providers
+// ---------------------------------------------------------------------------
+
+const PROMPT_FIELDS = ["prompt", "text_prompt", "text", "description"] as const;
+const TAGS_FIELDS = ["tags", "style", "genre"] as const;
+const LYRICS_FIELDS = ["lyrics", "lyrics_prompt"] as const;
+const DURATION_FIELDS = [
+	"duration",
+	"duration_seconds",
+	"seconds",
+	"seconds_total",
+	"total_seconds",
+	"length_seconds",
+	"duration_ms",
+	"music_length_ms",
+] as const;
+const FILE_FIELDS = ["input_url", "input", "file_url", "file", "source_url", "source", "media_url", "media"] as const;
+const AUDIO_FIELDS = ["audio_url", "audio", "input_audio_url", "input_audio", "audio_file", ...FILE_FIELDS] as const;
+const VIDEO_FIELDS = ["video_url", "video", "input_video_url", "input_video", "video_file"] as const;
+const FORMAT_FIELDS = ["output_format", "audio_format", "response_format", "format", "codec"] as const;
+const AFTER_FIELDS = [...EXTEND_AFTER_FIELDS, "extend_after", "after", "extend_seconds"] as const;
+const BEFORE_FIELDS = [...EXTEND_BEFORE_FIELDS, "extend_before", "before"] as const;
+
+/** Whether a format field speaks of audio containers; `output_format: "url" | "hex"` does not. */
+function takesAudioFormat(node: SchemaNode | undefined): boolean {
+	const values = stringEnumOf(node);
+	return (
+		!values ||
+		values.some(value =>
+			value
+				.toLowerCase()
+				.split(/[^a-z0-9]+/)
+				.some(token => AUDIO_EXTENSIONS[token] === true),
+		)
+	);
+}
+
+/** A list of stems in the shape of the model's field: a list, or one string. */
+function adaptStems(value: unknown, _field: string, node: SchemaNode): unknown {
+	return Array.isArray(value) && !isArrayNode(node) ? value.join(",") : value;
+}
+
 /**
- * Run one `media.audio` action against the hosted Cloud/fal models, healing the request to the chosen
- * model's schema. Returns the shared media action outcome; `separate` also carries a `stems` map.
+ * Input for an extension's model, by its schema alone: the hosted builders know the fields, limits and quirks of fal's
+ * models. The action's plan has already checked `params`.
+ */
+function buildExtensionInput(
+	action: MediaAudioAction,
+	params: Params,
+	userExtra: Params,
+	encoding: EncodingRequest,
+	entry: ModelSchemaEntry,
+): HealResult {
+	const schema = entry.parsed;
+	const notes: string[] = [];
+	const options: ExtensionOption[] = [];
+	const add = (
+		name: string,
+		value: unknown,
+		fields: readonly string[],
+		how?: Omit<ExtensionOption, "name" | "value" | "fields">,
+	): void => {
+		if (value !== undefined) options.push({ name, value, fields, ...how });
+	};
+	const seconds = (name: string, aliases: readonly string[]): number | undefined => {
+		const parsed = parseOptionalSeconds(readParam(params, ...aliases), name);
+		if (parsed?.note) notes.push(parsed.note);
+		return parsed?.seconds;
+	};
+	const file = (name: string, aliases: readonly string[], fields: readonly string[], required = false): void =>
+		add(name, readFileInput(params, aliases)?.value, fields, { file: true, required });
+
+	const prompt = readText(params, action === "separate" || action === "isolate" ? ["prompt"] : PROMPT_ALIASES);
+	const tags = normalizeTags(readParam(params, ...TAGS_ALIASES));
+	const lyrics = readText(params, LYRICS_ALIASES);
+	const duration = seconds("duration", DURATION_ALIASES);
+	const adapt = adaptSeconds;
+	switch (action) {
+		case "sfx":
+			add("prompt", prompt, [...PROMPT_FIELDS, "sound_effect_prompt"], { required: true });
+			add("duration", duration, DURATION_FIELDS, { adapt });
+			add("fps", readParam(params, ...FPS_ALIASES), ["fps", "frames_per_second"]);
+			add("loop", readBoolean(params, LOOP_ALIASES), ["loop"]);
+			add("promptInfluence", readParam(params, ...PROMPT_INFLUENCE_ALIASES), ["prompt_influence"]);
+			add("loras", normalizeLoras(readParam(params, ...LORAS_ALIASES)), ["loras"]);
+			break;
+		case "music":
+			add("prompt", prompt, [...PROMPT_FIELDS, ...TAGS_FIELDS], { required: true });
+			add("tags", tags, TAGS_FIELDS);
+			add("lyrics", lyrics, LYRICS_FIELDS);
+			add("instrumental", readBoolean(params, INSTRUMENTAL_ALIASES), [
+				"instrumental",
+				"is_instrumental",
+				"force_instrumental",
+				"make_instrumental",
+			]);
+			add("duration", duration, DURATION_FIELDS, { adapt });
+			file("image", IMAGE_ALIASES, ["image_url", "image", "input_image"]);
+			file("referenceAudio", REFERENCE_ALIASES, ["reference_audio_url", "reference_audio", "reference_url"]);
+			break;
+		case "separate":
+		case "isolate": {
+			const input = readFileInput(params, SEPARATE_INPUT_ALIASES)?.value ?? "";
+			add("input", input, isVideoPath(input) ? [...VIDEO_FIELDS, ...AUDIO_FIELDS] : AUDIO_FIELDS, {
+				file: true,
+				required: true,
+			});
+			if (action === "isolate") break;
+			add("prompt", prompt, PROMPT_FIELDS, { required: true });
+			add("stems", normalizeStems(readParam(params, ...STEMS_ALIASES)), ["stems", "stem"], {
+				adapt: adaptStems,
+				required: true,
+			});
+			add("spans", normalizeSpans(readParam(params, ...SPANS_ALIASES)), ["spans"], { required: true });
+			file("maskVideo", MASK_VIDEO_ALIASES, ["mask_video_url", "mask_video"], true);
+			add("variant", readText(params, VARIANT_ALIASES), ["variant", "model_variant", "checkpoint"]);
+			add("quality", readText(params, QUALITY_ALIASES), ["quality", "acceleration"]);
+			break;
+		}
+		case "fromVideo":
+			file("video", VIDEO_INPUT_ALIASES, [...VIDEO_FIELDS, ...FILE_FIELDS], true);
+			// The plain prompt goes first, so the special ones fall back to its field only when it is free.
+			add("prompt", prompt, [...PROMPT_FIELDS, "sound_effect_prompt"]);
+			add("sfxPrompt", readText(params, SFX_PROMPT_ALIASES), [
+				"sound_effect_prompt",
+				"sfx_prompt",
+				...PROMPT_FIELDS,
+			]);
+			add("musicPrompt", readText(params, MUSIC_PROMPT_ALIASES), [
+				"background_music_prompt",
+				"music_prompt",
+				...PROMPT_FIELDS,
+			]);
+			add("asmr", readBoolean(params, ASMR_ALIASES), ["asmr_mode", "asmr"]);
+			add("duration", duration, DURATION_FIELDS, { adapt });
+			break;
+		case "edit":
+		case "extend": {
+			file("audio", AUDIO_INPUT_ALIASES, AUDIO_FIELDS, true);
+			add("prompt", prompt, [...PROMPT_FIELDS, ...TAGS_FIELDS], { required: true });
+			add("tags", tags, TAGS_FIELDS);
+			add("lyrics", lyrics, LYRICS_FIELDS);
+			// Without its window or side, the job would change another part of the clip than the caller asked for.
+			const after = seconds("after", AFTER_ALIASES);
+			const before = seconds("before", BEFORE_ALIASES);
+			add("after", after, AFTER_FIELDS, { adapt, required: true });
+			add("before", before, BEFORE_FIELDS, { adapt, required: true });
+			if (action === "extend") {
+				const sided = after !== undefined || before !== undefined;
+				if (duration !== undefined) {
+					add("duration", duration, sided ? DURATION_FIELDS : [...AFTER_FIELDS, ...DURATION_FIELDS], { adapt });
+				} else if (!sided && locateFields(schema, AFTER_FIELDS).length > 0) {
+					add("after", DEFAULT_EXTEND_SECONDS, AFTER_FIELDS, { adapt });
+					notes.push(`defaulted after to ${formatSeconds(DEFAULT_EXTEND_SECONDS)}`);
+				}
+				break;
+			}
+			let start = seconds("start", START_ALIASES);
+			let end = seconds("end", END_ALIASES);
+			if (start !== undefined && end !== undefined) {
+				if (start === end) throw new ToolError("start and end must differ; widen the window.");
+				if (start > end) {
+					[start, end] = [end, start];
+					notes.push("swapped start and end so start < end");
+				}
+			}
+			add("start", start, [...INPAINT_START_FIELDS, "start_seconds", "start"], { adapt, required: true });
+			add("end", end, [...INPAINT_END_FIELDS, "end_seconds", "seconds_end", "end"], { adapt, required: true });
+			add("duration", duration, DURATION_FIELDS, { adapt });
+			add("strength", readParam(params, ...STRENGTH_ALIASES), ["strength", "init_noise_level", "variance"]);
+			add("mode", readText(params, MODE_ALIASES), ["edit_mode", "mode"]);
+			add("originalPrompt", readText(params, ORIGINAL_PROMPT_ALIASES), ["original_prompt", "original_tags"]);
+			break;
+		}
+	}
+	add("negativePrompt", readText(params, NEGATIVE_ALIASES), ["negative_prompt"]);
+	add("expandPrompt", readParam(params, ...EXPAND_ALIASES), ["enable_prompt_expansion", "expand_prompt"]);
+	add("seed", readParam(params, ...SEED_ALIASES), ["seed"]);
+	add("guidance", readParam(params, ...GUIDANCE_ALIASES), ["guidance_scale", "cfg_strength", "cfg_scale", "guidance"]);
+	add("steps", readParam(params, ...STEPS_ALIASES), [
+		"num_inference_steps",
+		"number_of_steps",
+		"num_steps",
+		"inference_steps",
+		"steps",
+	]);
+
+	const encoded: BuildState = { schema, model: entry.id, raw: {}, notes };
+	applyEncoding(encoded, encoding, {
+		format: [
+			...locateFields(schema, FORMAT_FIELDS).filter(field => takesAudioFormat(schema.fields[field])),
+			"audio_setting.format",
+		],
+		bitrate: [...locateFields(schema, ["bitrate", "output_bitrate", "audio_bitrate"]), "audio_setting.bitrate"],
+		sampleRate: [...locateFields(schema, ["sample_rate", "output_sample_rate"]), "audio_setting.sample_rate"],
+	});
+	for (const field in encoded.raw) add(field, encoded.raw[field], [field]);
+	return fitExtensionInput(entry, options, userExtra, notes);
+}
+
+/**
+ * Run one `media.audio` action on the model the call or its role names, else on the hosted default for its inputs,
+ * healing the request to that model's schema. `separate` also returns a `stems` map.
  */
 export async function runMediaAudioAction(
 	action: MediaAudioAction,
@@ -2143,16 +2372,24 @@ export async function runMediaAudioAction(
 	ctx: MediaContext,
 	signal?: AbortSignal,
 ): Promise<MediaActionOutcome> {
-	if (!available.kinds.includes("audio")) {
-		throw new ToolError(
-			"media.audio is not available: this session's Stencil login does not include hosted audio models.",
-		);
-	}
 	if (!MEDIA_AUDIO_ACTIONS.includes(action)) {
 		throw new ToolError(`Unknown media.audio action ${JSON.stringify(action)}.`);
 	}
+	const requested = readModel(params);
+	const route = resolveMediaRoute(`audio.${action}`, { ...params, model: requested }, available, ctx);
+	const explicitModel = route?.model ?? requested;
+	if (route?.kind !== "extension") {
+		assertHostedModel(explicitModel);
+		if (!available.kinds.includes("audio")) {
+			const hint = available.extensionJobs?.includes("audio")
+				? ' Pass a model from media.job.models({ kind: "audio" }).'
+				: "";
+			throw new ToolError(
+				`media.audio is not available: this session's Stencil login does not include hosted audio models.${hint}`,
+			);
+		}
+	}
 
-	const explicitModel = readModel(params);
 	const userExtra = readExtra(params);
 	const outputPath = readOutputPath(params);
 	const encoding: EncodingRequest = {
@@ -2186,13 +2423,20 @@ export async function runMediaAudioAction(
 			break;
 	}
 
-	const client = new MediaClient({
-		authStorage: ctx.modelRegistry.authStorage,
-		sessionId: ctx.sessionManager.getSessionId(),
-		fetch: ctx.fetch,
-	});
+	let client: MediaJobClient;
+	let build = plan.build;
+	if (route?.kind === "extension") {
+		client = route.client;
+		build = entry => buildExtensionInput(action, params, userExtra, encoding, entry);
+	} else {
+		client = new MediaClient({
+			authStorage: ctx.modelRegistry.authStorage,
+			sessionId: ctx.sessionManager.getSessionId(),
+			fetch: ctx.fetch,
+		});
+	}
 	const cwd = ctx.sessionManager.getCwd();
-	const outcome = await runBoundHostedJob(client, plan.model, plan.build, {
+	const outcome = await runBoundHostedJob(client, plan.model, build, {
 		outputPath,
 		cwd,
 		signal,

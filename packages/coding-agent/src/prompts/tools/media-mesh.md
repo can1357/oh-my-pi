@@ -1,5 +1,9 @@
 Generate, retexture, rig and animate 3D models with `media.mesh`. Methods are async and print what they did unless `silent`. Shown for JavaScript; Python takes the same options as snake_case keywords (`outputPath` → `output_path`). Every method returns `{ files, model, provider?, jobId?, adjustments?, raw? }`, where each file is `{ path, size, contentType?, field? }`. File arguments accept a local path, `{ path }` file object from another `media` call, or `https://` URL.
 
+{% if not hosted_mesh %}
+**Stencil Cloud 3D models are not available here, so the `fal/` models and defaults below do not apply.** Always pass a `model` from `media.job.models("", { kind: "3d" })`. Only `gen` may omit it, when the user set the `mesh` role.
+{% endif %}
+
 - `media.mesh.gen(input?, options?)`: generate a 3D mesh from a text prompt, single image, multi-view image array, or named `{ front, back, left }` views.
   - Positional `input`: prompt (`"red ceramic teapot"`), image path/URL/`{ path }` (`"kettle.png"`), image array (`["front.png", "back.png", "left.png"]`), or full options object (`{ image, prompt, ... }`).
   - Defaults follow your input and options: `fal/trellis` (single image), `fal/trellis/multi` (image array), `fal/hunyuan3d/v2/multi-view/turbo` (`views: { front, back, left }`), `fal/hyper3d/rodin/v2.5/text-to-3d` (text). A non-GLB format or `.usdz`/`.fbx`/`.obj`/`.stl` `outputPath`, `rig`, `topology: "quad"`, `pose`, `pbr`, `bbox`, `tier`, or image+prompt automatically picks a capable model unless `model` is pinned.

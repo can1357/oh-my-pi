@@ -1,6 +1,6 @@
-/** Hosted Stencil job execution shared by every media namespace and `media.job`. */
+/** Media job execution shared by every media namespace and `media.job`. */
 import { formatBytes, isRecord, logger, truncate, untilAborted } from "@oh-my-pi/pi-utils";
-import { jobFollowUp, MediaRefusal, type MediaClient, type MediaJob } from "../../stencil/media-client";
+import { jobFollowUp, MediaRefusal, type MediaJob, type MediaJobClient } from "../../stencil/media-client";
 import { downloadMedia, inlineImages, mediaDestination, resolveMediaInput } from "../media-files";
 import { formatPathRelativeToCwd } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
@@ -66,7 +66,7 @@ function guardSyncMode(
 
 /** Fetch the model schema, heal (unless `heal: false`), and upload local files. */
 export async function prepareHostedInput(
-	client: MediaClient,
+	client: MediaJobClient,
 	model: string,
 	rawInput: unknown,
 	options: PrepareHostedOptions,
@@ -88,14 +88,16 @@ export async function prepareHostedInput(
 		const input = await resolveMediaInput(healed.input, client, cwd, signal, healed.fileFields);
 		return { model: entry.id, input, adjustments: healed.adjustments };
 	} catch (error) {
-		if (error instanceof MediaRefusal && error.status === 422) mediaSchemaCache.invalidate(normalized);
+		if (error instanceof MediaRefusal && error.status === 422) {
+			(client.schemas ?? mediaSchemaCache).invalidate(normalized);
+		}
 		throw error;
 	}
 }
 
 /** Own cancellation until the caller receives its job handle (`submit`) or completed result (`run`). */
 export async function runHostedJob(
-	client: MediaClient,
+	client: MediaJobClient,
 	model: string,
 	input: Record<string, unknown>,
 	signal: AbortSignal | undefined,
@@ -108,7 +110,9 @@ export async function runHostedJob(
 		return mode === "submit" ? job : await client.wait(job, signal);
 	} catch (error) {
 		if (!signal?.aborted) {
-			if (error instanceof MediaRefusal && error.status === 422) mediaSchemaCache.invalidate(model);
+			if (error instanceof MediaRefusal && error.status === 422) {
+				(client.schemas ?? mediaSchemaCache).invalidate(model);
+			}
 			throw error;
 		}
 		const cancelled = submitted
@@ -134,7 +138,7 @@ function extractResultText(result: unknown): string | undefined {
 
 /** Save the outputs of an ended job and describe them; throws when the job did not succeed. */
 export async function deliverHostedJob(
-	client: MediaClient,
+	client: MediaJobClient,
 	job: MediaJob,
 	options: DeliverHostedOptions,
 ): Promise<MediaActionOutcome> {
@@ -153,7 +157,8 @@ export async function deliverHostedJob(
 				files.push(await downloadMedia(output, index, destination, client.fetch, signal));
 			} catch (error) {
 				throwIfAborted(signal);
-				failures.push(`  ${output.url} (${error instanceof Error ? error.message : String(error)})`);
+				const source = output.url || output.file_name || output.field || `output ${index + 1}`;
+				failures.push(`  ${source} (${error instanceof Error ? error.message : String(error)})`);
 			}
 		}
 	}
@@ -179,7 +184,7 @@ export async function deliverHostedJob(
 	const details: MediaActionDetails = {
 		files,
 		model: job.model,
-		provider: "fal",
+		provider: client.provider,
 		jobId: job.id,
 		status: job.status,
 		...(text !== undefined && { text }),
@@ -195,7 +200,7 @@ export async function deliverHostedJob(
 
 /** Fetch the model schema, bind input through `buildInput`, upload files, run and deliver the job. */
 export async function runBoundHostedJob(
-	client: MediaClient,
+	client: MediaJobClient,
 	model: string,
 	buildInput: (entry: ModelSchemaEntry) => HealResult,
 	options: BoundHostedJobOptions,

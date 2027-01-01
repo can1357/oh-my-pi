@@ -30,15 +30,19 @@ import type {
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
 } from "../../config/model-registry";
+import type { MediaHookOptions, MediaJobsDefinition, SpeechDefinition } from "../../tools/media/extension-definition";
 import { declaredTools } from "../../utils/tool-declarations";
 import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
 	MainGenerateImage,
+	MainMediaJobs,
+	MainSpeech,
 	MainStreamSimple,
 	MainWebSearch,
 	ModelRegistryProtocol,
 	WireFetchResponse,
 	WireImageOptions,
+	WireMediaOptions,
 	WireMirrorBatch,
 	WireMirrorChange,
 	WireProviderConfig,
@@ -149,6 +153,33 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 		generateImage(model, request, fetchOnWorker ? { ...options, fetch: fetchThroughWorker(fetchOnWorker) } : options);
 }
 
+/** Main side: a media hook's options with the worker's `fetch` rebuilt over the bridge. */
+function mediaOptionsOnMain({ fetchOnWorker, ...options }: WireMediaOptions): MediaHookOptions {
+	return { ...options, fetch: fetchThroughWorker(fetchOnWorker) };
+}
+
+/** Run a provider's `speech` synthesis here for a worker. */
+function speechOnMain(speech: SpeechDefinition): MainSpeech {
+	return {
+		capabilities: speech.capabilities,
+		synthesize: (model, request, options) => speech.synthesize(model, request, mediaOptionsOnMain(options)),
+	};
+}
+
+/** Run a provider's `mediaJobs` hooks here for a worker; the hooks keep their receiver. */
+function mediaJobsOnMain(jobs: MediaJobsDefinition): MainMediaJobs {
+	const wire: MainMediaJobs = {
+		models: jobs.models,
+		keyless: jobs.keyless,
+		submit: (request, options) => jobs.submit(request, mediaOptionsOnMain(options)),
+		get: (id, options) => jobs.get(id, mediaOptionsOnMain(options)),
+	};
+	if (jobs.schema) wire.schema = (model, options) => jobs.schema!(model, mediaOptionsOnMain(options));
+	if (jobs.cancel) wire.cancel = (id, options) => jobs.cancel!(id, mediaOptionsOnMain(options));
+	if (jobs.upload) wire.upload = (file, options) => jobs.upload!(file, mediaOptionsOnMain(options));
+	return wire;
+}
+
 /** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage` and `registry`. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
 	return ({ fetchOnWorker, ...params }) =>
@@ -166,6 +197,8 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		streamSimple,
 		stream,
 		generateImage,
+		speech,
+		mediaJobs,
 		webSearch,
 		discoverModels: _discover,
 		usage: _usage,
@@ -184,6 +217,8 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		});
 	}
 	if (generateImage) wire.generateImageOnMain = generateImageOnMain(generateImage);
+	if (speech) wire.speechOnMain = speechOnMain(speech);
+	if (mediaJobs) wire.mediaJobsOnMain = mediaJobsOnMain(mediaJobs);
 	if (webSearch) wire.webSearchOnMain = webSearchOnMain(webSearch, registry);
 	return wire;
 }
@@ -308,6 +343,33 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 	};
 }
 
+/** Worker side: a media hook's options with this thread's `fetch` bridged. */
+function mediaOptionsForMain({ fetch, ...options }: MediaHookOptions): WireMediaOptions {
+	return { ...options, fetchOnWorker: workerFetch(fetch) };
+}
+
+/** Worker side: a provider's `speech` that synthesizes on main. */
+function proxySpeech({ capabilities, synthesize }: MainSpeech): SpeechDefinition {
+	return {
+		capabilities,
+		synthesize: (model, request, options) => synthesize(model, request, mediaOptionsForMain(options)),
+	};
+}
+
+/** Worker side: a provider's `mediaJobs` whose hooks run on main. */
+function proxyMediaJobs(onMain: MainMediaJobs): MediaJobsDefinition {
+	const { models, keyless, schema, submit, get, cancel, upload } = onMain;
+	return {
+		models,
+		keyless,
+		submit: (request, options) => submit(request, mediaOptionsForMain(options)),
+		get: (id, options) => get(id, mediaOptionsForMain(options)),
+		...(schema && { schema: (model, options) => schema(model, mediaOptionsForMain(options)) }),
+		...(cancel && { cancel: (id, options) => cancel(id, mediaOptionsForMain(options)) }),
+		...(upload && { upload: (file, options) => upload(file, mediaOptionsForMain(options)) }),
+	};
+}
+
 /** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
 	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, ...params }) => {
@@ -317,7 +379,15 @@ function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
 }
 
 function fromWireProviderConfig(wire: WireProviderConfig): ProviderConfigInput {
-	const { streamOnMain, streamHookOnMain, generateImageOnMain, webSearchOnMain, ...rest } = wire;
+	const {
+		streamOnMain,
+		streamHookOnMain,
+		generateImageOnMain,
+		speechOnMain,
+		mediaJobsOnMain,
+		webSearchOnMain,
+		...rest
+	} = wire;
 	const config: ProviderConfigInput = rest;
 	if (streamOnMain) config.streamSimple = proxyStreamSimple(streamOnMain);
 	if (streamHookOnMain) {
@@ -325,6 +395,8 @@ function fromWireProviderConfig(wire: WireProviderConfig): ProviderConfigInput {
 		config.stream = stream;
 	}
 	if (generateImageOnMain) config.generateImage = proxyGenerateImage(generateImageOnMain);
+	if (speechOnMain) config.speech = proxySpeech(speechOnMain);
+	if (mediaJobsOnMain) config.mediaJobs = proxyMediaJobs(mediaJobsOnMain);
 	if (webSearchOnMain) config.webSearch = proxyWebSearch(webSearchOnMain);
 	return config;
 }

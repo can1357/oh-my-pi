@@ -99,6 +99,18 @@ export type {
 	ComposerRowRender,
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
+export type {
+	ExtensionMediaJob,
+	ExtensionMediaModel,
+	ExtensionMediaOutput,
+	ExtensionSpeechRequest,
+	ExtensionSpeechResult,
+	MediaHookOptions,
+	MediaJobsDefinition,
+	SpeechCapabilities,
+	SpeechDefinition,
+	SpeechOptionName,
+} from "../../tools/media/extension-definition";
 import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
@@ -2685,12 +2697,23 @@ export interface ExtensionAPI {
  * without redefining its models: they replace its request adapter, image
  * generation, grounded web search request, and roster fetch, and set KDL rule
  * directives for its models. `credentials` lends its
- * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
- * when the extension unloads.
+ * pool OAuth logins kept fresh elsewhere, beside the stored ones. `speech` and
+ * `mediaJobs` add speech synthesis and generation jobs to eval's `media`; versions
+ * without them ignore both, so check
+ * `pi.pi.ModelRegistry?.prototype.getProviderMediaJobs` first where that matters.
+ * Removed again when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "optionalRules" | "credentials"
+	| "stream"
+	| "generateImage"
+	| "speech"
+	| "mediaJobs"
+	| "webSearch"
+	| "discoverModels"
+	| "rules"
+	| "optionalRules"
+	| "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

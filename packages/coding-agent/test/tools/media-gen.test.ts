@@ -68,6 +68,27 @@ describe("media guide", () => {
 		expect(prelude(EMPTY).enabled?.()).toBe(false);
 	});
 
+	it("names no Stencil model for images and video when only an extension offers them", () => {
+		const topics = prelude({ ...EMPTY, extensionJobs: ["image", "video"] }).topics ?? {};
+		for (const [topic, action] of [
+			["image", "removeBg"],
+			["video", "lipsync"],
+		] as const) {
+			expect(topics[topic]).toContain(`media.${topic}.${action}(`);
+			expect(topics[topic]).not.toContain("fal/");
+		}
+		const besideOpenRouter = prelude({ ...EMPTY, openrouterVideo: true, extensionJobs: ["video"] }).topics?.video;
+		expect(besideOpenRouter).toContain("google/veo-3.1");
+		expect(besideOpenRouter).not.toContain("fal/");
+	});
+
+	it("keeps the guides of a Stencil session when an extension offers the same kinds", () => {
+		const alone = prelude(HOSTED).topics ?? {};
+		const both = prelude({ ...HOSTED, extensionJobs: ["image", "video", "audio", "3d"] }).topics ?? {};
+		expect(both).toEqual(alone);
+		for (const topic of ["image", "video", "audio", "mesh"]) expect(alone[topic]).toContain("fal/");
+	});
+
 	it("links every hosted namespace to instructions for each of its actions", () => {
 		const full = prelude(HOSTED);
 		const topics = getEvalDocTopics({ preludes: [full] });

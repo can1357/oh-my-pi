@@ -9,6 +9,7 @@ import meshGuide from "../../prompts/tools/media-mesh.md" with { type: "text" };
 import speechGuide from "../../prompts/tools/media-speech.md" with { type: "text" };
 import videoGuide from "../../prompts/tools/media-video.md" with { type: "text" };
 import indexGuide from "../../prompts/tools/media.md" with { type: "text" };
+import { MEDIA_KINDS } from "../../stencil/media-roster";
 import { ternShowsMedia } from "../tern-media";
 import { ToolError } from "../tool-errors";
 import { MEDIA_AUDIO_ACTIONS, runMediaAudioAction } from "./audio";
@@ -142,16 +143,28 @@ register(
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
-function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaAvailability) {
+function surface({
+	image,
+	imageEdit = image,
+	speechTts,
+	speechStt,
+	openrouterVideo,
+	kinds,
+	extensionJobs,
+}: MediaAvailability) {
+	// Only Stencil Cloud has default models for the hosted actions; an extension's run when the call or a role names one.
 	const hostedImage = kinds.includes("image");
 	const hostedVideo = kinds.includes("video");
-	const audio = kinds.includes("audio");
-	const hostedTts = kinds.includes("tts") || audio;
+	const hostedAudio = kinds.includes("audio");
+	const hostedMesh = kinds.includes("3d");
+	const extensionImage = extensionJobs?.includes("image") === true;
+	const extensionVideo = extensionJobs?.includes("video") === true;
+	const hostedTts = kinds.includes("tts") || hostedAudio;
 	const hostedStt = kinds.includes("stt");
-	const tts = speechTts.length > 0 || hostedTts;
-	const stt = speechStt.length > 0 || hostedStt;
+	const tts = speechTts.length > 0 || hostedTts || extensionJobs?.includes("tts") === true;
+	const stt = speechStt.length > 0 || hostedStt || extensionJobs?.includes("stt") === true;
 	const groups = {
-		image: hostedImage ? MEDIA_IMAGE_ACTIONS : image ? ["gen", "edit"] : [],
+		image: hostedImage || extensionImage ? MEDIA_IMAGE_ACTIONS : image ? ["gen", "edit"] : [],
 		speech: MEDIA_SPEECH_ACTIONS.filter(action => {
 			switch (action) {
 				case "speak":
@@ -161,29 +174,34 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 				case "dialogue":
 					return hostedTts;
 				case "convert":
-					return audio;
+					return hostedAudio;
 			}
 		}),
-		audio: audio ? MEDIA_AUDIO_ACTIONS : [],
-		mesh: kinds.includes("3d") ? MEDIA_MESH_ACTIONS : [],
-		video: hostedVideo ? MEDIA_VIDEO_ACTIONS : openrouterVideo ? ["gen"] : [],
-		job: kinds.length ? MEDIA_JOB_ACTIONS : [],
+		audio: hostedAudio || extensionJobs?.includes("audio") ? MEDIA_AUDIO_ACTIONS : [],
+		mesh: hostedMesh || extensionJobs?.includes("3d") ? MEDIA_MESH_ACTIONS : [],
+		video: hostedVideo || extensionVideo ? MEDIA_VIDEO_ACTIONS : openrouterVideo ? ["gen"] : [],
+		job: kinds.length || extensionJobs?.length ? MEDIA_JOB_ACTIONS : [],
 	};
 	return {
 		groups,
 		flags: {
-			image_model_required: image === "explicit" && !hostedImage,
+			image_model_required: hostedImage
+				? ""
+				: [image !== "default" && "`gen`", imageEdit !== "default" && "`edit`"].filter(Boolean).join(" and "),
 			hosted_image: hostedImage,
+			extension_image: extensionImage,
 			hosted_video: hostedVideo,
+			extension_video: extensionVideo,
 			openrouter_video: openrouterVideo,
 			tts,
 			stt,
 			hosted_tts: hostedTts,
 			hosted_stt: hostedStt,
-			hosted_audio: audio,
+			hosted_audio: hostedAudio,
+			hosted_mesh: hostedMesh,
 			speech_local: speechTts.includes("local-inference"),
 			stt_local: speechStt.includes("local-inference"),
-			kinds: kinds.join(", "),
+			kinds: MEDIA_KINDS.filter(kind => kinds.includes(kind) || extensionJobs?.includes(kind)).join(", "),
 		},
 	};
 }

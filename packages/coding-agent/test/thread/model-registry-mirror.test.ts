@@ -11,7 +11,8 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
-import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
+import type { MediaJobProbeOptions, MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
+import type { MediaHookOptions } from "../../src/tools/media/extension-definition";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
@@ -446,5 +447,89 @@ describe("worker model registry mirror", () => {
 		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
 		await flushToMirrors();
 		expect(await probe.providerModels(registry, PROVIDER)).toBe(mainProviderModels(PROVIDER));
+	});
+
+	it("keeps a worker's media job on the account that started it", async () => {
+		const calls: string[] = [];
+		const expired = new Set<string>();
+		let owner: string | undefined;
+		const call = (hook: string, { apiKey = "" }: MediaHookOptions): void => {
+			calls.push(`${hook} ${apiKey}`);
+			const account = apiKey.split(":")[0];
+			if (hook === "submit") owner = account;
+			else if (expired.has(apiKey)) throw Object.assign(new Error("expired"), { status: 401 });
+			else if (account !== owner) throw Object.assign(new Error("no such job"), { status: 404 });
+		};
+		const tokenFile = path.join(dir, "token.txt");
+		registry.registerProvider(
+			PROVIDER,
+			{
+				apiKey: `!cat ${JSON.stringify(tokenFile)}`,
+				oauth: {
+					name: "Acme",
+					login: async () => "unused",
+					refreshToken: async credentials => ({
+						...credentials,
+						access: credentials.access.replace("old", "fresh"),
+						expires: Date.now() + 3_600_000,
+					}),
+					getApiKey: credentials => credentials.access,
+				},
+				mediaJobs: {
+					models: [{ id: "clip", name: "Clip", kind: "video", inputSchema: { type: "object", properties: {} } }],
+					submit: async ({ model }, options) => {
+						call("submit", options);
+						return { id: "1", model, status: "queued" };
+					},
+					get: async (id, options) => {
+						call("get", options);
+						return { id, model: "clip", status: "running" };
+					},
+					cancel: async (id, options) => {
+						call("cancel", options);
+						return { id, model: "clip", status: "cancelled" };
+					},
+				},
+			},
+			SOURCE,
+		);
+		const id = `${PROVIDER}/1`;
+		const submitted = { model: `${PROVIDER}/clip`, input: {} };
+		const get = (options?: MediaJobProbeOptions) => probe.mediaJob(registry, "get", { id, wait: false }, options);
+
+		// A configured command, which a login and --api-key outrank later.
+		fs.writeFileSync(tokenFile, "one:1");
+		expect(await probe.mediaJob(registry, "submit", submitted)).toMatchObject({ jobId: id });
+		await authStorage.credentials.set(
+			PROVIDER,
+			["a", "b"].map(name => ({
+				type: "oauth" as const,
+				access: `${name}:old`,
+				refresh: name,
+				expires: Date.now() + 3_600_000,
+				accountId: name,
+			})),
+		);
+		authStorage.keys.setRuntime(PROVIDER, "late");
+		fs.writeFileSync(tokenFile, "one:2");
+		expired.add("one:1");
+		expect(await get()).toMatchObject({ status: "running" });
+		expect(calls.splice(0)).toEqual(["submit one:1", "get one:1", "get one:2"]);
+
+		// A login, in a session limited to it while --api-key is set.
+		const only = { provider: PROVIDER, identityKeys: ["account:b"] };
+		expect(await probe.mediaJob(registry, "submit", submitted, { only })).toMatchObject({ jobId: id });
+		expired.add("b:old");
+		expect(await get({ only })).toMatchObject({ status: "running" });
+		expect(await probe.mediaJob(registry, "cancel", { id }, { only })).toMatchObject({ status: "cancelled" });
+		expect(calls.splice(0)).toEqual(["submit b:old", "get b:old", "get b:fresh", "cancel b:fresh"]);
+		expect(await get({ forget: true })).toMatchObject({ status: "running" });
+		expect(calls.splice(0).at(-1)).toBe("get b:fresh");
+
+		const row = authStorage.credentials
+			.list(PROVIDER)
+			.find(({ credential }) => credential.type === "oauth" && credential.accountId === "b");
+		await authStorage.credentials.removeById(PROVIDER, row!.id);
+		expect(await get()).toMatchObject({ error: "JobAccountGoneError", message: expect.stringContaining(id) });
 	});
 });

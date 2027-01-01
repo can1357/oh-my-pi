@@ -7,7 +7,7 @@ import { scheduler } from "node:timers/promises";
 import type { FetchImpl, ImageContent } from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
-import type { MediaClient, MediaOutput } from "../stencil/media-client";
+import type { MediaJobClient, MediaOutput } from "../stencil/media-client";
 import { resizeImage } from "../utils/image-resize";
 import {
 	generatedMediaExtension,
@@ -59,7 +59,7 @@ function keyOfPath(path: string): string {
  */
 export async function resolveMediaInput(
 	input: Record<string, unknown>,
-	client: MediaClient,
+	client: MediaJobClient,
 	cwd: string,
 	signal?: AbortSignal,
 	fileFields?: ReadonlyMap<string, FileFieldPolicy>,
@@ -274,6 +274,17 @@ export async function downloadMedia(
 	fetchImpl: FetchImpl,
 	signal?: AbortSignal,
 ): Promise<SavedMedia> {
+	const { data } = output;
+	if (data) {
+		const contentType = output.content_type || mediaInputMime(data.subarray(0, MEDIA_SNIFF_BYTES), "");
+		const file = await destination(outputStem(output, index), index, outputExtension(output, contentType));
+		return {
+			path: file,
+			size: await streamToFile([data], file),
+			...(contentType && { contentType }),
+			...(output.field && { field: output.field }),
+		};
+	}
 	for (let attempt = 1; ; attempt++) {
 		try {
 			const response = await fetchImpl(output.url, { signal });
@@ -294,7 +305,7 @@ export async function downloadMedia(
 	}
 }
 
-async function streamToFile(body: ReadableStream<Uint8Array>, file: string): Promise<number> {
+async function streamToFile(body: ReadableStream<Uint8Array> | readonly Uint8Array[], file: string): Promise<number> {
 	assertNotHeldOpen(file);
 	await fs.mkdir(path.dirname(file), { recursive: true });
 	const part = `${file}.${crypto.randomUUID().slice(0, 8)}.part`;

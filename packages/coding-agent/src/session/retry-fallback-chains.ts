@@ -13,7 +13,8 @@ import {
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
 } from "../config/model-resolver";
-import { getRoleInfo, isKindRole } from "../config/model-roles";
+import { getRoleInfo, isKindRole, isMediaJobRole } from "../config/model-roles";
+import { mediaMatchPreferences, readMediaSelector } from "../config/media-roles";
 
 import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -289,7 +290,7 @@ function providerScopedPool(
  */
 export function validateRetryFallbackChains(
 	settings: Settings,
-	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels">,
+	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels" | "getProviderMediaJobs">,
 	warn: (message: string) => void,
 	options: { isDiscoveryPending?: (provider: string) => boolean } = {},
 ): void {
@@ -329,26 +330,45 @@ export function validateRetryFallbackChains(
 			report(`Fallback chain for ${keyKind} '${key}' must be an array of selector strings.`);
 			continue;
 		}
+		if (key === "imageEdit" && chain.length > 0 && !settings.getModelRole(key)?.trim()) {
+			report(
+				"retry.fallbackChains.imageEdit is ignored while modelRoles.imageEdit is unset: edits use the image role and its chain.",
+			);
+		}
 		// Compatibility is a catalog property, independent of credentials and enabled providers.
 		const kindRole = keyKind === "role" && isKindRole(key) ? getRoleInfo(key, settings) : undefined;
+		// Media roles also take the job models of extensions and Stencil Cloud, which are no catalog rows.
+		const mediaRole = keyKind === "role" && (isMediaJobRole(key) || (kindRole && key !== "web" && key !== "judge"));
+		const isMediaJob = (pattern: string): boolean => {
+			const named = readMediaSelector(modelRegistry, pattern);
+			if (named.kind !== "job") return named.kind === "hosted";
+			const { jobs, id } = named.target;
+			return !!jobs.schema || jobs.models.some(model => model.id === id);
+		};
 		// Provider-qualified selectors are checked against their providers' slices
 		// first; the full catalog (expensive to compose) only backs a failed check,
 		// so warnings are unchanged while the happy path stays cheap.
 		let kindRoleCatalog: Model[] | undefined;
-		const resolvesForKindRole = (selectorStr: string, pool: Model[] | undefined): boolean =>
+		// `video` is also a name for a chat role, so what is no video model still gets the chat checks below.
+		const isVideo = key === "video";
+		const catalogRole = isVideo ? getRoleInfo(key, settings) : kindRole;
+		const matchPreferences = isVideo ? mediaMatchPreferences(modelRegistry) : undefined;
+		const resolvesInCatalog = (selectorStr: string, pool: Model[] | undefined): boolean =>
 			pool !== undefined &&
-			kindRole !== undefined &&
-			resolveModelRoleValue(selectorStr, pool.filter(kindRole.accepts), { settings }).model !== undefined;
+			catalogRole !== undefined &&
+			resolveModelRoleValue(selectorStr, pool.filter(catalogRole.accepts), { settings, matchPreferences }).model !==
+				undefined;
 		for (const selectorStr of chain) {
 			if (typeof selectorStr !== "string") {
 				report(`Fallback chain for ${keyKind} '${key}' contains a non-string selector.`);
 				continue;
 			}
-			if (kindRole) {
+			if (mediaRole && resolveConfiguredModelPatterns(selectorStr, settings).some(isMediaJob)) continue;
+			if (catalogRole) {
 				const patterns = resolveConfiguredModelPatterns(selectorStr, settings);
-				if (resolvesForKindRole(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
+				if (resolvesInCatalog(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
 				kindRoleCatalog ??= modelRegistry.getAll("all");
-				if (resolvesForKindRole(selectorStr, kindRoleCatalog)) continue;
+				if (resolvesInCatalog(selectorStr, kindRoleCatalog)) continue;
 
 				const pending =
 					patterns.length > 0 &&
@@ -356,10 +376,11 @@ export function validateRetryFallbackChains(
 						const parsed = parseRetryFallbackSelector(pattern, modelRegistry);
 						return parsed ? isDiscoveryPending(parsed.provider) : false;
 					});
-				if (!pending) {
+				if (pending) continue;
+				if (kindRole) {
 					report(`Fallback chain for role '${key}' does not resolve to a compatible model: ${selectorStr}`);
+					continue;
 				}
-				continue;
 			}
 			if (isRetryFallbackWildcardKey(selectorStr)) {
 				const { provider } = parseRetryFallbackWildcard(selectorStr, candidate =>

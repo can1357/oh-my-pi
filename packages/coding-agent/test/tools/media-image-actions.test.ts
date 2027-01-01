@@ -8,6 +8,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
+import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import { type MediaImageAction, runMediaImageAction } from "@oh-my-pi/pi-coding-agent/tools/media/image";
 import type {
 	MediaActionDetails,
@@ -1292,6 +1294,186 @@ describe("media.image schema edge cases", () => {
 	});
 });
 
+describe("media.image extension providers", () => {
+	const EXTENSION_ONLY: MediaAvailability = { ...NONE, extensionJobs: ["image"] };
+	const STILL_SCHEMA = obj([], { prompt: STR, image_url: STR });
+	let jobs: Array<{ model: string; input: Record<string, unknown> }>;
+
+	beforeEach(() => {
+		jobs = [];
+	});
+
+	/** A session with a Stencil login and the extension provider `acme`, whose jobs finish at once. */
+	async function extensionContext(settings: Settings, apiKey: string | undefined = "sk-acme"): Promise<MediaContext> {
+		const ctx = await hostedContext();
+		const mediaJobs: MediaJobsDefinition = {
+			models: [{ id: "still", name: "Still", kind: "image", inputSchema: STILL_SCHEMA }],
+			submit: async ({ model, input }) => {
+				jobs.push({ model, input });
+				return {
+					id: "7",
+					model,
+					status: "succeeded",
+					outputs: [{ data: PNG_BYTES, contentType: "image/png", field: "images[0]" }],
+				};
+			},
+			get: async () => {
+				throw new Error("the job had already finished");
+			},
+		};
+		ctx.modelRegistry.registerProvider("acme", { ...(apiKey && { apiKey }), mediaJobs });
+		return { ...ctx, settings };
+	}
+
+	const outputPath = () => path.join(dir.path(), "still.png");
+
+	it("generates and edits with the role's model without a Stencil login", async () => {
+		const ctx = await extensionContext(imageRole("acme", "still"));
+		const result = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, EXTENSION_ONLY, ctx);
+		expect(result.details).toMatchObject({ provider: "acme", model: "acme/still", jobId: "acme/7" });
+		expect(result.details.files[0]).toMatchObject({ path: outputPath(), width: 4, height: 4 });
+		await runImage(
+			"edit",
+			{ images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() },
+			EXTENSION_ONLY,
+			ctx,
+		);
+		expect(jobs).toEqual([
+			{ model: "still", input: { prompt: "a fox" } },
+			{ model: "still", input: { prompt: "make it blue", image_url: URL_IMAGE } },
+		]);
+		expect(seen).toHaveLength(0);
+	});
+
+	it("moves from failing catalog models to the entry the role lists next", async () => {
+		const models = ["first", "second"].map(name => catalogModel(name, "picture", "openai-images"));
+		const requests: string[] = [];
+		const { modelRegistry } = await extensionContext(Settings.isolated());
+		const ctx = roleContext(
+			Settings.isolated({
+				modelRoles: { image: "first/picture" },
+				"retry.fallbackChains": { image: ["second/picture", "acme/still"] },
+			}),
+			models,
+			async input => {
+				requests.push(new URL(String(input)).hostname);
+				return new Response("overloaded", { status: 503 });
+			},
+		);
+		ctx.modelRegistry.registerProvider("acme", {
+			apiKey: "sk-acme",
+			mediaJobs: modelRegistry.getProviderMediaJobs("acme"),
+		});
+		const available: MediaAvailability = { ...ROLE_ONLY, extensionJobs: ["image"] };
+		const result = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, available, ctx);
+		expect(result.details.model).toBe("acme/still");
+		expect([...new Set(requests)]).toEqual(["first.example", "second.example"]);
+		expect(jobs).toHaveLength(1);
+	});
+
+	it("uses a job model in the image chain while both image roles are unset", async () => {
+		const ctx = await extensionContext(Settings.isolated({ "retry.fallbackChains": { image: ["acme/still"] } }));
+		const available: MediaAvailability = { ...HOSTED_ONLY, extensionJobs: ["image"] };
+		const gen = await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, available, ctx);
+		const edit = await runImage(
+			"edit",
+			{ images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() },
+			available,
+			ctx,
+		);
+		expect([gen.details.model, edit.details.model]).toEqual(["acme/still", "acme/still"]);
+		expect(jobs).toHaveLength(2);
+		expect(seen).toHaveLength(0);
+	});
+
+	it("lets an explicit model win over the role in both directions", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+		const params = { prompt: "a fox", outputPath: outputPath() };
+		const extensionRole = await extensionContext(imageRole("acme", "still"));
+		await runImage("gen", { ...params, model: "fal/flux-2-pro" }, HOSTED_ONLY, extensionRole);
+		expect(submitted()?.model).toBe("fal/flux-2-pro");
+		expect(jobs).toHaveLength(0);
+
+		seen = [];
+		const hostedRole = await extensionContext(imageRole("stencil", "fal/flux-2-pro"));
+		await runImage("gen", { ...params, model: "acme/still" }, HOSTED_ONLY, hostedRole);
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+	});
+
+	it("keeps the role away from masked edits and other actions, which take an explicit extension model", async () => {
+		useSchema(
+			"fal/flux-pro/v1/fill",
+			obj(["prompt", "image_url", "mask_url"], { prompt: STR, image_url: STR, mask_url: STR }),
+		);
+		const ctx = await extensionContext(
+			Settings.isolated({ modelRoles: { image: "acme/still", imageEdit: "acme/still" } }),
+		);
+		await runImage(
+			"edit",
+			{ images: [URL_IMAGE], mask: MASK_URL, prompt: "grass", outputPath: outputPath() },
+			HOSTED_ONLY,
+			ctx,
+		);
+		expect(submitted()?.model).toBe("fal/flux-pro/v1/fill");
+		expect(jobs).toHaveLength(0);
+
+		const removeBg = { image: URL_IMAGE, outputPath: outputPath() };
+		await expect(runImage("removeBg", removeBg, EXTENSION_ONLY, ctx)).rejects.toThrow(/Stencil Cloud/);
+		await runImage("removeBg", { ...removeBg, model: "acme/still" }, EXTENSION_ONLY, ctx);
+		expect(jobs.map(job => job.input.image_url)).toEqual([URL_IMAGE]);
+	});
+
+	it("edits with the first entry of the imageEdit role that can run, never with the image role", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+		const settings = Settings.isolated({
+			modelRoles: { image: "stencil/fal/flux-2-pro", imageEdit: "acme/missing" },
+			"retry.fallbackChains": { imageEdit: ["acme/still"] },
+		});
+		const edit = { images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() };
+		await runImage("edit", edit, HOSTED_ONLY, await extensionContext(settings));
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+
+		await expect(runImage("edit", edit, HOSTED_ONLY, await extensionContext(settings, ""))).rejects.toThrow(/acme/);
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+
+		await runImage(
+			"gen",
+			{ prompt: "a fox", outputPath: outputPath() },
+			HOSTED_ONLY,
+			await extensionContext(settings),
+		);
+		expect(jobs).toHaveLength(1);
+		expect(submitted()?.model).toBe("fal/flux-2-pro");
+	});
+
+	it("does not use a hosted default when the extension model of the role cannot run", async () => {
+		const noKey = await extensionContext(imageRole("acme", "still"), "");
+		await expect(runImage("gen", { prompt: "a fox" }, HOSTED_ONLY, noKey)).rejects.toThrow(/acme has no credential/);
+		expect(jobs).toHaveLength(0);
+		expect(seen).toHaveLength(0);
+	});
+
+	it.each([
+		["openai", "gpt-image-2"],
+		["stencil", "retired-image"],
+	])(
+		"uses the hosted default when the role names only the catalog model %s/%s, which cannot run",
+		async (provider, id) => {
+			useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+			const settings = Settings.isolated({
+				modelRoles: { image: `${provider}/${id}` },
+				"retry.fallbackChains": { image: [] },
+			});
+			const ctx = { ...(await hostedContext()), settings };
+			await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, HOSTED_ONLY, ctx);
+			expect(submitted()?.model).toBe("fal/flux-2-pro");
+		},
+	);
+});
+
 describe("media.image role-based providers", () => {
 	function imageJsonResponse(count = 1): Response {
 		return new Response(
@@ -1397,6 +1579,61 @@ describe("media.image role-based providers", () => {
 			expect(path.dirname(file.path)).toBe(path.join(dir.path(), "frames"));
 			expect(await Bun.file(file.path).exists()).toBe(true);
 		}
+	});
+
+	describe("with an imageEdit role", () => {
+		const models = [
+			catalogModel("maker", "picture", "openai-images"),
+			catalogModel("editor", "retouch", "openai-images"),
+			catalogModel("talker", "talk", "ollama-chat", "chat"),
+		];
+		const EDIT = { images: `data:image/png;base64,${PNG_BASE64}`, prompt: "make it blue" };
+
+		/** Runs each action with `modelRoles`; the hosts that got a request, and the guide of the session. */
+		async function hosts(
+			modelRoles: Record<string, string>,
+			runs: Array<["gen" | "edit", string?]>,
+			fallbackChains: Record<string, string[]> = {},
+		) {
+			const requested: string[] = [];
+			const settings = Settings.isolated({ modelRoles, "retry.fallbackChains": fallbackChains });
+			const ctx = roleContext(settings, models, async input => {
+				requested.push(new URL(String(input)).hostname);
+				return imageJsonResponse();
+			});
+			const available = mediaAvailability(ctx.settings!, ctx.modelRegistry, undefined, []);
+			for (const [action, model] of runs) {
+				const outputPath = path.join(dir.path(), "out.png");
+				const params = action === "gen" ? { prompt: "a fox" } : EDIT;
+				await runImage(action, { ...params, model, outputPath }, available, ctx);
+			}
+			return { requested, available, ctx };
+		}
+
+		it("edits with imageEdit and generates with image", async () => {
+			const roles = { image: "maker/picture", imageEdit: "editor/retouch" };
+			const { requested } = await hosts(roles, [["gen"], ["edit"], ["edit", "maker/picture"]]);
+			expect(requested).toEqual(["maker.example", "editor.example", "maker.example"]);
+		});
+
+		it.each<{ imageEdit?: string; default?: string; chain?: string[] }>([
+			{},
+			{ imageEdit: "talker/talk" },
+			{ imageEdit: "talker/talk", chain: ["editor/retouch"] },
+			{ imageEdit: "@task" },
+			{ imageEdit: "@vision", default: "talker/talk" },
+			{ imageEdit: "@smol:high" },
+		])("edits with image when imageEdit is %p", async ({ chain, ...extra }) => {
+			const roles = { image: "maker/picture", ...extra };
+			const { requested } = await hosts(roles, [["gen"], ["edit"]], chain && { imageEdit: chain });
+			expect(requested).toEqual(["maker.example", "maker.example"]);
+		});
+
+		it("needs a model only for gen when just imageEdit is set", async () => {
+			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, [["edit"]]);
+			expect(requested).toEqual(["editor.example"]);
+			await expect(runImage("gen", { prompt: "a fox" }, available, ctx)).rejects.toThrow(/pass `model`/);
+		});
 	});
 
 	it("requires a prompt on role-based edits", async () => {

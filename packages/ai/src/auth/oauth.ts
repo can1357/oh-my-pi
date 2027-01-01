@@ -16,6 +16,7 @@ import type {
 	AuthApiKeyOptions,
 	AuthCredentialSnapshotEntry,
 	OAuthAccess,
+	OAuthAccessByIdOptions,
 	OAuthAccessResolution,
 	OAuthAccountIdentity,
 	OAuthAccountSummary,
@@ -349,14 +350,14 @@ export class OAuthAccounts implements OAuthApi {
 	 * for operations whose provenance and policy boundary are tied to one workspace.
 	 *
 	 * Returns `undefined` when the row does not exist for `provider` or an
-	 * explicit runtime/config API-key override suppresses OAuth.
+	 * explicit runtime/config API-key override suppresses OAuth and `ignoreOverrides` is not set.
 	 */
 	async accessById(
 		provider: string,
 		credentialId: number,
-		options?: AuthApiKeyOptions,
+		options?: OAuthAccessByIdOptions,
 	): Promise<OAuthAccessResolution | undefined> {
-		if (this.#deps.overrides.has(provider)) {
+		if (!options?.ignoreOverrides && this.#deps.overrides.has(provider)) {
 			return undefined;
 		}
 		const selection = this.#getStoredOAuthSelections(provider).find(

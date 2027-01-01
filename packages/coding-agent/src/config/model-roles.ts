@@ -5,6 +5,7 @@
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	KIND_ROLE_IDS,
+	MEDIA_JOB_ROLE_IDS,
 	MODEL_ROLE_IDS,
 	type ModelBrowserRegistry,
 	type ModelRole,
@@ -53,6 +54,11 @@ function acceptsJudge(model: Model): boolean {
 	return kind === "judge" || kind === "tiny" || kind === "chat";
 }
 
+/** A role whose models are media jobs, not catalog rows: the browser has nothing to list, so config.yml sets it. */
+function mediaJobRole(tag: string, name: string): ModelRoleInfo {
+	return { tag, name, color: "accent", section: "kind", hidden: true, accepts: () => false };
+}
+
 export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	default: { tag: "DEFAULT", name: "Default", color: "success", section: "chat", accepts: acceptsChat },
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
@@ -72,6 +78,14 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "image",
 	},
+	// The catalog does not say which image models can edit, so this lists what `image` does.
+	imageEdit: {
+		tag: "IMAGE EDIT",
+		name: "Image editing",
+		color: "accent",
+		section: "kind",
+		accepts: model => modelKind(model) === "image",
+	},
 	web: { tag: "WEB", name: "Web search", color: "success", section: "kind", accepts: acceptsWeb },
 	speech: {
 		tag: "SPEECH",
@@ -87,6 +101,17 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "stt",
 	},
+	video: {
+		tag: "VIDEO",
+		name: "Video generation",
+		color: "accent",
+		section: "kind",
+		accepts: model => modelKind(model) === "video",
+	},
+	videoEdit: mediaJobRole("VIDEO EDIT", "Video editing"),
+	music: mediaJobRole("MUSIC", "Music"),
+	sfx: mediaJobRole("SFX", "Sound effects"),
+	mesh: mediaJobRole("MESH", "3D generation"),
 	judge: { tag: "JUDGE", name: "Judge", color: "muted", section: "kind", accepts: acceptsJudge },
 };
 
@@ -95,6 +120,11 @@ export type RoleInfo = ModelRoleInfo;
 /** Whether a role belongs to the non-chat model-kind section. */
 export function isKindRole(role: string): boolean {
 	return KIND_ROLE_IDS.some(id => id === role);
+}
+
+/** Whether a role selects the model of a `media` generation action, unless the user has the name for chat models. */
+export function isMediaJobRole(role: string): boolean {
+	return MEDIA_JOB_ROLE_IDS.some(id => id === role);
 }
 
 function isModelRole(role: string): role is ModelRole {
@@ -144,7 +174,15 @@ export function getKnownRoleIds(settings: Settings): string[] {
  * Configured metadata overrides built-in defaults when present.
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
-	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	return describeRole(role, settings, isModelRole(role) ? MODEL_ROLES[role] : undefined);
+}
+
+/** {@link getRoleInfo} of a role the user defined, even under a built-in name. */
+export function getCustomRoleInfo(role: string, settings: Settings): RoleInfo {
+	return describeRole(role, settings, undefined);
+}
+
+function describeRole(role: string, settings: Settings, builtIn: RoleInfo | undefined): RoleInfo {
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 
@@ -153,7 +191,7 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 			tag: builtIn?.tag,
 			name: configured.name || builtIn?.name || role,
 			color: configured.color && isForegroundKey(configured.color) ? configured.color : builtIn?.color,
-			hidden: configured.hidden,
+			hidden: builtIn?.hidden || configured.hidden,
 			accepts: builtIn?.accepts ?? acceptsChat,
 			section: builtIn?.section ?? "chat",
 		};

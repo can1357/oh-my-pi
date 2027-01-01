@@ -5,7 +5,11 @@ import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-a
 import type { ModelRegistry } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { Settings } from "../../src/config/settings";
+import { SessionManager } from "../../src/session/session-manager";
 import { authService } from "../../src/thread/services/auth";
+import { runMediaJobAction } from "../../src/tools/media/job";
+import { jobAccounts } from "../../src/tools/media/job-account";
 import { type FetchSeen, scriptedFetch } from "./model-registry-mirror-fetch";
 
 /** What a worker-side stream through a mirrored custom API delivered. */
@@ -16,6 +20,13 @@ export interface StreamRecord {
 	errorMessage: string | undefined;
 	/** Requests the stream's `fetch` override served (empty without one). */
 	fetched: FetchSeen[];
+}
+
+export interface MediaJobProbeOptions {
+	/** Limits the session to these logins. */
+	only?: { provider: string; identityKeys: string[] };
+	/** Drops what the thread knows about its earlier jobs. */
+	forget?: boolean;
 }
 
 /** Worker-side reads and calls on a decoded registry mirror; each crosses to main as an async function. */
@@ -52,6 +63,15 @@ export interface MirrorProbe {
 	hydrateCredentialScopedModelCaches(registry: ModelRegistry, providers?: readonly string[]): Promise<void>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
+	/**
+	 * Runs one `media.job` action in this thread. Returns its details, or the name and message of its error.
+	 */
+	mediaJob(
+		registry: ModelRegistry,
+		action: string,
+		params: Record<string, unknown>,
+		options?: MediaJobProbeOptions,
+	): Promise<Record<string, unknown>>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -160,6 +180,19 @@ const probe: MirrorProbe = {
 			"worker-local-extension",
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
+	},
+	mediaJob: async (modelRegistry, action, params, { only, forget } = {}) => {
+		const sessionManager = SessionManager.inMemory();
+		if (only) {
+			modelRegistry.authStorage.sessions.restrict(only.provider, sessionManager.getSessionId(), only.identityKeys);
+		}
+		if (forget) jobAccounts(modelRegistry.authStorage).clear();
+		const ctx = { sessionManager, modelRegistry, model: undefined, settings: Settings.isolated() };
+		try {
+			return (await runMediaJobAction(action, params, ctx)).details ?? {};
+		} catch (error) {
+			return error instanceof Error ? { error: error.name, message: error.message } : { error: String(error) };
+		}
 	},
 };
 

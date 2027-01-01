@@ -957,7 +957,7 @@ export class SelectorController {
 		if (signal.aborted) return;
 		const viewed = this.ctx.viewSession;
 		await prewarmModelPicker({
-			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
+			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model), registry),
 			registry,
 			scopedModels: this.ctx.session.scopedModels.map(entry => entry.model),
 			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
@@ -1080,8 +1080,10 @@ export class SelectorController {
 				release();
 			}
 		};
-		const source = createModelBrowserSource(this.ctx.settings, model =>
-			targets && targets.length > 1 ? undefined : viewed.effectiveServiceTier(model),
+		const source = createModelBrowserSource(
+			this.ctx.settings,
+			model => (targets && targets.length > 1 ? undefined : viewed.effectiveServiceTier(model)),
+			viewed.modelRegistry,
 		);
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
@@ -1220,7 +1222,11 @@ export class SelectorController {
 			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
-		const source = createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model));
+		const source = createModelBrowserSource(
+			this.ctx.settings,
+			model => this.ctx.session.effectiveServiceTier(model),
+			this.ctx.session.modelRegistry,
+		);
 		const roleLabel = (role: string): string => {
 			const info = source.getRoleInfo(role);
 			return info.tag ?? info.name;

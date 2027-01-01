@@ -146,10 +146,13 @@ Specialized capability roles route non-chat models (they accept matching model k
 
 | Role | What routes to it |
 |---|---|
-| `image` | Image generation models. |
+| `image` | Image generation models. They also edit images while `imageEdit` is unset. |
+| `imageEdit` | Image generation models that edit images. |
 | `web` | Web search engines and search-capable models. |
 | `speech` | Text-to-speech (`tts`) models. |
 | `dictation` | Speech-to-text (`stt`) models. |
+| `video` | Video generation models. |
+| `videoEdit`, `music`, `sfx`, `mesh` | Media jobs for video editing, music, sound effects and 3D models. Set them in `config.yml`; `/model` does not list them. |
 | `judge` | Fast yes/no judgment models used by `find`, tool interceptor rules, and `eval` `judge()`. |
 
 Extensions and custom subagents can also introduce custom role names. A custom role appears in `/model` once referenced in `modelRoles`, `cycleOrder`, or `modelTags`.

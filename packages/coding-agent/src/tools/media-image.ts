@@ -209,6 +209,7 @@ export function imageAvailability(
 	settingsInstance: Settings,
 	registry: ModelRegistry,
 	sessionModel: Model | undefined,
+	role: "image" | "imageEdit" = "image",
 ): "default" | "explicit" | undefined {
 	const offline = cfgOffline.get(settingsInstance);
 	const usable = (model: Model): boolean => {
@@ -219,7 +220,7 @@ export function imageAvailability(
 		return model.hostedImage !== undefined || resolveHostedImageCarrier(registry, model, sessionModel) !== undefined;
 	};
 	const pool = roleCandidatePool("image", settingsInstance, registry);
-	const defaults = defaultImageCandidates(resolveRoleChain("image", settingsInstance, pool), sessionModel, pool);
+	const defaults = defaultImageCandidates(resolveRoleChain(role, settingsInstance, pool), sessionModel, pool);
 	if (defaults.some(usable)) return "default";
 	return pool.some(usable) ? "explicit" : undefined;
 }
@@ -362,6 +363,7 @@ export function generateImageMedia(
 	params: ImageParams,
 	ctx: MediaContext,
 	signal: AbortSignal | undefined,
+	role = "image",
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -375,7 +377,7 @@ export function generateImageMedia(
 			if (!selected) throw new Error(`Image model selector did not match an available image model: ${params.model}`);
 			candidates = [selected];
 		} else {
-			candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
+			candidates = defaultImageCandidates(resolveRoleChain(role, effectiveSettings, pool), ctx.model, pool);
 		}
 
 		const failures: ProviderHttpError[] = [];
@@ -442,7 +444,7 @@ export function generateImageMedia(
 			// read-only; the session manager behind it journals, a worker child's snapshot view is skipped.
 			const journal = journalCompletion(ctx.sessionManager, {
 				purpose: "image-gen",
-				role: "image",
+				role,
 				usageOnly: true,
 			});
 			try {

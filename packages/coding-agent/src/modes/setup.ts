@@ -80,7 +80,11 @@ const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 
 /** Bind application preferences and runtime effects to the setup presentation. */
 export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
-	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
+	const modelSource = createModelBrowserSource(
+		ctx.settings,
+		model => ctx.session.effectiveServiceTier(model),
+		ctx.session.modelRegistry,
+	);
 	const configuredLook = (): ThemeLook => ({
 		theme: getCurrentThemeName() ?? "dark",
 		symbols: cfgSymbolPreset.get(ctx.settings) as GlyphPreset,
