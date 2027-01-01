@@ -6,6 +6,14 @@
 
 - A Vertex request to a fixed-host URL with only `{project}` in its template is no longer refused when `GOOGLE_VERTEX_LOCATION` is malformed; the location is checked only when the `{location}-aiplatform` host is expanded
 
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
+- Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

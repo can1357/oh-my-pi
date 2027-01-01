@@ -63,10 +63,13 @@ export const cfgSessionWorktreeScope = register({
 });
 
 // Power assertions: macOS IOKit, Linux login1/ScreenSaver, Windows execution state.
+export const SLEEP_PREVENTION_MODES = ["off", "idle", "display", "system"] as const;
+export type SleepPreventionMode = (typeof SLEEP_PREVENTION_MODES)[number];
+
 export const cfgPowerSleepPrevention = register({
 	id: "power.sleepPrevention",
 	type: "enum",
-	values: ["off", "idle", "display", "system"] as const,
+	values: SLEEP_PREVENTION_MODES,
 	default: "idle",
 	ui: {
 		tab: "interaction",
