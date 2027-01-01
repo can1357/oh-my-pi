@@ -899,7 +899,7 @@ function instrumentBindingAssignments(code: string, ast: ParsedProgram, names: r
  *
  *   const x = 1;             -> var x = 1;
  *   let { a, b } = obj;      -> var { a, b } = obj;
- *   class Foo extends Bar {} -> var Foo = class extends Bar {};
+ *   class Foo extends Bar {} -> var Foo = class Foo extends Bar {};
  *
  * When the source must run inside the async wrapper (top-level `await`) or begins with a
  * `"use strict"` directive, `var` and function declarations stay scoped to the cell instead
@@ -982,7 +982,7 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 			const idEndInSegment = id.end - node.start;
 			const tail = segment.slice(idEndInSegment);
 			const hasTrailingSemi = segment.endsWith(";");
-			replacement = `var ${id.name} = class${tail}${hasTrailingSemi ? "" : ";"}`;
+			replacement = `var ${id.name} = class ${id.name}${tail}${hasTrailingSemi ? "" : ";"}`;
 		}
 		result = result.slice(0, node.start) + replacement + result.slice(node.end);
 	}
