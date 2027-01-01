@@ -2052,6 +2052,29 @@ func (v *CacheWarmingMode) UnmarshalJSON(data []byte) error {
 	return unknownValue("CacheWarmingMode", s)
 }
 
+// Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.
+type SleepPreventionMode string
+
+const (
+	SleepPreventionModeOff     SleepPreventionMode = "off"
+	SleepPreventionModeIdle    SleepPreventionMode = "idle"
+	SleepPreventionModeDisplay SleepPreventionMode = "display"
+	SleepPreventionModeSystem  SleepPreventionMode = "system"
+)
+
+func (v *SleepPreventionMode) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SleepPreventionMode")
+	if err != nil {
+		return err
+	}
+	switch value := SleepPreventionMode(s); value {
+	case SleepPreventionModeOff, SleepPreventionModeIdle, SleepPreventionModeDisplay, SleepPreventionModeSystem:
+		*v = value
+		return nil
+	}
+	return unknownValue("SleepPreventionMode", s)
+}
+
 // `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.
 type MessageUpdates string
 
@@ -2831,12 +2854,14 @@ func (v *AdvisorModel) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// One configured advisor: its name, runtime status, and resolved model.
+// One configured advisor: its name, runtime status, resolved model, and whether it is reviewing.
 type AdvisorInfo struct {
 	Name   string        `json:"name"`
 	Status AdvisorStatus `json:"status"`
 	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
 	Model *AdvisorModel `json:"model,omitempty"`
+	// A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.
+	Reviewing bool `json:"reviewing"`
 }
 
 func (v *AdvisorInfo) UnmarshalJSON(data []byte) error {
@@ -2849,6 +2874,7 @@ func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("name", &out.Name)
 	d.required("status", &out.Status)
 	d.optional("model", &out.Model)
+	d.defaulted("reviewing", &out.Reviewing, `false`)
 	if d.err != nil {
 		return d.err
 	}
@@ -2908,6 +2934,8 @@ type SessionState struct {
 	ComputerActive bool `json:"computerActive"`
 	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	DictationAvailable bool `json:"dictationAvailable"`
+	// Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	SleepPrevention *SleepPreventionMode `json:"sleepPrevention,omitempty"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2941,6 +2969,8 @@ type SessionState struct {
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
 	Loop *LoopState `json:"loop"`
+	// The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.
+	Paused bool `json:"paused"`
 }
 
 func (v *SessionState) UnmarshalJSON(data []byte) error {
@@ -2971,6 +3001,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
 	d.defaulted("dictationAvailable", &out.DictationAvailable, `false`)
+	d.optional("sleepPrevention", &out.SleepPrevention)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
@@ -2992,6 +3023,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("compactionBoundaries", &out.CompactionBoundaries, `null`)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
+	d.defaulted("paused", &out.Paused, `false`)
 	if d.err != nil {
 		return d.err
 	}
@@ -3684,6 +3716,152 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ForgeItemFilter string
+
+const (
+	ForgeItemFilterOpen ForgeItemFilter = "open"
+	ForgeItemFilterAll  ForgeItemFilter = "all"
+)
+
+func (v *ForgeItemFilter) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemFilter")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemFilter(s); value {
+	case ForgeItemFilterOpen, ForgeItemFilterAll:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemFilter", s)
+}
+
+// `pr` on GitHub, `mr` on GitLab, `issue` on both.
+type ForgeItemKind string
+
+const (
+	ForgeItemKindPr    ForgeItemKind = "pr"
+	ForgeItemKindMr    ForgeItemKind = "mr"
+	ForgeItemKindIssue ForgeItemKind = "issue"
+)
+
+func (v *ForgeItemKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemKind")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemKind(s); value {
+	case ForgeItemKindPr, ForgeItemKindMr, ForgeItemKindIssue:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemKind", s)
+}
+
+type ForgeItemState string
+
+const (
+	ForgeItemStateOpen   ForgeItemState = "open"
+	ForgeItemStateClosed ForgeItemState = "closed"
+	ForgeItemStateMerged ForgeItemState = "merged"
+)
+
+func (v *ForgeItemState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemState")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemState(s); value {
+	case ForgeItemStateOpen, ForgeItemStateClosed, ForgeItemStateMerged:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemState", s)
+}
+
+type Forge string
+
+const (
+	ForgeGithub Forge = "github"
+	ForgeGitlab Forge = "gitlab"
+)
+
+func (v *Forge) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "Forge")
+	if err != nil {
+		return err
+	}
+	switch value := Forge(s); value {
+	case ForgeGithub, ForgeGitlab:
+		*v = value
+		return nil
+	}
+	return unknownValue("Forge", s)
+}
+
+// One issue, pull request or merge request.
+type ForgeItem struct {
+	Kind    ForgeItemKind  `json:"kind"`
+	Number  int64          `json:"number"`
+	Title   string         `json:"title"`
+	State   ForgeItemState `json:"state"`
+	IsDraft bool           `json:"isDraft"`
+	// ISO 8601 time of the last update.
+	UpdatedAt string `json:"updatedAt"`
+	// Web page of the item.
+	URL string `json:"url"`
+	// Login of the author; absent when the forge names none.
+	Author *string `json:"author,omitempty"`
+}
+
+func (v *ForgeItem) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ForgeItem", v.decodeFrom)
+}
+
+func (v *ForgeItem) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ForgeItem
+	d := fieldDecoder{raw: raw, owner: "ForgeItem"}
+	d.required("kind", &out.Kind)
+	d.required("number", &out.Number)
+	d.required("title", &out.Title)
+	d.required("state", &out.State)
+	d.required("isDraft", &out.IsDraft)
+	d.required("updatedAt", &out.UpdatedAt)
+	d.required("url", &out.URL)
+	d.optional("author", &out.Author)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Issues and pull (or merge) requests of the session's repository.
+type ForgeItemList struct {
+	Forge Forge `json:"forge"`
+	// `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.
+	Repo string `json:"repo"`
+	// Newest update first.
+	Items []ForgeItem `json:"items"`
+}
+
+func (v *ForgeItemList) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ForgeItemList", v.decodeFrom)
+}
+
+func (v *ForgeItemList) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ForgeItemList
+	d := fieldDecoder{raw: raw, owner: "ForgeItemList"}
+	d.required("forge", &out.Forge)
+	d.required("repo", &out.Repo)
+	d.required("items", &out.Items)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ContextCategory string
 
 const (
@@ -3762,6 +3940,36 @@ func (v *ContextCategoryBreakdown) decodeFrom(raw map[string]json.RawMessage) er
 	d.required("freeTokens", &out.FreeTokens)
 	d.required("categories", &out.Categories)
 	d.optional("thresholdTokens", &out.ThresholdTokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A file in the session's `local://` folder.
+type LocalFile struct {
+	// Path inside the session's `local://` folder, separated by `/`.
+	Name string `json:"name"`
+	// Its `local://` address, encoded for `resolve_local_file`.
+	URL string `json:"url"`
+	// Bytes.
+	Size int64 `json:"size"`
+	// Last change, in epoch milliseconds.
+	MtimeMs float64 `json:"mtimeMs"`
+}
+
+func (v *LocalFile) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LocalFile", v.decodeFrom)
+}
+
+func (v *LocalFile) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LocalFile
+	d := fieldDecoder{raw: raw, owner: "LocalFile"}
+	d.required("name", &out.Name)
+	d.required("url", &out.URL)
+	d.required("size", &out.Size)
+	d.required("mtimeMs", &out.MtimeMs)
 	if d.err != nil {
 		return d.err
 	}
@@ -3868,6 +4076,10 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 type SessionEntries struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
 	LeafID  *string                      `json:"leafId"`
+	// Older entries remain before this page; set only on paged reads.
+	HasMore *bool `json:"hasMore,omitempty"`
+	// The page's only entry was too large for one response, so its content was cut.
+	Truncated *bool `json:"truncated,omitempty"`
 }
 
 func (v *SessionEntries) UnmarshalJSON(data []byte) error {
@@ -3879,6 +4091,8 @@ func (v *SessionEntries) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "SessionEntries"}
 	d.required("entries", &out.Entries)
 	d.nullable("leafId", &out.LeafID)
+	d.optional("hasMore", &out.HasMore)
+	d.optional("truncated", &out.Truncated)
 	if d.err != nil {
 		return d.err
 	}
@@ -5105,6 +5319,35 @@ func (v AdvisorYieldedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_yielded"`, nil)
 }
 
+// An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.
+type AdvisorReviewingChangedEvent struct {
+	// The advisor's name, as listed in the session state's `advisors`.
+	Name      string `json:"name"`
+	Reviewing bool   `json:"reviewing"`
+}
+
+func (v *AdvisorReviewingChangedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorReviewingChangedEvent", v.decodeFrom)
+}
+
+func (v *AdvisorReviewingChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorReviewingChangedEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorReviewingChangedEvent"}
+	d.constant("type", "advisor_reviewing_changed")
+	d.required("name", &out.Name)
+	d.required("reviewing", &out.Reviewing)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorReviewingChangedEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorReviewingChangedEvent
+	return encodeObject(plain(v), `"type":"advisor_reviewing_changed"`, nil)
+}
+
 // The primary loop is parked at a turn boundary until its advisors catch up on review.
 type AdvisorCatchupStartEvent struct {
 	// Named advisors being waited on; the default advisor is not listed.
@@ -5415,43 +5658,44 @@ type RpcAgentEventVariant interface {
 	isRpcAgentEvent()
 }
 
-func (AgentStartEvent) isRpcAgentEvent()             {}
-func (AgentEndEvent) isRpcAgentEvent()               {}
-func (TurnStartEvent) isRpcAgentEvent()              {}
-func (TurnEndEvent) isRpcAgentEvent()                {}
-func (MessageStartEvent) isRpcAgentEvent()           {}
-func (MessageUpdateEvent) isRpcAgentEvent()          {}
-func (MessageEndEvent) isRpcAgentEvent()             {}
-func (ToolExecutionStartEvent) isRpcAgentEvent()     {}
-func (ToolExecutionUpdateEvent) isRpcAgentEvent()    {}
-func (ToolStreamUpdateEvent) isRpcAgentEvent()       {}
-func (ToolExecutionEndEvent) isRpcAgentEvent()       {}
-func (AutoCompactionStartEvent) isRpcAgentEvent()    {}
-func (AutoCompactionEndEvent) isRpcAgentEvent()      {}
-func (ManualCompactionStartEvent) isRpcAgentEvent()  {}
-func (ManualCompactionEndEvent) isRpcAgentEvent()    {}
-func (AutoRetryStartEvent) isRpcAgentEvent()         {}
-func (AutoRetryEndEvent) isRpcAgentEvent()           {}
-func (CacheWarmingStartEvent) isRpcAgentEvent()      {}
-func (CacheWarmingEndEvent) isRpcAgentEvent()        {}
-func (RetryFallbackAppliedEvent) isRpcAgentEvent()   {}
-func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
-func (ModelChangedEvent) isRpcAgentEvent()           {}
-func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
-func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
-func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
-func (AdvisorCatchupStartEvent) isRpcAgentEvent()    {}
-func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
-func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
-func (TodoReminderEvent) isRpcAgentEvent()           {}
-func (TodoAutoClearEvent) isRpcAgentEvent()          {}
-func (TodoUpdatedEvent) isRpcAgentEvent()            {}
-func (IrcMessageEvent) isRpcAgentEvent()             {}
-func (NoticeEvent) isRpcAgentEvent()                 {}
-func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
-func (GoalUpdatedEvent) isRpcAgentEvent()            {}
-func (QueueUpdateEvent) isRpcAgentEvent()            {}
-func (UnknownNotification) isRpcAgentEvent()         {}
+func (AgentStartEvent) isRpcAgentEvent()              {}
+func (AgentEndEvent) isRpcAgentEvent()                {}
+func (TurnStartEvent) isRpcAgentEvent()               {}
+func (TurnEndEvent) isRpcAgentEvent()                 {}
+func (MessageStartEvent) isRpcAgentEvent()            {}
+func (MessageUpdateEvent) isRpcAgentEvent()           {}
+func (MessageEndEvent) isRpcAgentEvent()              {}
+func (ToolExecutionStartEvent) isRpcAgentEvent()      {}
+func (ToolExecutionUpdateEvent) isRpcAgentEvent()     {}
+func (ToolStreamUpdateEvent) isRpcAgentEvent()        {}
+func (ToolExecutionEndEvent) isRpcAgentEvent()        {}
+func (AutoCompactionStartEvent) isRpcAgentEvent()     {}
+func (AutoCompactionEndEvent) isRpcAgentEvent()       {}
+func (ManualCompactionStartEvent) isRpcAgentEvent()   {}
+func (ManualCompactionEndEvent) isRpcAgentEvent()     {}
+func (AutoRetryStartEvent) isRpcAgentEvent()          {}
+func (AutoRetryEndEvent) isRpcAgentEvent()            {}
+func (CacheWarmingStartEvent) isRpcAgentEvent()       {}
+func (CacheWarmingEndEvent) isRpcAgentEvent()         {}
+func (RetryFallbackAppliedEvent) isRpcAgentEvent()    {}
+func (RetryFallbackSucceededEvent) isRpcAgentEvent()  {}
+func (ModelChangedEvent) isRpcAgentEvent()            {}
+func (ConfigWarningsChangedEvent) isRpcAgentEvent()   {}
+func (AdvisorCostChangedEvent) isRpcAgentEvent()      {}
+func (AdvisorYieldedEvent) isRpcAgentEvent()          {}
+func (AdvisorReviewingChangedEvent) isRpcAgentEvent() {}
+func (AdvisorCatchupStartEvent) isRpcAgentEvent()     {}
+func (AdvisorCatchupEndEvent) isRpcAgentEvent()       {}
+func (TtsrTriggeredEvent) isRpcAgentEvent()           {}
+func (TodoReminderEvent) isRpcAgentEvent()            {}
+func (TodoAutoClearEvent) isRpcAgentEvent()           {}
+func (TodoUpdatedEvent) isRpcAgentEvent()             {}
+func (IrcMessageEvent) isRpcAgentEvent()              {}
+func (NoticeEvent) isRpcAgentEvent()                  {}
+func (ThinkingLevelChangedEvent) isRpcAgentEvent()    {}
+func (GoalUpdatedEvent) isRpcAgentEvent()             {}
+func (QueueUpdateEvent) isRpcAgentEvent()             {}
+func (UnknownNotification) isRpcAgentEvent()          {}
 
 func (v RpcAgentEvent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("RpcAgentEvent", v.Value)
@@ -5522,6 +5766,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":
@@ -6367,6 +6613,32 @@ func (v *LoopUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v LoopUpdatedEvent) MarshalJSON() ([]byte, error) {
 	type plain LoopUpdatedEvent
 	return encodeObject(plain(v), `"type":"loop_updated"`, nil)
+}
+
+// The user pause went on or off; the new value of `paused` in the session state.
+type PausedChangedEvent struct {
+	Paused bool `json:"paused"`
+}
+
+func (v *PausedChangedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PausedChangedEvent", v.decodeFrom)
+}
+
+func (v *PausedChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PausedChangedEvent
+	d := fieldDecoder{raw: raw, owner: "PausedChangedEvent"}
+	d.constant("type", "paused_changed")
+	d.required("paused", &out.Paused)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v PausedChangedEvent) MarshalJSON() ([]byte, error) {
+	type plain PausedChangedEvent
+	return encodeObject(plain(v), `"type":"paused_changed"`, nil)
 }
 
 // A builtin slash command changed the session title.
@@ -7775,6 +8047,7 @@ func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
 func (LoopUpdatedEvent) isRpcNotification()             {}
+func (PausedChangedEvent) isRpcNotification()           {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7801,6 +8074,7 @@ func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
+func (AdvisorReviewingChangedEvent) isRpcNotification() {}
 func (AdvisorCatchupStartEvent) isRpcNotification()     {}
 func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
@@ -7872,6 +8146,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
 	case "loop_updated":
 		value, err = decodeVariant[LoopUpdatedEvent](raw)
+	case "paused_changed":
+		value, err = decodeVariant[PausedChangedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7924,6 +8200,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":
@@ -7995,6 +8273,7 @@ func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
 func (LoopUpdatedEvent) isRpcServerFrame()             {}
+func (PausedChangedEvent) isRpcServerFrame()           {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -8021,6 +8300,7 @@ func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+func (AdvisorReviewingChangedEvent) isRpcServerFrame() {}
 func (AdvisorCatchupStartEvent) isRpcServerFrame()     {}
 func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
@@ -8102,6 +8382,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
 	case "loop_updated":
 		value, err = decodeVariant[LoopUpdatedEvent](raw)
+	case "paused_changed":
+		value, err = decodeVariant[PausedChangedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -8154,6 +8436,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":
@@ -8255,6 +8539,25 @@ func (v *SetSlowModeResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SetSlowModeResult
 	d := fieldDecoder{raw: raw, owner: "SetSlowModeResult"}
 	d.required("enabled", &out.Enabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetPausedResult struct {
+	Paused bool `json:"paused"`
+}
+
+func (v *SetPausedResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetPausedResult", v.decodeFrom)
+}
+
+func (v *SetPausedResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetPausedResult
+	d := fieldDecoder{raw: raw, owner: "SetPausedResult"}
+	d.required("paused", &out.Paused)
 	if d.err != nil {
 		return d.err
 	}
@@ -8570,6 +8873,25 @@ func (v *SetCacheWarmingResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type SetSleepPreventionResult struct {
+	Mode SleepPreventionMode `json:"mode"`
+}
+
+func (v *SetSleepPreventionResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetSleepPreventionResult", v.decodeFrom)
+}
+
+func (v *SetSleepPreventionResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetSleepPreventionResult
+	d := fieldDecoder{raw: raw, owner: "SetSleepPreventionResult"}
+	d.required("mode", &out.Mode)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type GetSessionLeaseResult struct {
 	Held    []string `json:"held"`
 	Unknown []string `json:"unknown"`
@@ -8584,6 +8906,44 @@ func (v *GetSessionLeaseResult) decodeFrom(raw map[string]json.RawMessage) error
 	d := fieldDecoder{raw: raw, owner: "GetSessionLeaseResult"}
 	d.required("held", &out.Held)
 	d.required("unknown", &out.Unknown)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetLocalFilesResult struct {
+	Files []LocalFile `json:"files"`
+}
+
+func (v *GetLocalFilesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetLocalFilesResult", v.decodeFrom)
+}
+
+func (v *GetLocalFilesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetLocalFilesResult
+	d := fieldDecoder{raw: raw, owner: "GetLocalFilesResult"}
+	d.required("files", &out.Files)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ResolveLocalFileResult struct {
+	Path string `json:"path"`
+}
+
+func (v *ResolveLocalFileResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ResolveLocalFileResult", v.decodeFrom)
+}
+
+func (v *ResolveLocalFileResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ResolveLocalFileResult
+	d := fieldDecoder{raw: raw, owner: "ResolveLocalFileResult"}
+	d.required("path", &out.Path)
 	if d.err != nil {
 		return d.err
 	}
@@ -9001,6 +9361,18 @@ func (c Commands) SetSlowMode(ctx context.Context, p SetSlowModeCommand) (bool, 
 	return out.Enabled, err
 }
 
+// SetPausedCommand holds the parameters of "set_paused".
+type SetPausedCommand struct {
+	Paused bool `json:"paused"`
+}
+
+// SetPaused sends "set_paused": Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.
+func (c Commands) SetPaused(ctx context.Context, p SetPausedCommand) (bool, error) {
+	var out SetPausedResult
+	err := c.call(ctx, "set_paused", p, 0, &out)
+	return out.Paused, err
+}
+
 // GoalCommand holds the parameters of "goal".
 type GoalCommand struct {
 	Op          GoalOp  `json:"op"`
@@ -9036,10 +9408,12 @@ func (c Commands) GetAvailableCommands(ctx context.Context) ([]AvailableSlashCom
 
 // GetEntriesCommand holds the parameters of "get_entries".
 type GetEntriesCommand struct {
-	Since *string `json:"since,omitempty"`
+	Since  *string `json:"since,omitempty"`
+	Before *string `json:"before,omitempty"`
+	Limit  *int64  `json:"limit,omitempty"`
 }
 
-// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id.
+// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.
 func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionEntries, error) {
 	var out SessionEntries
 	err := c.call(ctx, "get_entries", p, 0, &out)
@@ -9353,6 +9727,18 @@ func (c Commands) SetCacheWarming(ctx context.Context, p SetCacheWarmingCommand)
 	return out.Mode, err
 }
 
+// SetSleepPreventionCommand holds the parameters of "set_sleep_prevention".
+type SetSleepPreventionCommand struct {
+	Mode SleepPreventionMode `json:"mode"`
+}
+
+// SetSleepPrevention sends "set_sleep_prevention": Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.
+func (c Commands) SetSleepPrevention(ctx context.Context, p SetSleepPreventionCommand) (SleepPreventionMode, error) {
+	var out SetSleepPreventionResult
+	err := c.call(ctx, "set_sleep_prevention", p, 0, &out)
+	return out.Mode, err
+}
+
 // SetAutoRetryCommand holds the parameters of "set_auto_retry".
 type SetAutoRetryCommand struct {
 	Enabled bool `json:"enabled"`
@@ -9400,6 +9786,23 @@ func (c Commands) GetContextBreakdown(ctx context.Context) (ContextCategoryBreak
 	return out, err
 }
 
+// GetForgeItemsCommand holds the parameters of "get_forge_items".
+type GetForgeItemsCommand struct {
+	// Search text in the forge's own syntax; blank lists without searching.
+	Query *string `json:"query,omitempty"`
+	// Default `open`.
+	State *ForgeItemFilter `json:"state,omitempty"`
+	// Most items of each kind, 1 to 1000; default 50.
+	Limit *int64 `json:"limit,omitempty"`
+}
+
+// GetForgeItems sends "get_forge_items": Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.
+func (c Commands) GetForgeItems(ctx context.Context, p GetForgeItemsCommand) (ForgeItemList, error) {
+	var out ForgeItemList
+	err := c.call(ctx, "get_forge_items", p, 75*time.Second, &out)
+	return out, err
+}
+
 // GetSessionLeaseCommand holds the parameters of "get_session_lease".
 type GetSessionLeaseCommand struct {
 	SessionIds []string `json:"sessionIds"`
@@ -9410,6 +9813,26 @@ func (c Commands) GetSessionLease(ctx context.Context, p GetSessionLeaseCommand)
 	var out GetSessionLeaseResult
 	err := c.call(ctx, "get_session_lease", p, 0, &out)
 	return out, err
+}
+
+// GetLocalFiles sends "get_local_files": The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.
+func (c Commands) GetLocalFiles(ctx context.Context) ([]LocalFile, error) {
+	var out GetLocalFilesResult
+	err := c.call(ctx, "get_local_files", nil, 0, &out)
+	return out.Files, err
+}
+
+// ResolveLocalFileCommand holds the parameters of "resolve_local_file".
+type ResolveLocalFileCommand struct {
+	// A `local://` address, or a file name as the user typed it.
+	Target string `json:"target"`
+}
+
+// ResolveLocalFile sends "resolve_local_file": The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.
+func (c Commands) ResolveLocalFile(ctx context.Context, p ResolveLocalFileCommand) (string, error) {
+	var out ResolveLocalFileResult
+	err := c.call(ctx, "resolve_local_file", p, 0, &out)
+	return out.Path, err
 }
 
 // ExportHTMLCommand holds the parameters of "export_html".
