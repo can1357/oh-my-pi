@@ -37,6 +37,7 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
 	RestoredQueuedMessage,
 	EphemeralTurnOptions,
@@ -481,6 +482,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cancelPendingColdCompaction?(): boolean;
 	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
 	spotlightAccessProbe?(): Promise<void> | undefined;
+	/** Send a custom message as a prompt (or steer while streaming, per `options.streamingBehavior`). */
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean>;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */
