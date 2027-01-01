@@ -532,6 +532,105 @@ describe("focused subagent view slash commands", () => {
 		},
 	);
 
+	describe("while startup-deferred extensions load", () => {
+		function createLoading(ctx: object = {}, session: object = {}) {
+			const gate = Promise.withResolvers<void>();
+			let waiting = Promise.withResolvers<void>();
+			let pending = true;
+			const t = createFocused({}, ctx, {
+				...session,
+				get hasPendingDeferredExtensions() {
+					return pending;
+				},
+				loadDeferredExtensions: () => {
+					waiting.resolve();
+					return gate.promise;
+				},
+			});
+			/** Resolves once a submission waits for the extensions. */
+			const submissionWaits = async () => {
+				await waiting.promise;
+				waiting = Promise.withResolvers<void>();
+			};
+			const finishLoading = () => {
+				pending = false;
+				gate.resolve();
+			};
+			return { ...t, finishLoading, submissionWaits };
+		}
+
+		it("keeps a draft typed after Enter", async () => {
+			const t = createLoading();
+			const sent = t.submit("/src/widget.c:12");
+			await t.submissionWaits();
+			t.editor.setText("next draft");
+			t.finishLoading();
+			await sent;
+			expect(t.view.prompt).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("next draft");
+		});
+
+		it("sends a follow-up once when its key is pressed twice", async () => {
+			const t = createLoading();
+			t.editor.setText("/src/widget.c:12");
+			const first = t.controller.handleFollowUp();
+			await t.submissionWaits();
+			const second = t.controller.handleFollowUp();
+			t.finishLoading();
+			await Promise.all([first, second]);
+			expect(t.view.prompt).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("");
+		});
+
+		it("delivers messages in the order they were sent", async () => {
+			const t = createLoading();
+			const first = t.submit("/src/widget.c:12");
+			await t.submissionWaits();
+			const second = t.submit("look at that file");
+			await t.submissionWaits();
+			t.finishLoading();
+			await Promise.all([first, second]);
+			expect((t.view.prompt.mock.calls as unknown[][]).map(([text]) => text)).toEqual([
+				"/src/widget.c:12",
+				"look at that file",
+			]);
+		});
+
+		it.each([
+			["extension", {}, { extensionRunner: { getCommand: (name: string) => (name === "cmd" ? {} : undefined) } }],
+			[
+				"side file",
+				{ fileSlashCommands: new Set(["cmd"]) },
+				{
+					slashCommands: [{ name: "cmd", description: "", content: "Side", side: true, source: "via OMP User" }],
+				},
+			],
+		] as const)(
+			"leaves the new view's draft alone when a %s command comes back after a switch",
+			async (_kind, ctx, session) => {
+				const t = createLoading(ctx, session);
+				const sent = t.submit("/cmd run");
+				await t.submissionWaits();
+				Object.assign(t.ctx, { viewSession: { ...t.view }, focusedAgentId: undefined });
+				t.editor.setText("main draft");
+				t.finishLoading();
+				await sent;
+				expect(t.editor.text()).toBe("main draft");
+				expect(t.mocks.handleBtwCommand).not.toHaveBeenCalled();
+				expect(t.view.prompt).not.toHaveBeenCalled();
+				expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/cmd run");
+			},
+		);
+	});
+
+	it("gives a refused follow-up back once", async () => {
+		const t = createFocused();
+		t.editor.setText("!ls");
+		await t.controller.handleFollowUp();
+		expect(t.editor.text()).toBe("!ls");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
 	it("exports the viewed (focused) session rather than the main session", async () => {
 		const ctx = {
 			session: { exportToHtml: vi.fn(async () => "main.html") },

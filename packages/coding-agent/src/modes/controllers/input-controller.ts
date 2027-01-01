@@ -2448,38 +2448,38 @@ export class InputController {
 				}
 			}
 		}
+		// Detach before waiting: a repeated follow-up key must not send this draft again,
+		// and whatever is typed meanwhile is the next draft.
+		this.#detachSideSubmission(draftText, images);
 		const matchesBuiltin = Boolean(text) && this.#matchesBuiltinSlashCommand(text);
-		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
-		// Startup-deferred extensions may register commands (including ones overriding
-		// side file commands); wait before classifying or running a `/` draft.
-		if (fileInvocation && !matchesBuiltin && this.ctx.session.hasPendingDeferredExtensions) {
+		// Startup-deferred extensions may register the command a `/` draft names. Plain
+		// messages wait too, so they cannot overtake one.
+		if (!matchesBuiltin && this.ctx.session.hasPendingDeferredExtensions) {
 			await this.ctx.session.loadDeferredExtensions();
 		}
-		// Builtins keep precedence over side file commands, matching the main
-		// dispatch; non-viewer builtins fall through to the "return first" gate.
-		if (
-			text &&
-			!matchesBuiltin &&
-			(await this.#runSideFileCommand(text, {
-				detach: () => this.#detachSideSubmission(draftText, images),
-				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
-			}))
-		) {
-			return;
-		}
+		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
 		const isKnownSlashDraft =
 			fileInvocation !== undefined &&
 			(matchesBuiltin ||
 				isKnownSkillCommand(this.ctx, text, richText) ||
 				this.#isKnownNonBuiltinSlashCommandToken(fileInvocation.name));
 		if (text && (isKnownSlashDraft || isCommandDraft(text, richText))) {
+			if (this.ctx.viewSession !== target) {
+				this.ctx.composer.addToHistory(text, richText);
+				this.#warnUnsent(id);
+				return;
+			}
+			const restore = () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			// Builtins keep precedence over side file commands, matching the main dispatch.
+			if (!matchesBuiltin && (await this.#runSideFileCommand(text, { restore }))) return;
 			this.#showMainSessionRequired();
-			// Enter took the draft; give it back so the user can return to main and send it there.
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			// Give the draft back so the user can return to main and send it there.
+			restore();
 			return;
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
-		this.#clearDraft(text, richText);
+		// The composer may hold a newer draft by now: only record this one.
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 		if (hold) {
 			const taken = await this.#offerAside(target, target.sessionManager, hold, {
 				question: richTextToLlmText(richText ?? text, { obfuscator: localObfuscator(target) }),
