@@ -146,17 +146,22 @@ other discovery subsystems.
 
 ### Extension tools in restricted descendants
 
-`--allow-restricted-extension-tools` lets restricted descendants use tools
+`--allow-restricted-extension-tools` lets plan-mode subagents use tools
 registered by extensions already bound to their parent, including same-name
-built-in replacements. The flag does not restrict the parent or change its
-modes and integration settings. Use `--trusted-extension` for an exact module
-allowlist; this flag does not select extension sources.
+built-in replacements. Extension activation is capped to the child's read-only
+tool list: a `read` replacement can run, but `write`, `edit`, and `bash` cannot
+be enabled with `pi.setActiveTools`. The flag does not restrict the parent or
+change its modes and integration settings. Use `--trusted-extension` for an exact
+module allowlist; this flag does not select extension sources. It cannot be
+combined with `--no-tools`, which binds no extensions.
 
-Restricted worktree children rebind authorized parent factories against their
-own runtime and working directory rather than enabling ambient discovery.
-Worker-thread descendants require file-backed extension sources. Admission alone
-does not activate unnamed tools; existing activation and plan-mode guards still
-apply. The flag is not a sandbox and does not make extension failures fatal.
+Separately, SDK hosts using `restrictToolNames` and
+`allowRestrictedExtensionTools` can authorize restricted worktree children to
+rebind parent factories against their own runtime and working directory rather
+than enabling ambient discovery. CLI plan mode does not permit isolation.
+Worker-thread descendants require file-backed extension sources. Outside the
+plan-mode ceiling, admitted tools may be enabled with `pi.setActiveTools`.
+The flag is not a sandbox and does not make extension failures fatal.
 
 ### Disable specific extension modules
 

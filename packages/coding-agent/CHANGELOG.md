@@ -4,10 +4,11 @@
 
 ### Added
 
-- `--allow-restricted-extension-tools` lets restricted subagents inherit extension tools while the parent remains unrestricted, including in isolated worktrees ([#25329](https://github.com/can1357/oh-my-pi/pull/25329) by [@shemishtamesh](https://github.com/shemishtamesh)).
+- `--allow-restricted-extension-tools` lets plan-mode subagents use parent extension tools within their read-only tool list while the parent remains unrestricted ([#25329](https://github.com/can1357/oh-my-pi/pull/25329) by [@shemishtamesh](https://github.com/shemishtamesh)).
 
 ### Changed
 
+- SDK `allowRestrictedExtensionTools` is now retained on unrestricted parents for restricted descendants; authorized restricted worktree children rebind parent extensions in their own working directory ([#25329](https://github.com/can1357/oh-my-pi/pull/25329) by [@shemishtamesh](https://github.com/shemishtamesh)).
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 - Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly

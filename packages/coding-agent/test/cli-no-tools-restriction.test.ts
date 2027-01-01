@@ -140,4 +140,13 @@ describe("--no-tools", () => {
 		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
 		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
 	});
+
+	it.each([
+		["--no-tools", "--allow-restricted-extension-tools"],
+		["--allow-restricted-extension-tools", "--no-tools"],
+	])("rejects ignored extension authorization: %s %s", (first, second) => {
+		expect(() => parseArgs([first, second])).toThrow(
+			/--no-tools cannot be combined with.*--allow-restricted-extension-tools/,
+		);
+	});
 });

@@ -329,8 +329,9 @@ Only after work capable of appending session entries has settled does disposal c
   restricted worktree children rebind the parent's prepared factories in their
   own working directory; ordinary isolated children retain workspace discovery.
   Worker-thread children require file-backed extension sources, not inline
-  closures. CLI users can grant the same permission with
-  `--allow-restricted-extension-tools`.
+  closures. CLI users can authorize plan-mode children with
+  `--allow-restricted-extension-tools`; those children retain a hard read-only
+  tool-name ceiling even when an extension calls `pi.setActiveTools`.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.

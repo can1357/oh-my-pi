@@ -33,7 +33,7 @@ it.each([false, true])(
 		let childId: string | undefined;
 		const mutationParameters = type({ path: "string" });
 		const extension: ExtensionFactory = pi => {
-			pi.on("session_start", (_event, ctx) => {
+			pi.on("session_start", async (_event, ctx) => {
 				bindings.push(ctx.agent.kind);
 				if (ctx.agent.kind === "sub" && ctx.agent.depth === 1) childId = ctx.agent.id;
 				for (const name of ["write", "edit", "bash"]) {
@@ -60,6 +60,9 @@ it.each([false, true])(
 						};
 					},
 				});
+				if (ctx.agent.kind === "sub") {
+					await pi.setActiveTools([...pi.getActiveTools(), "read", "write", "edit", "bash"]);
+				}
 			});
 		};
 		const mock = createMockModel({
@@ -131,7 +134,7 @@ it.each([false, true])(
 			expect(child.restrictToolNames).toBe(true);
 			expect(child.allowRestrictedExtensionTools).toBe(enabled);
 			for (const name of ["write", "edit", "bash"]) {
-				// Admission is not activation, even when the gateway implements all three.
+				// Plan-mode authority cannot be expanded by an explicit extension activation.
 				expect(child.getAllToolNames().includes(name)).toBe(enabled);
 				expect(child.getEnabledToolNames()).not.toContain(name);
 			}

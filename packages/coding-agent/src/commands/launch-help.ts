@@ -144,7 +144,7 @@ export const launchHelp = {
 			multiple: true,
 		}),
 		"allow-restricted-extension-tools": Flags.boolean({
-			description: "Let restricted descendants use parent-bound extension tools without restricting this session",
+			description: "Let plan-mode subagents use parent extension tools within their read-only tool list",
 		}),
 		"plugin-dir": Flags.string({
 			description: "Add a local plugin directory to discovery (repeatable)",

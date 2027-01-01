@@ -523,6 +523,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** Hard name ceiling for extension activation; plan-mode children retain it on revival. */
+	toolActivationCeiling?: string[];
 	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
 	mcpServers?: string[];
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */

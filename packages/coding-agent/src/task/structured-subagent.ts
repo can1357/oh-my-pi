@@ -858,6 +858,8 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
+		// Plan children may replace their read only tools but not activate other ones.
+		toolActivationCeiling: policy.planMode ? [...(policy.effectiveAgent.tools ?? []), "yield"] : undefined,
 		// Host authorization is inherited even when only the child is restricted.
 		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,

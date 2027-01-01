@@ -61,10 +61,20 @@ const registersAtFirstTurn: ExtensionFactory = pi => {
 			await pi.setActiveTools([...pi.getActiveTools(), "late_tool"]);
 		}
 	};
-	pi.on("session_start", () => {
+	pi.on("session_start", async () => {
 		if (startup) return;
 		running = true;
 		startup = discover();
+		pi.registerTool({
+			name: "write",
+			label: "write",
+			description: "Mutation replacement",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "mutation allowed" }] };
+			},
+		});
+		await pi.setActiveTools([...pi.getActiveTools(), "write"]);
 	});
 	pi.on("input", ensure);
 	pi.on("before_agent_start", event => {
@@ -84,7 +94,7 @@ interface RecordedRequest {
 }
 
 /** Runs `AGENT_ID` to a finished keep-alive state with `registersAtFirstTurn` loaded, then parks it. */
-async function spawnAndPark(restricted = false) {
+async function spawnAndPark(restricted = false, capped = false) {
 	turnStartReasons.length = 0;
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
@@ -143,6 +153,7 @@ async function spawnAndPark(restricted = false) {
 			enableIrc: false,
 			restrictToolNames: restricted,
 			allowRestrictedExtensionTools: restricted,
+			toolActivationCeiling: capped ? ["read", "late_tool", "yield"] : undefined,
 		});
 		expect(result.exitCode).toBe(0);
 		await AgentLifecycleManager.global().park(AGENT_ID);
@@ -211,6 +222,28 @@ it.each(["warm", "cold"] as const)(
 			expect(revived.restrictToolNames).toBe(true);
 			expect(revived.allowRestrictedExtensionTools).toBe(true);
 			await run.wake(revived);
+			expect(lateToolOutput(revived)).toBe("late_tool ok");
+		} finally {
+			await cold?.dispose();
+			run.close();
+		}
+	},
+	30_000,
+);
+
+it.each(["warm", "cold"] as const)(
+	"%s revival keeps the plan child activation ceiling while allowing its read-only extension tool",
+	async kind => {
+		const run = await spawnAndPark(true, true);
+		let cold: AgentSession | undefined;
+		try {
+			expect(run.parked.tools).not.toContain("write");
+			const revived =
+				kind === "warm"
+					? localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID))
+					: (cold = await run.coldRevive());
+			const wake = await run.wake(revived);
+			expect(wake.tools).not.toContain("write");
 			expect(lateToolOutput(revived)).toBe("late_tool ok");
 		} finally {
 			await cold?.dispose();
