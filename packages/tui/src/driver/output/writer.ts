@@ -598,14 +598,7 @@ export class FrameWriter {
 	 * not written again.
 	 */
 	#pushedBy(by: number): void {
-		if (
-			!this.#topKnown() ||
-			this.#shown.length === 0 ||
-			this.#pendingClear ||
-			this.#options.multiplexer() ||
-			(this.#options.hostOwnsGrid?.() && !this.#resize?.inPlace)
-		)
-			return;
+		if (!this.#topKnown() || this.#shown.length === 0 || this.#pendingClear || this.#options.multiplexer()) return;
 		let blank = Math.max(0, this.#rows + by - (this.#topLo + this.#shown.length));
 		for (let row = this.#shown.length - 1; row > this.#cursorRow && this.#shown[row] === ""; row--) blank++;
 		const pushed = Math.max(0, by - blank);
