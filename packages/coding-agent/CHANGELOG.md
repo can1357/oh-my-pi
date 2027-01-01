@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A detached unit whose log file cannot be read no longer fails its own refresh, logs, describe, or stop operations: refresh and log reads degrade to a warning, keep the last known snapshot and output offset, and still serve any readable log files ([#19677](https://github.com/can1357/oh-my-pi/issues/19677), [#19772](https://github.com/can1357/oh-my-pi/pull/19772) by [@thekitaev](https://github.com/thekitaev))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
