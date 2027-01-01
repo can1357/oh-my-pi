@@ -301,6 +301,83 @@ if (false) ompCondCount++`);
 		}
 	});
 
+	it("publishes vars in loop bodies with initializers while keeping loop header vars", async () => {
+		const globals = ["ompLoopBodyVar", "ompLoopHeadVar", "ompLoopInit"];
+		try {
+			const wrapped = await wrapCode(
+				`"use strict"; for (const n of [7]) var ompLoopBodyVar = n;
+for (var ompLoopHeadVar of [4, 9]) {}
+for (var ompLoopInit = 0; ompLoopInit < 2; ompLoopInit++) {}`,
+			);
+			indirectEval(wrapped.source);
+			expect(indirectEval("[ompLoopBodyVar, ompLoopHeadVar, ompLoopInit]")).toEqual([7, 9, 2]);
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
+
+	it("keeps statement boundaries inside class static blocks without semicolons", async () => {
+		const globals = ["ompStaticCount", "OmpStaticCounter"];
+		try {
+			const wrapped = await wrapCode(
+				`"use strict"; let ompStaticCount = 0; class OmpStaticCounter { static { Boolean(1)\nompStaticCount++\n} };`,
+			);
+			indirectEval(wrapped.source);
+			expect(indirectEval("[ompStaticCount, typeof OmpStaticCounter]")).toEqual([1, "function"]);
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
+
+	it("keeps a local shadow of a read-only global usable in its strict cell", async () => {
+		const globals = ["ompAfterShadowedUndefined", "ompAfterShadowedNaN"];
+		try {
+			const wrapped = await wrapCode(
+				`"use strict"; var undefined = 7; const NaN = undefined + 2; const ompAfterShadowedUndefined = undefined + 1, ompAfterShadowedNaN = NaN;`,
+			);
+			indirectEval(wrapped.source);
+			expect(indirectEval("[ompAfterShadowedUndefined, ompAfterShadowedNaN]")).toEqual([8, 9]);
+			expect(indirectEval("undefined")).toBeUndefined();
+			expect(Number.isNaN(indirectEval("NaN"))).toBe(true);
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
+
+	it("writes setter-only globals once per declaration initializer", async () => {
+		const calls: unknown[] = [];
+		const original = Object.getOwnPropertyDescriptor(globalThis, "ompSetterOnly");
+		Object.defineProperty(globalThis, "ompSetterOnly", {
+			set(value) {
+				calls.push(value);
+			},
+			configurable: true,
+		});
+		try {
+			const wrapped = await wrapCode("await 0; const ompSetterOnly = 7;");
+			await indirectEval(wrapped.source);
+			expect(calls).toStrictEqual([7]);
+		} finally {
+			if (original) Object.defineProperty(globalThis, "ompSetterOnly", original);
+			else Reflect.deleteProperty(globalThis, "ompSetterOnly");
+		}
+	});
+
+	it("preserves a preceding expression's completion across trailing declarations", async () => {
+		const globals = ["ompAfterResolve", "ompAfterReject"];
+		try {
+			const resolved = await wrapCode(`"use strict"; Promise.resolve(7); const ompAfterResolve = 1;`);
+			expect(await indirectEval(resolved.source)).toBe(7);
+
+			const rejected = await wrapCode(
+				`"use strict"; Promise.reject(new Error("strict-tail-failure")); const ompAfterReject = 2;`,
+			);
+			await expect(indirectEval(rejected.source)).rejects.toThrow("strict-tail-failure");
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
+
 	it("keeps a top-level class name available to static initializers and later sync cells", async () => {
 		const wrapped = await wrapCode("class OmpSyncExample { static label = OmpSyncExample.name; }");
 		expect(wrapped.asyncWrapped).toBe(false);
