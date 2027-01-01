@@ -1,7 +1,13 @@
 import { $env, $which, logger, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { GITLAB_TOKEN_ENV_VARS } from "../tools/github-cache";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
-import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
+import {
+	FORGE_NON_INTERACTIVE_ENV,
+	ForgeCliError,
+	type ForgeCliResult,
+	type ForgeCliSpec,
+	runForgeCli,
+} from "./forge-cli";
 
 /** Options shaping `glab` output handling. */
 export interface GlabCommandOptions {
@@ -19,6 +25,8 @@ const GLAB_SPEC: ForgeCliSpec = {
 
 const GLAB_AUTH_FAILURE_PATTERN =
 	/glab auth login|401 Unauthorized|has not been authenticated|oauth2:\s*"?(?:invalid_grant|invalid_token|unauthorized_client)"?|"(?:error|code)"\s*:\s*"?(?:invalid_grant|invalid_token|unauthorized_client)"?|token is expired/i;
+const GLAB_NO_REPOSITORY_PATTERN =
+	/not a git repository|no git remotes|none of the git remotes|no remotes|not a gitlab/i;
 /** A GitLab host with optional port; rejects userinfo, paths, and control characters. */
 export const GITLAB_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
 const MESSAGE_URL_HOST_PATTERN = /https?:\/\/([A-Za-z0-9.-]+(?::\d+)?)(?:\/|["'\s]|$)/i;
@@ -96,15 +104,27 @@ function extractGlabHost(args: readonly string[], message: string): string | und
 	return gitlabHostFromEnv();
 }
 
-export function formatGlabFailure(args: readonly string[], stdout: string, stderr: string): string {
+/** The error for a failed `glab` call, with a code when its output names a reason callers act on. */
+export function glabFailure(args: readonly string[], stdout: string, stderr: string): ToolError {
 	const message = (stderr || stdout).trim();
+	// This message suggests `glab auth login` too, but signing in does not help a checkout hosted elsewhere.
+	if (message.includes("point to a known GitLab host")) {
+		return new ForgeCliError(
+			"No Git remote of this checkout is on a GitLab host that glab knows. For a self-managed host, run `glab auth login --hostname <host>`.",
+			"no_repository",
+		);
+	}
 	if (GLAB_AUTH_FAILURE_PATTERN.test(message)) {
 		const host = extractGlabHost(args, message);
-		if (host) return `GitLab CLI is not authenticated for ${host}. Run \`glab auth login --hostname ${host}\`.`;
-		return "GitLab CLI is not authenticated. Run `glab auth login`.";
+		return new ForgeCliError(
+			host
+				? `GitLab CLI is not authenticated for ${host}. Run \`glab auth login --hostname ${host}\`.`
+				: "GitLab CLI is not authenticated. Run `glab auth login`.",
+			"signed_out",
+		);
 	}
-	if (message) return message;
-	return `GitLab CLI command failed: glab ${args.join(" ")}`;
+	if (GLAB_NO_REPOSITORY_PATTERN.test(message)) return new ForgeCliError(message, "no_repository");
+	return new ToolError(message || `GitLab CLI command failed: glab ${args.join(" ")}`);
 }
 
 /** Refresh glab's OAuth token this long before it expires, so a token handed out is still valid when it is sent. */
@@ -196,7 +216,7 @@ export const gitlab = {
 	/** Run `glab` and parse stdout as JSON. Throws on non-zero exit or invalid JSON. */
 	async json<T>(cwd: string, args: string[], signal?: AbortSignal): Promise<T> {
 		const result = await gitlab.run(cwd, args, signal);
-		if (result.exitCode !== 0) throw new ToolError(formatGlabFailure(args, result.stdout, result.stderr));
+		if (result.exitCode !== 0) throw glabFailure(args, result.stdout, result.stderr);
 		if (!result.stdout) throw new ToolError("GitLab CLI returned empty output.");
 		try {
 			return JSON.parse(result.stdout) as T;
@@ -208,7 +228,7 @@ export const gitlab = {
 	/** Run `glab` and return stdout as text. Throws on non-zero exit. */
 	async text(cwd: string, args: string[], signal?: AbortSignal, options?: GlabCommandOptions): Promise<string> {
 		const result = await gitlab.run(cwd, args, signal, options);
-		if (result.exitCode !== 0) throw new ToolError(formatGlabFailure(args, result.stdout, result.stderr));
+		if (result.exitCode !== 0) throw glabFailure(args, result.stdout, result.stderr);
 		return result.stdout;
 	},
 };
