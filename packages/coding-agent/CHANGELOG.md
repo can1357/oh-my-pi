@@ -5,6 +5,16 @@
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
+- With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
+- Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
+- The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
+
+### Fixed
+
+- A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
 ## [19.9.1] - 2026-12-30
 
@@ -132,6 +142,7 @@
 
 ### Fixed
 
+- Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.

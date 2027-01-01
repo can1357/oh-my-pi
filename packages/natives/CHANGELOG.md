@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the embedded shell on Windows not exporting `HOME` to child processes (such as PowerShell) when the host environment has no `HOME`, only `USERPROFILE`; `HOME` is now seeded from `USERPROFILE` ([#22837](https://github.com/can1357/oh-my-pi/issues/22837) by [@JamieJ5926](https://github.com/JamieJ5926), [#22906](https://github.com/can1357/oh-my-pi/pull/22906) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 
 ## [19.9.1] - 2026-12-30
 
