@@ -21,6 +21,7 @@ import {
 } from "../skillshare/installer";
 import { shortenPath } from "../utils/render-utils";
 import { clearSubmittedText } from "./helpers/draft";
+import { runSkillsContextCommand } from "./helpers/skills-context";
 import { parseSubcommand } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
@@ -31,10 +32,24 @@ const USAGE = [
 	"  /skills installed                             List installed registry skills",
 	"  /skills update [@scope/name…] [-g]            Update within the ranges in skills.json",
 	"",
+	"Model context:",
+	"  /skills context [on|off|status]               Hide skills from the system-prompt listing (off) or list them again (on)",
+	"",
 	"Learned (auto-learn managed) skills:",
 	"  /skills learned                               Review learned skills and their provenance",
 	"  /skills forget <name>                         Delete a learned skill",
 ].join("\n");
+
+/**
+ * `/skills context [on|off|status]`: `off` hides every skill from the model's system-prompt
+ * `<skills>` listing (and so from its context); `/skill:<name>` still loads a skill on demand.
+ * `on` lists them again. See {@link runSkillsContextCommand} for persistence and layer rules.
+ */
+async function handleSkillsContext(ctx: InteractiveModeContext, arg: string): Promise<void> {
+	const outcome = await runSkillsContextCommand({ session: ctx.session, settings: ctx.settings }, arg);
+	if (outcome.ok) ctx.showStatus(outcome.status);
+	else ctx.showError(outcome.error);
+}
 
 /** Render the `/skills learned` review listing: each managed skill with its provenance. */
 function formatManagedSkills(entries: readonly ManagedSkillEntry[]): string {
@@ -109,6 +124,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
 			installed: "List installed registry skills",
 			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
+			context: ["Hide every skill from the system-prompt listing (off) or list them again (on)", "[on|off|status]"],
 			learned: "Review learned (auto-learn) skills and their provenance",
 			forget: ["Delete a learned skill", "<name>"],
 		}),
@@ -165,6 +181,10 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 							updateSkillPackages(client, { names: targets.names, global: targets.global, cwd }, tuiHooks(ctx)),
 						);
 						await reportChanges(ctx, changes);
+						return;
+					}
+					case "context": {
+						await handleSkillsContext(ctx, rest);
 						return;
 					}
 					case "learned": {

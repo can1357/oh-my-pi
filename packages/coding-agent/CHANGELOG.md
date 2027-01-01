@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/skills context [on|off]` hides every skill from the system-prompt `<skills>` listing (skills stay callable with `/skill:<name>`) or lists them again, persisting the choice in `skills.manualSkills` ([#25255](https://github.com/can1357/oh-my-pi/pull/25255) by [@Zyrral](https://github.com/Zyrral)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
