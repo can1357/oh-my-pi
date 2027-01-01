@@ -759,8 +759,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "prompt",
 		inline: true,
 		icon: "prompt",
-		description: "Show what the model reads on its next request (system prompt, tools, history, input)",
-		acpDescription: "Show what the model receives",
+		description: "Show the current effective prompt (system prompt, tools, history, next input)",
+		acpDescription: "Show the current effective prompt",
 		handle: async (_command, runtime) => {
 			// Text hosts get plain text (no ANSI escapes).
 			await runtime.output(await buildSessionPromptView(runtime.session));
@@ -778,7 +778,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				hidden: text => theme.fg("warning", text),
 			};
 			const text = await buildSessionPromptView(session, style);
-			ctx.showCommandReport({ title: "Prompt — what the model reads", body: () => reportTextView(text) });
+			ctx.showCommandReport({ title: "Prompt — current effective prompt", body: () => reportTextView(text) });
 		}),
 	},
 	{
