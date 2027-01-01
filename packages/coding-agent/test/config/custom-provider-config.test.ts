@@ -16,14 +16,12 @@ import {
 	validateBaseUrl,
 	validateProviderId,
 } from "@oh-my-pi/pi-coding-agent/config/custom-provider-config";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 
 const tempDirs: string[] = [];
-const originalFetch = globalThis.fetch;
 
 afterEach(() => {
-	globalThis.fetch = originalFetch;
 	for (const dir of tempDirs.splice(0)) removeSyncWithRetries(dir);
 });
 
@@ -33,6 +31,17 @@ function tempModelsPath(content?: string): string {
 	const file = path.join(dir, "models.yml");
 	if (content !== undefined) fs.writeFileSync(file, content, "utf8");
 	return file;
+}
+
+function jsonFetch(payload: unknown, requests: string[] = [], headersSeen: Headers[] = []): FetchImpl {
+	return (async (input: string | URL | Request, init?: RequestInit) => {
+		requests.push(String(input));
+		if (init?.headers) headersSeen.push(new Headers(init.headers as Record<string, string>));
+		return new Response(JSON.stringify(payload), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	}) as typeof fetch;
 }
 
 const ENTRY = buildCustomProviderEntry({
@@ -75,12 +84,13 @@ describe("custom provider helpers", () => {
 		expect(formatTokenCount(512)).toBe("512");
 	});
 
-	it("resolves literal and $ENV keys, but never runs !command helpers", () => {
+	it("resolves bare ENV_VAR names like inference, never runs !command helpers", () => {
 		process.env.OMP_CUSTOM_PROVIDER_TEST_KEY = "sk-from-env";
 		try {
 			expect(resolveApiKeyForFetch("sk-literal")).toBe("sk-literal");
-			expect(resolveApiKeyForFetch("$OMP_CUSTOM_PROVIDER_TEST_KEY")).toBe("sk-from-env");
-			expect(resolveApiKeyForFetch(`\${OMP_CUSTOM_PROVIDER_TEST_KEY}`)).toBe("sk-from-env");
+			expect(resolveApiKeyForFetch("OMP_CUSTOM_PROVIDER_TEST_KEY")).toBe("sk-from-env");
+			expect(resolveApiKeyForFetch("MISSING_OMP_CUSTOM_PROVIDER_KEY")).toBe("MISSING_OMP_CUSTOM_PROVIDER_KEY");
+			expect(resolveApiKeyForFetch("$OMP_CUSTOM_PROVIDER_TEST_KEY")).toBe("$OMP_CUSTOM_PROVIDER_TEST_KEY");
 			expect(resolveApiKeyForFetch("!printf secret")).toBeUndefined();
 			expect(resolveApiKeyForFetch(undefined)).toBeUndefined();
 		} finally {
@@ -88,14 +98,23 @@ describe("custom provider helpers", () => {
 		}
 	});
 
-	it("marks a keyless provider auth: none so the config stays valid", () => {
-		const entry = buildCustomProviderEntry({
+	it("marks keyless providers auth: none and keyed providers auth: apiKey", () => {
+		const keyless = buildCustomProviderEntry({
 			baseUrl: "http://localhost:11434/v1",
 			api: "openai-completions",
 			models: [],
 		});
-		expect(entry.apiKey).toBeUndefined();
-		expect(entry.auth).toBe("none");
+		expect(keyless.apiKey).toBeUndefined();
+		expect(keyless.auth).toBe("none");
+
+		const anthropic = buildCustomProviderEntry({
+			baseUrl: "https://api.anthropic.com",
+			api: "anthropic-messages",
+			apiKey: "sk-ant-test",
+			models: [],
+		});
+		expect(anthropic.apiKey).toBe("sk-ant-test");
+		expect(anthropic.auth).toBe("apiKey");
 	});
 });
 
@@ -156,48 +175,93 @@ providerIcons:
 		expect(() => saveCustomProvider("acme", ENTRY, file)).toThrow(/Could not parse/);
 		expect(fs.readFileSync(file, "utf8")).toBe(broken);
 	});
+
+	it("refuses to write a config that the registry would reject or drop", () => {
+		const file = tempModelsPath();
+		saveCustomProvider("acme", ENTRY, file);
+		const original = fs.readFileSync(file, "utf8");
+		const invalid = {
+			...ENTRY,
+			models: [{ ...ENTRY.models![0]!, contextWindow: 200_000, maxContextWindow: 128_000 }],
+		};
+		expect(() => saveCustomProvider("acme", invalid, file)).toThrow(/Refusing to write invalid/);
+		expect(fs.readFileSync(file, "utf8")).toBe(original);
+	});
 });
 
 describe("custom provider discovery probe", () => {
-	it("reads ids and limits from an OpenAI-style model list", async () => {
-		let requested = "";
-		globalThis.fetch = (async (input: string | URL | Request) => {
-			requested = String(input);
-			return new Response(
-				JSON.stringify({
+	it("reads ids and limits and promotes the saved base to the versioned route that answered", async () => {
+		const requests: string[] = [];
+		const result = await detectProviderModels("https://api.example.test", "openai-completions", "sk-test", {
+			fetch: jsonFetch(
+				{
 					data: [
 						{ id: "model-a", context_length: 65_536, max_output_tokens: 4096 },
 						{ id: "model-b", context_window: 200_000 },
 						{ id: "model-a" },
 					],
-				}),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as typeof fetch;
-		const models = await detectProviderModels("https://api.example.test", "openai-completions", "sk-test");
-		expect(requested).toBe("https://api.example.test/v1/models");
-		expect(models).toEqual([
+				},
+				requests,
+			),
+		});
+		expect(requests).toEqual(["https://api.example.test/v1/models"]);
+		expect(result?.baseUrl).toBe("https://api.example.test/v1");
+		expect(result?.models).toEqual([
 			{ id: "model-a", contextWindow: 65_536, maxTokens: 4096 },
 			{ id: "model-b", contextWindow: 200_000 },
 		]);
 	});
 
-	it("uses the versioned base URL as-is and strips the models/ prefix", async () => {
-		let requested = "";
-		globalThis.fetch = (async (input: string | URL | Request) => {
-			requested = String(input);
-			return new Response(JSON.stringify({ models: [{ name: "models/gemini-test", inputTokenLimit: 1_000_000 }] }), {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			});
-		}) as typeof fetch;
-		const models = await detectProviderModels("https://gw.example.test/v1/", "openai-completions");
-		expect(requested).toBe("https://gw.example.test/v1/models");
-		expect(models).toEqual([{ id: "gemini-test", contextWindow: 1_000_000 }]);
+	it("uses a versioned base as-is and strips the models/ prefix", async () => {
+		const requests: string[] = [];
+		const result = await detectProviderModels("https://gw.example.test/v1/", "openai-completions", undefined, {
+			fetch: jsonFetch({ models: [{ name: "models/gemini-test", inputTokenLimit: 1_000_000 }] }, requests),
+		});
+		expect(requests).toEqual(["https://gw.example.test/v1/models"]);
+		expect(result?.baseUrl).toBe("https://gw.example.test/v1");
+		expect(result?.models).toEqual([{ id: "gemini-test", contextWindow: 1_000_000 }]);
+	});
+
+	it("keeps Anthropic bases unversioned because inference appends /v1/messages", async () => {
+		const requests: string[] = [];
+		const headersSeen: Headers[] = [];
+		const result = await detectProviderModels("https://anthropic.example.test", "anthropic-messages", "sk-ant", {
+			fetch: jsonFetch({ data: [{ id: "claude-test" }] }, requests, headersSeen),
+		});
+		expect(requests).toEqual(["https://anthropic.example.test/v1/models"]);
+		expect(result?.baseUrl).toBe("https://anthropic.example.test");
+		expect(headersSeen[0]?.get("x-api-key")).toBe("sk-ant");
+	});
+
+	it("does not forward x-api-key across a cross-origin redirect", async () => {
+		const requests: string[] = [];
+		const headersSeen: Headers[] = [];
+		const fetchImpl: FetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push(String(input));
+			if (init?.headers) headersSeen.push(new Headers(init.headers as Record<string, string>));
+			if (requests.length === 1) {
+				return new Response(null, {
+					status: 302,
+					headers: { location: "https://other.example.test/v1/models" },
+				});
+			}
+			return new Response("not found", { status: 404 });
+		};
+		const result = await detectProviderModels("https://anthropic.example.test", "anthropic-messages", "sk-ant", {
+			fetch: fetchImpl,
+		});
+		expect(requests).toEqual(["https://anthropic.example.test/v1/models", "https://anthropic.example.test/models"]);
+		expect(requests.every(url => url.startsWith("https://anthropic.example.test/"))).toBe(true);
+		expect(headersSeen.every(headers => headers.get("x-api-key") === "sk-ant")).toBe(true);
+		expect(result).toBeNull();
 	});
 
 	it("returns null when every candidate URL fails", async () => {
-		globalThis.fetch = (async () => new Response("nope", { status: 404 })) as unknown as typeof fetch;
-		expect(await detectProviderModels("https://api.example.test", "openai-completions")).toBeNull();
+		const fetchImpl: FetchImpl = async () => new Response("nope", { status: 404 });
+		expect(
+			await detectProviderModels("https://api.example.test", "openai-completions", undefined, {
+				fetch: fetchImpl,
+			}),
+		).toBeNull();
 	});
 });

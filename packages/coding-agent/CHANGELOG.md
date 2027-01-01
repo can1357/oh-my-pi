@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/custom-model` opens an interactive manager for the custom providers in `models.yml`: add, edit, edit model limits, remove, and list them, with model auto-detection from the endpoint ([#21493](https://github.com/can1357/oh-my-pi/issues/21493)).
+- `/custom-model` opens an interactive manager for the custom providers in `models.yml`: add, edit, edit model limits, remove, and list them, with model auto-detection from the endpoint ([#25254](https://github.com/can1357/oh-my-pi/pull/25254) by [@Zyrral](https://github.com/Zyrral); related: [#21493](https://github.com/can1357/oh-my-pi/issues/21493)).
 
 ### Changed
 

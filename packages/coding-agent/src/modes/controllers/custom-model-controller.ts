@@ -6,7 +6,7 @@
  * `config/custom-provider-config`, then the model registry is refreshed so the new models appear
  * in `/model` without a restart.
  */
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	CUSTOM_PROVIDER_API_CHOICES,
 	buildCustomProviderEntry,
@@ -16,7 +16,6 @@ import {
 	listCustomProviders,
 	parseTokenCount,
 	removeCustomProvider,
-	resolveModelsConfigPath,
 	saveCustomProvider,
 	slugifyProviderId,
 	validateBaseUrl,
@@ -25,7 +24,9 @@ import {
 	type CustomProviderModel,
 	type DetectedProviderModel,
 } from "../../config/custom-provider-config";
+import { replaceTabs } from "../../utils/text-width";
 import type { InteractiveModeContext } from "../types";
+import { showCommandMessage } from "./command-controller-shared";
 
 const USAGE = [
 	"Custom model providers (models.yml):",
@@ -38,11 +39,15 @@ const USAGE = [
 ].join("\n");
 
 const CUSTOM_TOKEN_OPTION = "Custom number…";
-const CAPABILITY_OPTIONS = [
-	"Text only, no reasoning",
-	"Text + image input",
-	"Extended thinking (reasoning)",
-	"Text + image input and reasoning",
+const CAPABILITY_OPTIONS: ReadonlyArray<{
+	label: string;
+	imageInput: boolean;
+	reasoning: boolean;
+}> = [
+	{ label: "Text only, no reasoning", imageInput: false, reasoning: false },
+	{ label: "Text + image input", imageInput: true, reasoning: false },
+	{ label: "Extended thinking (reasoning)", imageInput: false, reasoning: true },
+	{ label: "Text + image input and reasoning", imageInput: true, reasoning: true },
 ];
 const CONTEXT_PRESETS = [32_000, 128_000, 200_000, 262_144, 1_000_000] as const;
 const MAX_OUTPUT_PRESETS = [4_096, 8_192, 16_384, 32_768, 65_536] as const;
@@ -50,16 +55,36 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 
 // ---------------------------------------------------------------------------
-// Prompt helpers
+// Display and prompt helpers
 // ---------------------------------------------------------------------------
+
+/** Safe single-line display of endpoint-controlled or config-derived text; saved values are untouched. */
+function displayText(value: string, maxLength = 120): string {
+	const clean = replaceTabs(sanitizeText(value)).replace(/\s+/g, " ").trim();
+	return clean.length > maxLength ? `${clean.slice(0, maxLength - 1)}…` : clean;
+}
+
+/** The models.yml the active session's registry actually reads. */
+function configPath(ctx: InteractiveModeContext): string {
+	return ctx.session.modelRegistry.modelsConfigPath();
+}
+
+function displayConfigPath(ctx: InteractiveModeContext): string {
+	return displayText(configPath(ctx), 240);
+}
 
 /** Trimmed text input, or undefined when the user cancelled. */
 async function promptText(
 	ctx: InteractiveModeContext,
 	title: string,
 	placeholder?: string,
+	options?: { secret?: boolean },
 ): Promise<string | undefined> {
-	const value = await ctx.showHookInput(title, placeholder);
+	const value = await ctx.showHookInput(
+		displayText(title),
+		placeholder === undefined ? undefined : displayText(placeholder),
+		options?.secret ? { secret: true } : undefined,
+	);
 	return value === undefined ? undefined : value.trim();
 }
 
@@ -67,12 +92,14 @@ function pickApiType(ctx: InteractiveModeContext, title: string, current?: strin
 	return (async () => {
 		const choices = CUSTOM_PROVIDER_API_CHOICES;
 		const keepCurrent =
-			current && !choices.some(choice => choice.value === current) ? `Keep current (${current})` : undefined;
+			current && !choices.some(choice => choice.value === current)
+				? `Keep current (${displayText(current)})`
+				: undefined;
 		const options = [
 			...(keepCurrent ? [keepCurrent] : []),
 			...choices.map(choice => (choice.value === current ? `${choice.label}  (current)` : choice.label)),
 		];
-		const picked = await ctx.showHookSelector(title, options);
+		const picked = await ctx.showHookSelector(displayText(title), options);
 		if (picked === undefined) return undefined;
 		if (keepCurrent && picked === keepCurrent) return current;
 		const match =
@@ -96,7 +123,7 @@ async function askTokenLimit(
 		...presets.filter(preset => preset !== hint).map(preset => `${formatTokenCount(preset)} (${preset})`),
 		CUSTOM_TOKEN_OPTION,
 	];
-	const choice = await ctx.showHookSelector(title, options);
+	const choice = await ctx.showHookSelector(displayText(title), options);
 	if (choice === undefined) return undefined;
 	if (choice === keepOption) return null;
 	if (choice === CUSTOM_TOKEN_OPTION) {
@@ -105,7 +132,7 @@ async function askTokenLimit(
 		if (raw === "") return null;
 		const parsed = parseTokenCount(raw);
 		if (parsed === null) {
-			ctx.showWarning(`Could not parse "${raw}" — keeping ${formatTokenCount(hint)}.`);
+			ctx.showWarning(`Could not parse "${displayText(raw)}" — keeping ${formatTokenCount(hint)}.`);
 			return null;
 		}
 		return parsed;
@@ -177,10 +204,9 @@ function selectDetectedModels(
 					const item = items[i]!;
 					const mark = selected.has(i) ? theme.fg("success", "[✓]") : theme.fg("dim", "[ ]");
 					const caret = i === cursor ? theme.fg("accent", ">") : " ";
-					const label = item.contextWindow
-						? `${item.id}  ·  ${formatTokenCount(item.contextWindow)} ctx`
-						: item.id;
-					const body = i === cursor ? theme.fg("accent", label) : theme.fg("text", label);
+					const label = displayText(item.id);
+					const bodyText = item.contextWindow ? `${label}  ·  ${formatTokenCount(item.contextWindow)} ctx` : label;
+					const body = i === cursor ? theme.fg("accent", bodyText) : theme.fg("text", bodyText);
 					lines.push(` ${caret} ${mark} ${body}`);
 				}
 				if (end < items.length) lines.push(theme.fg("dim", `  ↓ ${items.length - end} more`));
@@ -220,6 +246,14 @@ function selectDetectedModels(
 interface CollectedModels {
 	models: CustomProviderModel[];
 	detected: boolean;
+	/** Saved inference base URL, taken from the route that answered discovery. */
+	baseUrl: string;
+}
+
+interface CurrentModelSettings {
+	models: readonly CustomProviderModel[];
+	contextWindow?: number;
+	maxTokens?: number;
 }
 
 async function collectModels(
@@ -227,19 +261,21 @@ async function collectModels(
 	baseUrl: string,
 	api: string,
 	apiKey: string | undefined,
-	current?: { contextWindow?: number; maxTokens?: number },
+	current?: CurrentModelSettings,
 ): Promise<CollectedModels | undefined> {
-	ctx.showStatus(`Detecting models from ${baseUrl} …`, { dim: true });
-	const detected = await detectProviderModels(baseUrl, api, apiKey);
+	ctx.showStatus(`Detecting models from ${displayText(baseUrl)} …`, { dim: true });
+	const result = await detectProviderModels(baseUrl, api, apiKey);
 
 	let chosenIds: string[];
 	let hints = new Map<string, DetectedProviderModel>();
+	let savedBaseUrl = baseUrl;
 	let wasDetected: boolean;
 
-	if (detected && detected.length > 0) {
+	if (result) {
 		wasDetected = true;
-		hints = new Map(detected.map(model => [model.id, model]));
-		const chosen = await selectDetectedModels(ctx, detected);
+		savedBaseUrl = result.baseUrl;
+		hints = new Map(result.models.map(model => [model.id, model]));
+		const chosen = await selectDetectedModels(ctx, result.models);
 		if (chosen === null) return undefined;
 		chosenIds = chosen;
 	} else {
@@ -259,11 +295,11 @@ async function collectModels(
 
 	const capabilities = await ctx.showHookSelector(
 		"Model capabilities (applies to all selected models):",
-		CAPABILITY_OPTIONS,
+		CAPABILITY_OPTIONS.map(option => option.label),
 	);
 	if (capabilities === undefined) return undefined;
-	const imageInput = capabilities.includes("image");
-	const reasoning = capabilities.includes("reasoning");
+	const capability = CAPABILITY_OPTIONS.find(option => option.label === capabilities);
+	if (!capability) return undefined;
 
 	const firstContext = chosenIds.map(id => hints.get(id)?.contextWindow).find((n): n is number => n !== undefined);
 	const firstMaxOutput = chosenIds.map(id => hints.get(id)?.maxTokens).find((n): n is number => n !== undefined);
@@ -287,15 +323,27 @@ async function collectModels(
 	);
 	if (chosenMaxOutput === undefined) return undefined;
 
-	const models = chosenIds.map(id =>
-		buildCustomProviderModel(id, {
-			reasoning,
-			imageInput,
+	const existingById = new Map((current?.models ?? []).map(model => [model.id, model]));
+	const models = chosenIds.map(id => {
+		const computed = buildCustomProviderModel(id, {
+			reasoning: capability.reasoning,
+			imageInput: capability.imageInput,
 			contextWindow: chosenContext ?? hints.get(id)?.contextWindow ?? defaultContext,
 			maxTokens: chosenMaxOutput ?? hints.get(id)?.maxTokens ?? defaultMaxOutput,
-		}),
-	);
-	return { models, detected: wasDetected };
+		});
+		const existing = existingById.get(id);
+		if (!existing) return computed;
+		// Keep the saved row's display name, headers, api/baseUrl, compat and pricing;
+		// only the fields the wizard collects change.
+		return {
+			...existing,
+			reasoning: computed.reasoning,
+			input: computed.input,
+			contextWindow: computed.contextWindow,
+			maxTokens: computed.maxTokens,
+		};
+	});
+	return { models, detected: wasDetected, baseUrl: savedBaseUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +359,11 @@ function modelCountLabel(count: number): string {
 	return `${count} model${count === 1 ? "" : "s"}`;
 }
 
+const KEY_PROMPT_HINT = "API key — literal, ENV_VAR name, or !command (leave empty for a keyless endpoint)";
+const KEY_PROMPT_PLACEHOLDER = "sk-… or MY_API_KEY";
+
 async function flowAdd(ctx: InteractiveModeContext): Promise<void> {
+	const file = configPath(ctx);
 	const rawId = await promptText(ctx, "Provider id (e.g. my-gateway)", "my-gateway");
 	if (rawId === undefined) return;
 	const providerId = slugifyProviderId(rawId);
@@ -320,11 +372,11 @@ async function flowAdd(ctx: InteractiveModeContext): Promise<void> {
 		ctx.showError(idError);
 		return;
 	}
-	const saved = listCustomProviders();
+	const saved = listCustomProviders(file);
 	if (providerId in saved) {
 		const overwrite = await ctx.showHookConfirm(
 			"Provider already exists",
-			`Overwrite "${providerId}" in models.yml?`,
+			`Overwrite "${displayText(providerId)}" in ${displayConfigPath(ctx)}?`,
 			undefined,
 			{ kind: "user" },
 		);
@@ -342,50 +394,65 @@ async function flowAdd(ctx: InteractiveModeContext): Promise<void> {
 		return;
 	}
 
-	const apiKey = await promptText(
-		ctx,
-		"API key — literal, $ENV_VAR, or !command (leave empty for a keyless endpoint)",
-		"sk-… or $MY_API_KEY",
-	);
+	const apiKey = await promptText(ctx, KEY_PROMPT_HINT, KEY_PROMPT_PLACEHOLDER, { secret: true });
 	if (apiKey === undefined) return;
 
 	const collected = await collectModels(ctx, baseUrl, api, apiKey || undefined);
 	if (!collected) return;
 
-	const entry = buildCustomProviderEntry({ baseUrl, api, apiKey: apiKey || undefined, models: collected.models });
-	saveCustomProvider(providerId, entry);
+	const entry = buildCustomProviderEntry({
+		baseUrl: collected.baseUrl,
+		api,
+		apiKey: apiKey || undefined,
+		models: collected.models,
+	});
+	saveCustomProvider(providerId, entry, file);
 	await refreshModels(ctx);
 
 	const first = collected.models[0]!;
 	ctx.showStatus(
-		`Saved "${providerId}" to models.yml (${modelCountLabel(collected.models.length)}${collected.detected ? "" : ", manual"}). Select one with /model ${providerId}/${first.id}.`,
+		`Saved "${displayText(providerId)}" to ${displayConfigPath(ctx)} (${modelCountLabel(collected.models.length)}${collected.detected ? "" : ", manual"}). Select one with /model ${displayText(providerId)}/${displayText(first.id)}.`,
 	);
 }
 
+function hasDifferentOrigin(a: string, b: string): boolean {
+	try {
+		return new URL(a).origin !== new URL(b).origin;
+	} catch {
+		return true;
+	}
+}
+
 async function flowEdit(ctx: InteractiveModeContext, providerId?: string): Promise<void> {
-	const saved = listCustomProviders();
+	const file = configPath(ctx);
+	const saved = listCustomProviders(file);
 	const ids = Object.keys(saved);
 	if (ids.length === 0) {
-		ctx.showStatus("No custom providers saved in models.yml. Use /custom-model add to create one.");
+		ctx.showStatus(`No custom providers saved in ${displayConfigPath(ctx)}. Use /custom-model add to create one.`);
 		return;
 	}
 	if (providerId === undefined) {
-		providerId = await ctx.showHookSelector("Edit provider:", ids);
+		providerId = await ctx.showHookSelector(
+			"Edit provider:",
+			ids.map(id => displayText(id)),
+		);
+		if (providerId === undefined) return;
+		providerId = ids.find(id => displayText(id) === providerId);
 		if (providerId === undefined) return;
 	}
 	const entry = saved[providerId];
 	if (!entry) {
-		ctx.showError(`No saved provider named "${providerId}".`);
+		ctx.showError(`No saved provider named "${displayText(providerId)}".`);
 		return;
 	}
 
-	const api = await pickApiType(ctx, `API type (current: ${entry.api ?? "unset"}):`, entry.api);
+	const api = await pickApiType(ctx, `API type (current: ${displayText(entry.api ?? "unset")}):`, entry.api);
 	if (!api) return;
 
 	const baseInput = await promptText(
 		ctx,
-		`Base URL (current: ${entry.baseUrl ?? "unset"}) — leave empty to keep`,
-		entry.baseUrl ?? "https://api.example.com/v1",
+		`Base URL (current: ${displayText(entry.baseUrl ?? "unset")}) — leave empty to keep`,
+		entry.baseUrl ? displayText(entry.baseUrl) : "https://api.example.com/v1",
 	);
 	if (baseInput === undefined) return;
 	const baseUrl = baseInput || entry.baseUrl;
@@ -399,65 +466,113 @@ async function flowEdit(ctx: InteractiveModeContext, providerId?: string): Promi
 		return;
 	}
 
-	const keyInput = await promptText(
+	let keyInput = await promptText(
 		ctx,
-		`API key (current: ${entry.apiKey ?? "none"}) — leave empty to keep`,
-		"sk-… or $MY_API_KEY",
+		"API key — literal, ENV_VAR name, or !command (leave empty to keep the existing key)",
+		KEY_PROMPT_PLACEHOLDER,
+		{ secret: true },
 	);
 	if (keyInput === undefined) return;
-	const apiKey = keyInput || entry.apiKey;
+	let apiKey = keyInput || entry.apiKey;
+	let clearKey = false;
+
+	// Changing origin must never silently send the previous endpoint's credential to a new host.
+	if (!keyInput && entry.apiKey && entry.baseUrl && hasDifferentOrigin(baseUrl, entry.baseUrl)) {
+		const origin = displayText(new URL(baseUrl).origin);
+		const KEEP = "Send the saved key to the new origin";
+		const DROP = "Do not send a key (keyless endpoint)";
+		const REPLACE = "Enter a different key";
+		const choice = await ctx.showHookSelector(
+			`Base URL changed to a different origin (${origin}). Choose credentials before probing:`,
+			[KEEP, DROP, REPLACE],
+			undefined,
+			{ kind: "user" },
+		);
+		if (choice === undefined) return;
+		if (choice === DROP) {
+			apiKey = undefined;
+			clearKey = true;
+		} else if (choice === REPLACE) {
+			const replacement = await promptText(ctx, `API key for ${origin}`, KEY_PROMPT_PLACEHOLDER, {
+				secret: true,
+			});
+			if (!replacement) {
+				ctx.showError("An API key is required for the new origin.");
+				return;
+			}
+			keyInput = replacement;
+			apiKey = replacement;
+		}
+	}
 
 	const collected = await collectModels(ctx, baseUrl, api, apiKey, {
+		models: entry.models ?? [],
 		contextWindow: entry.models?.[0]?.contextWindow,
 		maxTokens: entry.models?.[0]?.maxTokens,
 	});
 	if (!collected) return;
 
-	const next: CustomProviderEntry = { ...entry, baseUrl, api, models: collected.models };
-	if (keyInput) next.apiKey = keyInput;
-	if (!next.apiKey && next.auth === undefined) next.auth = "none";
-	saveCustomProvider(providerId, next);
+	const next: CustomProviderEntry = { ...entry, baseUrl: collected.baseUrl, api, models: collected.models };
+	if (keyInput) {
+		next.apiKey = keyInput;
+		next.auth = "apiKey";
+	} else if (clearKey) {
+		delete next.apiKey;
+		next.auth = "none";
+	} else if (next.apiKey) {
+		next.auth = "apiKey";
+	} else if (next.auth === undefined) {
+		next.auth = "none";
+	}
+	saveCustomProvider(providerId, next, file);
 	await refreshModels(ctx);
 
 	const first = collected.models[0]!;
 	ctx.showStatus(
-		`Updated "${providerId}" in models.yml (${modelCountLabel(collected.models.length)}). Select one with /model ${providerId}/${first.id}.`,
+		`Updated "${displayText(providerId)}" in ${displayConfigPath(ctx)} (${modelCountLabel(collected.models.length)}). Select one with /model ${displayText(providerId)}/${displayText(first.id)}.`,
 	);
 }
 
 async function flowLimits(ctx: InteractiveModeContext, providerId?: string): Promise<void> {
-	const saved = listCustomProviders();
+	const file = configPath(ctx);
+	const saved = listCustomProviders(file);
 	const ids = Object.keys(saved);
 	if (ids.length === 0) {
-		ctx.showStatus("No custom providers saved in models.yml. Use /custom-model add to create one.");
+		ctx.showStatus(`No custom providers saved in ${displayConfigPath(ctx)}. Use /custom-model add to create one.`);
 		return;
 	}
 	if (providerId === undefined) {
-		providerId = await ctx.showHookSelector("Provider:", ids);
+		providerId = await ctx.showHookSelector(
+			"Provider:",
+			ids.map(id => displayText(id)),
+		);
+		if (providerId === undefined) return;
+		providerId = ids.find(id => displayText(id) === providerId);
 		if (providerId === undefined) return;
 	}
 	const entry = saved[providerId];
 	if (!entry) {
-		ctx.showError(`No saved provider named "${providerId}".`);
+		ctx.showError(`No saved provider named "${displayText(providerId)}".`);
 		return;
 	}
 	const models = entry.models ?? [];
 	if (models.length === 0) {
-		ctx.showWarning(`"${providerId}" has no models configured in models.yml.`);
+		ctx.showWarning(`"${displayText(providerId)}" has no models configured in ${displayConfigPath(ctx)}.`);
 		return;
 	}
 
 	const ALL = `All models (${models.length})`;
-	const options = models.length > 1 ? [ALL, ...models.map(model => model.id)] : [models[0]!.id];
-	const pick = await ctx.showHookSelector(`Model (${models.length} in ${providerId}):`, options);
+	const options =
+		models.length > 1 ? [ALL, ...models.map(model => displayText(model.id))] : [displayText(models[0]!.id)];
+	const pick = await ctx.showHookSelector(`Model (${models.length} in ${displayText(providerId)}):`, options);
 	if (pick === undefined) return;
-	const targets = pick === ALL ? models : models.filter(model => model.id === pick);
+	const targets = pick === ALL ? models : models.filter(model => displayText(model.id) === pick);
 	const first = targets[0];
 	if (!first) return;
 
 	const currentContext = first.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 	const currentMaxOutput = first.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-	const label = targets.length === 1 ? first.id : "all models";
+	const label = targets.length === 1 ? displayText(first.id) : "all models";
 
 	const newContext = await askTokenLimit(
 		ctx,
@@ -488,76 +603,87 @@ async function flowLimits(ctx: InteractiveModeContext, providerId?: string): Pro
 		if (newMaxOutput !== null) next.maxTokens = newMaxOutput;
 		return next;
 	});
-	saveCustomProvider(providerId, { ...entry, models: updatedModels });
+	saveCustomProvider(providerId, { ...entry, models: updatedModels }, file);
 	await refreshModels(ctx);
 
 	const sample = updatedModels.find(model => model.id === first.id) ?? first;
 	ctx.showStatus(
-		`Updated ${providerId} · ${label} — context window ${formatTokenCount(sample.contextWindow ?? currentContext)}, max output ${formatTokenCount(sample.maxTokens ?? currentMaxOutput)}.`,
+		`Updated ${displayText(providerId)} · ${label} — context window ${formatTokenCount(sample.contextWindow ?? currentContext)}, max output ${formatTokenCount(sample.maxTokens ?? currentMaxOutput)}.`,
 	);
 }
 
 async function flowRemove(ctx: InteractiveModeContext, providerId?: string): Promise<void> {
-	const saved = listCustomProviders();
+	const file = configPath(ctx);
+	const saved = listCustomProviders(file);
 	const ids = Object.keys(saved);
 	if (ids.length === 0) {
-		ctx.showStatus("No custom providers saved in models.yml.");
+		ctx.showStatus(`No custom providers saved in ${displayConfigPath(ctx)}.`);
 		return;
 	}
 	if (providerId === undefined) {
-		providerId = await ctx.showHookSelector("Remove provider:", ids);
+		providerId = await ctx.showHookSelector(
+			"Remove provider:",
+			ids.map(id => displayText(id)),
+		);
+		if (providerId === undefined) return;
+		providerId = ids.find(id => displayText(id) === providerId);
 		if (providerId === undefined) return;
 	}
 	if (!(providerId in saved)) {
-		ctx.showError(`No saved provider named "${providerId}".`);
+		ctx.showError(`No saved provider named "${displayText(providerId)}".`);
 		return;
 	}
 	const confirmed = await ctx.showHookConfirm(
 		"Remove provider?",
-		`Delete "${providerId}" from models.yml?`,
+		`Delete "${displayText(providerId)}" from ${displayConfigPath(ctx)}?`,
 		undefined,
 		{ kind: "user" },
 	);
 	if (!confirmed) return;
-	removeCustomProvider(providerId);
+	removeCustomProvider(providerId, file);
 	await refreshModels(ctx);
-	ctx.showStatus(`Removed "${providerId}" from models.yml.`);
+	ctx.showStatus(`Removed "${displayText(providerId)}" from ${displayConfigPath(ctx)}.`);
 }
 
 async function flowList(ctx: InteractiveModeContext): Promise<void> {
-	const saved = listCustomProviders();
+	const file = configPath(ctx);
+	const saved = listCustomProviders(file);
 	const ids = Object.keys(saved);
 	if (ids.length === 0) {
-		ctx.showStatus(`No custom providers in ${resolveModelsConfigPath()}.`);
+		ctx.showStatus(`No custom providers in ${displayConfigPath(ctx)}.`);
 		return;
 	}
 	const lines = ids.map(id => {
 		const entry = saved[id]!;
-		return `  ${id} — ${entry.baseUrl ?? "no baseUrl"} (${entry.api ?? "no api"}) · ${modelCountLabel(entry.models?.length ?? 0)}`;
+		return `  ${displayText(id)} — ${displayText(entry.baseUrl ?? "no baseUrl")} (${displayText(entry.api ?? "no api")}) · ${modelCountLabel(entry.models?.length ?? 0)}`;
 	});
-	ctx.showStatus([`Custom providers (${resolveModelsConfigPath()}):`, ...lines].join("\n"));
+	showCommandMessage(ctx, [`Custom providers (${displayConfigPath(ctx)}):`, ...lines].join("\n"));
 }
 
 async function menu(ctx: InteractiveModeContext): Promise<void> {
-	const saved = listCustomProviders();
-	const ids = Object.keys(saved);
+	const file = configPath(ctx);
+	const ids = Object.keys(listCustomProviders(file));
 	const OPTION_ADD = "Add a new provider";
 	const OPTION_LIMITS = "Edit model limits (context window / max output)…";
 	const OPTION_REMOVE = "Remove a provider…";
 	const OPTION_LIST = "List saved providers";
+	const EDIT_PREFIX = "Edit provider: ";
+	const editTargets = new Map(ids.map(id => [`${EDIT_PREFIX}${displayText(id)}`, id]));
 	const options = [
 		OPTION_ADD,
-		...ids.map(id => `Edit ${id}`),
+		...editTargets.keys(),
 		...(ids.length > 0 ? [OPTION_LIMITS, OPTION_REMOVE] : []),
 		OPTION_LIST,
 	];
 	const choice = await ctx.showHookSelector("Custom model providers", options);
 	if (choice === undefined) return;
+	// Fixed menu actions must be dispatched before any provider-edit fallback.
 	if (choice === OPTION_ADD) return flowAdd(ctx);
-	if (choice.startsWith("Edit ")) return flowEdit(ctx, choice.slice("Edit ".length));
 	if (choice === OPTION_LIMITS) return flowLimits(ctx);
 	if (choice === OPTION_REMOVE) return flowRemove(ctx);
 	if (choice === OPTION_LIST) return flowList(ctx);
+	const target = editTargets.get(choice);
+	if (target !== undefined) return flowEdit(ctx, target);
 }
 
 /** Entry point for the `/custom-model` builtin slash command. */
@@ -590,12 +716,12 @@ export async function runCustomModelCommand(ctx: InteractiveModeContext, args: s
 				await flowList(ctx);
 				return;
 			case "help":
-				ctx.showStatus(USAGE);
+				showCommandMessage(ctx, USAGE);
 				return;
 			default:
-				ctx.showError(`Unknown /custom-model subcommand: ${verb}\n\n${USAGE}`);
+				ctx.showError(`Unknown /custom-model subcommand: ${displayText(verb)}\n\n${USAGE}`);
 		}
 	} catch (error) {
-		ctx.showError(`custom-model: ${errorMessage(error)}`);
+		ctx.showError(`custom-model: ${displayText(errorMessage(error), 400)}`);
 	}
 }

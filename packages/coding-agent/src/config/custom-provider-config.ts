@@ -4,18 +4,23 @@
  * `ModelsConfigFile` parses and caches the file for the model registry, but it has no writer.
  * This module edits only the `providers` mapping and re-emits changed entries through
  * `reconcileYamlConfig`, so the rest of the file (comments, key order, quoting, blank lines)
- * stays intact. A file that cannot be parsed is never overwritten: replacing it would silently
- * drop every saved provider and API key.
+ * stays intact. A file that cannot be parsed or whose prospective contents would fail the
+ * registry's own validation is never overwritten.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
+import { OmpErrors } from "@oh-my-pi/omptype";
+import { type FetchImpl, $envExact, getAgentDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { writeFileAtomicallySync } from "../utils/atomic-file";
+import { dropInvalidModelsConfigEntries, normalizeModelsConfig } from "./models-config";
+import type { ModelsConfig } from "./models-config-schema";
+import { getModelsConfigSchema } from "./models-config-schema-bundle";
 import { reconcileYamlConfig } from "./yaml-reconcile";
 
 const DEFAULT_MODELS_CONFIG = "models.yml";
 const DISCOVERY_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 5;
 
 export type CustomProviderInput = "text" | "image";
 
@@ -59,6 +64,18 @@ export interface DetectedProviderModel {
 	id: string;
 	contextWindow?: number;
 	maxTokens?: number;
+}
+
+export interface DetectedProviderResult {
+	/** Base URL the probe succeeded on, derived from the same route as `modelsUrl`. */
+	baseUrl: string;
+	modelsUrl: string;
+	models: DetectedProviderModel[];
+}
+
+/** Scoped fetch seam for discovery; tests pass a local stub instead of replacing global fetch. */
+export interface CustomProviderDiscoveryContext {
+	fetch: FetchImpl;
 }
 
 // ---------------------------------------------------------------------------
@@ -115,8 +132,38 @@ function readCustomProviderDocument(configPath: string): CustomProviderDocument 
 	return { path: configPath, source, data, providers };
 }
 
+/**
+ * Validate the prospective `models.yml` with the same schema, normalization and validation
+ * the registry uses. Refuse the write when anything would be dropped or rejected, so a
+ * command never reports success on config that disables custom models.
+ */
+function validateModelsConfigTarget(target: Record<string, unknown>, configPath: string): void {
+	const findings: string[] = [];
+	let normalized: unknown;
+	try {
+		normalized = normalizeModelsConfig(target, message => findings.push(message));
+	} catch (error) {
+		throw new Error(`Refusing to write invalid ${configPath}: ${errorMessageOf(error)}`);
+	}
+	const checked = getModelsConfigSchema()(normalized);
+	if (checked instanceof OmpErrors) {
+		const first = checked[0];
+		const detail = first ? `${first.path.join(".") || "root"}: ${first.problem}` : "schema validation failed";
+		throw new Error(`Refusing to write invalid ${configPath}: ${detail}`);
+	}
+	if (!isRecord(checked)) throw new Error(`Refusing to write invalid ${configPath}: expected a mapping`);
+	const probe = structuredClone(checked) as ModelsConfig;
+	const dropped = dropInvalidModelsConfigEntries(probe);
+	if (dropped.length > 0) throw new Error(`Refusing to write invalid ${configPath}: ${dropped[0]}`);
+}
+
+function errorMessageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 function writeProviders(doc: CustomProviderDocument, providers: Record<string, CustomProviderEntry>): void {
 	const target: Record<string, unknown> = { ...doc.data, providers };
+	validateModelsConfigTarget(target, doc.path);
 	const next = reconcileYamlConfig(doc.path, doc.source, target);
 	fs.mkdirSync(path.dirname(doc.path), { recursive: true });
 	writeFileAtomicallySync(doc.path, next, 0o600);
@@ -204,17 +251,14 @@ export function formatTokenCount(count: number): string {
 }
 
 /**
- * Resolve a configured `apiKey` (literal or `$ENV` / `${ENV}`) for the one-off discovery request.
- * `!command` helpers are not executed here: the probe never runs shell commands.
+ * Resolve a configured `apiKey` for the one-off discovery request using the same
+ * environment-variable rule as `resolveConfigValue` (`$envExact(name) || name`).
+ * `!command` helpers are never executed by the probe: only inference resolves them.
  */
 export function resolveApiKeyForFetch(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
 	if (raw.startsWith("!")) return undefined;
-	if (raw.startsWith("$")) {
-		const match = raw.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/);
-		return match ? process.env[match[1]!] : undefined;
-	}
-	return raw;
+	return $envExact(raw) || raw;
 }
 
 /** A model added by the wizard: catalog-agnostic with explicit limits, free by default. */
@@ -234,8 +278,9 @@ export function buildCustomProviderModel(
 }
 
 /**
- * Build the `providers.<id>` entry written to `models.yml`. A provider without an API key is
- * marked `auth: none` so it stays valid for keyless local servers.
+ * Build the `providers.<id>` entry written to `models.yml`. A keyed provider gets an explicit
+ * `auth: apiKey` so keyed Anthropic endpoints are not mistaken for OAuth by inference; a
+ * keyless provider gets `auth: none` so it stays valid for local servers.
  */
 export function buildCustomProviderEntry(input: {
 	baseUrl: string;
@@ -243,9 +288,13 @@ export function buildCustomProviderEntry(input: {
 	apiKey?: string;
 	models: CustomProviderModel[];
 }): CustomProviderEntry {
-	const entry: CustomProviderEntry = { baseUrl: input.baseUrl, api: input.api, models: input.models };
+	const entry: CustomProviderEntry = {
+		baseUrl: input.baseUrl,
+		api: input.api,
+		auth: input.apiKey ? "apiKey" : "none",
+		models: input.models,
+	};
 	if (input.apiKey) entry.apiKey = input.apiKey;
-	else entry.auth = "none";
 	return entry;
 }
 
@@ -318,43 +367,105 @@ function parseModelList(payload: unknown): DetectedProviderModel[] | null {
 	return models.length > 0 ? models : null;
 }
 
-/** Candidate model-list URLs for an endpoint: `{base}/v1/models` unless the base is already versioned. */
-function modelListUrls(base: string): string[] {
-	const trimmed = base.replace(/\/models$/, "");
-	if (/\/v\d+$/.test(trimmed)) return [`${trimmed}/models`];
-	return [`${trimmed}/v1/models`, `${trimmed}/models`];
+interface DiscoveryRoute {
+	/** Saved inference base URL; matches the route that answered the probe. */
+	baseUrl: string;
+	modelsUrl: string;
 }
 
 /**
- * Ask the endpoint for its model list. Returns null when every candidate URL fails or answers
- * with nothing usable, so the wizard can fall back to manual model ids.
+ * Candidate `{baseUrl, modelsUrl}` pairs for one endpoint. OpenAI-style inference appends
+ * `/chat/completions` or `/responses` to `baseUrl`, so a successful `/v1/models` probe on an
+ * unversioned input promotes the saved base to `/v1`. Anthropic appends `/v1/messages` itself,
+ * so its saved base stays unversioned.
+ */
+function discoveryRoutes(baseUrl: string, api: string, apiKey?: string): DiscoveryRoute[] {
+	const trimmed = baseUrl.trim().replace(/\/+$/, "");
+	if (api === "google-generative-ai") {
+		return [
+			{
+				baseUrl: trimmed,
+				modelsUrl: `${trimmed}/models${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ""}`,
+			},
+		];
+	}
+	if (api === "anthropic-messages") {
+		return [
+			{ baseUrl: trimmed, modelsUrl: `${trimmed}/v1/models` },
+			{ baseUrl: trimmed, modelsUrl: `${trimmed}/models` },
+		];
+	}
+	if (/\/v\d+$/.test(trimmed)) return [{ baseUrl: trimmed, modelsUrl: `${trimmed}/models` }];
+	return [
+		{ baseUrl: `${trimmed}/v1`, modelsUrl: `${trimmed}/v1/models` },
+		{ baseUrl: trimmed, modelsUrl: `${trimmed}/models` },
+	];
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Perform a credential-bearing probe without letting Bun silently forward headers to a
+ * different origin on redirect. Only same-origin redirects are followed (up to MAX_REDIRECTS);
+ * a cross-origin redirect stops the route so the credential never leaves the entered origin.
+ */
+async function probeRoute(
+	fetchImpl: FetchImpl,
+	route: DiscoveryRoute,
+	headers: Record<string, string>,
+): Promise<DetectedProviderModel[] | null> {
+	const origin = new URL(route.baseUrl).origin;
+	let url = route.modelsUrl;
+	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+		const response = await fetchImpl(url, {
+			headers,
+			redirect: "manual",
+			signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+		});
+		if (REDIRECT_STATUSES.has(response.status)) {
+			const location = response.headers.get("location");
+			if (!location) return null;
+			let target: URL;
+			try {
+				target = new URL(location, url);
+			} catch {
+				return null;
+			}
+			if (target.origin !== origin) return null;
+			url = target.toString();
+			continue;
+		}
+		if (!response.ok) return null;
+		return parseModelList(await response.json());
+	}
+	return null;
+}
+
+/**
+ * Ask the endpoint for its model list. Returns the route that answered plus its models, or
+ * null when every candidate fails, so the wizard can fall back to manual model ids.
  */
 export async function detectProviderModels(
 	baseUrl: string,
 	api: string,
 	rawApiKey?: string,
-): Promise<DetectedProviderModel[] | null> {
-	const base = baseUrl.trim().replace(/\/+$/, "");
+	options?: CustomProviderDiscoveryContext,
+): Promise<DetectedProviderResult | null> {
+	const fetchImpl = options?.fetch ?? fetch;
 	const apiKey = resolveApiKeyForFetch(rawApiKey);
 	const headers: Record<string, string> = {};
 	if (api === "anthropic-messages") {
 		if (apiKey) headers["x-api-key"] = apiKey;
 		headers["anthropic-version"] = "2023-06-01";
-	} else if (apiKey) {
+	} else if (apiKey && api !== "google-generative-ai") {
 		headers.Authorization = `Bearer ${apiKey}`;
 	}
-	const urls =
-		api === "google-generative-ai"
-			? [`${base}/models${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ""}`]
-			: modelListUrls(base);
-	for (const url of urls) {
+	for (const route of discoveryRoutes(baseUrl, api, apiKey)) {
 		try {
-			const response = await fetch(url, { headers, signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
-			if (!response.ok) continue;
-			const models = parseModelList(await response.json());
-			if (models) return models;
+			const models = await probeRoute(fetchImpl, route, headers);
+			if (models) return { baseUrl: route.baseUrl, modelsUrl: route.modelsUrl, models };
 		} catch {
-			// try the next candidate URL
+			// try the next candidate route
 		}
 	}
 	return null;
