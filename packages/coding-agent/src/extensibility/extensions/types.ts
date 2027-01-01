@@ -1911,6 +1911,11 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	toolName: string;
 	/** Eval prelude calls carry their JSON arguments as `input.parameters`. */
 	prelude?: true;
+	/**
+	 * The `approvalId` of the approval the tool wrapper requested for this call. Absent when it requested none: no
+	 * approval was needed, an earlier grant covered the call, or the ACP permission gate already approved it.
+	 */
+	approvalId?: string;
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;

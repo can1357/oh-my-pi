@@ -687,6 +687,7 @@ export class BtwController {
 	#watchRun(span: BtwSpan): void {
 		const { session } = span;
 		let outcome: "finished" | "stopped" | undefined;
+		let closed = false;
 		// The end event and the run state may arrive in either order: the span ends once both did.
 		const events = session.subscribe(event => {
 			if (event.type === "turn_end" && event.message.role === "assistant") {
@@ -697,7 +698,14 @@ export class BtwController {
 			}
 		});
 		const runs = session.subscribeRunState(state => {
-			if (state === "idle" ? outcome : true) this.#endSpan(span, outcome ?? "stopped");
+			if (state === "idle") {
+				closed = true;
+				if (outcome) this.#endSpan(span, outcome);
+			} else if (closed) {
+				// Its run closed without an end event, and this is the next one. A start with no close before it is
+				// the span's own run: a message can be sent while the prompt is accepted but its run not yet open.
+				this.#endSpan(span, "stopped");
+			}
 		});
 		// A killed agent's run closes without an end event.
 		const registry = AgentRegistry.global().onChange(({ type, ref }) => {

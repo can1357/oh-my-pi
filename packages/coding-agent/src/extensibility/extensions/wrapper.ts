@@ -578,7 +578,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			throw error;
 		}
 
-		if (approvalCheck.required) {
+		const approvalId = approvalCheck.required ? crypto.randomUUID() : undefined;
+		if (approvalId !== undefined) {
 			const safetyChecks = pendingSafetyChecks.length > 0;
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
@@ -615,7 +616,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						{
 							subject: {
 								sessionId: context?.sessionManager?.getSessionId() ?? "",
-								approvalId: crypto.randomUUID(),
+								approvalId,
 								toolName: this.tool.name,
 								toolCallId,
 								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
@@ -720,6 +721,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						type: "tool_call_final",
 						toolName,
 						toolCallId,
+						...(approvalId !== undefined && { approvalId }),
 						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
 							this.tool,
