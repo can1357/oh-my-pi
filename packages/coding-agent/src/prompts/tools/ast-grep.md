@@ -7,7 +7,8 @@ Structural code search via ast-grep. Use when syntax shape matters more than tex
   - Use `$$$NAME`, NOT `$$NAME` (invalid). Names UPPERCASE, whole node — `prefix$VAR` fails.
 - Same metavariable twice → MUST match identical code (`$A == $A` matches `x == x`, not `x == y`).
 - Patterns MUST parse as single AST node. Non-standalone → wrap: `class $_ { … }`.
-- C++ expression-statement calls need trailing `;`: `ns::doThing($ARG);`, `$CALLEE($ARG);`.
+- C++: a trailing `;` matches only calls that are whole statements, so omit it: `$CALLEE($ARG)`, `doThing($$$)`. `ns::doThing($ARG)` matches nothing without `;`; with it, calls inside expressions are missed.
+- C++: `f($$$)`, `$R.f($$$)`, `$R->f($$$)`, and `f<$T>($$$)` match different calls. Search each form before concluding that there are no others.
 - TS: tolerate annotations — `async function $NAME($$$ARGS): $_ { $$$BODY }`.
 - Declaration forms are distinct — `function foo`, method `foo()`, `const foo = () => {}`; search the right form before concluding absence.
 - Loosest existence check: `pat: "executeBash"` with narrow `path`.

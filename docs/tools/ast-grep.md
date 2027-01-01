@@ -35,7 +35,7 @@ Pattern grammar and language support exposed to the model:
 - Metavariable names must be uppercase and must stand for whole AST nodes, not partial tokens or string fragments.
 - Reusing the same metavariable requires identical code at each occurrence.
 - Prompt guidance requires one valid AST node for the inferred or explicitly selected language. The native compiler also accepts JSON member fragments such as `"key": $V` by wrapping them in an object and selecting the `pair` node; this fallback applies only to `MultipleNode` parse failures.
-- `.cu` and `.cuh` infer as C++; C++ expression-statement patterns need their trailing `;`.
+- `.cu` and `.cuh` infer as C++. In C++, a pattern with a trailing `;` matches only whole statements. A `::`-qualified call such as `ns::f($A)` matches nothing without the `;`; `$CALLEE($A)` finds it inside expressions too, together with every other one-argument call.
 - Supported canonical languages come from `SupportLang::all_langs()` in `crates/ast/src/language/mod.rs`: `astro`, `bash`, `c`, `cmake`, `cpp`, `csharp`, `dart`, `clojure`, `css`, `diff`, `dockerfile`, `emacs-lisp`, `elixir`, `erlang`, `fortran`, `go`, `graphql`, `haskell`, `hcl`, `html`, `ini`, `java`, `javascript`, `json`, `just`, `julia`, `kotlin`, `lua`, `make`, `markdown`, `nix`, `objc`, `ocaml`, `odin`, `php`, `powershell`, `protobuf`, `python`, `r`, `regex`, `ruby`, `rust`, `scala`, `solidity`, `sql`, `starlark`, `svelte`, `swift`, `toml`, `tlaplus`, `tsx`, `typescript`, `verilog`, `vue`, `xml`, `yaml`, `zig`.
 
 `ast_grep` is disabled by default (`astGrep.enabled = false`) and is a discoverable tool when enabled.
