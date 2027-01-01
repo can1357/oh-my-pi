@@ -300,6 +300,12 @@ session. It uses that session's active model and context, including partial
 streaming assistant text. Bare `/btw` opens that view's history, with the newest
 question selected.
 
+Each session answers one `/btw` at a time, but main and every subagent can answer
+at once: focus another one and ask there. Changing the view stops none of them; an
+answer that finishes out of view is announced with the agent's name and shows when
+you return to it. Ending or moving the main session stops them all, and commands
+that move it wait until none is running.
+
 In the interactive composer, one leading `?` followed by question text is a
 shortcut for `/btw <question>`. A bare `?` or a draft starting with consecutive
 question marks (`??`) submits as a normal prompt.
