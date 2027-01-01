@@ -104,7 +104,6 @@ export function selectRpcEntries(
 
 	// Clients rebuild the active path from these fields, so they survive any cut.
 	const { type, id, parentId, timestamp } = entries[first];
-	const treeFields = { type, id, parentId, timestamp };
-	const entry = { ...shrinkRecordToFit(entries[first], treeFields, maxEntryBytes), ...treeFields };
+	const entry = shrinkRecordToFit(entries[first], { type, id, parentId, timestamp }, maxEntryBytes);
 	return { entries: [entry], leafId, hasMore, truncated: true };
 }

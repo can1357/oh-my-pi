@@ -231,6 +231,13 @@ describe("RPC /plan-review", () => {
 		expect((await rpc.frame("the refusal", f => f.type === "command_output")).text).toContain("not available");
 	}, 30_000);
 
+	test("omp exits when an extension shuts it down with a review open", async () => {
+		const rpc = await start();
+		await rpc.openReview();
+		await rpc.prompt("/goaltest-shutdown");
+		expect(await withTimeout(rpc.child.exited, 10_000, "omp stayed alive")).toBe(0);
+	}, 30_000);
+
 	test("omp exits when the client disconnects with a review open", async () => {
 		const rpc = await start();
 		await rpc.openReview();

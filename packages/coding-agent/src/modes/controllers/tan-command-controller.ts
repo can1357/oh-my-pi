@@ -277,6 +277,7 @@ export class TanCommandController {
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
 		let jobId = "";
+		let transcript: SessionManager | undefined;
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
 				trigger: "tan",
@@ -293,6 +294,7 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			transcript = cloneManager;
 			// Share the parent's spill root and id space, as a subagent does, so the
 			// clone's own spills are the files `local://<N>.log` reads.
 			cloneManager.adoptArtifactManager(parentArtifactManager);
@@ -551,7 +553,9 @@ export class TanCommandController {
 			);
 			card?.start(cloneId);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			// Ends its append writer before the file goes.
+			await transcript?.close();
+			await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}

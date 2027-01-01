@@ -1975,19 +1975,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
-	/** Aborted by {@link beginExit}: accepted commands still drain, but no `/tan` may start. */
+	/** Aborted by {@link beginExit}: accepted commands still drain, but no `/tan` starts and an open plan review closes. */
 	const exiting = new AbortController();
 
 	/**
-	 * The first step of every exit, before accepted commands drain: releases what would hold that drain. A waiting
+	 * Releases what would hold the drain of accepted commands. A waiting
 	 * `/reload` is dropped, since only the dispose after the drain ends the turn it waits for. A project move holds
 	 * commands without a limit of their own, so it gets one here; one that never lets go leaves nothing that could
 	 * still finish, which is reported before the process ends.
 	 */
-	const beginExit = async (): Promise<void> => {
+	const releaseForExit = async (): Promise<void> => {
 		exiting.abort();
 		dictationBridge.dispose();
-		session.dropQueuedReload();
+		session.abandonReloadWaits();
 		try {
 			await session.waitForProjectMove();
 		} catch (error) {
@@ -1996,6 +1996,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			process.exit(1);
 		}
 	};
+	let exit: Promise<void> | undefined;
+	/** The first step of every exit; a second request, such as a disconnect after `pi.shutdown()`, joins the first. */
+	const beginExit = (): Promise<void> => (exit ??= releaseForExit());
 
 	/**
 	 * Extension UI context that uses the RPC protocol.
@@ -2452,6 +2455,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const skillOutcome = await dispatchSkill();
 					if (skillOutcome) return skillOutcome;
 					const builtinAbort = new AbortController();
+					// For builtins that wait on the user or a model: an exit would otherwise wait for them too.
+					const untilExit = AbortSignal.any([builtinAbort.signal, exiting.signal]);
 					builtinCommandAborts.add(builtinAbort);
 					let backgroundedBuiltin = false;
 					// A builtin can change the session (`/session delete`): its outcome, and the prompt_result
@@ -2485,7 +2490,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 							reviewPlan: options.headless
 								? undefined
-								: () => planController.review(executeApprovedPlan, builtinAbort.signal),
+								: () => planController.review(executeApprovedPlan, untilExit),
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
@@ -2511,11 +2516,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 											showError: message =>
 												output({ type: "notice", level: "error", message, source: "tan" }),
 										});
-										await controller.start(
-											work,
-											images,
-											AbortSignal.any([builtinAbort.signal, exiting.signal]),
-										);
+										await controller.start(work, images, untilExit);
 									}
 								: undefined,
 							runCommandInBackground: task => {
@@ -3707,6 +3708,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
 		performShutdown: async () => {
+			// With nothing to drain, the shutdown gets here while a project move still holds the session.
+			await beginExit();
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
 			// the process exits. dispose() also emits `session_shutdown`, so we
@@ -3748,8 +3751,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
-	await beginExit();
+	const released = beginExit();
 	await liveBridge.stop();
+	await released;
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
 	// the drain: tear it down now that the client is gone.

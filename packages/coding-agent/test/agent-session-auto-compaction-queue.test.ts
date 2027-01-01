@@ -1109,7 +1109,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			() => "ran",
 			() => "dropped",
 		);
-		session.dropQueuedReload();
+		session.abandonReloadWaits();
 		expect(await waiting).toBe("dropped");
 		expect(reload).not.toHaveBeenCalled();
 

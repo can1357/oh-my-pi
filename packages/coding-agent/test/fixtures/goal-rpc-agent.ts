@@ -16,6 +16,7 @@ import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state"
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { PROJECT_MOVE_EXIT_LIMIT_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { applyMoveControl } from "@oh-my-pi/pi-coding-agent/session/live-project-move";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -156,7 +157,8 @@ const { session } = await createAgentSession({
 						await applyMoveControl({ phase: "freeze", token, ids: [session.sessionId] });
 						if (args.trim() === "stuck") {
 							const { setTimeout } = globalThis;
-							const shortened = (run: () => void, ms?: number) => setTimeout(run, ms === 60_000 ? 1_000 : ms);
+							const shortened = (run: () => void, ms?: number) =>
+								setTimeout(run, ms === PROJECT_MOVE_EXIT_LIMIT_MS ? 1_000 : ms);
 							globalThis.setTimeout = Object.assign(shortened, setTimeout) as typeof setTimeout;
 						}
 						session.emitNotice("info", "session frozen", "goaltest");

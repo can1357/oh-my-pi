@@ -201,6 +201,9 @@ describe("RPC /tan", () => {
 		await rpc.newSession();
 		expect(await errors.take(1)).toEqual([REFUSAL]);
 		expect(lifecycle.items).toEqual([]);
+		// The fork made for it is gone: no transcript is left nested under its parent's.
+		const nested = new Bun.Glob("sessions/*/**/*.jsonl").scan({ cwd: directory! });
+		expect(await Array.fromAsync(nested)).toEqual([]);
 	}, 30_000);
 
 	test("never starts once stdin closed, while accepted commands still drain", async () => {

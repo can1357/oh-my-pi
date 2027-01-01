@@ -141,6 +141,22 @@ describe("RPC exit", () => {
 		30_000,
 	);
 
+	test("gives up on a stuck project move when an extension shuts omp down with nothing left to drain", async () => {
+		const rpc = await start("idle");
+		try {
+			rpc.send({ type: "prompt", message: "/goaltest-shutdown later" });
+			rpc.send({ type: "prompt", message: "/goaltest-move stuck" });
+			await rpc.frame("the freeze", f => f.message === "session frozen");
+			await Bun.sleep(700);
+			// Its end is what starts the shutdown sequence, which then meets the move itself.
+			rpc.send({ type: "get_state" });
+			expect(await rpc.exit()).toBe(1);
+			expect(rpc.frames.filter(f => f.type === "notice" && f.source === "project-move")).toHaveLength(1);
+		} finally {
+			rpc.child.kill("SIGKILL");
+		}
+	}, 30_000);
+
 	test("waits for a project move before it closes the session", async () => {
 		const rpc = await start("idle");
 		try {

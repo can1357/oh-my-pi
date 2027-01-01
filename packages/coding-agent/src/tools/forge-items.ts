@@ -72,7 +72,10 @@ export function listGithubRows(
 
 const LIST_TIMEOUT_MS = 60_000;
 
-/** A repository may turn issues or pull requests off, or hide them from the user; the other kind still lists. */
+/**
+ * A repository may turn issues or pull requests off, or hide them from the user; the other kind still lists. Matched
+ * here on the CLIs' own words, not given a code: a 403 means this only for a list of one kind.
+ */
 const KIND_UNAVAILABLE = /has disabled |403 Forbidden/;
 
 /** Host of a remote URL, in URL form or as `[user@]host:path`. */

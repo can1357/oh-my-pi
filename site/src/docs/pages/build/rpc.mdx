@@ -389,7 +389,7 @@ Success: { "id"?, "type": "response", "command": "<type>", "success": true, "dat
 Failure: { "id"?, "type": "response", "command": "<type>", "success": false, "error": "<text>", "code"? }
 ```
 
-Commands run one at a time in the order received, with four exceptions that run alongside the rest: `bash`, `set_paused`, replies to requests from omp, and the admission of `prompt` and `steer_subagent`.
+Commands run one at a time in the order received, with five exceptions that run alongside the rest: `bash`, `get_forge_items`, `set_paused`, replies to requests from omp, and the admission of `prompt` and `steer_subagent`.
 
 ### Commands
 
@@ -419,6 +419,9 @@ Commands run one at a time in the order received, with four exceptions that run 
 | --- | --- | --- |
 | `get_state` | None | The session state object |
 | `get_session_stats` | None | Message counts, token totals, and cost |
+| `get_forge_items` | Optional `query`, `state` (`"open"` or `"all"`), `limit` | Issues and pull or merge requests of the session's repository: `forge`, `repo`, `items` |
+| `get_local_files` | None | `files`: the session's `local://` files, newest first |
+| `resolve_local_file` | `target`: a `local://` address or a file name | `path` of the file on disk |
 | `new_session` | `parentSession?` | `cancelled` |
 | `clear_context` | None | `droppedCount` |
 | `open_session` | `sessionDir`, `provider?`, `modelId?` | `cancelled`, `resumed`, `sessionId`, `sessionFile` |

@@ -1240,6 +1240,8 @@ const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
+/** How long an exit waits for a project move: one whose coordinator is gone never lets go of the session. */
+export const PROJECT_MOVE_EXIT_LIMIT_MS = 60_000;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
 /**
@@ -1523,7 +1525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
-	/** Aborted by {@link dropQueuedReload}. */
+	/** Aborted by {@link abandonReloadWaits}. */
 	readonly #reloadWaitAbort = new AbortController();
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
@@ -8547,11 +8549,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Fails a {@link reloadAll} still waiting for the agent to yield, now or later. For a host about to
+	 * From now on, fails every {@link reloadAll} that would have to wait for the agent. For a host about to
 	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
 	 * A reload that already started, or finds the agent idle, finishes.
 	 */
-	dropQueuedReload(): void {
+	abandonReloadWaits(): void {
 		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
 	}
 
@@ -16515,7 +16517,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async waitForProjectMove(): Promise<void> {
 		while (this.#projectMoveInput) {
-			await withTimeout(this.#projectMoveInput.promise, 60_000, "Timed out waiting for a project move to finish");
+			await withTimeout(
+				this.#projectMoveInput.promise,
+				PROJECT_MOVE_EXIT_LIMIT_MS,
+				"Timed out waiting for a project move to finish",
+			);
 		}
 	}
 

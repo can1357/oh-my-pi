@@ -197,6 +197,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionFile: vi.fn(() => path.join(parentArtifactsDir, "clone.jsonl")),
 		appendCustomEntry: vi.fn(),
 		adoptArtifactManager: vi.fn(),
+		close: vi.fn(async () => {}),
 	} as unknown as SessionManager;
 	const eventBus = new EventBus();
 	const ctx = {

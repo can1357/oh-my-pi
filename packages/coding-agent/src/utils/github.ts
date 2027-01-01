@@ -46,7 +46,6 @@ function ghFailure(args: readonly string[], stdout: string, stderr: string, opti
 	if (
 		message.includes("gh auth login") ||
 		message.includes("not logged into any GitHub hosts") ||
-		message.includes("set the GH_TOKEN environment variable") ||
 		message.includes("could not find any host configurations")
 	) {
 		return new ForgeCliError("GitHub CLI is not authenticated. Run `gh auth login`.", "signed_out");
@@ -62,6 +61,8 @@ function ghFailure(args: readonly string[], stdout: string, stderr: string, opti
 			"no_repository",
 		);
 	}
+	// In GitHub Actions gh asks for a token instead of a login, and says how to pass it.
+	if (message.includes("set the GH_TOKEN environment variable")) return new ForgeCliError(message, "signed_out");
 	// gh's words when an environment variable names a host that no remote is on.
 	if (message.includes("none of the git remotes") || message.includes("set the GH_HOST environment variable")) {
 		return new ForgeCliError(message, "no_repository");
