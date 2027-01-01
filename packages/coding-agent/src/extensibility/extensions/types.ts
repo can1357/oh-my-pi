@@ -1903,7 +1903,10 @@ export interface AgentViewChangedEvent {
 export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
 	toolName: string;
-	/** Matches this call's broker approval, if any. A cached or session grant does not carry a previous id. */
+	/**
+	 * The `approvalId` of the approval the tool wrapper requested for this call. Absent when it requested none: no
+	 * approval was needed, an earlier grant covered the call, or the ACP permission gate already approved it.
+	 */
 	approvalId?: string;
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */

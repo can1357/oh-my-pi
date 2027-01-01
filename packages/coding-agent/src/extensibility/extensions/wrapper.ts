@@ -568,8 +568,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			throw error;
 		}
 
-		let approvalId: string | undefined;
-		if (approvalCheck.required) {
+		const approvalId = approvalCheck.required ? crypto.randomUUID() : undefined;
+		if (approvalId !== undefined) {
 			const safetyChecks = pendingSafetyChecks.length > 0;
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
@@ -586,7 +586,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			try {
 				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) => {
 					if (acpApprovals) checkApprovalContext();
-					approvalId = crypto.randomUUID();
 					return this.runner.approvalBroker.request(
 						ui,
 						() => {

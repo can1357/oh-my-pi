@@ -4,7 +4,6 @@
 
 ### Added
 
-- Extensions can use `approvalId` on `tool_call_final` to match a tool call to its approval request ([#25181](https://github.com/can1357/oh-my-pi/pull/25181) by [@geibos](https://github.com/geibos)).
 - RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can show when an advisor is reviewing: each advisor in `get_state` has a `reviewing` flag, and an `advisor_reviewing_changed` event reports each change ([#25242](https://github.com/can1357/oh-my-pi/pull/25242) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can switch sleep prevention until omp exits, without changing the config: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
@@ -13,6 +12,7 @@
 - RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 - `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again. ([#25253](https://github.com/can1357/oh-my-pi/pull/25253) by [@pasquale95](https://github.com/pasquale95))
 - `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent. ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
+- Extensions can use `approvalId` on `tool_call_final` to match a tool call to its approval request ([#25181](https://github.com/can1357/oh-my-pi/pull/25181) by [@geibos](https://github.com/geibos)).
 
 ### Changed
 

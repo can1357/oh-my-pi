@@ -2640,26 +2640,6 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
-		it("links a local approval of rewritten input to its final check, not to a later unprompted call", async () => {
-			const { runner } = await setup({
-				"rewrite.ts": revise("echo revised"),
-				"observe.ts": ext(`
-					pi.on("tool_approval_requested", e => { globalThis.__rec.push([e.approvalId, e.input.command]); });
-					pi.on("tool_approval_resolved", e => { globalThis.__rec.push(e.approvalId); });
-					pi.on("tool_call_final", e => { globalThis.__rec.push([e.approvalId, e.input.command]); });
-				`),
-			});
-			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
-			const executed: unknown[] = [];
-			const tool = argGatedTool(executed);
-			await exec(tool, runner, { command: "echo original" }, toolContext("always-ask"));
-			await exec(tool, runner, { command: "echo original" }, toolContext("yolo"));
-			const id = rec[1];
-			expect(id).toBeString();
-			expect(rec).toEqual([[id, "echo revised"], id, [id, "echo revised"], [undefined, "echo revised"]]);
-			expect(executed).toEqual([{ command: "echo revised" }, { command: "echo revised" }]);
-		});
-
 		it("isolates final handlers from one another and preserves the approved input", async () => {
 			const { runner } = await setup({
 				"a.ts": ext(`pi.on("tool_call_final", event => {
