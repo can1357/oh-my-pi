@@ -1108,7 +1108,7 @@ export type ResponseInputItem =
 	| ResponseInputItem.ToolSearchCall
 	| ResponseToolSearchOutputItemParam
 	| ResponseInputItem.AdditionalTools
-	| ResponseReasoningItem
+	| ResponseReasoningItemParam
 	| ResponseCompactionItemParam
 	| ResponseInputItem.ImageGenerationCall
 	| ResponseCodeInterpreterToolCall
@@ -1630,6 +1630,9 @@ export interface ResponseReasoningItem {
 	encrypted_content?: string | null;
 	status?: "in_progress" | "completed" | "incomplete";
 }
+
+/** A reasoning item sent back as input: unlike in a response, its `id` may be left out. */
+export type ResponseReasoningItemParam = Omit<ResponseReasoningItem, "id"> & { id?: string };
 
 export declare namespace ResponseReasoningItem {
 	interface Summary {
