@@ -34,9 +34,7 @@ export function parseEvalToolDescriptors(
 export type EvalToolInvokeResult = { ok: true; value: unknown } | { ok: false; error: string };
 
 /** Image metadata accepted at the untyped JS/Python display boundary. */
-export function evalImageMetadata(
-	value: unknown,
-): Pick<ImageContent, "detail" | "original" | "providerFile" | "url"> {
+export function evalImageMetadata(value: unknown): Pick<ImageContent, "detail" | "original" | "providerFile" | "url"> {
 	const metadata: Pick<ImageContent, "detail" | "original" | "providerFile" | "url"> = {};
 	if (!isRecord(value)) return metadata;
 	if (value.detail === "auto" || value.detail === "low" || value.detail === "high" || value.detail === "original") {
