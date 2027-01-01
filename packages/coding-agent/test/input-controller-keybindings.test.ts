@@ -1050,15 +1050,19 @@ describe("InputController paste into an ask form", () => {
 
 	it("leaves Ctrl+V clipboard text unpasted once its requester stops accepting it", async () => {
 		const t = createContext();
+		const read = Promise.withResolvers<string>();
 		const controller = new InputController(t.ctx, {
 			readImage: async () => null,
-			readText: async () => "from clipboard",
+			readText: () => read.promise,
 			readMacFileUrls: async () => [],
 		});
 		t.setFocused(fakeNode("col"));
-		let accepting = false;
+		let accepting = true;
 
-		expect(await controller.handleImagePaste(() => accepting)).toBe(false);
+		const pasted = controller.handleImagePaste(() => accepting);
+		accepting = false;
+		read.resolve("from clipboard");
+		expect(await pasted).toBe(false);
 		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 
 		accepting = true;
