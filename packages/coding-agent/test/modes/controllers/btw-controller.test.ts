@@ -695,6 +695,32 @@ describe("BtwController", () => {
 		});
 	});
 
+	it("branches once the running turn settles, unless asked again first", async () => {
+		const turnEnd = Promise.withResolvers<void>();
+		const state = { busy: true };
+		const session = fakeSession(answering(), {
+			waitForIdle: () => turnEnd.promise,
+			waitForAdmittedSubmissions: async () => {},
+			waitForRunEnd: async () => {},
+			queuedMessageCount: 0,
+		});
+		Object.defineProperty(session, "isBusyForSnapshot", { get: () => state.busy });
+		const { ctx, controller } = await ask({ session });
+		Object.assign(ctx, { waitForSubmissionDispatches: async () => {}, hasPendingSubmission: () => false });
+
+		const calledOff = controller.handleBranch();
+		expect(await controller.handleBranch()).toBe(false);
+		const queued = controller.handleBranch();
+		await drain();
+		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+
+		state.busy = false;
+		turnEnd.resolve();
+		expect(await queued).toBe(true);
+		expect(await calledOff).toBe(false);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
+	});
+
 	it("branches where the question was asked after the main session moved on", async () => {
 		const { ctx, controller } = await ask();
 		ctx.setTestLeafId("leaf-2");
@@ -779,7 +805,6 @@ describe("BtwController", () => {
 			vi.spyOn(fixture.ctx.sessionManager, "getEntry").mockReturnValue(undefined);
 			return fixture;
 		},
-		"while the main turn streams": () => ask({ session: fakeSession(answering(), { isStreaming: true }) }),
 	};
 
 	it.each<[keyof typeof refused, boolean | undefined]>([
@@ -789,7 +814,6 @@ describe("BtwController", () => {
 		["cancelled", undefined],
 		["without an originating leaf", true],
 		["in a chat without the message it was asked at", true],
-		["while the main turn streams", true],
 	])("refuses branch when %s", async (state, branchKey) => {
 		const { ctx, controller } = await refused[state]();
 		expect(controller.canBranch()).toBe(false);

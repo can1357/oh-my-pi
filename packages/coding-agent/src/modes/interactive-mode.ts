@@ -8386,6 +8386,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void> {
 		try {
+			if (await this.#commandController.openBtwBranch(leafId, turns)) return;
 			const result = await this.session.branchFromBtw(leafId, turns);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();

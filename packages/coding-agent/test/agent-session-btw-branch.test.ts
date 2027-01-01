@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,6 +10,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history-model";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -125,6 +127,54 @@ it("branches every answered turn where the topic was asked, after main has moved
 		"user: and then?",
 		"assistant: Done.",
 	]);
+});
+
+it("writes the branch beside the session, which stays where it is", async () => {
+	const { session, originalFile } = await btwSession();
+	const { sessionManager } = session;
+	const asked = sessionManager.getLeafId()!;
+	sessionManager.appendMessage({ role: "user", content: "later work", timestamp: Date.now() });
+	sessionManager.appendMessage(createAssistantMessage("later reply"));
+	await sessionManager.flush();
+	const originalRaw = await Bun.file(originalFile!).text();
+	const live = conversation(session);
+
+	const branch = await session.writeBtwBranch(asked, [turn("why?", "Because.")]);
+
+	expect(session.sessionFile).toBe(originalFile);
+	expect(conversation(session)).toEqual(live);
+	expect(await Bun.file(originalFile!).text()).toBe(originalRaw);
+	const written = await SessionManager.open(branch.file, undefined, undefined, { throwIfMissing: true });
+	expect(written.getSessionId()).toBe(branch.id);
+	expect(written.buildSessionContext().messages.map(message => message.role)).toEqual([
+		"user",
+		"assistant",
+		"user",
+		"assistant",
+	]);
+	expect(written.buildSessionContext().messages.at(-1)).toMatchObject({ content: [{ text: "Because." }] });
+	await written.close();
+	// The original still takes writes of its own.
+	sessionManager.appendMessage({ role: "user", content: "more work", timestamp: Date.now() });
+	await sessionManager.flush();
+	expect(await Bun.file(originalFile!).text()).toContain("more work");
+});
+
+it.each(["in place", "beside the session"])("carries spills but not the side history into a branch %s", async where => {
+	const { session } = await btwSession();
+	const artifacts = session.sessionManager.getArtifactsDir()!;
+	await Bun.write(path.join(artifacts, "local", "7.log"), "spill");
+	await Bun.write(path.join(artifacts, "btw-history", "topic.json"), "{}");
+
+	const file =
+		where === "in place"
+			? (await branch(session)).sessionFile!
+			: (await session.writeBtwBranch(session.sessionManager.getLeafId()!, [turn("why?")])).file;
+	await session.sessionManager.waitForArtifactCopy();
+
+	const copied = file.slice(0, -".jsonl".length);
+	expect(await Bun.file(path.join(copied, "local", "7.log")).text()).toBe("spill");
+	expect(await Bun.file(path.join(copied, "btw-history", "topic.json")).exists()).toBe(false);
 });
 
 it("keeps the results of the tool calls main was waiting for when the topic was asked", async () => {

@@ -61,6 +61,7 @@ import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { feedback } from "../view-model/chrome/status-notice";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import type { BtwNoteAction, BtwNoteHost } from "../view-model/overlays/btw-note";
+import { sessionWentQuiet } from "../utils/session-quiet";
 
 interface BtwRequest extends BtwTurnStart {
 	abortController: AbortController;
@@ -282,6 +283,8 @@ export class BtwController {
 	/** The latest mid-turn `aside` request of each agent, by agent id (undefined: main). */
 	readonly #spanRequests = new Map<string | undefined, BtwRequest>();
 	#branchInFlight = false;
+	/** The branch waiting for the main turn to settle; replaced or cleared, its wait ends without one. */
+	#queuedBranch: { readonly recordId: string } | undefined;
 	#copyInFlight = false;
 	#startingBtw = false;
 	#transitionCount = 0;
@@ -467,7 +470,6 @@ export class BtwController {
 		if (this.ctx.focusedAgentId) return "only main-session answers can be branched";
 		if (record.leafId === null) return "it was asked before the chat's first message";
 		if (!this.ctx.sessionManager.getEntry(record.leafId)) return "this chat lacks the message it was asked at";
-		if (this.ctx.session.isStreaming) return "a turn is still running";
 		return undefined;
 	}
 
@@ -501,11 +503,21 @@ export class BtwController {
 		return this.#copyAnswer(copyText);
 	}
 
-	/** Forks the chat where `record`'s topic was asked, with the topic's turns as the new chat's tail. */
+	/**
+	 * Forks the chat where `record`'s topic was asked, with the topic's turns as the new chat's tail. While main
+	 * works, waits for it to settle first; asked again meanwhile, calls that off.
+	 */
 	async handleBranch(record = this.#branchRecord): Promise<boolean> {
 		const unavailableReason = record ? this.#branchUnavailableReason(record) : "the answer is not ready";
 		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
 		if (!record?.leafId) return false;
+		if (this.#queuedBranch?.recordId === record.id) {
+			this.#queuedBranch = undefined;
+			return this.#hint("/btw branch cancelled");
+		}
+		if (this.ctx.session.isBusyForSnapshot) {
+			return (await this.#branchTurnSettled(record.id)) && (await this.handleBranch(record));
+		}
 		const request = this.#requestFor(record.id);
 		this.#branchInFlight = true;
 		request?.panel?.markBranching();
@@ -521,6 +533,22 @@ export class BtwController {
 			if (request && this.#isActiveRequest(request)) request.panel?.markComplete();
 			this.#bumpCard(record.id);
 		}
+	}
+
+	/** Queues a branch until main settles; false when it was called off or the session moved on meanwhile. */
+	async #branchTurnSettled(recordId: string): Promise<boolean> {
+		const queued = { recordId };
+		this.#queuedBranch = queued;
+		this.ctx.showStatus("/btw will branch when this turn ends · branch again to cancel", feedback.hint);
+		const { session } = this.ctx;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		while (!(await sessionWentQuiet(this.ctx, session)) || session.isBusyForSnapshot) {
+			if (this.#queuedBranch !== queued) return false;
+			await Bun.sleep(50);
+		}
+		if (this.#queuedBranch !== queued) return false;
+		this.#queuedBranch = undefined;
+		return this.ctx.sessionManager.getSessionId() === sessionId;
 	}
 
 	handleEscape(): boolean {

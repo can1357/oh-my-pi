@@ -478,9 +478,11 @@ menu entry on the card) forks the session at the message where the topic was ask
 and adds the topic's answered turns to the new chat. The main session may have moved
 on since, and topics saved by earlier runs work too. The cut keeps the results of
 tool calls that were still running when the question was asked. The added answers
-carry no usage, because the original session already recorded it. Branching switches
-to the new chat, so the main session must be idle. Focused-subagent answers, and
-topics asked before the chat's first message, cannot be branched.
+carry no usage, because the original session already recorded it. While the main
+session works, the branch waits until it settles; branching the same topic again
+cancels that. Like bare `/fork`, it opens in a new Tern pane beside the original,
+which stays where it is; other terminals switch to it in place. Focused-subagent
+answers, and topics asked before the chat's first message, cannot be branched.
 
 ## 12) Bundled command note: `/annotate`
 

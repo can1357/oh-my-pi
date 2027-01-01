@@ -660,6 +660,7 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 import type { BtwHistoryTurn } from "./btw-history-model";
 import { btwAnswerMessage } from "./btw-turn";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
@@ -19294,7 +19295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
-					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
+					const skipArtifacts = resumeSpillClaims && (await this.#branchSkippedArtifacts(options.trigger));
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -19371,6 +19372,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branchFromBtw(leafId, turns));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		const tail = await this.#btwBranchTail(leafId, turns);
+		const cut = this.#resolveCutLeaf(leafId);
+		const completed = await this.#branchIntoNewSession("btw", cut, cut, {
+			trigger: "btw",
+			copyArtifacts: true,
+			requireIdleFor: "branch /btw",
+			tail,
+		});
+		return { cancelled: !completed, sessionFile: this.sessionFile };
+	}
+
+	/** Writes what {@link branchFromBtw} moves onto as a session file of its own, leaving this session in place. */
+	async writeBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<{ file: string; id: string }> {
+		const tail = await this.#btwBranchTail(leafId, turns);
+		this.#assertIdleForSnapshot("branch /btw");
+		await this.sessionManager.ensureOnDisk();
+		await this.flushToDisk();
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
+		try {
+			// A second manager on this file: opening claims nothing, and its first write goes to the branch.
+			const branch = await SessionManager.open(
+				this.sessionManager.getSessionFile()!,
+				this.sessionManager.getSessionDir(),
+				undefined,
+				{ suppressBreadcrumb: true, throwIfMissing: true },
+			);
+			const file = branch.createBranchedSession(this.#resolveCutLeaf(leafId), {
+				trigger: "btw",
+				copyArtifacts: true,
+				skipArtifacts: await this.#branchSkippedArtifacts("btw"),
+				subagentTree: this.getSubagentTreeSpend(),
+			})!;
+			for (const message of tail) branch.appendMessage(message);
+			await branch.waitForArtifactCopy();
+			await branch.close();
+			return { file, id: branch.getSessionId() };
+		} finally {
+			resumeSpillClaims();
+		}
+	}
+
+	/**
+	 * What a branch leaves behind of this session's artifacts: spills still being written and, for a /btw branch,
+	 * the side history, whose card would repeat the turns the new chat continues.
+	 */
+	async #branchSkippedArtifacts(trigger: SessionForkTrigger): Promise<ReadonlySet<string>> {
+		const spills = await this.#bash.settledOpenSpills();
+		const artifacts = this.sessionManager.getArtifactsDir();
+		return trigger === "btw" && artifacts ? new Set([...spills, path.join(artifacts, BTW_HISTORY_DIR)]) : spills;
+	}
+
+	/** A /btw topic's answered turns as the messages its branch ends with; throws when it cannot be branched. */
+	async #btwBranchTail(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<Message[]> {
 		if (!this.sessionManager.getSessionFile()) {
 			throw new Error("Cannot branch /btw: session is not persisted");
 		}
@@ -19396,14 +19450,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				btwAnswerMessage(model, turn.answer, now),
 			);
 		}
-		const cut = this.#resolveCutLeaf(leafId);
-		const completed = await this.#branchIntoNewSession("btw", cut, cut, {
-			trigger: "btw",
-			copyArtifacts: true,
-			requireIdleFor: "branch /btw",
-			tail,
-		});
-		return { cancelled: !completed, sessionFile: this.sessionFile };
+		return tail;
 	}
 
 	// =========================================================================
