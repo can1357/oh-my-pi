@@ -343,6 +343,10 @@
 - `grep` now tells you when an invalid regex was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
 - Printing a commit draft in eval now shows only its summary. `d.commit(subject, amend=True)` can reword HEAD with nothing selected; pass `allow_empty=True` if changes are awaiting review ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm), [#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 
+### Fixed
+
+- Binary Ninja now reports ambiguous symbols and conflicting renames, rejects misplaced function edits, and requires `force` to split a function or turn data into code ([#22747](https://github.com/can1357/oh-my-pi/pull/22747) by [@m4ul3r](https://github.com/m4ul3r)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
