@@ -1597,6 +1597,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
 	#turnSettledSinceUserInterrupt = false;
+	/** Background wakes compacting before their turn: an interrupt then stops the wake, not a settled turn. */
+	#wakeColdPasses = 0;
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
@@ -2047,6 +2049,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
 	/**
+	 * Keyed side conversations with turns in flight, by side session id. `ended` once a turn failed or was
+	 * cancelled: follow-ups use another key, so the last turn to finish releases its provider state.
+	 */
+	readonly #runningSideConversations = new Map<string, { turns: number; ended: boolean }>();
+	/**
 	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
 	 * is committed by the next model call: switching back before it puts them back untouched, the call
 	 * closes the rest once its run ends.
@@ -2493,6 +2500,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		delivery.commit();
 	}
 
+	/**
+	 * The cold-resume pass a background wake owes before its turn, or undefined when none is due. A failed
+	 * pass leaves the wake to go out uncompacted.
+	 */
+	#runWakeColdPass(): Promise<void> | undefined {
+		const generation = this.#promptGeneration;
+		const pass = this.#maintenance.runWakeColdResumeIfNeeded(() => this.#promptGeneration !== generation);
+		if (!pass) return undefined;
+		this.#wakeColdPasses++;
+		return pass
+			.then(
+				() => {},
+				error => logger.warn("Compaction before a background wake failed", { error: String(error) }),
+			)
+			.finally(() => {
+				this.#wakeColdPasses--;
+			});
+	}
+
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
 	#withPreludeGuide(delivered: AgentMessage[]): AgentMessage[] {
 		const guide = this.#tools.takeEvalPreludeGuide();
@@ -2594,15 +2620,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		const coldPass =
+			this.#workPoolYieldItems.length === 0 && !this.agent.state.isStreaming ? this.#runWakeColdPass() : undefined;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
-		void this.whenWorkPoolYieldSettled()
-			.then(() => {
+		void (coldPass ? coldPass.then(() => this.whenWorkPoolYieldSettled()) : this.whenWorkPoolYieldSettled())
+			.then(async () => {
+				if (coldPass) {
+					if (this.isSessionTransitioning) await this.waitForSessionTransition();
+					// The transcript these records were sent to was replaced: drop them with it.
+					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+					if (this.#promptGeneration !== generation) {
+						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						this.#irc.queueAside(records);
+						return;
+					}
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -3444,13 +3483,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
-				const observation =
-					this.#ircWakeTurnObserver && !this.#openTurnObservation
-						? this.#startTurnObservation(messages)
-						: undefined;
+				let observation: TurnObservation | undefined;
 				let turnError: unknown;
+				const promptGeneration = this.#promptGeneration;
+				const sessionGeneration = this.#sessionGeneration;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
+					const coldPass = this.#runWakeColdPass();
+					if (coldPass) {
+						await coldPass;
+						// Never wait for a transition here: its abort waits for this very flush. Disconnected
+						// (`/compact` is rewriting history), a fold would be neither saved nor drawn. Rejecting
+						// makes the job manager deliver again.
+						if (
+							this.#isDisposed ||
+							this.#unsubscribeAgent === undefined ||
+							this.isSessionTransitioning ||
+							this.#sessionGeneration !== sessionGeneration
+						) {
+							throw new Error("Session changed before the background delivery started its turn");
+						}
+						if (this.#promptGeneration !== promptGeneration) {
+							// Interrupted during the pass: keep the results for the next prompt.
+							this.#recordWithoutTurn(messages);
+							return;
+						}
+					}
+					if (this.#ircWakeTurnObserver && !this.#openTurnObservation) {
+						observation = this.#startTurnObservation(messages);
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -14178,6 +14239,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			const promptGeneration = this.#promptGeneration;
+			const coldPass = this.#runWakeColdPass();
+			if (coldPass) {
+				await coldPass;
+				if (this.#isDisposed) return false;
+				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
+					this.#requeueInterruptedWake(message, sessionGeneration);
+					return false;
+				}
+			}
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -14209,6 +14280,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
+	}
+
+	/**
+	 * Keep a message whose wake was interrupted before its turn: the stranded-aside path folds it into the
+	 * transcript after a user interrupt and wakes for it otherwise (once `/compact` reconnects). A session
+	 * transition settles first, detached because it may be waiting for the caller, and drops the message
+	 * when it replaced the transcript.
+	 */
+	#requeueInterruptedWake(message: CustomMessage, sessionGeneration: number): void {
+		if (!this.isSessionTransitioning && this.#sessionGeneration === sessionGeneration) {
+			// The caller's in-flight bracket drains it as it ends.
+			this.#irc.queueAside([message]);
+			return;
+		}
+		void (async () => {
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+			this.#irc.queueAside([message]);
+			this.#resumeStrandedIrcAsides();
+		})().catch(error => logger.warn("Requeueing an interrupted wake failed", { error: String(error) }));
 	}
 
 	/**
@@ -15801,7 +15892,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun || this.#wakeColdPasses > 0) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
@@ -17998,11 +18089,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop the provider state a side request kept under its own session id. */
 	releaseSideSession(sessionId: string): void {
-		for (const [providerKey, state] of this.#providerSessionState) {
+		const release = (providerKey: string, state: ProviderSessionState): void => {
 			try {
 				state.releaseSession?.(sessionId);
 			} catch (error) {
 				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		};
+		for (const [key, state] of this.#providerSessionState) release(key, state);
+		// A provider parked by a model switch may come back with its old request chains.
+		for (const [state, key] of this.#retiredProviderSessions) release(key, state);
+	}
+
+	/** Runs a keyed side turn, releasing the conversation's provider state once no later turn can use it. */
+	async #runSideConversationTurn(args: EphemeralTurnOptions, conversationKey: string): Promise<EphemeralTurnResult> {
+		const { sessionId } = this;
+		const sideSessionId = `${sessionId}:side:conversation:${conversationKey}`;
+		const conversation = this.#runningSideConversations.get(sideSessionId) ?? { turns: 0, ended: false };
+		this.#runningSideConversations.set(sideSessionId, conversation);
+		conversation.turns++;
+		let reusable = false;
+		try {
+			const result = await this.#runEphemeralTurn(args, sideSessionId);
+			// A cancel can land after the reply's last event, and a new session id gives follow-ups another lineage.
+			reusable = !args.signal?.aborted && this.sessionId === sessionId;
+			return result;
+		} finally {
+			if (!reusable) conversation.ended = true;
+			if (--conversation.turns === 0) {
+				this.#runningSideConversations.delete(sideSessionId);
+				if (conversation.ended) this.releaseSideSession(sideSessionId);
 			}
 		}
 	}
@@ -18055,10 +18171,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.conversationKey
+				? this.#runSideConversationTurn(args, args.conversationKey)
+				: this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** `conversationSessionId`: the keyed conversation's side session; absent, the turn is one-shot. */
+	async #runEphemeralTurn(args: EphemeralTurnOptions, conversationSessionId?: string): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
@@ -18152,11 +18273,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
+		const sideSessionId = conversationSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 		const { context: sideContext, options } = this.prepareConversationRequest(
 			model,
 			builtContext,
@@ -18317,7 +18436,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (!conversationSessionId) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {
