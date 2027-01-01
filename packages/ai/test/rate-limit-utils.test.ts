@@ -59,6 +59,10 @@ const CREDITS_REQUIRED =
 const OPENCODE_BALANCE = "401 Insufficient balance. Manage your billing here: https://opencode.ai/workspace/demo";
 const OPENCODE_GO_WINDOW =
 	"429 5-hour usage limit reached. Resets in 2hr 15min. To continue using this model now, enable usage from your available balance: https://opencode.ai/workspace/wrk_1/go";
+const OPENCODE_GO_EMPTY_BALANCE =
+	"402 Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty. (type=invalid_request_error)";
+const OPENCODE_GO_EMPTY_BALANCE_JSON =
+	'402 {"error":{"message":"Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.","type":"invalid_request_error"}}';
 const XAI_CREDITS =
 	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
 const CLAUDE_EXTRA_USAGE =
@@ -212,6 +216,10 @@ describe("parseRateLimitReason", () => {
 		[CREDITS_REQUIRED, "QUOTA_EXHAUSTED"],
 		[OPENCODE_BALANCE, "QUOTA_EXHAUSTED"],
 		[OPENCODE_GO_WINDOW, "QUOTA_EXHAUSTED"],
+		[OPENCODE_GO_EMPTY_BALANCE, "QUOTA_EXHAUSTED"],
+		[OPENCODE_GO_EMPTY_BALANCE_JSON, "QUOTA_EXHAUSTED"],
+		["Your OpenCode Go limit is used up.", "QUOTA_EXHAUSTED"],
+		["Your workspace balance is empty.", "QUOTA_EXHAUSTED"],
 		[XAI_CREDITS, "QUOTA_EXHAUSTED"],
 		[CURSOR_PREPAID, "QUOTA_EXHAUSTED"],
 		[SUBSCRIPTION_CAP, "QUOTA_EXHAUSTED"],
@@ -335,6 +343,13 @@ describe("isUsageLimit", () => {
 		["account rate limit", ACCOUNT_RATE_LIMIT, true],
 		["OpenCode Go balance", OPENCODE_BALANCE, true],
 		["OpenCode Go window", OPENCODE_GO_WINDOW, true],
+		["OpenCode Go empty balance", http(OPENCODE_GO_EMPTY_BALANCE, 402, "invalid_request_error"), true],
+		["OpenCode Go empty balance JSON", OPENCODE_GO_EMPTY_BALANCE_JSON, true],
+		[
+			"OpenCode Go empty balance plain string",
+			"Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.",
+			true,
+		],
 		["Anthropic monthly spend (#4787)", MONTHLY_SPEND, true],
 		// #13090: Google's "spending cap" wording.
 		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
@@ -431,6 +446,9 @@ describe("isUsageLimitOutcome", () => {
 		[429, TPM_EXHAUSTED, false],
 		[429, PLAN_QUOTA_TPM, true],
 		[429, OPENCODE_GO_WINDOW, true],
+		[402, OPENCODE_GO_EMPTY_BALANCE, true],
+		[402, OPENCODE_GO_EMPTY_BALANCE_JSON, true],
+		[undefined, "Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.", true],
 		[429, SUBSCRIPTION_CAP, true],
 		[429, "429 Rate limit exceeded, too many requests", false],
 		[429, PLAN_PER_MINUTE, false],
@@ -560,6 +578,10 @@ describe("isBillingCapUsageLimit", () => {
 		[429, "Insufficient balance in account", true],
 		[429, "OpenRouter: Insufficient credits", true],
 		[403, "Your monthly spend limit has been reached", true],
+		[402, OPENCODE_GO_EMPTY_BALANCE, true],
+		[402, OPENCODE_GO_EMPTY_BALANCE_JSON, true],
+		[undefined, OPENCODE_GO_EMPTY_BALANCE, true],
+		[429, "Your OpenCode Go limit is used up. Resets in 2hr.", false],
 		[429, DASHSCOPE_THROTTLE, false],
 		[429, "Rate limit exceeded, too many requests", false],
 		[402, SUBSCRIPTION_REQUIRED, false],
@@ -578,6 +600,8 @@ describe("is402BillingCapBody", () => {
 		["Payment Required", true],
 		['{"detail":{"code":"deactivated_workspace"}}', true],
 		["Insufficient balance in account", true],
+		[OPENCODE_GO_EMPTY_BALANCE, true],
+		[OPENCODE_GO_EMPTY_BALANCE_JSON, true],
 		[CREDIT_BALANCE_REQUIRED, true],
 		["quota exceeded", true],
 		["insufficient_quota", true],
