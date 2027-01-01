@@ -117,9 +117,7 @@ fn restore_untouched_line_endings(
 	// Added and replaced lines take the file's first ending. Untouched lines
 	// keep their own below.
 	let mut kept = vec![file_ending; new.len()];
-	for index in 0..prefix {
-		kept[index] = endings[index];
-	}
+	kept[..prefix].copy_from_slice(&endings[..prefix]);
 	let (mut old_at, mut new_at) = (prefix, prefix);
 	for run in diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end]) {
 		let count = run.count as usize;
@@ -128,16 +126,12 @@ fn restore_untouched_line_endings(
 		} else if run.added {
 			new_at += count;
 		} else {
-			for offset in 0..count {
-				kept[new_at + offset] = endings[old_at + offset];
-			}
+			kept[new_at..new_at + count].copy_from_slice(&endings[old_at..old_at + count]);
 			old_at += count;
 			new_at += count;
 		}
 	}
-	for offset in 0..suffix {
-		kept[new_end + offset] = endings[old_end + offset];
-	}
+	kept[new_end..new_end + suffix].copy_from_slice(&endings[old_end..old_end + suffix]);
 
 	// Tokens the edit touched, and the runs of them that border the edit. Their
 	// copies in the old window are the only candidates for a surviving copy.
@@ -594,7 +588,8 @@ mod tests {
 		let after_lf = before_lf.replace("line 21\n", "CHANGED\n");
 		let mut out = String::new();
 		restore_untouched_line_endings(&before_raw, &before_lf, &after_lf, &mut out);
-		// The replaced line takes the file's first ending; every other line keeps its own.
+		// The replaced line takes the file's first ending; every other line keeps
+		// its own.
 		let expected: String = (0..40)
 			.map(|i| {
 				let (body, crlf) = if i == 21 {
@@ -652,8 +647,8 @@ mod tests {
 
 	#[test]
 	fn restore_untouched_line_endings_inserting_a_duplicate_keeps_the_matched_ending() {
-		// Only one "y" existed, so the surviving copy is unambiguous and keeps its
-		// LF; the inserted copy takes the file's first ending, CRLF.
+		// Only one "y" existed, so the surviving copy is unambiguous and keeps
+		// its LF; the inserted copy takes the file's first ending, CRLF.
 		let mut out = String::new();
 		restore_untouched_line_endings("x\r\ny\nz\r\n", "x\ny\nz\n", "x\ny\ny\nz\n", &mut out);
 		assert_eq!(out, "x\r\ny\ny\r\nz\r\n");
