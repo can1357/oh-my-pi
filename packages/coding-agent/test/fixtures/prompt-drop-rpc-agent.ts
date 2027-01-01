@@ -1,5 +1,6 @@
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -26,17 +27,21 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // - "cap-after-run:" runs a side turn from the hook, then arms a cost refusal for this prompt.
 // - With "hold-first-setup", the first getApiKey waits until "cap-next:" is refused.
 const cwd = process.cwd();
-const holdFirstSetup = Bun.argv[2] === "hold-first-setup";
+const holdFirstSetup = Bun.argv.includes("hold-first-setup");
+const persistHistory = Bun.argv.includes("persist-history");
 const skillPath = path.join(cwd, "SKILL.md");
 await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-const sessionManager = SessionManager.inMemory(cwd);
+const sessionManager = persistHistory
+	? SessionManager.create(cwd, path.join(cwd, "sessions"))
+	: SessionManager.inMemory(cwd);
 const runtime = new ExtensionRuntime();
 
 let nextStart = Promise.withResolvers<void>();
 let nextEnd = Promise.withResolvers<void>();
+const quietRelease = Promise.withResolvers<void>();
 const refusal: CostCapRefusal = { spent: 2, cap: 1, message: "Cost cap reached" };
 let costCapRefusal: CostCapRefusal | undefined;
 const costGate: CostGateApi = {
@@ -68,6 +73,13 @@ modelRegistry.getApiKey = async (...args) => {
 };
 const extension = await loadExtensionFromFactory(
 	pi => {
+		pi.registerCommand("release-quiet", {
+			description: "Release the held model response",
+			handler: async args => {
+				if (args === "aside") await session.sendUserMessage("quiet: empty aside", { deliverAs: "aside" });
+				quietRelease.resolve();
+			},
+		});
 		pi.on("input", async (event, ctx) => {
 			if (event.text.startsWith("hold-input:")) {
 				const release = nextStart.promise;
@@ -94,17 +106,47 @@ const extension = await loadExtensionFromFactory(
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 const held: MockResponse = { content: ["Held"], delayMs: 600_000 };
 const reply: MockResponse = { content: ["Done"] };
+const checkTool: AgentTool = {
+	name: "check",
+	label: "Check",
+	description: "Check for changes",
+	parameters: type({}),
+	async execute() {
+		return { content: [{ type: "text", text: "No changes" }], details: {} };
+	},
+};
+const quietAttempts = new Set<string>();
 const mock = createMockModel({
-	handler: context => {
+	handler: async context => {
+		// The saved-history test runs a single skill prompt and needs a silent provider stop.
+		if (persistHistory) return { content: [] };
 		const content = context.messages.findLast(message => message.role === "user")?.content;
 		const text =
 			typeof content === "string" ? content : content?.map(part => (part.type === "text" ? part.text : "")).join("");
+		if (text === "quiet: tool" && !context.messages.some(message => message.role === "toolResult")) {
+			return { content: [{ type: "toolCall", name: "check", arguments: {} }] };
+		}
+		if (text === "quiet: held") {
+			await quietRelease.promise;
+			return reply;
+		}
+		if (text === "quiet: error") return { stopReason: "error", errorMessage: "Mock provider failed" };
+		if (text?.startsWith("quiet: ") && !quietAttempts.has(text)) {
+			quietAttempts.add(text);
+			return text.includes("thinking")
+				? { content: [{ type: "thinking", thinking: "Checking", thinkingSignature: "mock-signature" }] }
+				: { content: [] };
+		}
 		return text?.includes("long turn") ? held : reply;
 	},
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: {
+		model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+		systemPrompt: ["Test"],
+		tools: [checkTool],
+	},
 	streamFn: mock.stream,
 });
 const session = new AgentSession({
