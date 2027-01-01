@@ -203,7 +203,7 @@ export interface ExtensionTarget {
 	id: string;
 }
 
-/** Splits a public id of an extension's provider; `undefined` for every other id. */
+/** Splits a public id of an extension's provider, also one not written in its lower case; `undefined` for every other id. */
 export function extensionTarget(
 	registry: { getProviderMediaJobs(provider: string): MediaJobsDefinition | undefined },
 	publicId: string,
@@ -211,7 +211,8 @@ export function extensionTarget(
 	const selector = publicId.trim();
 	const slash = selector.indexOf("/");
 	if (slash <= 0) return undefined;
-	const provider = selector.slice(0, slash);
+	const written = selector.slice(0, slash);
+	const provider = registry.getProviderMediaJobs(written) ? written : written.toLowerCase();
 	const jobs = registry.getProviderMediaJobs(provider);
 	return jobs && { provider, jobs, id: selector.slice(slash + 1) };
 }

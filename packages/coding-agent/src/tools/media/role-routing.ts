@@ -48,13 +48,16 @@ function mediaKind(op: string): MediaKind {
 	return "audio";
 }
 
-/** Providers `role` names for its media work: a default model there bills an account the user chose for the role. */
+/**
+ * Providers `role` names for its media work, in lower case: a default model there bills an account the user chose for
+ * the role.
+ */
 export function roleProviders(role: string, settings: Settings, registry: MediaRoleRegistry): Set<string> {
 	const providers = new Set<string>();
 	for (const selector of mediaRoleSelectors(role, settings, registry)) {
 		const slash = selector.indexOf("/");
 		if (readMediaSelector(registry, selector).kind === "hosted") providers.add(STENCIL_PROVIDER);
-		else if (slash > 0) providers.add(selector.slice(0, slash));
+		else if (slash > 0) providers.add(selector.slice(0, slash).toLowerCase());
 	}
 	return providers;
 }

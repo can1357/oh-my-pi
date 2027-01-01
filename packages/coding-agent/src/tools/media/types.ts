@@ -68,12 +68,12 @@ export function offersMedia(available: MediaAvailability): boolean {
 	);
 }
 
-/** Hosted model id without the `stencil/` selector prefix and with `fal-ai/` normalized to `fal/`. */
+/** Hosted model id without the `stencil/` selector prefix and with `fal-ai/` normalized to `fal/`, prefixes in any case. */
 export function normalizeHostedModelId(model: string): string {
 	const trimmed = model.trim();
 	const prefix = `${STENCIL_PROVIDER}/`;
-	const bare = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
-	return bare.startsWith("fal-ai/") ? `fal/${bare.slice("fal-ai/".length)}` : bare;
+	const bare = trimmed.slice(0, prefix.length).toLowerCase() === prefix ? trimmed.slice(prefix.length) : trimmed;
+	return bare.replace(/^fal(?:-ai)?\//i, "fal/");
 }
 
 /** Unwrap a file input (string, `{ path }`, `{ url }`) to its path or URL string. */

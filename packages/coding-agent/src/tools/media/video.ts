@@ -638,7 +638,7 @@ function findVideoModel(selector: string, pool: Model[], settingsInstance: Setti
 function roleProviderVideoModel(ctx: MediaContext, settingsInstance: Settings): Model | undefined {
 	const providers = roleProviders("video", settingsInstance, ctx.modelRegistry);
 	const pool = usableVideoModels(ctx, settingsInstance).filter(
-		model => providers.has(model.provider) && ctx.modelRegistry.hasConfiguredAuth(model),
+		model => providers.has(model.provider.toLowerCase()) && ctx.modelRegistry.hasConfiguredAuth(model),
 	);
 	return pool.find(model => model.id === DEFAULT_OPENROUTER_VIDEO_MODEL) ?? pool[0];
 }

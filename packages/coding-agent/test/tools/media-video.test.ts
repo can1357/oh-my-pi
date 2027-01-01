@@ -1706,6 +1706,25 @@ describe("media.video", () => {
 				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
 			});
 
+			it("matches a role's provider in any case, as for other roles", async () => {
+				const talk = catalogModel("openrouter", "vendor/talk", "openai-completions", "chat");
+				const calls: OpenRouterCall[] = [];
+				const options = { available: BOTH, models: [veo, acme, talk] };
+				const fetchImpl = openRouterFetch({ calls, submit: completed });
+				// The model itself, then the stand-in for one its provider no longer has.
+				for (const selector of ["OpenRouter/google/veo-3.1", "OpenRouter/google/retired"]) {
+					const settings = role(selector);
+					const outcome = await env.run("gen", { prompt: "waves" }, { ...options, settings, fetch: fetchImpl });
+					expect(outcome.details).toMatchObject({ provider: "openrouter", model: "google/veo-3.1" });
+				}
+				expect(calls.filter(call => call.authorization !== "Bearer key-openrouter")).toEqual([]);
+				expect(env.submitted).toHaveLength(0);
+				// A chat model is still other work, and a hosted model still hosted.
+				await env.run("gen", { prompt: "waves" }, { ...options, settings: role("OpenRouter/vendor/talk") });
+				await env.run("gen", { prompt: "a talking bird" }, { ...options, settings: role("Stencil/fal-ai/ovi") });
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast", "fal/ovi"]);
+			});
+
 			it("runs provider/id on that provider when an earlier one lists the same id", async () => {
 				const calls: OpenRouterCall[] = [];
 				const options = {

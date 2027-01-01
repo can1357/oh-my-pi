@@ -31,14 +31,18 @@ const ROLE_KINDS: Readonly<Record<string, ModelKind | "audio" | "3d">> = {
 	dictation: "stt",
 };
 
-/** The rows of `models` that `selector` can name, whatever suffixes it has: a provider it does not know names none. */
+/**
+ * The rows of `models` that `selector` can name, whatever suffixes it has: a provider it does not know names none.
+ * Ignores case, as the model resolver does.
+ */
 export function rowsOf(models: Model[], selector: string): Model[] {
 	if (!selector.includes("/")) return models;
-	return models.filter(
-		({ provider, id }) =>
-			selector.startsWith(`${provider}/`) ||
-			(selector.startsWith(id) && (selector.length === id.length || /[:@]/.test(selector[id.length]!))),
-	);
+	const wanted = selector.toLowerCase();
+	return models.filter(model => {
+		if (wanted.startsWith(`${model.provider.toLowerCase()}/`)) return true;
+		const id = model.id.toLowerCase();
+		return wanted.startsWith(id) && (wanted.length === id.length || /[:@]/.test(wanted[id.length]!));
+	});
 }
 
 /**
@@ -48,14 +52,22 @@ export function rowsOf(models: Model[], selector: string): Model[] {
 function locate(registry: MediaRoleRegistry, selector: string): { target?: ExtensionTarget; row?: Model } {
 	const target = extensionTarget(registry, selector);
 	if (!target) return {};
-	const listed = (id: string) => target.jobs.models.some(model => model.id === id);
-	if (listed(target.id)) return { target };
+	const { models } = target.jobs;
+	// Ids match in any case, as catalog ids do; the exact one wins.
+	const listed = (id: string): string | undefined =>
+		(models.find(model => model.id === id) ?? models.find(model => model.id.toLowerCase() === id.toLowerCase()))?.id;
+	const own = listed(target.id);
+	if (own !== undefined) return { target: { ...target, id: own } };
 	const id = `${target.provider}/${target.id}`;
 	const rows = rowsOf(registry.getAll("all"), id);
 	// An id can really end like a thinking level, so a literal one wins.
-	const { base } = splitThinkingSuffix(target.id, -1, MAX_THINKING_SUFFIX_OPTIONS);
-	if (listed(base) && !rows.some(row => row.id === id || `${row.provider}/${row.id}` === id)) {
-		return { target: { ...target, id: base } };
+	const ownBase = listed(splitThinkingSuffix(target.id, -1, MAX_THINKING_SUFFIX_OPTIONS).base);
+	const literal = id.toLowerCase();
+	if (
+		ownBase !== undefined &&
+		!rows.some(row => row.id.toLowerCase() === literal || `${row.provider}/${row.id}`.toLowerCase() === literal)
+	) {
+		return { target: { ...target, id: ownBase } };
 	}
 	const { model, warning } = resolveModelRoleValue(splitSpeedSuffix(id).base, rows);
 	// Only a schema hook can know an id with a suffix that means nothing here.

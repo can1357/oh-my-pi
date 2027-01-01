@@ -179,6 +179,13 @@ describe("media role dispatch", () => {
 			["both/song:v2", [], "both/song:v2"],
 			["both/song:v2:low", [], "both/song:v2"],
 			["both/chat:max", [], "both/chat:max"],
+			// Any case, for both.
+			["Router/Talk:high", [], UNSET],
+			["Both/talker", [], UNSET],
+			["Both/Chat:High", [], UNSET],
+			["Both/song", [], "both/song"],
+			["both/Song:high", [], "both/song"],
+			["both/Take:High", [], "both/take:high"],
 			// Nothing known: meant for the job, so it never moves to a default another account pays for.
 			["no-such-song", [], FAILS],
 			["absent/song", [], FAILS],
