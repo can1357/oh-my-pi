@@ -1658,22 +1658,26 @@ describe("media.video", () => {
 			it.each([
 				["OpenRouter only", OPENROUTER_ONLY],
 				["Stencil too", BOTH],
-			])("falls back to the default model of the role's own provider (%s)", async (_name, available) => {
-				const calls: OpenRouterCall[] = [];
-				const outcome = await env.run(
-					"gen",
-					{ prompt: "waves" },
-					{
+			])(
+				"refuses an unknown model instead of billing another one of its provider (%s)",
+				async (_name, available) => {
+					const calls: OpenRouterCall[] = [];
+					const options = {
 						available,
 						models: [acme, veo],
-						settings: role("openrouter/google/retired"),
 						fetch: openRouterFetch({ calls, submit: completed }),
-					},
-				);
-				expect(outcome.details).toMatchObject({ provider: "openrouter", model: "google/veo-3.1" });
-				expect(calls[0]?.authorization).toBe("Bearer key-openrouter");
-				expect(env.submitted).toHaveLength(0);
-			});
+					};
+					await expect(
+						env.run("gen", { prompt: "waves" }, { ...options, settings: role("openrouter/google/retired") }),
+					).rejects.toThrow(/modelRoles\.video/);
+					const chain = Settings.isolated({ "retry.fallbackChains": { video: ["openrouter/google/retired"] } });
+					await expect(env.run("gen", { prompt: "waves" }, { ...options, settings: chain })).rejects.toThrow(
+						/retry\.fallbackChains\.video/,
+					);
+					expect(calls).toHaveLength(0);
+					expect(env.submitted).toHaveLength(0);
+				},
+			);
 
 			it("passes over an unknown provider only for another listed model", async () => {
 				const calls: OpenRouterCall[] = [];
@@ -1695,7 +1699,7 @@ describe("media.video", () => {
 				expect(env.submitted).toHaveLength(0);
 			});
 
-			it("ignores a chat model, also when looking for a provider to stand in", async () => {
+			it("ignores a chat model, but not an unknown model listed after it", async () => {
 				const talk = catalogModel("openrouter", "vendor/talk", "openai-completions", "chat");
 				const options = { available: BOTH, models: [veo, talk] };
 				const fetchImpl = openRouterFetch({ calls: [], submit: completed });
@@ -1711,12 +1715,9 @@ describe("media.video", () => {
 				const calls: OpenRouterCall[] = [];
 				const options = { available: BOTH, models: [veo, acme, talk] };
 				const fetchImpl = openRouterFetch({ calls, submit: completed });
-				// The model itself, then the stand-in for one its provider no longer has.
-				for (const selector of ["OpenRouter/google/veo-3.1", "OpenRouter/google/retired"]) {
-					const settings = role(selector);
-					const outcome = await env.run("gen", { prompt: "waves" }, { ...options, settings, fetch: fetchImpl });
-					expect(outcome.details).toMatchObject({ provider: "openrouter", model: "google/veo-3.1" });
-				}
+				const settings = role("OpenRouter/google/veo-3.1");
+				const outcome = await env.run("gen", { prompt: "waves" }, { ...options, settings, fetch: fetchImpl });
+				expect(outcome.details).toMatchObject({ provider: "openrouter", model: "google/veo-3.1" });
 				expect(calls.filter(call => call.authorization !== "Bearer key-openrouter")).toEqual([]);
 				expect(env.submitted).toHaveLength(0);
 				// A chat model is still other work, and a hosted model still hosted.

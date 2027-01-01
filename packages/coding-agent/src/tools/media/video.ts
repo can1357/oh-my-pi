@@ -54,7 +54,7 @@ import {
 	type SchemaNode,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { type MediaRoute, resolveMediaRoute, roleProviders } from "./role-routing";
+import { resolveMediaRoute } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
 import { bindForm, bindMediaFiles, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -632,15 +632,6 @@ function findVideoModel(selector: string, pool: Model[], settingsInstance: Setti
 		pool.find(entry => entry.id === selector) ??
 		resolveModelRoleValue(selector, pool, { settings: settingsInstance }).model
 	);
-}
-
-/** Default model for a `video` role that cannot run, of a provider the role names: no other account pays for it. */
-function roleProviderVideoModel(ctx: MediaContext, settingsInstance: Settings): Model | undefined {
-	const providers = roleProviders("video", settingsInstance, ctx.modelRegistry);
-	const pool = usableVideoModels(ctx, settingsInstance).filter(
-		model => providers.has(model.provider.toLowerCase()) && ctx.modelRegistry.hasConfiguredAuth(model),
-	);
-	return pool.find(model => model.id === DEFAULT_OPENROUTER_VIDEO_MODEL) ?? pool[0];
 }
 
 function resolveOpenRouterVideoModel(
@@ -2501,15 +2492,7 @@ export async function runMediaVideoAction(
 		throw new ToolError("model must be a non-empty string.");
 	}
 
-	let route: MediaRoute | undefined;
-	try {
-		route = resolveMediaRoute(`video.${action}`, params, available, { ...ctx, settings: settingsInstance });
-	} catch (error) {
-		const standIn =
-			action === "gen" && explicitModel === undefined ? roleProviderVideoModel(ctx, settingsInstance) : undefined;
-		if (!standIn) throw error;
-		route = { kind: "catalog", model: `${standIn.provider}/${standIn.id}` };
-	}
+	const route = resolveMediaRoute(`video.${action}`, params, available, { ...ctx, settings: settingsInstance });
 
 	let modelId: string;
 	let client: MediaJobClient | undefined;

@@ -3,14 +3,7 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../../config/model-resolver";
-import {
-	imageEditRole,
-	mediaMatchPreferences,
-	type MediaRoleRegistry,
-	mediaRoleSelectors,
-	readMediaSelector,
-} from "../../config/media-roles";
-import type { Settings } from "../../config/settings";
+import { imageEditRole, mediaMatchPreferences, mediaRoleSelectors, readMediaSelector } from "../../config/media-roles";
 import type { MediaKind } from "../../stencil/media-roster";
 import { ToolError } from "../tool-errors";
 import { type ExtensionMediaClient, extensionClient } from "./extension-client";
@@ -46,20 +39,6 @@ function mediaKind(op: string): MediaKind {
 	if (op === "speech.transcribe") return "stt";
 	if (op === "speech.speak" || op === "speech.dialogue") return "tts";
 	return "audio";
-}
-
-/**
- * Providers `role` names for its media work, in lower case: a default model there bills an account the user chose for
- * the role.
- */
-export function roleProviders(role: string, settings: Settings, registry: MediaRoleRegistry): Set<string> {
-	const providers = new Set<string>();
-	for (const selector of mediaRoleSelectors(role, settings, registry)) {
-		const slash = selector.indexOf("/");
-		if (readMediaSelector(registry, selector).kind === "hosted") providers.add(STENCIL_PROVIDER);
-		else if (slash > 0) providers.add(selector.slice(0, slash).toLowerCase());
-	}
-	return providers;
 }
 
 /** Where `id` runs now; a ToolError says why its job model cannot, undefined that no model matches. */
