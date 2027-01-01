@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `reasoningReplayKey()` and `Tokenizer.reasoningReplayKey` ([#25124](https://github.com/can1357/oh-my-pi/pull/25124) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Shake and Spotlight compaction keep everything the user typed, except large fenced or XML blocks in older messages. The newest message loses such a block only with the new `ShakeConfig.newestUserBlocks` option, which `RESCUE_SHAKE_CONFIG` and the new `MANUAL_SHAKE_CONFIG` turn on ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
@@ -19,6 +23,7 @@
 
 - Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
+- Token counts now follow the new model after switching between models that filter reasoning history, or after re-registering a Claude model on another deployment ([#25124](https://github.com/can1357/oh-my-pi/pull/25124) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.16] - 2026-12-29
 

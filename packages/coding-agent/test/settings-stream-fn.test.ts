@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	type AssistantMessage,
@@ -311,6 +312,49 @@ describe("createSettingsAwareStreamFn", () => {
 		const fitted = calls[1]?.options?.maxTokens ?? Number.POSITIVE_INFINITY;
 		expect(fitted).toBe(fresh.calls[0]?.options?.maxTokens ?? Number.NaN);
 		expect(4_763 + fitted).toBeLessThanOrEqual(10_000);
+	});
+
+	it("fits a model registered again with another tokenizer family as a fresh registration of it does", () => {
+		// The session keeps one tokenizer per model name. A model registered again with another tokenizer family must
+		// be counted with that family, as a fresh registration is, or the output limit it forwards is cut by the
+		// wrong amount. A test run estimates a message from its bytes, so the requests run in a child process that
+		// counts as production does.
+		const script = `
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+const cl100k = { ...getBundledModel("openai", "gpt-4o-mini"), contextWindow: 10_000, tokenizer: "cl100k" };
+const o200k = { ...cl100k, tokenizer: "o200k" };
+const text = "안녕하세요, 오늘 회의 자료를 검토했습니다. ".repeat(250);
+const context = { systemPrompt: [], tools: [], messages: [{ role: "user", content: text, timestamp: 0 }] };
+const sent = (...models) => {
+	const asked = [];
+	const fn = createSettingsAwareStreamFn(Settings.isolated({}), (_model, _context, options) => {
+		asked.push(options?.maxTokens);
+		return new AssistantMessageEventStream();
+	});
+	for (const model of models) fn(model, context, { maxTokens: 8_000 });
+	return asked;
+};
+console.log(JSON.stringify({
+	freshCl100k: sent(cl100k)[0],
+	freshO200k: sent(o200k)[0],
+	cl100kThenO200k: sent(cl100k, o200k)[1],
+	o200kThenCl100k: sent(o200k, cl100k)[1],
+}));
+`;
+		const child = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, ".."),
+			env: { ...Bun.env, NODE_ENV: "production" },
+		});
+		if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+		const sent = JSON.parse(child.stdout.toString()) as Record<string, number | undefined>;
+
+		// The families count the prompt apart, so the case can fail.
+		expect(sent.freshO200k).not.toBe(sent.freshCl100k);
+		expect(sent.cl100kThenO200k).toBe(sent.freshO200k);
+		expect(sent.o200kThenCl100k).toBe(sent.freshCl100k);
 	});
 
 	it("recounts replayed reasoning for a model it does not replay to", () => {
