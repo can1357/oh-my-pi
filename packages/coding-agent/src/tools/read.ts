@@ -71,6 +71,7 @@ import {
 	loadTranscodedImageInput,
 	parseTranscodedImageMimeType,
 } from "../utils/image-loading";
+import { storeOriginalImage } from "../session/blob-store";
 import {
 	ImageInputTooLargeError,
 	InvalidImageDataError,
@@ -2269,10 +2270,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: imageInput.resolvedPath,
 				};
 			}
+			const original = imageInput.original && (await storeOriginalImage(imageInput.original));
 			return {
 				content: [
 					{ type: "text", text: imageInput.textNote },
-					{ type: "image", data: imageInput.data, mimeType: imageInput.mimeType },
+					{
+						type: "image",
+						data: imageInput.data,
+						mimeType: imageInput.mimeType,
+						...(original ? { original } : {}),
+					},
 				],
 				details: {},
 				sourcePath: imageInput.resolvedPath,
