@@ -261,7 +261,12 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
-import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import {
+	expandSlashCommand,
+	type FileSlashCommand,
+	loadSlashCommands,
+	parseFileSlashInvocation,
+} from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
@@ -11332,6 +11337,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get customCommands(): ReadonlyArray<LoadedCustomCommand> {
 		if (this.#mcpPromptCommands.length === 0) return this.#customCommands;
 		return [...this.#customCommands, ...this.#mcpPromptCommands];
+	}
+
+	/** Whether {@link prompt} runs `text` as an extension, custom, MCP prompt or file command, or a prompt template. */
+	hasSlashCommand(text: string): boolean {
+		const [name] = text.slice(1).split(" ", 1);
+		if (this.#extensionRunner?.getCommand(name)) return true;
+		if (this.customCommands.some(loaded => loaded.command.name === name)) return true;
+		if (this.#promptTemplates.some(template => template.name === name)) return true;
+		const file = parseFileSlashInvocation(text);
+		return file !== undefined && this.#slashCommands.some(command => command.name === file.name);
 	}
 
 	/** MCP prompt commands only, for command-list metadata. */

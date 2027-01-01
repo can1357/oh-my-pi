@@ -15,6 +15,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // until `/tantest-release-name`.
 // TAN_RPC_IN_MEMORY="1": the session is not persisted.
 // TAN_RPC_NO_BUS="1": the host passes no subagent bus.
+// TAN_RPC_OWN_COMMAND="1": an extension registers its own `/tan`, which reports its arguments as a notice.
 // TAN_RPC_HOLD_SWITCH="1": `new_session` cancels the old session's jobs, then lets the held name resolve and gives
 // the tan its chance to start before the transcript is replaced.
 // TAN_RPC_HOLD_RENAME="1": stdin closes only once a held name is asked for; `set_session_name` waits for that, then
@@ -80,6 +81,12 @@ const { session } = await createAgentSession({
 				description: "let a held tan name resolve",
 				handler: async () => releaseName.resolve(),
 			});
+			if (Bun.env.TAN_RPC_OWN_COMMAND === "1") {
+				pi.registerCommand("tan", {
+					description: "the extension's own tan",
+					handler: async args => session.emitNotice("info", args, "own-tan"),
+				});
+			}
 		},
 	],
 });

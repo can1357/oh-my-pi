@@ -236,6 +236,23 @@ describe("RPC /tan", () => {
 		expect(statuses(await lifecycle.take(2))).toEqual(["completed", "started"]);
 	}, 30_000);
 
+	test.each([
+		["runs an extension's own /tan in a host that cannot run the builtin", "1", true],
+		["runs the builtin over an extension's own /tan where it can", "", false],
+	])(
+		"%s",
+		async (_name, noBus, own) => {
+			const frames = await runToEnd(
+				[{ type: "get_available_commands" }, { type: "prompt", message: "/tan my notes" }],
+				{ TAN_RPC_NO_BUS: noBus, TAN_RPC_OWN_COMMAND: "1" },
+			);
+			const listed = JSON.stringify(frames.find(frame => frame.command === "get_available_commands"));
+			expect(listed.includes("the extension's own tan")).toBe(own);
+			expect(frames.some(frame => frame.source === "own-tan" && frame.message === "my notes")).toBe(own);
+		},
+		30_000,
+	);
+
 	test("is neither listed nor run by a host without a subagent bus", async () => {
 		const frames = await runToEnd(
 			[{ type: "get_available_commands" }, { type: "prompt", message: "/tan write the notes" }],

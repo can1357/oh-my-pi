@@ -779,7 +779,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		acpDescription: "Run a full background agent on tangential work, without approval prompts",
 		inlineHint: "<work>",
 		allowArgs: true,
-		hostFeature: "tan",
+		hostFeature: "runTanCommand",
 		handle: async (command, runtime) => {
 			const { runTanCommand } = runtime;
 			if (!runTanCommand) return usage("/tan is not available in this mode.", runtime);

@@ -170,8 +170,14 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }
 
-/** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "plan-review" | "loop" | "goal" | "tan";
+/** Text-mode host features a builtin can depend on, named by the {@link SlashCommandRuntime} member that runs them. */
+export type SlashCommandHostFeature =
+	| "setPlanMode"
+	| "reviewPlan"
+	| "runLoopCommand"
+	| "runGoalCommand"
+	| "startGuidedGoal"
+	| "runTanCommand";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

@@ -2368,12 +2368,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
 	const hostFeatures: Record<SlashCommandHostFeature, boolean> = {
-		plan: !options.headless,
-		"plan-review": !options.headless,
-		loop: true,
-		goal: true,
+		setPlanMode: !options.headless,
+		reviewPlan: !options.headless,
+		runLoopCommand: true,
+		runGoalCommand: true,
+		startGuidedGoal: true,
 		// Without the bus no subagent command can reach the tan.
-		tan: subagentEventBus !== undefined,
+		runTanCommand: subagentEventBus !== undefined,
 	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
@@ -2506,7 +2507,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}),
 							startGuidedGoal: initial =>
 								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
-							runTanCommand: hostFeatures.tan
+							runTanCommand: hostFeatures.runTanCommand
 								? async work => {
 										const controller = new TanCommandController({
 											session,

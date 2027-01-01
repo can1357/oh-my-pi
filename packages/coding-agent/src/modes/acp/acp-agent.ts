@@ -151,11 +151,12 @@ const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
 /** `/plan` drives the session mode; ACP reopens no plan approval and runs no loop or goal controller, and no tans. */
 const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = {
-	plan: true,
-	"plan-review": false,
-	loop: false,
-	goal: false,
-	tan: false,
+	setPlanMode: true,
+	reviewPlan: false,
+	runLoopCommand: false,
+	runGoalCommand: false,
+	startGuidedGoal: false,
+	runTanCommand: false,
 };
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";

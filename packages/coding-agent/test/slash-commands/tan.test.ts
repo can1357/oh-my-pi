@@ -24,7 +24,7 @@ describe("/tan slash command", () => {
 		const output = vi.fn();
 		const runTanCommand = vi.fn(async (_work: string) => {});
 		const runtime: SlashCommandRuntime = {
-			session: {} as SlashCommandRuntime["session"],
+			session: { hasSlashCommand: () => false } as unknown as SlashCommandRuntime["session"],
 			sessionManager: SessionManager.inMemory("/tmp"),
 			settings: Settings.isolated(),
 			cwd: "/tmp",
