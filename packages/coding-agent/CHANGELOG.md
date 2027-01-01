@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Failed inline `eval` cells with 40 or more lines are now automatically saved to `local://eval-failed-<id>.{py,js}` with a one-line hint so you can edit and rerun them via `%load` without reading first in hashline mode. ([#24636](https://github.com/can1357/oh-my-pi/pull/24636) by [@Shra1V32](https://github.com/Shra1V32))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
