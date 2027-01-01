@@ -104,7 +104,9 @@ function serializedFrameBytes(json: string): number {
 
 function shrinkString(value: string, cap: number): string {
 	if (value.length <= cap) return value;
-	const headLength = Math.max(0, cap - STRING_ELISION_RESERVE);
+	let headLength = Math.max(0, cap - STRING_ELISION_RESERVE);
+	// Half a surrogate pair is an escape that strict JSON decoders refuse.
+	if ((value.charCodeAt(headLength - 1) & 0xfc00) === 0xd800) headLength--;
 	return `${value.slice(0, headLength)}\n…[${value.length - headLength} chars elided for RPC frame]`;
 }
 
@@ -130,6 +132,22 @@ function shrinkValue(value: unknown, pass: ShrinkPass): unknown {
 		return output;
 	}
 	return value;
+}
+
+/**
+ * The mildest shrink of `record` whose JSON fits `maxBytes`, with the `keep` fields intact.
+ * Falls back to `keep` alone when no pass fits.
+ */
+export function shrinkRecordToFit<Keep extends object>(
+	record: object,
+	keep: Keep,
+	maxBytes: number,
+): Keep & Record<string, unknown> {
+	for (const pass of SHRINK_PASSES) {
+		const shrunk = { ...(shrinkValue(record, pass) as Record<string, unknown>), ...keep };
+		if (Buffer.byteLength(stringifyJsonLine(shrunk), "utf8") <= maxBytes) return shrunk;
+	}
+	return Object.assign<Record<string, unknown>, Keep>({}, keep);
 }
 
 function jsonSnapshot(value: unknown): unknown {
