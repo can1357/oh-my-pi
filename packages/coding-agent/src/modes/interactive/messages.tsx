@@ -36,7 +36,7 @@ import {
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
-import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
+import { BtwToAgent, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -216,8 +216,8 @@ function customFace(
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
 		if (shownInAsideCard(message)) return undefined;
-		const content = message.content;
-		return { face: () => <BtwToMain content={content} obfuscator={env.obfuscator} /> };
+		const { content, details } = message as CustomMessage<{ agent?: string }>;
+		return { face: () => <BtwToAgent content={content} agent={details?.agent} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
