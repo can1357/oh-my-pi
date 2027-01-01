@@ -153,6 +153,24 @@ describe("openai-codex orphan tool-call repair", () => {
 		});
 	});
 
+	it("keeps a partly answered parallel batch contiguous (#25176)", async () => {
+		const call = (id: string): InputItem => ({ type: "function_call", call_id: id, name: "read", arguments: "{}" });
+		const input = await transformInput([
+			call("call_a"),
+			call("call_b"),
+			call("call_c"),
+			{ type: "function_call_output", call_id: "call_a", output: "ok" },
+		]);
+		expect(input.map(item => `${item.type}:${item.call_id}`)).toEqual([
+			"function_call:call_a",
+			"function_call:call_b",
+			"function_call:call_c",
+			"function_call_output:call_b",
+			"function_call_output:call_c",
+			"function_call_output:call_a",
+		]);
+	});
+
 	it("leaves a paired function_call untouched", async () => {
 		const input = await transformInput([
 			{ type: "function_call", call_id: "call_paired", name: "read", arguments: "{}" },
