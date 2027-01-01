@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC hosts can switch sleep prevention for a session: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
