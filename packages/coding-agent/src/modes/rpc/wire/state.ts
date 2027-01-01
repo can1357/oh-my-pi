@@ -476,6 +476,34 @@ export const stateDefs = {
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
 	},
+	ForgeItemFilter: "'open' | 'all'",
+	ForgeItemKind: doc("'pr' | 'mr' | 'issue'", "`pr` on GitHub, `mr` on GitLab, `issue` on both."),
+	ForgeItemState: "'open' | 'closed' | 'merged'",
+	Forge: "'github' | 'gitlab'",
+	ForgeItem: doc(
+		{
+			kind: "ForgeItemKind",
+			number: "number.integer",
+			title: "string",
+			state: "ForgeItemState",
+			isDraft: "boolean",
+			"author?": doc("string", "Login of the author; absent when the forge names none."),
+			updatedAt: doc("string", "ISO 8601 time of the last update."),
+			url: doc("string", "Web page of the item."),
+		},
+		"One issue, pull request or merge request.",
+	),
+	ForgeItemList: doc(
+		{
+			forge: "Forge",
+			repo: doc(
+				"string",
+				"`[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.",
+			),
+			items: doc("ForgeItem[]", "Newest update first."),
+		},
+		"Issues and pull (or merge) requests of the session's repository.",
+	),
 	ContextCategory:
 		"'system-prompt' | 'instruction-files' | 'skills' | 'built-in-tools' | 'custom-tools' | 'user-messages' | 'assistant-messages' | 'assistant-thinking' | 'tool-calls' | 'tool-output'",
 	ContextCategoryUsage: { id: "ContextCategory", label: "string", tokens: "number.integer" },

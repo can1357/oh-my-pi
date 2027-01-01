@@ -98,6 +98,10 @@ function extractGlabHost(args: readonly string[], message: string): string | und
 
 export function formatGlabFailure(args: readonly string[], stdout: string, stderr: string): string {
 	const message = (stderr || stdout).trim();
+	// This message suggests `glab auth login` too, but signing in does not help a checkout hosted elsewhere.
+	if (message.includes("point to a known GitLab host")) {
+		return "No Git remote of this checkout is on a GitLab host that glab knows. For a self-managed host, run `glab auth login --hostname <host>`.";
+	}
 	if (GLAB_AUTH_FAILURE_PATTERN.test(message)) {
 		const host = extractGlabHost(args, message);
 		if (host) return `GitLab CLI is not authenticated for ${host}. Run \`glab auth login --hostname ${host}\`.`;

@@ -82,6 +82,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
+import type { ForgeItem, ForgeItemFilter, ForgeItemList } from "@oh-my-pi/pi-coding-agent/tools/forge-items";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
@@ -306,6 +307,9 @@ export type State = Assert<
 		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
 		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
 		localFile: Outbound<RpcLocalFile, Wire.LocalFile>;
+		forgeItemList: Outbound<ForgeItemList, Wire.ForgeItemList>;
+		forgeItem: Outbound<ForgeItem, Wire.ForgeItem>;
+		forgeItemFilter: Same<ForgeItemFilter, Wire.ForgeItemFilter>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		sessionEntriesFlags: Outbound<Omit<RpcEntriesResult, "entries">, Omit<Wire.SessionEntries, "entries">>;
 		// A cut entry must not pass for a complete one: clients narrow on `truncated` first.

@@ -147,6 +147,27 @@ _ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", 
 _decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
 
 
+ForgeItemFilter: TypeAlias = Literal["open", "all"]
+_FORGE_ITEM_FILTER_VALUES: Final[frozenset[str]] = frozenset({"open", "all"})
+_decode_forge_item_filter = cast("Decoder[ForgeItemFilter]", literal(_FORGE_ITEM_FILTER_VALUES))
+
+
+ForgeItemKind: TypeAlias = Literal["pr", "mr", "issue"]
+"""`pr` on GitHub, `mr` on GitLab, `issue` on both."""
+_FORGE_ITEM_KIND_VALUES: Final[frozenset[str]] = frozenset({"pr", "mr", "issue"})
+_decode_forge_item_kind = cast("Decoder[ForgeItemKind]", literal(_FORGE_ITEM_KIND_VALUES))
+
+
+ForgeItemState: TypeAlias = Literal["open", "closed", "merged"]
+_FORGE_ITEM_STATE_VALUES: Final[frozenset[str]] = frozenset({"open", "closed", "merged"})
+_decode_forge_item_state = cast("Decoder[ForgeItemState]", literal(_FORGE_ITEM_STATE_VALUES))
+
+
+Forge: TypeAlias = Literal["github", "gitlab"]
+_FORGE_VALUES: Final[frozenset[str]] = frozenset({"github", "gitlab"})
+_decode_forge = cast("Decoder[Forge]", literal(_FORGE_VALUES))
+
+
 ContextCategory: TypeAlias = Literal["system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"]
 _CONTEXT_CATEGORY_VALUES: Final[frozenset[str]] = frozenset({"system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"})
 _decode_context_category = cast("Decoder[ContextCategory]", literal(_CONTEXT_CATEGORY_VALUES))
@@ -1073,6 +1094,32 @@ class SessionStats:
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
     context_usage: ContextUsage | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ForgeItem:
+    """One issue, pull request or merge request."""
+    kind: ForgeItemKind
+    number: int
+    title: str
+    state: ForgeItemState
+    is_draft: bool
+    updated_at: str
+    """ISO 8601 time of the last update."""
+    url: str
+    """Web page of the item."""
+    author: str | None = None
+    """Login of the author; absent when the forge names none."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ForgeItemList:
+    """Issues and pull (or merge) requests of the session's repository."""
+    forge: Forge
+    repo: str
+    """`[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take."""
+    items: tuple[ForgeItem, ...]
+    """Newest update first."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2807,6 +2854,29 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
     )
 
 
+def parse_forge_item(value: object, path: str = "ForgeItem") -> ForgeItem:
+    payload = expect_object(value, path)
+    return ForgeItem(
+        kind=required(payload, "kind", _decode_forge_item_kind, path),
+        number=required(payload, "number", decode_int, path),
+        title=required(payload, "title", decode_str, path),
+        state=required(payload, "state", _decode_forge_item_state, path),
+        is_draft=required(payload, "isDraft", decode_bool, path),
+        updated_at=required(payload, "updatedAt", decode_str, path),
+        url=required(payload, "url", decode_str, path),
+        author=optional(payload, "author", decode_str, path),
+    )
+
+
+def parse_forge_item_list(value: object, path: str = "ForgeItemList") -> ForgeItemList:
+    payload = expect_object(value, path)
+    return ForgeItemList(
+        forge=required(payload, "forge", _decode_forge, path),
+        repo=required(payload, "repo", decode_str, path),
+        items=required(payload, "items", array(parse_forge_item), path),
+    )
+
+
 def parse_context_category_usage(value: object, path: str = "ContextCategoryUsage") -> ContextCategoryUsage:
     payload = expect_object(value, path)
     return ContextCategoryUsage(
@@ -4410,6 +4480,17 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_context_category_breakdown(self._command("get_context_breakdown", params), "get_context_breakdown")
 
+    def get_forge_items(self, *, query: str | None = None, state: ForgeItemFilter | None = None, limit: int | None = None) -> ForgeItemList:
+        """Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session."""
+        params: dict[str, object] = {}
+        if query is not None:
+            params["query"] = query
+        if state is not None:
+            params["state"] = state
+        if limit is not None:
+            params["limit"] = limit
+        return parse_forge_item_list(self._command("get_forge_items", params, timeout=75), "get_forge_items")
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4921,6 +5002,12 @@ __all__ = [
     "FastModeResult",
     "FileMentionItem",
     "FileMentionMessage",
+    "Forge",
+    "ForgeItem",
+    "ForgeItemFilter",
+    "ForgeItemKind",
+    "ForgeItemList",
+    "ForgeItemState",
     "FormUiRequest",
     "GetSessionLeaseResult",
     "Goal",
@@ -5144,6 +5231,8 @@ __all__ = [
     "parse_fast_mode_result",
     "parse_file_mention_item",
     "parse_file_mention_message",
+    "parse_forge_item",
+    "parse_forge_item_list",
     "parse_form_ui_request",
     "parse_get_session_lease_result",
     "parse_goal",

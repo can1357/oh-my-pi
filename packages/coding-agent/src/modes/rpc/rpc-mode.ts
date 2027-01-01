@@ -65,6 +65,7 @@ import { sessionLocalProtocolOptions } from "../../internal-urls/context";
 import { encodeLocalPath, resolveLocalEditorTarget } from "../local-file-editor";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import { computeSessionContextCategories } from "../../session/context-view";
+import { ForgeUnavailableError, listForgeItems } from "../../tools/forge-items";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -505,6 +506,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
 	"predict_word",
+	"get_forge_items",
 	"live_start",
 	"live_connect",
 	"btw_cancel",
@@ -526,7 +528,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * while a shell command runs, or `abort` (and `steer`/`follow_up`/`get_state`)
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
- * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
+ * behind a keystroke, and `get_forge_items` because it waits for the network. `live_start`, `live_connect` and `dictation_start` respond only once
  * connected or recording, so they are backgrounded and their stop commands can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
@@ -3355,6 +3357,26 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					);
 				}
 				return success(id, "get_context_breakdown", breakdown);
+			}
+
+			case "get_forge_items": {
+				const { query, state = "open", limit = 50 } = command;
+				if (query !== undefined && typeof query !== "string") {
+					return error(id, "get_forge_items", "`query` must be a string.");
+				}
+				if (state !== "open" && state !== "all") {
+					return error(id, "get_forge_items", '`state` must be "open" or "all".');
+				}
+				if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+					return error(id, "get_forge_items", "`limit` must be an integer from 1 to 1000.");
+				}
+				try {
+					const cwd = session.sessionManager.getCwd();
+					return success(id, "get_forge_items", await listForgeItems(cwd, { query: query?.trim(), state, limit }));
+				} catch (err) {
+					if (err instanceof ForgeUnavailableError) return error(id, "get_forge_items", err.message, err.code);
+					throw err;
+				}
 			}
 
 			case "get_session_lease": {

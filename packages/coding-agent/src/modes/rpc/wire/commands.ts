@@ -331,6 +331,17 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "ContextCategoryBreakdown",
 	},
 	{
+		name: "get_forge_items",
+		doc: "Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.",
+		params: {
+			"query?": doc("string", "Search text in the forge's own syntax; blank lists without searching."),
+			"state?": doc("ForgeItemFilter", "Default `open`."),
+			"limit?": doc("number.integer", "Most items of each kind, 1 to 1000; default 50."),
+		},
+		result: "ForgeItemList",
+		timeoutMs: 75_000,
+	},
+	{
 		name: "get_session_lease",
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },

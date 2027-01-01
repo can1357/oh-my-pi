@@ -877,6 +877,39 @@ export interface SessionStats {
 	contextUsage?: ContextUsage;
 }
 
+export type ForgeItemFilter = "open" | "all";
+
+/** `pr` on GitHub, `mr` on GitLab, `issue` on both. */
+export type ForgeItemKind = "pr" | "mr" | "issue";
+
+export type ForgeItemState = "open" | "closed" | "merged";
+
+export type Forge = "github" | "gitlab";
+
+/** One issue, pull request or merge request. */
+export interface ForgeItem {
+	kind: ForgeItemKind;
+	number: number;
+	title: string;
+	state: ForgeItemState;
+	isDraft: boolean;
+	/** ISO 8601 time of the last update. */
+	updatedAt: string;
+	/** Web page of the item. */
+	url: string;
+	/** Login of the author; absent when the forge names none. */
+	author?: string;
+}
+
+/** Issues and pull (or merge) requests of the session's repository. */
+export interface ForgeItemList {
+	forge: Forge;
+	/** `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take. */
+	repo: string;
+	/** Newest update first. */
+	items: ForgeItem[];
+}
+
 export type ContextCategory = "system-prompt" | "instruction-files" | "skills" | "built-in-tools" | "custom-tools" | "user-messages" | "assistant-messages" | "assistant-thinking" | "tool-calls" | "tool-output";
 
 export interface ContextCategoryUsage {
@@ -2161,6 +2194,15 @@ export interface BashParams {
 	excludeFromContext?: boolean;
 }
 
+export interface GetForgeItemsParams {
+	/** Search text in the forge's own syntax; blank lists without searching. */
+	query?: string;
+	/** Default `open`. */
+	state?: ForgeItemFilter;
+	/** Most items of each kind, 1 to 1000; default 50. */
+	limit?: number;
+}
+
 export interface GetSessionLeaseParams {
 	sessionIds: string[];
 }
@@ -2374,6 +2416,7 @@ export interface RpcWireCommands {
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
 	get_context_breakdown: { params: undefined; result: ContextCategoryBreakdown };
+	get_forge_items: { params: GetForgeItemsParams; result: ForgeItemList };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	get_local_files: { params: undefined; result: GetLocalFilesResult };
 	resolve_local_file: { params: ResolveLocalFileParams; result: ResolveLocalFileResult };

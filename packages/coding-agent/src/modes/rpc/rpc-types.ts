@@ -36,6 +36,7 @@ import type { AgentProgress } from "../../task/task-details";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "../../task";
 import type { TodoPhase } from "../../tools/details/todo";
+import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { RpcEntriesResult } from "./rpc-compat";
@@ -163,6 +164,7 @@ export type RpcCommand =
 	// Session
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_context_breakdown" }
+	| { id?: string; type: "get_forge_items"; query?: string; state?: ForgeItemFilter; limit?: number }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "get_local_files" }
 	| { id?: string; type: "resolve_local_file"; target: string }
@@ -713,6 +715,7 @@ export type RpcResponse =
 			success: true;
 			data: ContextCategoryBreakdown;
 	  }
+	| { id?: string; type: "response"; command: "get_forge_items"; success: true; data: ForgeItemList }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| { id?: string; type: "response"; command: "get_local_files"; success: true; data: { files: RpcLocalFile[] } }
 	| { id?: string; type: "response"; command: "resolve_local_file"; success: true; data: { path: string } }
