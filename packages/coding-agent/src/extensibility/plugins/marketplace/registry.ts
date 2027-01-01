@@ -17,7 +17,14 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { getPluginsDir, isEnoent, logger, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	getPluginsDir,
+	isBunTestRunner,
+	isDeveloperPluginStateInTestRunner,
+	isEnoent,
+	logger,
+	tryParseJson,
+} from "@oh-my-pi/pi-utils";
 
 export { getMarketplacesRegistryPath } from "@oh-my-pi/pi-utils";
 
@@ -43,9 +50,30 @@ export function getPluginsCacheDir(): string {
 
 // ── Atomic write ─────────────────────────────────────────────────────
 
+/**
+ * In a `bun test` process, readies the staging file of a registry write and tells whether the write
+ * goes ahead. `Bun.write` writes through a link at the staging path, symbolic or hard, which a test
+ * may have pointed at the developer's registry, so whatever file or link is there is removed first:
+ * that leaves a link's target as it was, and the staging file stays in the registry's directory,
+ * where the rename is atomic. A registry that resolves into the developer's plugin state is not
+ * written, and nothing beside it is removed (see isDeveloperPluginStateInTestRunner). Outside the
+ * test runner, it removes nothing and the write goes ahead.
+ */
+async function clearTestStagingPath(filePath: string, tmpPath: string): Promise<boolean> {
+	if (!isBunTestRunner()) return true;
+	if (isDeveloperPluginStateInTestRunner(filePath)) return false;
+	try {
+		await fs.unlink(tmpPath);
+	} catch {
+		// Nothing there, or a directory, on which the write fails as it does outside a test.
+	}
+	return !isDeveloperPluginStateInTestRunner(tmpPath);
+}
+
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	const content = `${JSON.stringify(data, null, 2)}\n`;
 	const tmpPath = `${filePath}.tmp`;
+	if (!(await clearTestStagingPath(filePath, tmpPath))) return;
 
 	await Bun.write(tmpPath, content);
 

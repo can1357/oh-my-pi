@@ -9,7 +9,9 @@ import {
 	getConfigDirName,
 	getPluginsDir,
 	getProjectDir,
+	getResolvedPluginsDir,
 	isEnoent,
+	isolateTestProjectRegistryPath,
 	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
@@ -1078,13 +1080,23 @@ export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
 	return ceilings;
 }
 
-/** The current user's config roots are never project anchors. */
+/**
+ * The current user's config roots are never project anchors. It removes duplicate candidate strings before resolving:
+ * outside tests the plugins directory and the one before the test redirect are the same path, and
+ * without XDG their parent is the base config root too. Every directory project discovery walks
+ * asks this.
+ */
 export function isUserConfigRoot(root: string): boolean {
 	const configDir = normalizePathForComparison(path.join(root, SOURCE_PATHS.native.projectDir));
-	return (
-		configDir === normalizePathForComparison(getBaseConfigRoot()) ||
-		configDir === normalizePathForComparison(path.dirname(getPluginsDir()))
-	);
+	const userRoots = new Set([
+		getBaseConfigRoot(),
+		path.dirname(getPluginsDir()),
+		path.dirname(getResolvedPluginsDir()),
+	]);
+	for (const userRoot of userRoots) {
+		if (configDir === normalizePathForComparison(userRoot)) return true;
+	}
+	return false;
 }
 
 /**
@@ -1116,10 +1128,13 @@ export async function isForeignUserConfigRoot(root: string, configDirName: strin
  *
  * This is the single source of truth for "active project root" used by install,
  * uninstall, list, upgrade, discovery, and doctor. Deterministic for a given `cwd`.
+ * A `bun test` process gets a registry of its own in place of one that leads into
+ * the developer's plugin state (see isolateTestProjectRegistryPath).
  */
 export async function resolveActiveProjectRegistryPath(cwd: string): Promise<string | null> {
 	if (!isProjectTrusted()) return null;
-	return resolveProjectRegistryPath(cwd, getProjectDiscoveryCeilings());
+	const registryPath = await resolveProjectRegistryPath(cwd, getProjectDiscoveryCeilings());
+	return registryPath === null ? null : isolateTestProjectRegistryPath(registryPath);
 }
 
 async function resolveProjectRegistryPath(cwd: string, ceilings: ReadonlySet<string>): Promise<string | null> {
@@ -1217,11 +1232,13 @@ async function hasProjectInstallState(configDir: string): Promise<boolean> {
  *
  * Returns undefined when cwd is a discovery ceiling or user config root, so the
  * fallback never creates a shared temporary registry or aliases the user registry.
+ * A `bun test` process gets a registry of its own in place of one that leads into
+ * the developer's plugin state (see isolateTestProjectRegistryPath).
  */
 export async function resolveOrDefaultProjectRegistryPath(cwd: string): Promise<string | undefined> {
 	const ceilings = getProjectDiscoveryCeilings();
 	const resolved = await resolveProjectRegistryPath(cwd, ceilings);
-	if (resolved) return resolved;
+	if (resolved) return isolateTestProjectRegistryPath(resolved);
 	const configDirName = SOURCE_PATHS.native.projectDir;
 	// A cwd containing .omp/ at or below a git root already resolved above.
 	if (
@@ -1230,7 +1247,7 @@ export async function resolveOrDefaultProjectRegistryPath(cwd: string): Promise<
 		(await isForeignUserConfigRoot(cwd, configDirName))
 	)
 		return undefined;
-	return projectRegistryIn(await projectConfigDir(cwd));
+	return isolateTestProjectRegistryPath(projectRegistryIn(await projectConfigDir(cwd)));
 }
 
 type PluginRootsResult = { roots: ClaudePluginRoot[]; warnings: string[] };

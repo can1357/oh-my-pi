@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { isDeveloperPluginStateInTestRunner, isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { linkPluginDirectory } from "../directory-link";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
@@ -228,9 +228,13 @@ export class MarketplaceManager {
 			await promoteCloneToCache(clonePath, this.#opts.marketplacesCacheDir, catalog.name);
 		}
 
-		// Overwrite the cached catalog and migrate legacy home-relative registry entries.
+		// Overwrite the cached catalog and migrate legacy home-relative registry entries. The path is
+		// the one the registry stores, which a `bun test` process leaves alone where it leads into the
+		// developer's plugin state (see isDeveloperPluginStateInTestRunner).
 		const catalogPath = path.resolve(expandTilde(existing.catalogPath));
-		await Bun.write(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+		if (!isDeveloperPluginStateInTestRunner(catalogPath)) {
+			await Bun.write(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+		}
 
 		const updatedEntry: MarketplaceRegistryEntry = {
 			...existing,
@@ -1186,7 +1190,10 @@ export class MarketplaceManager {
 	 * Project-scope installs link into the shared user cache, so the user registry, the cwd
 	 * project registry, and every indexed project registry count. Indexed registries that no
 	 * longer list any plugin are dropped from the index. An unreadable registry keeps every
-	 * candidate: leaking a cache dir is cheaper than breaking a project install.
+	 * candidate: leaking a cache dir is cheaper than breaking a project install. A candidate is
+	 * a path a registry stores, and a `bun test` process keeps one that leads into the
+	 * developer's plugin state: its own user registry does not list the developer's installs,
+	 * so the check cannot see that one of them uses it (see isDeveloperPluginStateInTestRunner).
 	 */
 	async #removeUnreferencedCachePaths(candidates: readonly string[]): Promise<void> {
 		const indexPath = getProjectRegistriesIndexPath(this.#opts.installedRegistryPath);
@@ -1221,7 +1228,7 @@ export class MarketplaceManager {
 
 		const referenced = collectReferencedPaths(...registries);
 		for (const candidate of candidates) {
-			if (!referenced.has(candidate)) {
+			if (!referenced.has(candidate) && !isDeveloperPluginStateInTestRunner(candidate)) {
 				await fs.rm(candidate, { recursive: true, force: true });
 			}
 		}
