@@ -63,13 +63,8 @@ export function validateRelativePath(relativePath: string, scheme: string): void
 		throw new Error(`Absolute paths are not allowed in ${scheme}:// URLs`);
 	}
 
-	const normalized = path.normalize(relativePath);
-	if (
-		relativePath.split(/[\\/]/).includes("..") ||
-		normalized.startsWith("..") ||
-		normalized.includes("/../") ||
-		normalized.includes("/..")
-	) {
+	// Whole segments only: `..notes.md` is a plain file name.
+	if (relativePath.split(/[\\/]/).includes("..")) {
 		throw new Error(`Path traversal (..) is not allowed in ${scheme}:// URLs`);
 	}
 }
