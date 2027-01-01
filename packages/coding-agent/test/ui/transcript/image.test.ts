@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createRoot,
 	isUiNode,
@@ -14,6 +15,8 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { blobId } from "@oh-my-pi/pi-tui/native/blobs";
+import { storeOriginalImage } from "../../../src/session/blob-store";
 import { bindEffects } from "../../../src/config/registry";
 import { Settings } from "../../../src/config/settings";
 import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../src/modes/settings";
@@ -246,6 +249,44 @@ test("a media call adds native players and model viewers to its eval card withou
 	expect(viewers.map(child => child.props())).toMatchObject(mediaPaths.map(path => ({ path, max: { h: "12lines" } })));
 	setNativeRenderingForTest(false);
 	expect(children().some(child => child.kind === "media")).toBe(false);
+});
+
+test("a result image draws the picture it was shrunk from on a native host while its bytes last", async () => {
+	sizingSettings(() => 50, { rows: 12 });
+	const agentDir = getAgentDir();
+	const temp = TempDir.createSync("image-original-");
+	cleanups.push(() => {
+		setAgentDir(agentDir);
+		temp.removeSync();
+	});
+	setAgentDir(temp.path());
+	const shot = await largeImage();
+	const original = await storeOriginalImage(Buffer.from(shot.data, "base64"));
+	const shrunk = { type: "image" as const, data: RED_PNG, mimeType: "image/png" };
+	const picture = (ref: string | undefined) => {
+		const node = mount(() => {
+			const call = new ToolCall({
+				id: "shot",
+				name: "eval",
+				args: { language: "js", code: "shoot()" },
+				presenter: evalPresenter,
+			});
+			call.updateResult({ content: [{ ...shrunk, original: ref }] }, false);
+			return ToolBlock({ call });
+		});
+		return node
+			.children()
+			.find(child => child.kind === "image")!
+			.props();
+	};
+	const small = blobId(Buffer.from(RED_PNG, "base64"));
+
+	nativeRenderingOn();
+	expect(picture(original)).toMatchObject({ blob: blobId(Buffer.from(shot.data, "base64")), w: 1200, h: 600 });
+	expect(picture(`blob:sha256:${"0".repeat(64)}`)).toMatchObject({ blob: small });
+	// A terminal's own graphics protocol sends the bytes inline: the small copy will do.
+	setNativeRenderingForTest(false);
+	expect(picture(original)).toMatchObject({ blob: small });
 });
 
 test("a native file preview has a height limit but its fallback blob has no max box", () => {
