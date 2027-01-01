@@ -289,6 +289,8 @@ export interface AssistantView {
 	readonly rewound: Signal<boolean>;
 	/** The turn-ending error is pinned above the composer (the inline copy is suppressed while it shows). */
 	readonly errorPinned: Signal<boolean>;
+	/** Session recovery owns the turn-ending error: nothing draws it until the outcome is known. */
+	readonly errorHeld: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
@@ -851,7 +853,7 @@ export interface InteractiveModeContext {
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
-	flushPendingCommandOutput(): void;
+	flushPendingCommandOutput(withRuns?: boolean): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
 	/**

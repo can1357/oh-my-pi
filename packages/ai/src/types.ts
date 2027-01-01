@@ -465,6 +465,23 @@ export function getPremiumServiceTierRequests(
 		: 0;
 }
 
+/**
+ * Factor by which the tier a turn was served at scales `model`'s standard token
+ * cost. Published prices come from the catalog's `serviceTierCost`; the OpenAI
+ * API otherwise bills Flex at half price and Priority at 2x. Every other tier
+ * stays at 1x rather than an invented multiplier.
+ */
+export function getServiceTierCostMultiplier(
+	model: Pick<Model, "provider" | "serviceTierCost">,
+	servedTier: ServiceTier | undefined,
+): number {
+	if (servedTier !== "flex" && servedTier !== "priority" && servedTier !== "ultrafast") return 1;
+	const published = model.serviceTierCost?.[servedTier];
+	if (published !== undefined) return published;
+	if (model.provider !== "openai") return 1;
+	return servedTier === "flex" ? 0.5 : servedTier === "priority" ? 2 : 1;
+}
+
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
 export function parseServiceTier(value: unknown): ServiceTier | undefined {
 	switch (value) {
@@ -1391,6 +1408,12 @@ export interface ImageContent {
 	 * turn differs byte-wise).
 	 */
 	url?: string;
+	/**
+	 * Blob ref (`blob:sha256:<hex>`) of the picture `data` was shrunk or
+	 * re-encoded from, for showing it to the user at full quality. Providers
+	 * ignore it: the model sees `data`.
+	 */
+	original?: string;
 }
 
 /** Audio input block carried in user or tool-result messages for native audio models. */
@@ -1848,6 +1871,12 @@ export type AssistantRetryRecovery =
 			attempt: number;
 			recovery: AssistantRetryRecoveryKind;
 			note: string;
+	  }
+	| {
+			/** The partial turn stays in model context: the next reply carries on from where it stopped. */
+			kind: "auto-retry";
+			status: "continued";
+			attempt: number;
 	  };
 
 export interface ContextSnapshot {

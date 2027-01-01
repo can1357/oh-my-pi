@@ -427,6 +427,10 @@ pub struct ShellRunOptions<'env> {
 	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:       Option<Unknown<'env>>,
+	/// Unix process shells only. Forward TERM without starting a deadline.
+	/// The normal abort signal still bounds cleanup on a subsequent hangup.
+	#[napi(ts_type = "AbortSignal")]
+	pub term_signal:  Option<Unknown<'env>>,
 	/// Filesystem for this run and the background jobs it leaves, replacing
 	/// the session's; later runs see the session's filesystem again.
 	pub filesystem:   Option<ShellFilesystem>,
@@ -546,9 +550,14 @@ impl RunTrace {
 	/// A null `unitIndices` replaces all units and the script; otherwise
 	/// retain the script and replace/append just the indexed `snapshot.units`.
 	/// All remaining `snapshot` fields replace their previous values.
-	#[napi]
-	pub fn snapshot_since(&self, since: f64) -> String {
-		self.inner.snapshot_since_json(since as u64)
+	/// Serialized off the JS thread: a busy run can replace the whole journal
+	/// between two polls.
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn snapshot_since(&self, since: f64) -> task::Promise<String> {
+		let inner = Arc::clone(&self.inner);
+		task::blocking("shell.trace.snapshot_since", (), move |_| {
+			Ok(inner.snapshot_since_json(since as u64))
+		})
 	}
 
 	/// Render directly over the borrowed native state; no snapshot or syntax
@@ -1322,6 +1331,9 @@ impl ShellRunOptions<'_> {
 			None => task::CancelToken::new(self.timeout_ms, self.signal),
 		};
 		let run_options = CoreShellRunOptions {
+			term_signal:  self
+				.term_signal
+				.map(|s| task::CancelToken::new(None, Some(s)).into_core()),
 			command:      self.command,
 			cwd:          self.cwd,
 			env:          self.env,
@@ -1784,6 +1796,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1838,6 +1851,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1880,6 +1894,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "{ printf 'x\\nx\\nx\\nx\\nx\\n'; sleep 30; } | { for _ in 1 2 3 \
 						               4 5; do IFS= read -r line; printf '%s\\n' \"$line\"; done; \
 						               printf 'READY\\n' >&2; read -r; }"
