@@ -30,10 +30,7 @@ use std::{
 
 pub use ast_grep_core::MatchStrictness;
 use ast_grep_core::{
-	AstGrep, Node, NodeMatch, Pattern,
-	meta_var::MetaVariable,
-	source::Edit,
-	tree_sitter::{LanguageExt, StrDoc},
+	AstGrep, Node, NodeMatch, Pattern, meta_var::MetaVariable, source::Edit, tree_sitter::StrDoc,
 };
 use futures::{Stream, StreamExt, stream};
 use omp_vfs::Fs;
@@ -651,16 +648,20 @@ pub fn find_source(
 
 	let mut window = Window::new(page);
 	if !patterns.is_empty() {
-		let ast = language.ast_grep(source);
-		if has_parse_error(&ast) {
-			warnings.push("parse error (syntax tree contains error nodes)".to_string());
-		}
-		for pattern in &patterns {
-			check(cancel)?;
-			for matched in ast.root().find_all(pattern.clone()) {
-				check(cancel)?;
-				window.offer(0, &matched, query.captures);
-			}
+		match language.try_ast_grep(source) {
+			Ok(ast) => {
+				if has_parse_error(&ast) {
+					warnings.push("parse error (syntax tree contains error nodes)".to_string());
+				}
+				for pattern in &patterns {
+					check(cancel)?;
+					for matched in ast.root().find_all(pattern.clone()) {
+						check(cancel)?;
+						window.offer(0, &matched, query.captures);
+					}
+				}
+			},
+			Err(err) => warnings.push(err),
 		}
 	}
 	let total_matches = window.total;
@@ -963,7 +964,10 @@ impl RewriteJob {
 			Ok(source) => source,
 			Err(err) => return Ok(Step::Skip(format!("{}: {err}", candidate.display))),
 		};
-		let ast = language.ast_grep(&source);
+		let ast = match language.try_ast_grep(&source) {
+			Ok(ast) => ast,
+			Err(err) => return Ok(Step::Skip(format!("{}: {err}", candidate.display))),
+		};
 		if has_parse_error(&ast) {
 			let issue =
 				format!("{}: parse error (syntax tree contains error nodes)", candidate.display);
@@ -1041,15 +1045,21 @@ pub fn rewrite_source(
 	if rules.is_empty() {
 		return Ok(unchanged(warnings));
 	}
-	let ast = language.ast_grep(source);
-	if has_parse_error(&ast) {
-		let issue = "parse error (syntax tree contains error nodes)".to_string();
-		if rewrite.fail_on_parse_error {
-			return Err(Error::Invalid(issue));
+	let parsed = language.try_ast_grep(source).and_then(|ast| {
+		if has_parse_error(&ast) {
+			Err("parse error (syntax tree contains error nodes)".to_string())
+		} else {
+			Ok(ast)
 		}
-		warnings.push(issue);
-		return Ok(unchanged(warnings));
-	}
+	});
+	let ast = match parsed {
+		Ok(ast) => ast,
+		Err(issue) if rewrite.fail_on_parse_error => return Err(Error::Invalid(issue)),
+		Err(issue) => {
+			warnings.push(issue);
+			return Ok(unchanged(warnings));
+		},
+	};
 	let runnable: Vec<_> = rules
 		.iter()
 		.map(|(template, pattern)| (*template, pattern))
@@ -1212,7 +1222,13 @@ where
 	if runnable.is_empty() {
 		return Ok(Scanned { candidate, warnings, parsed: None });
 	}
-	let ast = language.ast_grep(&source);
+	let ast = match language.try_ast_grep(&source) {
+		Ok(ast) => ast,
+		Err(err) => {
+			warnings.push(format!("{}: {err}", candidate.display));
+			return Ok(Scanned { candidate, warnings, parsed: None });
+		},
+	};
 	if has_parse_error(&ast) {
 		warnings
 			.push(format!("{}: parse error (syntax tree contains error nodes)", candidate.display));

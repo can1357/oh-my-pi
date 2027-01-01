@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a hang that used more and more memory until the machine ran out when syntax-checking some broken source, most often TypeScript and TSX: parsing one file now stops after 10 seconds, and searches skip that file with a warning.
+
 ## [19.9.2] - 2027-01-01
 
 ### Fixed

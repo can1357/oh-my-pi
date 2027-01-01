@@ -3,6 +3,7 @@ use std::{
 	sync::atomic::{self, AtomicUsize},
 };
 
+use ast_grep_core::tree_sitter::LanguageExt;
 use omp_vfs::testing::MemFs;
 
 use super::*;

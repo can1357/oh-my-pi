@@ -37,7 +37,7 @@ fn parse_doc<L: LanguageExt + LanguageGrammar>(src: &str, lang: L) -> Result<Str
 	let language = lang.grammar().load().map_err(|err| err.to_string())?;
 	let tree = grammar::parse(&language, src, None)
 		.map_err(|err| err.to_string())?
-		.ok_or("tree-sitter produced no tree")?;
+		.ok_or("parsing took too long")?;
 	Ok(StrDoc { src: src.to_owned(), lang, tree })
 }
 
@@ -631,6 +631,14 @@ impl Language for SupportLang {
 
 impl LanguageGrammar for SupportLang {
 	impl_lang_method!(grammar, () => GrammarSource);
+}
+
+impl SupportLang {
+	/// [`LanguageExt::ast_grep`], returning why `source` has no tree instead of
+	/// panicking.
+	pub(crate) fn try_ast_grep(self, source: &str) -> Result<AstGrep<StrDoc<Self>>, String> {
+		parse_doc(source, self).map(AstGrep::doc)
+	}
 }
 
 impl LanguageExt for SupportLang {
