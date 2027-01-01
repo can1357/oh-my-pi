@@ -83,7 +83,7 @@ type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
 describe("AgentSession manual retry", () => {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {

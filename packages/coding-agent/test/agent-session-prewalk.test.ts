@@ -56,7 +56,9 @@ describe("AgentSession prewalk", () => {
 		tempDir = TempDir.createSync("pi-prewalk-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
 	});
 
 	afterEach(async () => {

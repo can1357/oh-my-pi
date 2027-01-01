@@ -246,7 +246,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		const authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("openai-codex", "test-key");
-		registry = new ModelRegistry(authStorage);
+		registry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	});
 
 	afterAll(() => {

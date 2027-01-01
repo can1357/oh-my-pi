@@ -21,7 +21,9 @@ const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const sharedDir = TempDir.createSync("pi-agent-session-eager-todo-shared-");
 const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"), {
+	settings: Settings.isolated(),
+});
 const previousNoTitle = Bun.env.PI_NO_TITLE;
 afterAll(() => {
 	if (previousNoTitle !== undefined) Bun.env.PI_NO_TITLE = previousNoTitle;

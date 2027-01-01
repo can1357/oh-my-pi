@@ -8,6 +8,7 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
@@ -41,7 +42,7 @@ it("emits agent_end when the usage report never settles", async () => {
 		mock: { responses: [{ throw: "429 quota exceeded. retry-after-ms=11180000" }] },
 		settings: { "compaction.enabled": false, "retry.enabled": false },
 		defaultRole: true,
-		modelRegistry: new ModelRegistry(storage, h.dir.join("models.yml")),
+		modelRegistry: new ModelRegistry(storage, h.dir.join("models.yml"), { settings: Settings.isolated() }),
 	});
 	let agentEnds = 0;
 	session.subscribe(event => {

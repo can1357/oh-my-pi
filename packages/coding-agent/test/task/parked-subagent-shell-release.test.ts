@@ -7,6 +7,7 @@
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -25,7 +26,7 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 	let checked: string | undefined;
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	// First prompt: export a marker into the persistent shell, then yield. After the revive,
 	// CHECK_PROMPT: echo the marker back, record what the shell answered, then yield.
 	const mock = createMockModel({

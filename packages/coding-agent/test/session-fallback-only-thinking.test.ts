@@ -50,7 +50,9 @@ describe("fallback-only thinking entries", () => {
 			cwd: tempDir,
 			agentDir: tempDir,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				settings: Settings.isolated(),
+			}),
 			sessionManager,
 			settings,
 			disableExtensionDiscovery: true,

@@ -284,7 +284,7 @@ describe("notify delivery", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { settings }),
 			toolRegistry: new Map([[wait.name, wait as unknown as AgentTool]]),
 			agentId: "Main",
 			asyncJobManager: manager,

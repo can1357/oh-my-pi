@@ -42,7 +42,7 @@ export function createAdvisedSession(
 		}),
 		sessionManager: SessionManager.inMemory(dir.path()),
 		settings,
-		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), { settings: Settings.isolated() }),
 		...advisor,
 	});
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");

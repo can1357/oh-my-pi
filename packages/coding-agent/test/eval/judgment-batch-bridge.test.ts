@@ -51,7 +51,9 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 	});
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("p", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-models.yml");
+	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-models.yml", {
+		settings: Settings.isolated(),
+	});
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([
 		opts.vision ? makeModel("p", "smol", { input: ["text", "image"] }) : SMOL,
 	]);
@@ -432,7 +434,7 @@ const VISION = { ...${JSON.stringify(SMOL)}, input: ["text", "image"] };
 const settings = Settings.isolated({ "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("p", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-py-models.yml");
+const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-py-models.yml", { settings: Settings.isolated() });
 vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([VISION]);
 const observedImageBlocks: Array<{ prompt: string; images: ImageContent[] }> = [];
 vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {

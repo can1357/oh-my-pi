@@ -36,7 +36,9 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("openai-codex", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
 	});
 	beforeEach(() => {
 		tempDir = TempDir.createSync("pi-role-thinking-");

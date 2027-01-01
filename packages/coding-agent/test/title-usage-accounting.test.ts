@@ -77,7 +77,7 @@ async function createSession(
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings: sessionSettings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 		sideStreamFn: side.stream,
 		autoTitle,
 	});

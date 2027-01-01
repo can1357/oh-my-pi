@@ -368,7 +368,9 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 		]) {
 			authStorage.keys.setRuntime(provider, `${provider}-test-key`);
 		}
-		shared = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		shared = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
 	});
 	afterAll(() => {
 		authStorage.close();

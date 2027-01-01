@@ -51,7 +51,7 @@ async function createSession(autoResize: boolean): Promise<{ session: AgentSessi
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 	});
 	cleanups.push(() => session.dispose());
 	return { session, mock };
@@ -165,7 +165,7 @@ describe("image attachments honour images.noAutoResize", () => {
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() }),
 			settings: Settings.isolated({ "compaction.enabled": false, "images.noAutoResize": true }),
 			model: buildVisionModel(),
 			disableExtensionDiscovery: true,

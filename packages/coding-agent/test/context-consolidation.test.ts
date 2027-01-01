@@ -26,7 +26,7 @@ describe("Context usage consolidation", () => {
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 		await Settings.init({ inMemory: true });
 		mockModel = createMockModel({
 			id: "gpt-mock",

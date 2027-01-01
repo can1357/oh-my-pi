@@ -92,7 +92,9 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 		return auth;
 	};
 	const getRegistry = (): ModelRegistry => {
-		registry ??= new ModelRegistry(getAuth(), getDir().join("models.yml"));
+		// Without its own settings the registry reads the global ones, and a test that runs Bash loads those from
+		// the home directory: a provider disabled there would refuse this session's prompts.
+		registry ??= new ModelRegistry(getAuth(), getDir().join("models.yml"), { settings: Settings.isolated() });
 		return registry;
 	};
 

@@ -110,6 +110,7 @@ describe("startup role resolution against providers outside the startup catalog"
 			registry: (authStorage, modelsPath) => {
 				if (providers) fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
 				return new ModelRegistry(authStorage, modelsPath, {
+					settings: Settings.isolated(),
 					fetch: async input => {
 						const body = routes[String(input)];
 						return body ? Response.json(body) : new Response("not found", { status: 404 });

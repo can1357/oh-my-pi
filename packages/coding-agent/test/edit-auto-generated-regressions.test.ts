@@ -67,7 +67,9 @@ async function promptWithToolCall(
 		agent,
 		sessionManager: SessionManager.inMemory(tempDir),
 		settings: Settings.isolated(settingsOverrides),
-		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+			settings: Settings.isolated(),
+		}),
 	});
 	const abortSpy = vi.spyOn(agent, "abort");
 	try {

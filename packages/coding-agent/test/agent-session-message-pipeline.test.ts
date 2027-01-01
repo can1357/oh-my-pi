@@ -279,13 +279,14 @@ describe("AgentSession message pipeline", () => {
 		});
 		authStorage.keys.setRuntime(model.provider, "test-key");
 		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const settings = options.settings ?? isolated();
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			settings: isolated(),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings }),
+			settings,
 			model,
 			disableExtensionDiscovery: true,
 			skills: [],

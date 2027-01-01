@@ -88,7 +88,7 @@ describe("InputController orphaned submit", () => {
 				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } }),
 				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 				settings: Settings.isolated({}),
-				modelRegistry: new ModelRegistry(authStorage),
+				modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 			});
 			const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 			const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();

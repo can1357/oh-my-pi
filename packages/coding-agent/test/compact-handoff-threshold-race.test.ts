@@ -49,7 +49,7 @@ describe("background handoff and threshold auto-compaction", () => {
 		sharedDir = TempDir.createSync("@pi-handoff-race-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	});
 

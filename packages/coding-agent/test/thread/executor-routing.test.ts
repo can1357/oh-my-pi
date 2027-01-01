@@ -232,7 +232,7 @@ beforeEach(async () => {
 	server = new FakeModelServer();
 	const modelsPath = await server.writeModelsYml(agentDir);
 	authStorage = createInMemoryAuthStorage();
-	modelRegistry = new ModelRegistry(authStorage, modelsPath);
+	modelRegistry = new ModelRegistry(authStorage, modelsPath, { settings: Settings.isolated() });
 	await modelRegistry.refresh();
 	settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,

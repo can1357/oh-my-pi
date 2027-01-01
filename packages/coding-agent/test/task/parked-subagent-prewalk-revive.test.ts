@@ -7,6 +7,7 @@ import { expect, it, vi } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -33,7 +34,7 @@ it.each([false, true])(
 
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 		if (routeOnly) {
 			authStorage.keys.setRuntime("openrouter", "test-key");
 			vi.spyOn(globalThis, "fetch").mockRejectedValue(
@@ -122,7 +123,7 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	const [exact, switched] = [prewalkPlanner, prewalkTarget].map(id =>
 		Object.assign(
 			createMockModel({

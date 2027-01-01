@@ -100,7 +100,7 @@ describe("custom message excludeFromContext", () => {
 				agent,
 				sessionManager,
 				settings,
-				modelRegistry: new ModelRegistry(authStorage),
+				modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 				toolRegistry: new Map(),
 			});
 			const drawn: string[] = [];

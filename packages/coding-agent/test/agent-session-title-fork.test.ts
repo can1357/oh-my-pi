@@ -4,6 +4,7 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -271,7 +272,7 @@ describe("AgentSession auto-titling", () => {
 			});
 		}
 		const storage = new AuthStorage(store);
-		const modelRegistry = new ModelRegistry(storage);
+		const modelRegistry = new ModelRegistry(storage, undefined, { settings: Settings.isolated() });
 		await storage.credentials.reload();
 		storage.keys.clearConfig();
 		const providerSessionId = "provider-session";

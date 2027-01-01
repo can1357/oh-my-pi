@@ -796,7 +796,9 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		function judgeRegistry(): ModelRegistry {
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("typesafe", "ts-key");
-			return new ModelRegistry(authStorage, "/nonexistent/memory-recall-models.yml");
+			return new ModelRegistry(authStorage, "/nonexistent/memory-recall-models.yml", {
+				settings: Settings.isolated(),
+			});
 		}
 
 		it.each([

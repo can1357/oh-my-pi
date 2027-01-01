@@ -449,7 +449,7 @@ async function useWindowedRegistry(h: RetryFallbackHarness): Promise<(selector: 
 			},
 		};
 		await Bun.write(configPath, JSON.stringify({ providers }));
-		windowedRegistry = new ModelRegistry(h.authStorage, configPath);
+		windowedRegistry = new ModelRegistry(h.authStorage, configPath, { settings: Settings.isolated() });
 	}
 	const registry = windowedRegistry;
 	registry.clearSuppressedSelectors();
@@ -590,7 +590,7 @@ async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
 	writeModelCache(cacheProviderId, Date.now(), cachedPair, true, "", cacheDbPath, [cachedPair[0]]);
-	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings: Settings.isolated() });
 	await registry.hydrateCredentialScopedModelCaches();
 	const allModels = [...cachedPair, ...laterPair];
 	return {
@@ -3077,7 +3077,9 @@ describe("AgentSession retry fallback", () => {
 		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
 		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
 		try {
-			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"));
+			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"), {
+				settings: Settings.isolated(),
+			});
 			const { session, requested } = h.fallback({
 				model: MINI,
 				chains: [vertex],
@@ -3659,7 +3661,9 @@ describe("AgentSession retry fallback", () => {
 	it("accepts cached Ollama Cloud fallback selectors during startup validation", () => {
 		const models = [catalogModel({ ...OLLAMA_CLOUD, id: "deepseek-v4-pro", contextWindow: 1_000_000 })];
 		writeModelCache("ollama-cloud", Date.now(), models, true, "", path.join(h.tempDir.path(), "models.db"));
-		const registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models.json"));
+		const registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models.json"), {
+			settings: Settings.isolated(),
+		});
 
 		const session = chainSession(h, registry, ["ollama-cloud/deepseek-v4-pro"]);
 
@@ -3674,7 +3678,7 @@ describe("AgentSession retry fallback", () => {
 		{ kind: "catalog descriptor", provider: { apiKey: "sk-litellm-test" }, hydrate: true },
 	])("suppresses unknown-model warnings for a cold-cache $kind provider", async ({ kind, provider, hydrate }) => {
 		const config = await writeLitellmConfig(h.tempDir, `${kind}.json`, provider);
-		const registry = new ModelRegistry(h.authStorage, config);
+		const registry = new ModelRegistry(h.authStorage, config, { settings: Settings.isolated() });
 		if (hydrate) await registry.hydrateCredentialScopedModelCaches();
 		expect(registry.find("litellm", "Qwen3.8-27B")).toBeUndefined();
 		expect(registry.isProviderDiscoveryPending("litellm")).toBe(true);
@@ -3711,7 +3715,10 @@ describe("AgentSession retry fallback", () => {
 			auth.keys.setRuntime("openai-codex", "codex-startup-token");
 			const discoveredId = "codex-discovery-only-model";
 			const fetch = codexDiscoveryFetch(discoveredId);
-			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { fetch });
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+				fetch,
+			});
 			expect(registry.find("openai-codex", discoveredId)).toBeUndefined();
 			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("idle");
 			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(true);
@@ -3737,7 +3744,10 @@ describe("AgentSession retry fallback", () => {
 			auth.keys.setRuntime("openai-codex", "codex-startup-token");
 			// No find("openai-codex", ...) before the refresh, so the startup cache stays lazy.
 			const fetch = codexDiscoveryFetch("codex-lazy-discovery-model");
-			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { fetch });
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+				fetch,
+			});
 			await registry.refresh("online");
 
 			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("ok");
@@ -3750,7 +3760,9 @@ describe("AgentSession retry fallback", () => {
 			const previousCodexToken = process.env.OPENAI_CODEX_OAUTH_TOKEN;
 			delete process.env.OPENAI_CODEX_OAUTH_TOKEN;
 			try {
-				const unauthed = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+				const unauthed = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), {
+					settings: Settings.isolated(),
+				});
 				expect(unauthed.find("openai-codex", "codex-discovery-only-model")).toBeUndefined();
 				expect(unauthed.isProviderDiscoveryPending("openai-codex")).toBe(false);
 				const selector = "openai-codex/codex-discovery-only-model:xhigh";
@@ -3783,14 +3795,18 @@ describe("AgentSession retry fallback", () => {
 
 			// A fresh authoritative row with zero models is settled, not pending.
 			writeCodexCache([]);
-			const emptyCache = new ModelRegistry(auth, path.join(dir.path(), "empty-models.yml"));
+			const emptyCache = new ModelRegistry(auth, path.join(dir.path(), "empty-models.yml"), {
+				settings: Settings.isolated(),
+			});
 			expect(emptyCache.find("openai-codex", discovered.id)).toBeUndefined();
 			expect(emptyCache.getProviderDiscoveryState("openai-codex")?.status).toBe("unavailable");
 			expect(emptyCache.isProviderDiscoveryPending("openai-codex")).toBe(false);
 			expect(chainSession(h, emptyCache, [selector]).configWarnings).toContain(chainWarning(selector));
 
 			writeCodexCache([baseCodex]);
-			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+			});
 			expect(registry.find("openai-codex", discovered.id)).toBeUndefined();
 			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("cached");
 			writeCodexCache([baseCodex, discovered]);
@@ -3822,7 +3838,7 @@ describe("AgentSession retry fallback", () => {
 		const config = await writeLitellmConfig(h.tempDir, "late-refresh-models.json", {
 			discovery: { type: "litellm" },
 		});
-		const registry = new ModelRegistry(h.authStorage, config);
+		const registry = new ModelRegistry(h.authStorage, config, { settings: Settings.isolated() });
 		const cancelled = new AbortController();
 		const cancelledWaiter = registry.awaitInitialBackgroundRefresh(cancelled.signal);
 		cancelled.abort();
@@ -3847,7 +3863,9 @@ describe("AgentSession retry fallback", () => {
 		h.authStorage.keys.setRuntime("ollama-cloud", "ollama-cloud-test-key");
 		const models = [catalogModel({ ...OLLAMA_CLOUD, id: "deepseek-v4-tiered", contextWindow: 400_000 })];
 		writeModelCache("ollama-cloud", Date.now(), models, true, "", path.join(h.tempDir.path(), "models.db"));
-		const registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models.json"));
+		const registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models.json"), {
+			settings: Settings.isolated(),
+		});
 		const { session } = h.fallback({
 			model: catalogModel({
 				...OLLAMA_CLOUD,
