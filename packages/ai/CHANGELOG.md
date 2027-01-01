@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- After a temporary WebSocket failure, Codex sessions retry on a later turn instead of uploading the full conversation over HTTP for the rest of the session ([#13102](https://github.com/can1357/oh-my-pi/issues/13102)).
+- After a temporary WebSocket failure, Codex sessions retry on a later turn instead of uploading the full conversation over HTTP for the rest of the session ([#13102](https://github.com/can1357/oh-my-pi/issues/13102), [#25309](https://github.com/can1357/oh-my-pi/pull/25309) by [@erenkucuker](https://github.com/erenkucuker)).
 
 ## [19.9.1] - 2026-12-30
 
