@@ -52,6 +52,54 @@ describe("Enter while main works", () => {
 		}
 	});
 
+	describe("with a subagent on screen", () => {
+		/** Enter goes to a focused `Worker`, whose own `isStreaming` decides. */
+		function focused(isStreaming: boolean, overrides: Parameters<typeof streaming>[0] = {}) {
+			const t = streaming(overrides);
+			const prompt = vi.fn(async (_text: string, _options?: object) => true);
+			const worker = { isStreaming, isCompacting: false, prompt, sessionManager: { getSessionId: () => "worker" } };
+			Object.defineProperty(t.ctx, "viewSession", { value: worker, configurable: true });
+			Object.defineProperty(t.ctx, "focusedAgentId", { value: "Worker", configurable: true });
+			Object.assign(t.ctx, { withLocalSubmission: async (_text: string, run: () => Promise<unknown>) => run() });
+			return { ...t, prompt };
+		}
+
+		it("hands a plain message to the side conversation", async () => {
+			const t = focused(true);
+			await t.submit("check the footer");
+			expect(t.askBtwWhileWorking.mock.calls.map(([message]) => message.question)).toEqual(["check the footer"]);
+			expect(t.prompt).not.toHaveBeenCalled();
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		});
+
+		it("steers main with a message sent there when a subagent takes the screen before it is offered", async () => {
+			const t = streaming();
+			const sent = t.submit("for main");
+			Object.defineProperty(t.ctx, "viewSession", { value: { isStreaming: true }, configurable: true });
+			await sent;
+			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+			expect(t.session.prompt).toHaveBeenCalledTimes(1);
+			expect(t.session.prompt.mock.calls[0]![0]).toBe("for main");
+		});
+
+		it("steers the subagent on a quick second Enter, with steer, and when it is idle", async () => {
+			const quick = focused(true);
+			const first = quick.submit("check the footer");
+			await quick.submit("");
+			await first;
+			const steer = focused(true, { steeringTarget: "steer" });
+			await steer.submit("check the footer");
+			const idle = focused(false);
+			await idle.submit("check the footer");
+			for (const t of [quick, steer, idle]) {
+				expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+				expect(t.prompt).toHaveBeenCalledTimes(1);
+				expect(t.prompt.mock.calls[0]).toMatchObject(["check the footer", { streamingBehavior: "steer" }]);
+				expect(t.session.prompt).not.toHaveBeenCalled();
+			}
+		});
+	});
+
 	it("steers once, without asking the side conversation, on a quick second Enter", async () => {
 		const t = streaming();
 		const first = t.submit("also add new arrivals");
@@ -119,7 +167,7 @@ describe("Enter while main works", () => {
 		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
 	});
 
-	it("cancels a staged aside and restores the draft when the run stops during the double-Enter window", async () => {
+	it("leaves a staged aside to its card, and the editor alone, when the run stops during the double-Enter window", async () => {
 		const runEnded = Promise.withResolvers<"finished" | "stopped">();
 		const cancel = vi.fn();
 		const commit = vi.fn(async () => true);
@@ -138,10 +186,10 @@ describe("Enter while main works", () => {
 		await Promise.resolve();
 		runEnded.resolve("stopped");
 		await first;
-		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(cancel).not.toHaveBeenCalled();
 		expect(commit).not.toHaveBeenCalled();
 		expect(t.session.prompt).not.toHaveBeenCalled();
-		expect(t.editor.text()).toBe("also add new arrivals");
+		expect(t.editor.text()).toBe("");
 	});
 
 	it("wakes immediately and prompts main when the run finishes during the double-Enter window", async () => {
