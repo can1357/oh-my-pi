@@ -1819,6 +1819,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						uri: string,
 						reconciledFromDisk: boolean,
 						signal: AbortSignal,
+						deadline: number,
 					) => {
 						const openVersion = client.openFiles.get(uri)?.version;
 						const cachedDiagnostics = client.diagnostics.get(uri);
@@ -1837,7 +1838,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						// Non-diagnostic actions (refactors, source actions) still return if the
 						// wait cannot complete, so leave part of the call deadline for codeAction.
 						if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
-							const remainingCallMs = callDeadline - Date.now();
+							const remainingCallMs = deadline - Date.now();
 							const diagnosticsWaitMs = Math.min(
 								isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 								remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
@@ -1894,24 +1895,40 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						return { serverName, client, actions };
 					};
 					const others = candidates.slice(candidates.findIndex(([name]) => name === serverName) + 1);
-					const replies = await Promise.allSettled([
-						ask(serverName, serverConfig, client, uri, reconciledFromDisk, signal),
-						...others.map(async ([name, config]) => {
-							// Half of the time left: one that hangs must not cost the call the others' answers.
-							const wait = AbortSignal.timeout(Math.max(0, callDeadline - Date.now()) / 2);
-							const limit = AbortSignal.any([signal, wait]);
-							try {
+					// `query` with a limit of its own, which also bounds joining a start that another call waits for.
+					const within = async <T>(ms: number, query: (limit: AbortSignal, deadline: number) => Promise<T>) => {
+						const wait = AbortSignal.timeout(Math.max(0, ms));
+						const limit = AbortSignal.any([signal, wait]);
+						try {
+							return await untilAborted(limit, query(limit, Date.now() + ms));
+						} catch (err) {
+							throw wait.aborted ? new Error("timed out") : err;
+						}
+					};
+					const first = ask(serverName, serverConfig, client, uri, reconciledFromDisk, signal, callDeadline);
+					const whole = Promise.allSettled([first]);
+					const half = (callDeadline - Date.now()) / 2;
+					const later = await Promise.allSettled(
+						others.map(([name, config]) =>
+							within(half, async (limit, deadline) => {
 								const other = await getClientForFile(config, this.session.cwd, resolvedFile!, limit);
 								if (!clientServes(other, ACTION_PROVIDERS[action])) return undefined;
 								const document = await workspaceDocumentPath(other.cwd, resolvedFile!);
 								const reconciled = await reconcileFileFromDisk(other, document, limit);
 								await reconcileOpenFilesFromDisk(other, limit, undefined, apply === true ? "throw" : "close");
-								return await ask(name, config, other, fileToUri(document), reconciled, limit);
-							} catch (err) {
-								throw wait.aborted ? new Error("timed out") : err;
-							}
-						}),
-					]);
+								return ask(name, config, other, fileToUri(document), reconciled, limit, deadline);
+							}),
+						),
+					);
+					// The first server has the whole call, unless that would cost another's answer: then one that hangs
+					// leaves the time to apply it.
+					const answered = later.some(reply => reply.status === "fulfilled" && reply.value);
+					const [primary] = answered
+						? await Promise.allSettled([
+								within(callDeadline - Date.now() - CODE_ACTION_REQUEST_RESERVE_MS, () => first),
+							])
+						: await whole;
+					const replies = [primary, ...later];
 					const answers = replies.flatMap(reply =>
 						reply.status === "fulfilled" && reply.value ? [reply.value] : [],
 					);
@@ -1921,7 +1938,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						if (reply.status === "fulfilled") return [];
 						const { reason } = reply;
 						const name = index === 0 ? serverName : others[index - 1]![0];
-						return [`${name}: ${reason instanceof Error ? reason.message : String(reason)}`];
+						return [`  ${name}: ${replaceTabs(reason instanceof Error ? reason.message : String(reason))}`];
 					});
 					const result = answers.flatMap(answer => answer.actions);
 
@@ -1936,8 +1953,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						const parsedIndex = /^\d+$/.test(normalizedQuery) ? Number.parseInt(normalizedQuery, 10) : null;
 						// Without a query, apply the one action there is, or the server's one preferred action.
 						const preferred = result.filter(actionItem => "isPreferred" in actionItem && actionItem.isPreferred);
-						const selectedAction =
-							normalizedQuery.length === 0
+						// An index, or "the only action", can name another action while a server's actions are missing.
+						const needsTitle = unanswered.length > 0 && (normalizedQuery.length === 0 || parsedIndex !== null);
+						const selectedAction = needsTitle
+							? undefined
+							: normalizedQuery.length === 0
 								? result.length === 1
 									? result[0]
 									: preferred.length === 1
@@ -1951,8 +1971,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 						if (!selectedAction) {
 							const actionLines = result.map((actionItem, index) => `  ${formatCodeAction(actionItem, index)}`);
-							const reason =
-								normalizedQuery.length === 0
+							const reason = needsTitle
+								? "Not every server answered, so apply=true needs query to be an action's title. Available actions:"
+								: normalizedQuery.length === 0
 									? "apply=true needs query (an action's title or index) to choose among"
 									: `No code action matches "${normalizedQuery}". Available actions:`;
 							output = `${reason}\n${actionLines.join("\n")}`;
@@ -2003,7 +2024,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						break;
 					}
 
-					answer = result;
+					// The checkout note below judges a server by its own actions.
+					({ serverName, client, actions: answer } = answers[0]!);
 					const actionLines = result.map((actionItem, index) => `  ${formatCodeAction(actionItem, index)}`);
 					output = `${result.length} code action(s):\n${actionLines.join("\n")}`;
 					break;
@@ -2138,7 +2160,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					output += `\nnote: ${serverName} indexes ${client.cwd} only and cannot load the checkout ${checkout}; these results may describe ${client.cwd}'s copy of the code`;
 				}
 			}
-			if (unanswered.length > 0) output += `\nNo answer from:\n${unanswered.map(note => `  ${note}`).join("\n")}`;
+			if (unanswered.length > 0 && !(apply === true && success))
+				output += `\nServer failures:\n${unanswered.join("\n")}`;
 			return {
 				content: [{ type: "text", text: output }],
 				details: { serverName, action, success, request: params },
