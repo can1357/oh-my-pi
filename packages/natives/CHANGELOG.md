@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The embedded `find` no longer stops with `internal error` when a long name almost matches a pattern with many wildcards, such as `-iname '*a*a*a*a*b'` ([#25307](https://github.com/can1357/oh-my-pi/pull/25307) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
+- Fixed Linux `el.parent()` losing accessibility for the rest of the session (`Broken pipe` from every later `ax()`, `find()` and element action) when called past the application: the desktop's parent is now `null` ([#24720](https://github.com/can1357/oh-my-pi/pull/24720) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.9.2] - 2027-01-01
 
 ### Fixed
 
 - Embedded `tar -h` now archives circular directory symlinks as links instead of following them until the disk is full ([#25088](https://github.com/can1357/oh-my-pi/issues/25088), [#25257](https://github.com/can1357/oh-my-pi/pull/25257) by [@bengidev](https://github.com/bengidev)).
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
-- The embedded `find` no longer stops with `internal error` when a long name almost matches a pattern with many wildcards, such as `-iname '*a*a*a*a*b'` ([#25307](https://github.com/can1357/oh-my-pi/pull/25307) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
 
 ## [19.9.1] - 2026-12-30
 
@@ -50,11 +54,6 @@
 - Fixed letter shortcuts such as `ctrl+c` in `computer` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error if they are cancelled or time out before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Built-in `pgrep` now includes the calling host process if it matches and ancestor processes are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
-- Fixed Linux `el.parent()` losing accessibility for the rest of the session (`Broken pipe` from every later `ax()`, `find()` and element action) when called past the application: the desktop's parent is now `null` ([#24720](https://github.com/can1357/oh-my-pi/pull/24720) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
-- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
-- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
-- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 
