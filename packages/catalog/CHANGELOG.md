@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed GitHub Copilot `mai-code-2` failing with HTTP 400 on MCP routing hints and title requests that set a temperature ([#24166](https://github.com/can1357/oh-my-pi/issues/24166), [#24176](https://github.com/can1357/oh-my-pi/pull/24176) by [@koeria](https://github.com/koeria)).
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

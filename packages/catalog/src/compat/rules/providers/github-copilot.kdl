@@ -250,9 +250,10 @@ provider "github-copilot" {
 	models "mai-code-2" "mai-code-2-flash" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
 	}
-	// Copilot answers `temperature` on this model with `400 Unsupported parameter`
-	// (#23876). residue: only the reported id; its MAI siblings are unverified.
-	models "mai-code-2-flash" {
+	// Copilot answers `temperature` on these models with `400 Unsupported parameter`
+	// (#23876, #24166). Reported live against each id; #24166 also reports that
+	// `none` accepts `temperature: 0`.
+	models "mai-code-2" "mai-code-2-flash" {
 		supports-sampling-params #false
 	}
 	// Copilot bills these models in two tiers: the default tier ends at the
