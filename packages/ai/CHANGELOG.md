@@ -12,6 +12,9 @@
 ### Fixed
 
 - Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
+### Fixed
+
+- OpenCode Go HTTP 402 errors stating the Go limit is used up and the workspace balance is empty now trigger credential rotation and usage-limit fallback instead of stopping as unclassified errors ([#25320](https://github.com/can1357/oh-my-pi/pull/25320) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.1] - 2026-12-30
 
