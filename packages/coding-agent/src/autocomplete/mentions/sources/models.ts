@@ -33,7 +33,7 @@ import {
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../../thinking/levels";
-import { type DiscoveryRetryRegistry, modelSuffixCompletions } from "../../model-mention";
+import { type DiscoveryRetryRegistry, modelModifiersCollide, modelSuffixCompletions } from "../../model-mention";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -133,11 +133,14 @@ function buildModelItem(
 	tier: MatchTier,
 	roles: RoleAssignments,
 	source: ModelBrowserSource,
+	available: ReadonlySet<string>,
 	modifiers: ModelMentionModifiers = {},
 ): MentionItem {
 	const { effort, speed } = modifiers;
 	const displayName = modelMentionDisplayName(item.model);
-	const supported = getSupportedEfforts(item.model);
+	const supported = getSupportedEfforts(item.model).filter(
+		step => !modelModifiersCollide(item.selector, { effort: step, speed }, available),
+	);
 	const canonicalSelector = withMentionModifiers(item.selector, modifiers);
 	const label = modelMentionName(displayName, modifiers);
 	const ctx = formatContextShort(item.model.contextWindow);
@@ -261,12 +264,13 @@ export class ModelsMentionSource implements MentionSource {
 
 		const ranker = this.#getRanker(scope);
 		const trimmed = q.query.trim();
+		const available = this.#availableIds();
 
 		// Bare query: return session scope items in MRU/role order.
 		if (!trimmed && q.modelSuffix === undefined) {
 			const items = scope.items
 				.slice(0, MAX_MODEL_ITEMS)
-				.map(item => buildModelItem(item, MATCH_TIER.Medium, scope.roles, this.#host.source));
+				.map(item => buildModelItem(item, MATCH_TIER.Medium, scope.roles, this.#host.source, available));
 			return {
 				category: "models",
 				items,
@@ -280,7 +284,6 @@ export class ModelsMentionSource implements MentionSource {
 		// keeping literal colon model ids (`qwen3:8b`, `glm-4.7:max`) ahead of modifier rows.
 		const suffix = q.modelSuffix;
 		if (suffix !== undefined) {
-			const available = this.#availableIds();
 			const baseCandidates = trimmed ? ranker.rank(trimmed, this.#searchIndex) : scope.items;
 			const levelItems: MentionItem[] = [];
 			for (const candidate of baseCandidates.slice(0, MAX_EFFORT_CANDIDATE_MODELS)) {
@@ -294,7 +297,7 @@ export class ModelsMentionSource implements MentionSource {
 						keyword === suffix.typed
 							? MATCH_TIER.Exact
 							: (Math.min(MATCH_TIER.Strong, classifyModelTier(trimmed, candidate, false)) as MatchTier);
-					levelItems.push(buildModelItem(candidate, tier, scope.roles, this.#host.source, modifiers));
+					levelItems.push(buildModelItem(candidate, tier, scope.roles, this.#host.source, available, modifiers));
 				}
 			}
 			const fullQuery = suffix.literal;
@@ -309,6 +312,7 @@ export class ModelsMentionSource implements MentionSource {
 						classifyModelTier(fullQuery, candidate, false),
 						scope.roles,
 						this.#host.source,
+						available,
 					),
 				);
 			}
@@ -349,7 +353,7 @@ export class ModelsMentionSource implements MentionSource {
 					roleMatchedSelectors.add(selector);
 					// The role names the model only: like every default mention it inherits thinking,
 					// so `@opus` with `opus: claude-opus-5-5:high` inserts the bare model.
-					roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
+					roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source, available));
 				}
 			}
 		}
@@ -370,7 +374,7 @@ export class ModelsMentionSource implements MentionSource {
 			}
 			const tier = classifyModelTier(trimmed, candidate, false);
 			if (!explicit && tier >= MATCH_TIER.Weak) continue;
-			items.push(buildModelItem(candidate, tier, scope.roles, this.#host.source));
+			items.push(buildModelItem(candidate, tier, scope.roles, this.#host.source, available));
 		}
 
 		const bestTier = bestMatchTier(items);
