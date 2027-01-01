@@ -847,7 +847,7 @@ function instrumentBindingAssignments(
  *
  *   const x = 1;             -> var x = 1;
  *   let { a, b } = obj;      -> var { a, b } = obj;
- *   class Foo extends Bar {} -> var Foo = class extends Bar {};
+ *   class Foo extends Bar {} -> var Foo = class Foo extends Bar {};
  *
  * When the source must run inside the async wrapper (top-level `await`), local declarations
  * would die with the cell and published functions would keep closing over stale wrapper
@@ -920,7 +920,7 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 			const idEndInSegment = id.end - node.start;
 			const tail = segment.slice(idEndInSegment);
 			const hasTrailingSemi = segment.endsWith(";");
-			replacement = `var ${id.name} = class${tail}${hasTrailingSemi ? "" : ";"}`;
+			replacement = `var ${id.name} = class ${id.name}${tail}${hasTrailingSemi ? "" : ";"}`;
 		}
 		result = result.slice(0, node.start) + replacement + result.slice(node.end);
 	}
