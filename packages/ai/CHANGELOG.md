@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
