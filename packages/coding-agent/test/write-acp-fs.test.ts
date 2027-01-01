@@ -6,6 +6,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -110,6 +111,51 @@ describe("write tool ACP fs routing", () => {
 
 		expect(await Bun.file(filePath).text()).toBe(FILE_CONTENT);
 		expect(text).not.toMatch(/reformatted on write/);
+	});
+
+	it.each([
+		{ label: "local", before: "before\n", request: "after\n", expected: "after\n" },
+		{
+			label: "editor formatted",
+			before: "before\n",
+			request: "after\n",
+			formatted: "formatted\n",
+			expected: "formatted\n",
+		},
+		{ label: "empty existing file", before: "", request: "after\n", expected: "after\n" },
+		{ label: "new file", request: "after\n" },
+		{ label: "identical content", before: "same\n", request: "same\n" },
+		{ label: "binary contents", before: new Uint8Array([0, 255]), request: "after\n" },
+		{ label: "large original", before: "x".repeat(40_000), request: "after\n" },
+		{ label: "large replacement", before: "before\n", request: "x".repeat(40_000) },
+	])("reports a diff only for bounded text overwrites ($label)", async ({ before, request, formatted, expected }) => {
+		const filePath = path.join(tmpDir, "output.txt");
+		if (before !== undefined) await Bun.write(filePath, before);
+		const bridge: ClientBridge =
+			formatted === undefined
+				? { capabilities: {} }
+				: {
+						capabilities: { writeTextFile: true },
+						writeTextFile: async ({ path: target }) => {
+							await Bun.write(target, formatted);
+						},
+					};
+		const result = await new WriteTool(createSession(tmpDir, { bridge })).execute("overwrite", {
+			path: "output.txt",
+			content: request,
+		});
+		const notification = mapAgentSessionEventToAcpSessionUpdates(
+			{ type: "tool_execution_end", toolName: "write", toolCallId: "overwrite", isError: false, result },
+			"session-a",
+			{ cwd: tmpDir },
+		)[0];
+		const update = notification?.update;
+		if (update?.sessionUpdate !== "tool_call_update") throw new Error("Expected an ACP tool call update");
+		expect(update.status).toBe("completed");
+		expect(update.content?.filter(block => block.type === "diff") ?? []).toEqual(
+			expected === undefined ? [] : [{ type: "diff", path: filePath, oldText: before, newText: expected }],
+		);
+		expect(await Bun.file(filePath).text()).toBe(formatted ?? request);
 	});
 
 	it("emits a progress snapshot before filesystem writes complete", async () => {

@@ -88,6 +88,8 @@ const CHANGED_ON_DISK_NOTE =
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
+/** Combined on-disk UTF-8 bytes kept for an ACP overwrite diff. */
+const MAX_WRITE_DIFF_BYTES = 32 * 1024;
 
 /** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
@@ -298,6 +300,23 @@ async function readTextFileConvention(
 		signal?.throwIfAborted();
 		previous = chunk[chunk.length - 1];
 		chunk = await file.slice(offset, offset + LINE_BREAK_SCAN_BYTES).bytes();
+	}
+}
+
+/** Read a complete pre-write snapshot or omit the diff if the source is unreadable, binary, or too large. */
+async function readOverwriteDiffSource(
+	filePath: string,
+	maxBytes: number,
+): Promise<{ text: string; bytes: number } | undefined> {
+	try {
+		const bytes = await Bun.file(filePath)
+			.slice(0, maxBytes + 1)
+			.bytes();
+		if (bytes.length > maxBytes || bytes.includes(0)) return undefined;
+		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+		return { text, bytes: bytes.length };
+	} catch {
+		return undefined;
 	}
 }
 
@@ -771,6 +790,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
 			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
+			const diffSourceLimit = MAX_WRITE_DIFF_BYTES - writeBytes;
+			const diffSource =
+				bridge && !target && existing?.isFile() && existing.size <= diffSourceLimit
+					? await readOverwriteDiffSource(absolutePath, diffSourceLimit)
+					: undefined;
+			signal?.throwIfAborted();
 			const fileResult = (
 				finalContent: string,
 				bytes: number,
@@ -804,6 +829,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					details: {
 						resolvedPath: absolutePath,
 						madeExecutable: madeExecutable || undefined,
+						...(diffSource &&
+							diffSource.bytes + bytes <= MAX_WRITE_DIFF_BYTES &&
+							diffSource.text !== finalContent &&
+							!finalContent.includes("\0") && { oldText: diffSource.text, newText: finalContent }),
 						...(diagnostics && {
 							diagnostics,
 							meta: outputMeta()
