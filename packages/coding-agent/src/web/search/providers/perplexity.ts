@@ -341,6 +341,8 @@ interface PerplexityApiStreamMetadata {
 	related_questions?: unknown;
 }
 
+const PERPLEXITY_INTEGRATION_HEADERS: Record<string, string> = { "X-Pplx-Integration": "oh-my-pi" };
+
 function buildPerplexityCompletionsModel(request: PerplexityRequest): Model<"openai-completions"> {
 	const spec: ModelSpec<"openai-completions"> = {
 		id: request.model,
@@ -348,7 +350,7 @@ function buildPerplexityCompletionsModel(request: PerplexityRequest): Model<"ope
 		api: "openai-completions",
 		provider: "perplexity",
 		baseUrl: PERPLEXITY_CHAT_BASE_URL,
-		headers: { "X-Pplx-Integration": "oh-my-pi" },
+		headers: { ...PERPLEXITY_INTEGRATION_HEADERS },
 		reasoning: false,
 		input: ["text"],
 		supportsTools: false,
@@ -373,7 +375,7 @@ function buildPerplexityResponsesModel(request: PerplexityRequest): Model<"opena
 		api: "openai-responses",
 		provider: "perplexity",
 		baseUrl: PERPLEXITY_RESPONSES_BASE_URL,
-		headers: { "X-Pplx-Integration": "oh-my-pi" },
+		headers: { ...PERPLEXITY_INTEGRATION_HEADERS },
 		reasoning: false,
 		input: ["text"],
 		supportsTools: false,
