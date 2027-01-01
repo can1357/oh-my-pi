@@ -5,6 +5,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import type { Context, FetchImpl, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { logger } from "@oh-my-pi/pi-utils";
 import { assistant, sseResponse } from "./helpers/uai5";
 
 const azureModel: Model<"azure-openai-responses"> = buildModel({
@@ -102,6 +103,34 @@ describe("azure openai responses streaming", () => {
 			expect.objectContaining({ type: "function_call_output", call_id: "call_bad", output: "durable result" }),
 		);
 		expect(JSON.stringify(input)).not.toContain("Orphan");
+	});
+
+	it("warns once when consecutive replies report the same removed reasoning", async () => {
+		const first = { type: "remove", reason: "prefix_mismatch", id: "rs_first" };
+		const second = { ...first, id: "rs_second" };
+		const warnings: logger.LogEvent[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.level === "warn" && event.message.includes("API removed reasoning items")) warnings.push(event);
+		});
+		try {
+			const messages: Context["messages"] = [user()];
+			for (const changes of [[first], [first], [first, second]]) {
+				const fetch: FetchImpl = async () =>
+					sseResponse([
+						{ type: "response.completed", response: { status: "completed", input_transformations: changes } },
+					]);
+				const result = await streamAzureOpenAIResponses(
+					azureModel,
+					{ messages: [...messages] },
+					{ ...azureOptions, fetch },
+				).result();
+				expect(result.inputTransformations).toEqual(changes);
+				messages.push(result, user("Continue"));
+			}
+		} finally {
+			unregister();
+		}
+		expect(warnings.map(event => event.context?.transformations)).toEqual([[first], [second]]);
 	});
 
 	it("sends an async onPayload replacement body", async () => {
