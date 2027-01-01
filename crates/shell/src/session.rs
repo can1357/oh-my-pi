@@ -66,6 +66,7 @@
 
 use std::{
 	future::poll_fn,
+	io,
 	pin::Pin,
 	sync::{
 		Arc, Weak,
@@ -307,19 +308,23 @@ pub struct Children(Arc<ChildrenState>);
 #[derive(Default)]
 struct ChildrenState {
 	/// A run is in flight.
-	active: AtomicBool,
+	active:    AtomicBool,
+	/// Held from before an external starts until `pids` lists it: a reader
+	/// waits out a launch rather than miss a program that already runs.
+	launching: Mutex<()>,
 	/// Live pids in spawn order, each with whether it runs in a detached
 	/// (`nohup`) tree.
-	pids:   Mutex<Vec<(u32, Lineage)>>,
+	pids:      Mutex<Vec<(u32, Lineage)>>,
 }
 
 impl Children {
 	/// Pids of the live externals spawned by the run in flight, in spawn
-	/// order; empty while no run is in flight.
+	/// order; empty while no run is in flight. Waits out a launch under way.
 	pub fn pids(&self) -> Vec<i32> {
 		if !self.0.active.load(Ordering::Acquire) {
 			return Vec::new();
 		}
+		let _launched = self.0.launching.lock();
 		self
 			.0
 			.pids
@@ -333,7 +338,9 @@ impl Children {
 	/// not, background jobs (`cmd &`, `nohup cmd &`) that outlived their run
 	/// included: its pid, and whether it runs in a detached (`nohup`) tree.
 	/// A held external is unreaped, so its pid cannot name another process.
+	/// Waits out a launch under way.
 	pub fn held(&self) -> Vec<(i32, bool, Option<JobToken>)> {
+		let _launched = self.0.launching.lock();
 		self
 			.0
 			.pids
@@ -351,8 +358,15 @@ impl Children {
 }
 
 impl SpawnObserver for Children {
-	fn spawned(&self, pid: u32, lineage: Lineage) {
-		self.0.pids.lock().push((pid, lineage));
+	fn launch(
+		&self,
+		lineage: Lineage,
+		spawn: Box<dyn FnOnce() -> io::Result<Box<dyn ExtProc>> + '_>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		let _launching = self.0.launching.lock();
+		let child = spawn()?;
+		self.0.pids.lock().push((child.pid(), lineage));
+		Ok(child)
 	}
 
 	fn released(&self, pid: u32) {
@@ -1544,10 +1558,63 @@ impl Driver {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use std::{io, io::Read, os::unix::ffi::OsStrExt, time::Instant};
+	use std::{io::Read, os::unix::ffi::OsStrExt, sync::mpsc, task::Poll, thread, time::Instant};
 
 	use super::*;
-	use crate::sys::StdFs;
+	use crate::{
+		bash::{ExitStatus, ProcUsage},
+		sys::StdFs,
+	};
+
+	struct Started(u32);
+
+	impl ExtProc for Started {
+		fn pid(&self) -> u32 {
+			self.0
+		}
+
+		fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<ExitStatus> {
+			Poll::Pending
+		}
+
+		fn signal(&mut self, _sig: Signal) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn stop(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn cont(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn usage(&mut self) -> Option<ProcUsage> {
+			None
+		}
+	}
+
+	/// A program runs before its spawn returns, and a terminal interrupt then
+	/// asks what is running: an empty answer would end the command it runs in.
+	#[test]
+	fn a_reader_during_a_launch_sees_the_program_being_started() {
+		let children = Children::default();
+		children.set_active(true);
+		let (answer, answered) = mpsc::channel();
+		let reader = children.clone();
+		children
+			.launch(
+				Lineage::default(),
+				Box::new(|| {
+					thread::spawn(move || answer.send(reader.pids()).unwrap());
+					// A reader that does not wait answers within this time.
+					assert!(answered.recv_timeout(Duration::from_millis(300)).is_err());
+					Ok(Box::new(Started(7)))
+				}),
+			)
+			.unwrap();
+		assert_eq!(answered.recv_timeout(Duration::from_secs(10)).unwrap(), [7]);
+	}
 
 	fn session() -> Session {
 		let env = std::env::vars_os()
