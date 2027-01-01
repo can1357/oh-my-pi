@@ -144,6 +144,7 @@ describe("swipe deck in Tern", () => {
 		ui.shell.dock.slot("composer").set(() => SwipeDeckDialog({ model }));
 		ui.click("button", "note");
 		const editor = ui.node("editor", "input");
+		expect(JSON.stringify(ui.tree(ui.node("button", "keep-note").id))).toContain("Discard changes");
 		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text: "ship it", cursor: 7 });
 		ui.click("button", "yes");
 		expect(() => ui.node("editor", "input")).toThrow();
@@ -154,6 +155,24 @@ describe("swipe deck in Tern", () => {
 		expect(onSubmit.mock.calls[0]![0].notes).toEqual([
 			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Ignore", value: false, text: "ship it" },
 		]);
+	});
+
+	it("brings an opened note's buttons into view, each time a note opens", async () => {
+		await using ui = await nativeShell();
+		const { model, press, type } = deck();
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		for (const card of [0, 1]) {
+			expect(model.current()).toBe(card);
+			const before = ui.surface().reveals.length;
+			ui.click("button", "note");
+			const row = ui.node("button", "save-note").parent;
+			expect(ui.node("button", "keep-note").parent).toBe(row);
+			expect(ui.surface().reveals.slice(before)).toEqual([[row!, "nearest"]]);
+			// Typing leaves the scroll alone.
+			type("later");
+			expect(ui.surface().reveals).toHaveLength(before + 1);
+			press("enter", "right");
+		}
 	});
 
 	it("previews a card on its pip's hover and brings it on top on a click", async () => {
@@ -227,6 +246,7 @@ describe("swipe deck in the terminal", () => {
 		const open = rows(76);
 		expect(open.some(row => row.includes("✎ ship it"))).toBe(true);
 		expect(open.some(row => row.includes("save · blank removes · "))).toBe(true);
+		expect(open.some(row => row.includes("discard changes"))).toBe(true);
 		press("enter");
 		expect(rows(76).some(row => row.includes("✎ ship it"))).toBe(true);
 		press("right");

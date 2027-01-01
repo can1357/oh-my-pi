@@ -286,13 +286,14 @@ function NoteEditor(props: { readonly model: SwipeDeckModel }): JSXNode {
 function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: number }): JSXNode {
 	if (props.model.note())
 		return (
-			<row key="actions" role="omp.actions" align="center" gap="sm">
+			// Its own key, so each opened note adds the row and Tern scrolls it, and the editor above, into view.
+			<row key="note-actions" role="omp.actions" align="center" gap="sm" reveal="nearest">
 				<text role="omp.ask.note" text="blank removes the note" />
 				<spacer grow={1} />
 				<ActionButton
 					id="keep-note"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					label="Discard changes"
+					title={`Discard changes  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					keys={cancelKbd()}
 				/>
 				<ActionButton

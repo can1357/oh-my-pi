@@ -79,11 +79,15 @@ const NOTE = "✎";
 
 /**
  * The keys deciding the top card (sending once every card is decided), noting it and stepping back a card;
- * saving or keeping the note while one is open.
+ * saving the note or discarding its changes while one is open.
  */
 function deckKeys(model: SwipeDeckModel): string[] {
 	if (model.note())
-		return [`${actionKey("tui.input.submit")} save`, "blank removes", `${actionKey("tui.select.cancel")} keep`];
+		return [
+			`${actionKey("tui.input.submit")} save`,
+			"blank removes",
+			`${actionKey("tui.select.cancel")} discard changes`,
+		];
 	const top = model.cards[model.current()];
 	const keys = top
 		? [
