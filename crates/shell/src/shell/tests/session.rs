@@ -3762,3 +3762,90 @@ async fn process_shell_runs_pi_utilities_and_keeps_externals_in_its_group() {
 		.expect("a process group id");
 	assert_eq!(child_group, own_group);
 }
+
+/// On Windows, when `PATH` has no external `dash`, `env`, `perl`, `awk`,
+/// `sed`, or `jq`, scripts using those `#!` interpreters fall back cleanly to
+/// the engine or pi's built-in interpreters, and respect
+/// `PI_DISABLE_UUTILS_BUILTINS=1`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_shebang_runs_posix_shell_env_s_and_builtin_interpreters() {
+	let root = tempfile::tempdir().expect("scratch directory");
+	let empty = root.path().join("empty");
+	std::fs::create_dir(&empty).expect("empty PATH dir");
+
+	std::fs::write(root.path().join("dash.sh"), "#!/bin/dash\necho \"dash:$0:$*\"\n").unwrap();
+	std::fs::write(
+		root.path().join("env_s.sh"),
+		"#!/usr/bin/env -S FOO=1 BAR=two FOO=3 bash\necho \"env:$FOO:$BAR:${SECRET:-unset}:$*\"\n",
+	)
+	.unwrap();
+	// Use `#!/usr/bin/env -S` so `PATH` is searched (empty) instead of hitting
+	// a Git-for-Windows `/usr/bin/*.exe` mount, proving the built-in fallback.
+	std::fs::write(
+		root.path().join("prog.pl"),
+		"#!/usr/bin/env -S perl -w\nmy $s = defined($ENV{SECRET}) ? $ENV{SECRET} : 'unset';\nprint \
+		 \"perl:$s:@ARGV\\n\";\n",
+	)
+	.unwrap();
+	std::fs::write(
+		root.path().join("prog.awk"),
+		"#!/usr/bin/env -S awk -f\nBEGIN { print \"awk:\" ARGV[1] }\n",
+	)
+	.unwrap();
+	std::fs::write(root.path().join("prog.sed"), "#!/usr/bin/env -S sed -f\ns/foo/bar/\n").unwrap();
+	std::fs::write(root.path().join("prog.jq"), "#!/usr/bin/env -S jq -rf\n.a + 1\n").unwrap();
+
+	let empty_path = empty.to_string_lossy().replace('\\', "/");
+	let command = format!(
+		"PATH='{empty_path}'\nSECRET=hidden\nFOO=caller_foo\nBAR=caller_bar\nexport SECRET FOO \
+		 BAR\n./dash.sh a b\n./env_s.sh x\necho \"after:$FOO:$BAR\"\n(exec -c ./env_s.sh \
+		 y)\n./prog.pl p1 p2\n(exec -c ./prog.pl p3)\n./prog.awk arg1\nprintf 'foo\\n' | \
+		 ./prog.sed\nprintf '{{\"a\":41}}\\n' | ./prog.jq"
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(20),
+		&command,
+		Some(root.path()),
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("windows shebang builtins must finish");
+
+	assert_eq!(result.exit_code, Some(0), "output={output:?}");
+	assert_eq!(
+		output.replace("\r\n", "\n"),
+		"dash:./dash.sh:a \
+		 b\nenv:3:two:hidden:x\nafter:caller_foo:caller_bar\nenv:3:two:unset:y\nperl:hidden:p1 \
+		 p2\nperl:unset:p3\nawk:arg1\nbar\n42\n"
+	);
+
+	// Disabling uutils builtins disables the in-process interpreter fallback.
+	let disabled = Shell::new(Some(ShellOptions {
+		session_env: Some(HashMap::from([("PI_DISABLE_UUTILS_BUILTINS".to_owned(), "1".to_owned())])),
+		..Default::default()
+	}));
+	let (tx, rx) = flume::unbounded::<String>();
+	let res = time::timeout(
+		Duration::from_secs(15),
+		disabled.run(
+			ShellRunOptions {
+				command: format!("PATH='{empty_path}'; ./prog.pl"),
+				cwd: Some(root.path().to_string_lossy().into_owned()),
+				..Default::default()
+			},
+			Some(tx),
+			CancelToken::default(),
+		),
+	)
+	.await
+	.expect("disabled builtins run should finish")
+	.expect("disabled builtins run");
+	let mut err_out = String::new();
+	while let Ok(chunk) = rx.recv_async().await {
+		err_out.push_str(&chunk);
+	}
+	assert_eq!(res.exit_code, Some(126), "output={err_out:?}");
+	assert!(err_out.contains("bad interpreter"), "output={err_out:?}");
+}

@@ -22,6 +22,22 @@ pub const HEAD_LEN: usize = 256;
 /// Shells run in-engine ([`is_self_shell`]).
 pub const SELF_SHELLS: [&str; 3] = ["sh", "bash", "zsh"];
 
+/// POSIX-compatible shells outside [`SELF_SHELLS`] that run in-engine on
+/// Windows only when a `#!` lookup misses on `PATH`.
+pub const POSIX_SHELL_FALLBACKS: [&str; 4] = ["dash", "ash", "ksh", "mksh"];
+
+/// Literal `NAME=VALUE` prefix, target shell, and shell flags from a
+/// `#!/usr/bin/env -S` line (`#!/usr/bin/env -S FOO=1 BAR=2 bash -e`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvShell<'a> {
+	/// Target shell name (in [`SELF_SHELLS`] or [`POSIX_SHELL_FALLBACKS`]).
+	pub shell:   &'a BStr,
+	/// Simple shell options following `shell` (for example `["-e"]`).
+	pub args:    Vec<&'a BStr>,
+	/// Literal variable assignments, in order (later duplicates win).
+	pub assigns: Vec<(&'a BStr, &'a BStr)>,
+}
+
 /// A parsed `#!` line, borrowing the file head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shebang<'a> {
@@ -159,44 +175,168 @@ pub fn is_self_shell(name: &[u8]) -> bool {
 	SELF_SHELLS.iter().any(|shell| shell.as_bytes() == name)
 }
 
+/// Whether `name` (a bare command name, no directory) is a POSIX shell the
+/// engine falls back to running in-engine on Windows when `PATH` lacks it.
+pub fn is_posix_shell_fallback(name: &[u8]) -> bool {
+	POSIX_SHELL_FALLBACKS
+		.iter()
+		.any(|shell| shell.as_bytes() == name)
+}
+
+/// Whether `path` names a Windows-specific location (`//host/...`,
+/// `/\host\...`, or an MSYS drive path `/c/...`, `/mnt/c/...`) rather than a
+/// generic POSIX path like `/usr/bin/python3`.
+pub fn is_windows_rooted_path(path: &[u8]) -> bool {
+	path.starts_with(b"//") || path.starts_with(b"/\\") || omp_vfs::msys_drive(path).is_some()
+}
+
+/// Whether `path` is a generic POSIX path (`/usr/bin/env`, `/bin/bash`) or a
+/// bare command name (`env`, `node`), as opposed to an explicit Windows, MSYS,
+/// UNC, or relative path (`C:\...`, `/c/...`, `//host/...`, `./...`).
+fn is_generic_interpreter_path(path: &[u8]) -> bool {
+	(path.starts_with(b"/") && !is_windows_rooted_path(path))
+		|| !path.iter().any(|b| b"/\\".contains(b))
+}
+
+/// Whether `name` is a POSIX environment variable identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_env_ident(name: &[u8]) -> bool {
+	let Some((&first, rest)) = name.split_first() else {
+		return false;
+	};
+	(first.is_ascii_alphabetic() || first == b'_')
+		&& rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `arg` contains GNU `env -S` metacharacters (quoting, backslash
+/// escapes, `$` expansion, or `#` comments) that whitespace splitting cannot
+/// interpret faithfully.
+fn has_env_s_special(arg: &[u8]) -> bool {
+	arg.iter()
+		.any(|&b| matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'#'))
+}
+
 impl<'a> Shebang<'a> {
 	/// How to run the script.
 	pub fn launch(&self) -> Launch<'a> {
-		let base = basename(self.interpreter);
-		if base == b"env" {
-			let mut words: Vec<&'a BStr> = self.arg.map_or_else(Vec::new, |a| {
-				// ASCII blanks (bstr's Unicode `fields` would link its
-				// whitespace DFA into every shell).
-				a.split(u8::is_ascii_whitespace)
-					.filter(|w| !w.is_empty())
-					.map(BStr::new)
-					.collect()
-			});
-			if words.first().is_some_and(|w| *w == "-S") {
-				words.remove(0);
-			}
-			if !words.is_empty() && !words[0].starts_with(b"-") && !words[0].contains(&b'=') {
-				let name = words.remove(0);
-				return if is_self_shell(name) {
-					Launch::SelfShell { name, args: words }
-				} else {
-					Launch::Search { name, args: words }
+		if is_generic_interpreter_path(self.interpreter) {
+			let base = basename(self.interpreter);
+			if base == b"env" {
+				let mut split_special = false;
+				let mut words: Vec<&'a BStr> = self.arg.map_or_else(Vec::new, |a| {
+					let bytes = a.as_bytes();
+					let rest = if let Some(rest) = bytes.strip_prefix(b"-S") {
+						split_special = has_env_s_special(rest);
+						rest
+					} else {
+						bytes
+					};
+					// ASCII blanks (bstr's Unicode `fields` would link its
+					// whitespace DFA into every shell).
+					rest
+						.split(u8::is_ascii_whitespace)
+						.filter(|w| !w.is_empty())
+						.map(BStr::new)
+						.collect()
+				});
+				if !split_special
+					&& !words.is_empty()
+					&& !words[0].starts_with(b"-")
+					&& !words[0].contains(&b'=')
+				{
+					let name = words.remove(0);
+					return if is_self_shell(name) {
+						Launch::SelfShell { name, args: words }
+					} else {
+						Launch::Search { name, args: words }
+					};
+				}
+			} else if is_self_shell(base) {
+				return Launch::SelfShell {
+					name: base.as_bstr(),
+					args: self.arg.into_iter().collect(),
 				};
 			}
-		} else if is_self_shell(base) {
-			return Launch::SelfShell { name: base.as_bstr(), args: self.arg.into_iter().collect() };
 		}
 		Launch::Path { path: self.interpreter, args: self.arg.into_iter().collect() }
+	}
+
+	/// Recognize a literal `env -S VAR=val ... <shell> [flags]` line whose
+	/// target is an in-engine or POSIX fallback shell.
+	///
+	/// Rejects explicit Windows/MSYS/UNC/relative `env` paths and anything
+	/// that requires full GNU `env -S` parsing (quoting, backslash escapes,
+	/// `$` expansion, `#` comments, `env` options like `-i` or `-u`, missing
+	/// commands, non-shell commands, or shell options that take an operand
+	/// such as `-c` or `-o`).
+	pub fn env_shell(&self) -> Option<EnvShell<'a>> {
+		if !is_generic_interpreter_path(self.interpreter) || basename(self.interpreter) != b"env" {
+			return None;
+		}
+		let rest = self.arg?.as_bytes().strip_prefix(b"-S")?;
+		if has_env_s_special(rest) {
+			return None;
+		}
+		let mut words = rest
+			.split(u8::is_ascii_whitespace)
+			.filter(|w| !w.is_empty());
+		let mut assigns = Vec::new();
+		let mut shell = None;
+		for word in &mut words {
+			if word.starts_with(b"-") {
+				return None;
+			}
+			if let Some(eq) = word.iter().position(|&b| b == b'=') {
+				let (key, val) = (&word[..eq], &word[eq + 1..]);
+				if !is_env_ident(key) {
+					return None;
+				}
+				assigns.push((key.as_bstr(), val.as_bstr()));
+			} else {
+				shell = Some(word);
+				break;
+			}
+		}
+		let shell = shell?;
+		if assigns.is_empty() || (!is_self_shell(shell) && !is_posix_shell_fallback(shell)) {
+			return None;
+		}
+		// Remaining words may only be simple shell flags (no `-c`, `-o`,
+		// `--long`, or positional operands; `--` is only allowed at the end).
+		let mut args = Vec::new();
+		let mut saw_end = false;
+		for flag in words {
+			if saw_end {
+				return None;
+			}
+			if flag == b"--" {
+				saw_end = true;
+				args.push(flag.as_bstr());
+				continue;
+			}
+			if !flag.starts_with(b"-") || flag.len() < 2 || flag.starts_with(b"--") {
+				return None;
+			}
+			if flag[1..].iter().any(|&c| matches!(c, b'c' | b'o')) {
+				return None;
+			}
+			args.push(flag.as_bstr());
+		}
+		Some(EnvShell { shell: shell.as_bstr(), args, assigns })
 	}
 }
 
 impl Launch<'_> {
 	/// Windows has no `/usr/bin/python3`: an absolute POSIX interpreter path
-	/// becomes a `PATH` search for its basename (`python3`, resolved with
-	/// `PATHEXT`). Other launches are unchanged.
+	/// (also one `env` is given) becomes a `PATH` search for its basename
+	/// (`python3`, resolved with `PATHEXT`). So does a bare name (`#!node`), as
+	/// in Git Bash. Explicit Windows paths (`C:\...`, `/c/...`, `/mnt/c/...`,
+	/// `//server/share/...`) and relative paths are unchanged.
 	pub fn for_windows(self) -> Self {
 		match self {
-			Self::Path { path, args } if path.starts_with(b"/") => {
+			Self::Path { path, args } | Self::Search { name: path, args }
+				if is_generic_interpreter_path(path) =>
+			{
 				Self::Search { name: basename(path).as_bstr(), args }
 			},
 			other => other,
@@ -415,6 +555,16 @@ mod tests {
 	fn windows_searches_posix_interpreter_paths_by_basename() {
 		let l = launch("#!/usr/bin/python3 -u\n").unwrap().for_windows();
 		assert_eq!(l, Launch::Search { name: b("python3"), args: vec![b("-u")] });
+		let l = launch("#!/usr/bin/env /opt/python3\n")
+			.unwrap()
+			.for_windows();
+		assert_eq!(l, Launch::Search { name: b("python3"), args: vec![] });
+		let l = launch("#!/usr/bin/env ./py/python.exe -u\n")
+			.unwrap()
+			.for_windows();
+		assert_eq!(l, Launch::Search { name: b("./py/python.exe"), args: vec![b("-u")] });
+		let l = launch("#!node -u\n").unwrap().for_windows();
+		assert_eq!(l, Launch::Search { name: b("node"), args: vec![b("-u")] });
 		let l = launch("#!C:\\Python\\python.exe\n").unwrap().for_windows();
 		assert_eq!(l, Launch::Path { path: b("C:\\Python\\python.exe"), args: vec![] });
 		assert_eq!(l.argv(b("s.py"), &[BString::from("a")]), vec![
@@ -422,6 +572,87 @@ mod tests {
 			BString::from("s.py"),
 			BString::from("a")
 		]);
+		// Explicit Windows-rooted spellings (MSYS drive, UNC, drive letter,
+		// relative) stay exact paths even when their basename is `env` or
+		// `bash`.
+		for explicit in [
+			"#!/c/missing/dash\n",
+			"#!/mnt/c/missing/python.exe\n",
+			"#!//server/share/dash\n",
+			"#!/\\server\\share\\dash\n",
+			"#!/c/missing/env node\n",
+			"#!//server/share/env node\n",
+			"#!C:/missing/bash\n",
+			"#!./missing/env node\n",
+		] {
+			let l = launch(explicit).unwrap().for_windows();
+			assert!(matches!(l, Launch::Path { .. }), "{explicit:?}: {l:?}");
+		}
+	}
+
+	#[test]
+	fn env_s_special_syntax_defers_to_real_env_and_env_shell_parses_boundaries() {
+		// Attached `-S<cmd>` matches spaced `-S <cmd>`.
+		assert_eq!(
+			launch("#!/usr/bin/env -Sbash -e\n"),
+			Some(Launch::SelfShell { name: b("bash"), args: vec![b("-e")] })
+		);
+		assert_eq!(
+			launch("#!/usr/bin/env -Snode --test\n"),
+			Some(Launch::Search { name: b("node"), args: vec![b("--test")] })
+		);
+		// Quoted arguments, comments, escapes and expansions after `env -S`
+		// stay `Launch::Path { /usr/bin/env }` so real `env` parses them.
+		for line in [
+			"#!/usr/bin/env -S node --title=\"hello world\"\n",
+			"#!/usr/bin/env -Snode --title=\"hello world\"\n",
+			"#!/usr/bin/env -S node 'a b'\n",
+			"#!/usr/bin/env -S node # comment\n",
+			"#!/usr/bin/env -S node $ARG\n",
+			"#!/usr/bin/env -S node a\\ b\n",
+		] {
+			let arg = line.trim_end().strip_prefix("#!/usr/bin/env ").unwrap();
+			assert_eq!(
+				launch(line),
+				Some(Launch::Path { path: b("/usr/bin/env"), args: vec![b(arg)] }),
+				"{line:?}"
+			);
+		}
+
+		assert_eq!(
+			parse(b"#!/usr/bin/env -S FOO=1 BAR=a=b EMPTY= bash -eu --\n")
+				.unwrap()
+				.env_shell(),
+			Some(EnvShell {
+				shell:   b("bash"),
+				args:    vec![b("-eu"), b("--")],
+				assigns: vec![(b("FOO"), b("1")), (b("BAR"), b("a=b")), (b("EMPTY"), b(""))],
+			})
+		);
+		assert_eq!(
+			parse(b"#!/usr/bin/env -S FOO=1 dash\n")
+				.unwrap()
+				.env_shell(),
+			Some(EnvShell { shell: b("dash"), args: vec![], assigns: vec![(b("FOO"), b("1"))] })
+		);
+		for rejected in [
+			"#!/usr/bin/env FOO=1 bash\n",
+			"#!/usr/bin/env -S FOO=1\n",
+			"#!/usr/bin/env -S -i FOO=1 bash\n",
+			"#!/usr/bin/env -S FOO=\"a b\" bash\n",
+			"#!/usr/bin/env -S FOO='a b' bash\n",
+			"#!/usr/bin/env -S FOO=$BAR bash\n",
+			"#!/usr/bin/env -S FOO=a\\ b bash\n",
+			"#!/usr/bin/env -S FOO=1 # comment\n",
+			"#!/usr/bin/env -S 1BAD=1 bash\n",
+			"#!/usr/bin/env -S FOO=1 node\n",
+			"#!/usr/bin/env -S FOO=1 bash -c echo\n",
+			"#!/usr/bin/env -S FOO=1 bash -o errexit\n",
+			"#!/usr/bin/env -S FOO=1 bash other.sh\n",
+			"#!/usr/bin/env -S FOO=1 bash -- other.sh\n",
+		] {
+			assert_eq!(parse(rejected.as_bytes()).unwrap().env_shell(), None, "{rejected:?}");
+		}
 	}
 
 	#[test]

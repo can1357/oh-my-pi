@@ -7,6 +7,7 @@
 use std::{
 	borrow::Cow,
 	collections::VecDeque,
+	ops::ControlFlow,
 	sync::Arc,
 	task::{Context, Poll},
 };
@@ -18,7 +19,7 @@ use super::{
 	builtins::{self, Chunk, Control, Ctx, Lhs, Need},
 	exec::{self, Flow, expanding, line_of},
 	expand::{CompoundElem, Expander, Stop, compound_text},
-	probe::{self, Search, absolute, candidates},
+	probe::{self, Search, absolute, absolute_on, candidates},
 	proc::{
 		AssignValue, Awaited, BangStage, DeferPhase, ExecAs, ExecState, Frame, FrameKind, JobLookup,
 		JobState, Live, PathSearch, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot,
@@ -2332,14 +2333,18 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		},
 		Target::Refused { path, code } => refused(k, vp, cx, line, &path, code),
 		Target::Tool(tool) => {
-			let (env, umask) =
-				match build_env(k, cx, vp).and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
-					Ok(v) => v,
-					Err(err) => {
-						k.fail(err);
-						return Some(Flow::Discard(1));
-					},
-				};
+			let env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
+				Ok(EnvView::new(Vec::new()))
+			} else {
+				build_env(k, cx, vp)
+			};
+			let (env, umask) = match env.and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
+				Ok(v) => v,
+				Err(err) => {
+					k.fail(err);
+					return Some(Flow::Discard(1));
+				},
+			};
 			let id = CallId(k.next_call);
 			k.next_call += 1;
 			let (argv, tag) = {
@@ -2374,14 +2379,18 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			Some(Flow::Block(WaitKey::Call(id)))
 		},
 		Target::Native(native) | Target::Device(native) => {
-			let (env, umask) =
-				match build_env(k, cx, vp).and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
-					Ok(v) => v,
-					Err(err) => {
-						k.fail(err);
-						return Some(Flow::Discard(1));
-					},
-				};
+			let env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
+				Ok(EnvView::new(Vec::new()))
+			} else {
+				build_env(k, cx, vp)
+			};
+			let (env, umask) = match env.and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
+				Ok(v) => v,
+				Err(err) => {
+					k.fail(err);
+					return Some(Flow::Discard(1));
+				},
+			};
 			let extra = extra_fds(vp);
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
@@ -2613,9 +2622,16 @@ fn spawned_external(
 ) -> Option<Flow> {
 	let Spawned { path, interp, child_redirs, argv } = how;
 	// A refused spawn (retried as a script, or reported) never makes the
-	// job a program: its `$!` readers need not wait for the rest.
-	if spawned.is_err() && !k.bangs.is_empty() {
-		k.settle_bang(vp.vpid, None);
+	// job a program: its `$!` readers need not wait for the rest. Only a
+	// script Windows refuses may still run one, its `#!` interpreter.
+	if !k.bangs.is_empty()
+		&& let Err(err) = &spawned
+	{
+		let platform = k.engine.config().platform;
+		let script = platform == crate::bash::ids::Platform::Windows && is_enoexec(err, platform);
+		if interp || !script {
+			k.settle_bang(vp.vpid, None);
+		}
 	}
 	match spawned {
 		Err(_) if child_redirs => {
@@ -4324,7 +4340,7 @@ fn bang_dispatch(k: &mut Kernel, vpid: crate::bash::ids::Vpid, target: &Target, 
 	let stage = bang.stage;
 	match target {
 		// A refused spawn is retried (`Refused`, `Script`): that decides.
-		Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. } => {},
+		Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. } | Target::Script(_) => {},
 		Target::External(_) | Target::Interp(_) if exec || stage.is_lone() => {},
 		Target::Function(_) if stage.is_lone() || stage == BangStage::Exec => {
 			bang.stage = BangStage::Exec;
@@ -4966,6 +4982,19 @@ fn run_script_file(
 		exec_failed(k, cx, vp);
 		return None;
 	}
+	let in_engine = if k.engine.config().platform == crate::bash::ids::Platform::Windows
+		&& probe::dev_fd(&path).is_none()
+	{
+		match start_interpreter(k, vp, cx, line, &path, &head) {
+			ControlFlow::Break(flow) => return flow,
+			ControlFlow::Continue(spec) => spec,
+		}
+	} else {
+		InEngineScript::default()
+	};
+	if !k.bangs.is_empty() {
+		k.settle_bang(vp.vpid, None);
+	}
 	let text = if head.len() < EXEC_HEADER_PROBE_BYTES || probe::dev_fd(&path).is_some() {
 		head
 	} else {
@@ -4984,8 +5013,9 @@ fn run_script_file(
 			Ok(_) => BString::default(),
 		}
 	};
-	// The environment the program would have been given (`exec -c`: none).
-	let env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
+	// The environment the program would have been given (`exec -c`: none),
+	// with any literal `env -S` assignments applied on top (later wins).
+	let mut env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
 		EnvView::new(Vec::new())
 	} else {
 		match build_env(k, cx, vp) {
@@ -4996,11 +5026,302 @@ fn run_script_file(
 			},
 		}
 	};
+	if !in_engine.env_overrides.is_empty() {
+		let mut pairs: Vec<(BString, BString)> = env
+			.iter()
+			.map(|(name, val)| (BString::from(name), BString::from(val)))
+			.collect();
+		pairs.extend(in_engine.env_overrides);
+		env = EnvView::new(pairs);
+	}
 	// `$0` is the file bash tried: a name with `/` as written, else the
 	// PATH (or hash table) result.
 	let name = st(vp).argv[0].clone();
 	let file = if names_path(k, &name) { name } else { path };
-	super::nested::start_script(k, vp, cx, &env, &file, &text)
+	let shebang = in_engine
+		.shell
+		.as_ref()
+		.map(|(shell, opts)| (shell.as_slice(), opts.as_slice()));
+	super::nested::start_script(k, vp, cx, line, &env, &file, &text, shebang)
+}
+
+/// `#!` lines followed for one command, as many as Linux follows: an
+/// interpreter may be a script itself.
+const MAX_INTERPRETERS: usize = 5;
+
+/// Script interpreters the host may provide in-process (for example
+/// `omp_builtins::extras`) when a Windows `#!` lookup misses on `PATH`.
+/// Narrowly allowlisted to real script interpreters — never destructive
+/// utilities (`rm`), session commands (`urlmap`), or command wrappers
+/// (`env`, `nohup`, `timeout`, `setsid`).
+const HOST_INTERPRETERS: [&[u8]; 4] = [b"perl", b"awk", b"sed", b"jq"];
+
+/// How an in-engine shell script should be started by [`run_script_file`].
+#[derive(Default)]
+struct InEngineScript {
+	/// Requested shell (`sh`, `bash` or `zsh`) and options from `#!`, if any.
+	shell:         Option<(BString, Vec<BString>)>,
+	/// Literal `NAME=VALUE` overrides from `#!/usr/bin/env -S`.
+	env_overrides: Vec<(BString, BString)>,
+}
+
+/// Engine shell name (`sh`, `bash` or `zsh`) for a `#!` shell: POSIX fallback
+/// shells (`dash`, `ash`, `ksh`, `mksh`) run as POSIX `sh`.
+fn engine_shell_name(name: &[u8]) -> BString {
+	if crate::sys::shebang::is_self_shell(name) {
+		BString::from(name)
+	} else {
+		BString::from("sh")
+	}
+}
+
+/// Resolve an allowlisted in-process script interpreter on the host after a
+/// bare-name `PATH` miss on Windows.
+fn host_interpreter(cx: &mut Cx<'_>, vp: &Vproc, name: &BStr) -> Option<Target> {
+	if !HOST_INTERPRETERS.contains(&name.as_ref()) {
+		return None;
+	}
+	let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
+	match cx.host.resolve(name, exec::mode_of(vp), rctx) {
+		Resolved::Tool(tool) => Some(Target::Tool(tool)),
+		Resolved::Native(native) => Some(Target::Native(native)),
+		Resolved::NotFound => cx.host.fallback(name).map(Target::Native),
+		_ => None,
+	}
+}
+
+/// Hand a script (or the chained interpreter script `run` reached so far) back
+/// to the engine to execute as shell text.
+fn run_shebang_in_engine(
+	vp: &mut Vproc,
+	run: Option<BString>,
+	mut argv: Vec<BString>,
+	spec: InEngineScript,
+) -> ControlFlow<Option<Flow>, InEngineScript> {
+	let Some(run) = run else {
+		return ControlFlow::Continue(spec);
+	};
+	argv[0].clone_from(&run);
+	let s = st(vp);
+	s.argv = argv;
+	s.target = Some(Target::Script(run));
+	// `exec -a` and `-l` name the script, not its interpreter.
+	if let Some(how) = s.exec_as.as_mut() {
+		how.argv0 = None;
+		how.login = false;
+	}
+	ControlFlow::Break(None)
+}
+
+/// Follow the `#!` line of the script at `path` (its first bytes are `head`),
+/// which Windows leaves to the shell: the command is retried as the
+/// interpreter, given the line's arguments, the script and the command's
+/// arguments. `Continue(spec)` when the engine runs the script itself: a
+/// shell's, one without `#!`, or a Windows fallback for a missing POSIX shell
+/// or `env -S VAR=val <shell>`.
+#[inline(never)]
+fn start_interpreter(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	path: &BString,
+	head: &BString,
+) -> ControlFlow<Option<Flow>, InEngineScript> {
+	use crate::sys::shebang::{self, Launch};
+
+	let mut argv = st(vp).argv.clone();
+	let name = if names_path(k, &argv[0]) {
+		argv[0].clone()
+	} else {
+		path.clone()
+	};
+	let mut head = head.clone();
+	// The interpreter found so far; `head` holds its first bytes.
+	let mut run: Option<BString> = None;
+	let mut last = BString::default();
+	let mut err = std::io::Error::other("Too many levels of symbolic links");
+	for step in 0..=MAX_INTERPRETERS {
+		let parsed = shebang::parse(&head);
+		let mut launch = parsed.map(|bang| bang.launch());
+		// A non-script (`launch.is_none()`) finishes the chain even after
+		// `MAX_INTERPRETERS` `#!` lines; a 6th `#!` line exceeds Linux's limit.
+		if step == MAX_INTERPRETERS
+			&& let Some(l) = &launch
+		{
+			last = match l {
+				Launch::SelfShell { name, .. } | Launch::Search { name, .. } => (*name).into(),
+				Launch::Path { path, .. } => (*path).into(),
+			};
+			break;
+		}
+		// `#!/usr/bin/env -S VAR=val bash` (targeting an in-engine shell) runs
+		// in-engine directly, matching `#!/usr/bin/env bash` even when a POSIX
+		// `/usr/bin/env` alias exists without `bash.exe` on `PATH`.
+		if let Some(env_shell) = parsed.and_then(|bang| bang.env_shell())
+			&& shebang::is_self_shell(env_shell.shell)
+		{
+			let spec = InEngineScript {
+				shell:         Some((
+					engine_shell_name(env_shell.shell),
+					env_shell.args.into_iter().map(BString::from).collect(),
+				)),
+				env_overrides: env_shell
+					.assigns
+					.into_iter()
+					.map(|(k, v)| (BString::from(k), BString::from(v)))
+					.collect(),
+			};
+			return run_shebang_in_engine(vp, run, argv, spec);
+		}
+		// A path (containing `/` or `\`) that names a file is used as it is;
+		// any other POSIX path or bare name (`#!node`) is searched on `PATH`
+		// without probing the working directory first.
+		let mut file = None;
+		let at = match &launch {
+			Some(Launch::Path { path, .. }) if names_path(k, path) => Some(*path),
+			Some(Launch::Search { name, .. }) if names_path(k, name) => Some(*name),
+			_ => None,
+		};
+		if let Some(at) = at {
+			let at = absolute_on(&vp.cwd, at, k.engine.config().platform);
+			match command_probe(k, cx, vp, &Probe::Stat { path: at.clone(), follow: true }) {
+				Err(key) => return ControlFlow::Break(Some(Flow::Block(key))),
+				// Not a pipe or the shell's own input: reading it could wait.
+				Ok(ProbeResult::Stat(Some(stat)))
+					if stat.kind == StatKind::File && probe::dev_fd(&at).is_none() =>
+				{
+					file = Some(at);
+				},
+				Ok(_) => launch = launch.map(Launch::for_windows),
+			}
+		} else {
+			launch = launch.map(Launch::for_windows);
+		}
+		let (interp, found, searched) = match &launch {
+			None => {
+				let Some(run) = run else {
+					return ControlFlow::Continue(InEngineScript::default());
+				};
+				let s = st(vp);
+				s.argv = argv;
+				s.target = Some(Target::Interp(run));
+				// `exec -a` and `-l` name the script, not its interpreter.
+				if let Some(how) = s.exec_as.as_mut() {
+					how.argv0 = None;
+					how.login = false;
+				}
+				return ControlFlow::Break(None);
+			},
+			Some(Launch::SelfShell { name: shell, args }) => {
+				let spec = InEngineScript {
+					shell:         Some((
+						engine_shell_name(shell),
+						args.iter().copied().map(BString::from).collect(),
+					)),
+					env_overrides: Vec::new(),
+				};
+				return run_shebang_in_engine(vp, run, argv, spec);
+			},
+			Some(Launch::Path { path: at, .. }) => (*at, file, false),
+			Some(Launch::Search { name: at, .. }) if file.is_some() || names_path(k, at) => {
+				(*at, file, false)
+			},
+			Some(Launch::Search { name, .. }) => {
+				let search = state::lookup(&k.root, cx.store, vp, b"PATH")
+					.ok()
+					.flatten()
+					.and_then(|v| v.as_scalar().map(BString::from))
+					.unwrap_or_default();
+				let probe = Probe::Path { name: BString::from(*name), path: search };
+				match command_probe(k, cx, vp, &probe) {
+					Err(key) => return ControlFlow::Break(Some(Flow::Block(key))),
+					Ok(ProbeResult::Path(found)) => {
+						let found = found
+							.map(|f| absolute_on(&vp.cwd, &f, k.engine.config().platform))
+							.filter(|f| probe::dev_fd(f).is_none());
+						(*name, found, true)
+					},
+					Ok(_) => (*name, None, true),
+				}
+			},
+		};
+		last = interp.into();
+		let Some(found) = found else {
+			if searched {
+				if shebang::is_posix_shell_fallback(interp) {
+					let opts = match &launch {
+						Some(Launch::Search { args, .. }) => {
+							args.iter().copied().map(BString::from).collect()
+						},
+						_ => Vec::new(),
+					};
+					let spec = InEngineScript {
+						shell:         Some((engine_shell_name(interp), opts)),
+						env_overrides: Vec::new(),
+					};
+					return run_shebang_in_engine(vp, run, argv, spec);
+				}
+				// Narrow fallback when `env` itself is absent: run literal
+				// `env -S VAR=val <posix-shell>` in-engine as POSIX `sh`
+				// (real `env` on `PATH` still ran above when installed).
+				if let Some(env_shell) = parsed.and_then(|bang| bang.env_shell()) {
+					let spec = InEngineScript {
+						shell:         Some((
+							engine_shell_name(env_shell.shell),
+							env_shell.args.into_iter().map(BString::from).collect(),
+						)),
+						env_overrides: env_shell
+							.assigns
+							.into_iter()
+							.map(|(k, v)| (BString::from(k), BString::from(v)))
+							.collect(),
+					};
+					return run_shebang_in_engine(vp, run, argv, spec);
+				}
+				if let Some(target) = host_interpreter(cx, vp, interp) {
+					let script = run.as_ref().unwrap_or(&name);
+					let script = crate::sys::host_path(script)
+						.map_or_else(|_| script.clone(), |p| p.as_os_str().as_encoded_bytes().into());
+					let argv = launch
+						.expect("a `#!` line")
+						.argv(script.as_ref(), &argv[1..]);
+					let s = st(vp);
+					s.argv = argv;
+					s.target = Some(target);
+					// `exec -a` and `-l` name the script, not its interpreter.
+					if let Some(how) = s.exec_as.as_mut() {
+						how.argv0 = None;
+						how.login = false;
+					}
+					return ControlFlow::Break(None);
+				}
+			}
+			err = std::io::ErrorKind::NotFound.into();
+			break;
+		};
+		// A native interpreter opens no MSYS path (`/c/x`, `/tmp/x`).
+		let script = run.as_ref().unwrap_or(&name);
+		let script = crate::sys::host_path(script)
+			.map_or_else(|_| script.clone(), |p| p.as_os_str().as_encoded_bytes().into());
+		argv = launch
+			.expect("a `#!` line")
+			.argv(script.as_ref(), &argv[1..]);
+		// One that cannot be read may still start (a Microsoft Store alias).
+		let head_req = Probe::ReadHead { path: found.clone(), max: EXEC_HEADER_PROBE_BYTES };
+		head = match command_probe(k, cx, vp, &head_req) {
+			Err(key) => return ControlFlow::Break(Some(Flow::Block(key))),
+			Ok(ProbeResult::Bytes(Ok(head))) => head,
+			Ok(_) => BString::default(),
+		};
+		run = Some(found);
+	}
+	k.diag(cx, vp, line, Diag::BadInterpreter { name, interp: last, err });
+	let s = st(vp);
+	s.status = 126;
+	s.stage = Stage::Output;
+	exec_failed(k, cx, vp);
+	ControlFlow::Break(None)
 }
 
 /// The answer to `probe` for the command running in `vp` (cached in its
