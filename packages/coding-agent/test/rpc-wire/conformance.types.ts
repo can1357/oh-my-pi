@@ -55,6 +55,7 @@ import type {
 	RpcLiveTranscriptFrame,
 	RpcLoopUpdatedFrame,
 	RpcOpenSessionResult,
+	RpcPausedChangedFrame,
 	RpcPromptError,
 	RpcPromptResultFrame,
 	RpcReadyFrame,
@@ -234,6 +235,7 @@ export type Frames = Assert<
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
 		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;
+		pausedChanged: Outbound<RpcPausedChangedFrame, Wire.PausedChangedEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
 		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
 		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;

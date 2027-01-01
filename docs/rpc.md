@@ -154,6 +154,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_state" }`
 - `{ id?, type: "set_fast_mode", enabled: boolean }`
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
+- `{ id?, type: "set_paused", paused: boolean }`
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
@@ -728,6 +729,18 @@ Prompting `/loop` runs loop mode as in the interactive TUI: after every yield th
 - An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
 - A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
 - Goal continuation waits while a loop is on.
+
+### Pause every agent
+
+`set_paused` does what `/pause` does in the interactive TUI: with `paused: true`, no agent in the process (main, subagents, advisors) starts another model call or tool until `paused: false`. It aborts nothing, and what already started, such as a streaming reply or a long shell command, runs to its end. The response is `{ paused }`.
+
+- `get_state.paused` reports the pause, and every change is also sent as `{ type: "paused_changed", paused }`. Both are about this pause only, not the short holds omp takes itself, for example while it moves a session to another project.
+- It holds agent turns only. Side requests outside them, such as `/btw` questions, still call the model while paused.
+- A held turn still counts as streaming. `abort` ends it and leaves the pause on.
+- A prompt sent while paused is accepted, but its message enters the transcript only once its turn starts.
+- The command overtakes queued commands, so the resume always gets through. The pause ends with the process.
+- When the client disconnects or an extension shuts omp down while paused, omp ends the held turn instead of resuming it, then exits as usual: a running `bash` still finishes and answers first.
+- `resume` is something else: it continues an interrupted turn.
 
 ### `set_slow_mode` payload
 
@@ -1356,6 +1369,7 @@ Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
 while its command handler is waiting. `bash` also bypasses the serial queue and
 is tracked as background command work; its response may arrive out of order.
+`set_paused` bypasses it too, so a resume never waits behind a queued command.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
 

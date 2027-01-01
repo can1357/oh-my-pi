@@ -806,6 +806,8 @@ class SessionState:
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
     """Loop mode; null when off. `/loop` switches it."""
+    paused: bool = False
+    """The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1748,6 +1750,13 @@ class LoopUpdatedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class PausedChangedEvent:
+    """The user pause went on or off; the new value of `paused` in the session state."""
+    type: Literal["paused_changed"] = "paused_changed"
+    paused: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionInfoUpdateEvent:
     """A builtin slash command changed the session title."""
     type: Literal["session_info_update"] = "session_info_update"
@@ -2065,7 +2074,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | PausedChangedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -2494,6 +2503,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         compaction_boundaries=defaulted(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path, None),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
+        paused=defaulted(payload, "paused", decode_bool, path, False),
     )
 
 
@@ -3518,6 +3528,14 @@ def parse_loop_updated_event(value: object, path: str = "LoopUpdatedEvent") -> L
     )
 
 
+def parse_paused_changed_event(value: object, path: str = "PausedChangedEvent") -> PausedChangedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["paused_changed"]]', literal(frozenset({"paused_changed"}))), path)
+    return PausedChangedEvent(
+        paused=required(payload, "paused", decode_bool, path),
+    )
+
+
 def parse_session_info_update_event(value: object, path: str = "SessionInfoUpdateEvent") -> SessionInfoUpdateEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["session_info_update"]]', literal(frozenset({"session_info_update"}))), path)
@@ -3935,6 +3953,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
         "loop_updated": parse_loop_updated_event,
+        "paused_changed": parse_paused_changed_event,
         "rpc_frame_error": parse_rpc_frame_error_event,
         "agent_start": parse_rpc_agent_event,
         "agent_end": parse_rpc_agent_event,
@@ -4078,6 +4097,12 @@ class WireClient:
         params: dict[str, object] = {}
         params["enabled"] = enabled
         return required(expect_object(self._command("set_slow_mode", params), "set_slow_mode"), "enabled", decode_bool, "set_slow_mode")
+
+    def set_paused(self, paused: bool) -> bool:
+        """Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn."""
+        params: dict[str, object] = {}
+        params["paused"] = paused
+        return required(expect_object(self._command("set_paused", params), "set_paused"), "paused", decode_bool, "set_paused")
 
     def goal(self, op: GoalOp, *, objective: str | None = None, token_budget: int | None = None) -> GoalResult:
         """Read or change goal mode with the lifecycle of the interactive `/goal` command."""
@@ -4565,6 +4590,10 @@ class WireClient:
         """Subscribe to `loop_updated`: Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."""
         return self._listen("loop_updated", listener)
 
+    def on_paused_changed(self, listener: Callable[[PausedChangedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `paused_changed`: The user pause went on or off; the new value of `paused` in the session state."""
+        return self._listen("paused_changed", listener)
+
     def on_rpc_frame_error(self, listener: Callable[[RpcFrameErrorEvent], None]) -> Callable[[], None]:
         """Subscribe to `rpc_frame_error`: An event could not fit within the transport limits and was dropped."""
         return self._listen("rpc_frame_error", listener)
@@ -4864,6 +4893,7 @@ __all__ = [
     "OpenSessionResult",
     "OpenUrlUiRequest",
     "ParentIrc",
+    "PausedChangedEvent",
     "PromoteQueuedMessageResult",
     "PromptAck",
     "PromptError",
@@ -5076,6 +5106,7 @@ __all__ = [
     "parse_open_session_result",
     "parse_open_url_ui_request",
     "parse_parent_irc",
+    "parse_paused_changed_event",
     "parse_promote_queued_message_result",
     "parse_prompt_ack",
     "parse_prompt_error",

@@ -247,6 +247,13 @@ export const stateDefs = {
 		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
+		paused: absentAs(
+			doc(
+				"boolean",
+				"The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.",
+			),
+			false,
+		),
 	},
 
 	PublishedShellJob: {

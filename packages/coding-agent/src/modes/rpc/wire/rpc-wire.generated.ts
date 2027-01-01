@@ -635,6 +635,8 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */
 	loop?: LoopState | null;
+	/** The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end. */
+	paused?: boolean;
 }
 
 export interface PublishedShellJob {
@@ -1502,6 +1504,12 @@ export interface LoopUpdatedEvent {
 	loop: LoopState | null;
 }
 
+/** The user pause went on or off; the new value of `paused` in the session state. */
+export interface PausedChangedEvent {
+	type: "paused_changed";
+	paused: boolean;
+}
+
 /** A builtin slash command changed the session title. */
 export interface SessionInfoUpdateEvent {
 	type: "session_info_update";
@@ -1836,7 +1844,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | PausedChangedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1913,6 +1921,14 @@ export interface SetSlowModeParams {
 
 export interface SetSlowModeResult {
 	enabled: boolean;
+}
+
+export interface SetPausedParams {
+	paused: boolean;
+}
+
+export interface SetPausedResult {
+	paused: boolean;
 }
 
 export interface GoalParams {
@@ -2263,6 +2279,7 @@ export interface RpcWireCommands {
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
+	set_paused: { params: SetPausedParams; result: SetPausedResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };

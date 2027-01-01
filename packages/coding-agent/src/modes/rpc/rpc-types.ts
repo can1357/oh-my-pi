@@ -82,6 +82,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_state" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+	| { id?: string; type: "set_paused"; paused: boolean }
 	| {
 			id?: string;
 			type: "goal";
@@ -277,6 +278,8 @@ export interface RpcSessionState {
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */
 	loop: RpcLoopState | null;
+	/** The user pause is on (`set_paused`); omp's own short holds do not count. */
+	paused: boolean;
 }
 
 export interface RpcAvailableSlashCommand {
@@ -548,6 +551,7 @@ export type RpcResponse =
 			data: { enabled: boolean; active: boolean };
 	  }
 	| { id?: string; type: "response"; command: "set_slow_mode"; success: true; data: { enabled: boolean } }
+	| { id?: string; type: "response"; command: "set_paused"; success: true; data: { paused: boolean } }
 	| { id?: string; type: "response"; command: "goal"; success: true; data: RpcGoalResult }
 	| { id?: string; type: "response"; command: "set_ask_dialog"; success: true; data: { enabled: boolean } }
 	| {
@@ -793,6 +797,12 @@ export interface RpcBtwDeltaFrame {
 export interface RpcLoopUpdatedFrame {
 	type: "loop_updated";
 	loop: RpcLoopState | null;
+}
+
+/** The user pause went on or off. */
+export interface RpcPausedChangedFrame {
+	type: "paused_changed";
+	paused: boolean;
 }
 
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */

@@ -2941,6 +2941,8 @@ type SessionState struct {
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
 	Loop *LoopState `json:"loop"`
+	// The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.
+	Paused bool `json:"paused"`
 }
 
 func (v *SessionState) UnmarshalJSON(data []byte) error {
@@ -2992,6 +2994,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("compactionBoundaries", &out.CompactionBoundaries, `null`)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
+	d.defaulted("paused", &out.Paused, `false`)
 	if d.err != nil {
 		return d.err
 	}
@@ -6369,6 +6372,32 @@ func (v LoopUpdatedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"loop_updated"`, nil)
 }
 
+// The user pause went on or off; the new value of `paused` in the session state.
+type PausedChangedEvent struct {
+	Paused bool `json:"paused"`
+}
+
+func (v *PausedChangedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PausedChangedEvent", v.decodeFrom)
+}
+
+func (v *PausedChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PausedChangedEvent
+	d := fieldDecoder{raw: raw, owner: "PausedChangedEvent"}
+	d.constant("type", "paused_changed")
+	d.required("paused", &out.Paused)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v PausedChangedEvent) MarshalJSON() ([]byte, error) {
+	type plain PausedChangedEvent
+	return encodeObject(plain(v), `"type":"paused_changed"`, nil)
+}
+
 // A builtin slash command changed the session title.
 type SessionInfoUpdateEvent struct {
 	SessionID string  `json:"sessionId"`
@@ -7775,6 +7804,7 @@ func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
 func (LoopUpdatedEvent) isRpcNotification()             {}
+func (PausedChangedEvent) isRpcNotification()           {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7872,6 +7902,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
 	case "loop_updated":
 		value, err = decodeVariant[LoopUpdatedEvent](raw)
+	case "paused_changed":
+		value, err = decodeVariant[PausedChangedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7995,6 +8027,7 @@ func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
 func (LoopUpdatedEvent) isRpcServerFrame()             {}
+func (PausedChangedEvent) isRpcServerFrame()           {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -8102,6 +8135,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
 	case "loop_updated":
 		value, err = decodeVariant[LoopUpdatedEvent](raw)
+	case "paused_changed":
+		value, err = decodeVariant[PausedChangedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -8255,6 +8290,25 @@ func (v *SetSlowModeResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SetSlowModeResult
 	d := fieldDecoder{raw: raw, owner: "SetSlowModeResult"}
 	d.required("enabled", &out.Enabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetPausedResult struct {
+	Paused bool `json:"paused"`
+}
+
+func (v *SetPausedResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetPausedResult", v.decodeFrom)
+}
+
+func (v *SetPausedResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetPausedResult
+	d := fieldDecoder{raw: raw, owner: "SetPausedResult"}
+	d.required("paused", &out.Paused)
 	if d.err != nil {
 		return d.err
 	}
@@ -8999,6 +9053,18 @@ func (c Commands) SetSlowMode(ctx context.Context, p SetSlowModeCommand) (bool, 
 	var out SetSlowModeResult
 	err := c.call(ctx, "set_slow_mode", p, 0, &out)
 	return out.Enabled, err
+}
+
+// SetPausedCommand holds the parameters of "set_paused".
+type SetPausedCommand struct {
+	Paused bool `json:"paused"`
+}
+
+// SetPaused sends "set_paused": Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.
+func (c Commands) SetPaused(ctx context.Context, p SetPausedCommand) (bool, error) {
+	var out SetPausedResult
+	err := c.call(ctx, "set_paused", p, 0, &out)
+	return out.Paused, err
 }
 
 // GoalCommand holds the parameters of "goal".

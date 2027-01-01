@@ -197,6 +197,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_paused",
+				"doc": "Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.",
+				"params": "SetPausedParams",
+				"result": "SetPausedResult",
+				"nullable": false,
+				"unwrap": "paused",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "goal",
 				"doc": "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
 				"params": "GoalParams",
@@ -3162,6 +3173,11 @@
 					],
 					"description": "Loop mode; null when off. `/loop` switches it.",
 					"default": null
+				},
+				"paused": {
+					"type": "boolean",
+					"description": "The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.",
+					"default": false
 				}
 			},
 			"required": [
@@ -5904,6 +5920,22 @@
 			],
 			"description": "Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."
 		},
+		"PausedChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "paused_changed"
+				},
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"paused"
+			],
+			"description": "The user pause went on or off; the new value of `paused` in the session state."
+		},
 		"SessionInfoUpdateEvent": {
 			"type": "object",
 			"properties": {
@@ -7051,6 +7083,9 @@
 					"$ref": "#/$defs/LoopUpdatedEvent"
 				},
 				{
+					"$ref": "#/$defs/PausedChangedEvent"
+				},
+				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"
 				},
 				{
@@ -7277,6 +7312,28 @@
 			},
 			"required": [
 				"enabled"
+			]
+		},
+		"SetPausedParams": {
+			"type": "object",
+			"properties": {
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"paused"
+			]
+		},
+		"SetPausedResult": {
+			"type": "object",
+			"properties": {
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"paused"
 			]
 		},
 		"GoalParams": {

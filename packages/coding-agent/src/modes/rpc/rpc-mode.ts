@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
@@ -505,6 +505,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"live_connect",
 	"btw_cancel",
 	"abort_branch_summary",
+	"set_paused",
 ]);
 
 /**
@@ -525,6 +526,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * connected or recording, so they are backgrounded and their stop commands can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
+ * `set_paused` overtakes the queue, so a command waiting for a paused agent can never hold back the resume.
  * Response correlation is preserved via each command's `id`; ordering across
  * concurrent commands is not guaranteed and clients MUST match on `id`.
  *
@@ -1839,6 +1841,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
+	agentPauseGate.onUserPauseChange(paused => output({ type: "paused_changed", paused }));
+
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
 		onUpdate: loop => {
@@ -2922,6 +2926,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					compactionBoundaries: session.compactionBoundaries,
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
+					paused: agentPauseGate.userPaused,
 				};
 				return success(id, "get_state", state);
 			}
@@ -2947,6 +2952,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "set_slow_mode", "Slow mode is unavailable for the current model.");
 				}
 				return success(id, "set_slow_mode", { enabled: session.isSlowModeEnabled() });
+			}
+
+			case "set_paused": {
+				if (typeof command.paused !== "boolean") {
+					return error(id, "set_paused", "set_paused requires boolean paused");
+				}
+				if (command.paused) agentPauseGate.pause();
+				else agentPauseGate.resume();
+				return success(id, "set_paused", { paused: agentPauseGate.userPaused });
 			}
 
 			case "goal": {
