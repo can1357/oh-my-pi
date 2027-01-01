@@ -1870,6 +1870,103 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it("recovers from SSE with one full websocket request, then resumes image-free deltas", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: (socket, index) => (index === 0 ? failOnConnect(socket) : undefined),
+		});
+		const fetch = captureFetch();
+		using options = wsSession("ws-recover", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
+		const context = createCodexTestContext();
+		context.messages.push({
+			role: "user",
+			content: [{ type: "image", data: "AQIDBA==", mimeType: "image/png" }],
+			timestamp: start,
+		});
+		const { replies } = await runTurns(model, options, [context, "wait", "SSE only", "recover", "delta"], turn => {
+			clock.mockReturnValue(start + [0, 59_999, 60_000, 60_001, 60_002][turn]);
+			return turn === 2 ? { preferWebsockets: false } : {};
+		});
+		expect(replies.map(reply => reply.stopReason)).toEqual(["stop", "stop", "stop", "stop", "stop"]);
+		expect(fetch.requests).toHaveLength(3);
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("AQIDBA==");
+		expect(JSON.stringify(ws.requests[1]?.input)).not.toContain("AQIDBA==");
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketDisabled: false,
+			fallbackCount: 1,
+			canAppend: true,
+		});
+	});
+
+	it("does not retry a full upload when the recovery socket drops before its first event", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(
+			socket => {
+				socket.readyState = MockWebSocket.CLOSED;
+				socket.emit("close", { code: 1006 } as CloseEvent);
+			},
+			{ onConnect: (socket, index) => (index === 0 ? failOnConnect(socket) : undefined) },
+		);
+		const fetch = captureFetch();
+		using options = wsSession("ws-probe-drop", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		await runCodex(model, createCodexTestContext(), options);
+		clock.mockReturnValue(start + 60_000);
+		expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+		expect(ws.requests).toHaveLength(1);
+		expect(fetch.requests).toHaveLength(2);
+		expect(getOpenAICodexTransportDetails(model, options).fallbackCount).toBe(2);
+	});
+
+	it("limits repeated failures to one websocket probe per window and caps the wait at five minutes", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetch = captureFetch();
+		using options = wsSession("ws-persistent-failure", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		for (const [attempt, seconds] of [0, 60, 180, 420, 720, 1020].entries()) {
+			const boundary = start + seconds * 1000;
+			if (attempt > 0) {
+				clock.mockReturnValue(boundary - 1);
+				expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+				expect(ws.sockets).toHaveLength(attempt);
+			}
+			clock.mockReturnValue(boundary);
+			expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(attempt + 1);
+		}
+		expect(fetch.requests).toHaveLength(11);
+	});
+
+	it("backs off failed websocket probes and resets the delay after a successful turn", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: (socket, index) => (index === 2 || index === 4 ? undefined : failOnConnect(socket)),
+		});
+		const fetch = captureFetch();
+		using options = wsSession("ws-backoff", { fetch });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const turns = [0, 60_000, 120_000, 180_000, 240_000, 300_000];
+		for (const elapsed of turns) {
+			clock.mockReturnValue(start + elapsed);
+			expect((await runCodex(model, createCodexTestContext(), options)).stopReason).toBe("stop");
+		}
+		expect(ws.sockets).toHaveLength(5);
+		expect(fetch.requests).toHaveLength(4);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketDisabled: false,
+			fallbackCount: 3,
+			lastTransport: "websocket",
+		});
+	});
+
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,

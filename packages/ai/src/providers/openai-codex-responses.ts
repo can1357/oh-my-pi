@@ -120,6 +120,7 @@ import {
 	createCodexProviderSessionState,
 	getCodexProviderSessionState,
 	peekCodexProviderSessionState,
+	isCodexWebSocketCoolingDown,
 	resetCodexWebSocketAppendState,
 } from "./openai-codex-state";
 export { setCodexAttestationProvider } from "./openai-codex-attestation";
@@ -296,6 +297,8 @@ function resolveCodexSseMaxAttempts(value: number | undefined): number {
 	return Math.max(1, Math.trunc(value));
 }
 const CODEX_WEBSOCKET_CONNECT_TIMEOUT_MS = 10000;
+const CODEX_WEBSOCKET_FALLBACK_MS = 60_000;
+const CODEX_WEBSOCKET_MAX_FALLBACK_MS = 300_000;
 const CODEX_WEBSOCKET_PING_INTERVAL_MS = Number($env.PI_CODEX_WEBSOCKET_PING_INTERVAL_MS || 10_000);
 const CODEX_WEBSOCKET_PONG_TIMEOUT_MS = Number($env.PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS || 60_000);
 const CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY = Number($env.PI_CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY || 4096);
@@ -469,7 +472,8 @@ export interface OpenAICodexWebSocketDebugStats {
  */
 export type CodexWebSocketSessionState = {
 	sessionId: string;
-	disableWebsocket: boolean;
+	/** Back off repeated failures until a WebSocket turn completes. SSE turns never extend the deadline. */
+	websocketCooldownMs?: number;
 	lastRequest?: RequestBody;
 	/** Last completed response; an in-progress response cannot replace the retry baseline. */
 	lastResponseId?: string;
@@ -1369,7 +1373,8 @@ function acquireCodexTransportCursor(args: {
 				? getCodexWebSocketSessionState(sessionKey, transportSessionId, forkState)
 				: undefined;
 		if (websocketState && sharedWebsocketState) {
-			websocketState.disableWebsocket = sharedWebsocketState.disableWebsocket;
+			websocketState.websocketCooldownMs = sharedWebsocketState.websocketCooldownMs;
+			websocketState.lastFallbackAt = sharedWebsocketState.lastFallbackAt;
 			websocketState.modelsEtag = sharedWebsocketState.modelsEtag;
 		}
 		const metadataSession: CodexMetadataSessionState = shareLiveMetadata
@@ -1682,7 +1687,7 @@ async function openInitialCodexEventStream(
 }> {
 	const { transformedBody, websocketState } = requestContext;
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
-		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
+		const websocketRetryBudget = codexWebSocketRetryBudget(websocketState);
 		let websocketRetries = 0;
 		while (true) {
 			try {
@@ -1846,6 +1851,7 @@ async function* streamCodexCompactionEvents(
 				completed = true;
 				return;
 			}
+			if (!failure && websocketState) websocketState.websocketCooldownMs = undefined;
 			// Apply metadata only once the WebSocket attempt succeeded: a discarded
 			// attempt must not leak its `x-codex-turn-state` into the session.
 			for (const event of bufferedEvents) {
@@ -2066,7 +2072,7 @@ async function openCodexWebSocketTransport(
 				sentModelsEtagHeader: websocketHeaders.has(X_MODELS_ETAG_HEADER),
 				requestType: websocketRequest.type,
 				retry,
-				retryBudget: CODEX_WEBSOCKET_RETRY_BUDGET,
+				retryBudget: codexWebSocketRetryBudget(websocketState),
 			});
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
@@ -2884,6 +2890,7 @@ class CodexStreamProcessor {
 				// baseline, which no longer matches the transcript.
 				resetCodexWebSocketAppendState(state);
 			} else {
+				state.websocketCooldownMs = undefined;
 				// requestBodyForState is already a private copy and is not mutated after
 				// the request, so the append baseline takes ownership of it.
 				state.lastRequest = runtime.requestBodyForState;
@@ -3109,7 +3116,7 @@ class CodexStreamProcessor {
 		// hammer the endpoint with zero backoff.
 		this.runtime.resetAccumulators();
 		this.firstTokenTime = undefined;
-		if (this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET) {
+		if (this.runtime.websocketStreamRetries >= codexWebSocketRetryBudget(websocketState)) {
 			recordCodexWebSocketFailure(websocketState, true);
 			await this.#reopenSseStream(websocketState);
 			return true;
@@ -3258,16 +3265,15 @@ class CodexStreamProcessor {
 		const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
 			fatalWebSocketMessage.includes(pattern.toLowerCase()),
 		);
+		const retryBudget = codexWebSocketRetryBudget(state);
 		const activateFallback =
-			replayingBufferedOutputOverSse ||
-			isFatal ||
-			this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
+			replayingBufferedOutputOverSse || isFatal || this.runtime.websocketStreamRetries >= retryBudget;
 		recordCodexWebSocketFailure(state, activateFallback);
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket stream fallback", {
 				error: streamError.message,
 				retry: this.runtime.websocketStreamRetries,
-				retryBudget: CODEX_WEBSOCKET_RETRY_BUDGET,
+				retryBudget,
 				activated: activateFallback,
 				fatal: isFatal,
 				replayedBufferedOutput: replayingBufferedOutputOverSse,
@@ -3687,7 +3693,6 @@ function getCodexWebSocketSessionState(
 	if (existing) return existing;
 	const created: CodexWebSocketSessionState = {
 		sessionId,
-		disableWebsocket: false,
 		canAppend: false,
 		fallbackCount: 0,
 		prewarmed: false,
@@ -3701,21 +3706,26 @@ function getCodexWebSocketSessionState(
 	return created;
 }
 
+/** A recovery probe already replays the whole transcript. Never upload it repeatedly to a still-broken peer. */
+function codexWebSocketRetryBudget(state: CodexWebSocketSessionState): number {
+	return state.websocketCooldownMs === undefined ? CODEX_WEBSOCKET_RETRY_BUDGET : 0;
+}
+
 function recordCodexWebSocketFailure(state: CodexWebSocketSessionState, activateFallback: boolean): void {
 	resetCodexWebSocketAppendState(state);
 	// Never tear down a CONNECTING socket: it belongs to a concurrent caller's
 	// in-flight handshake (prewarm/request race); closing it would reject that
-	// caller with a fatal "websocket closed before open" and disable websockets
-	// for the whole session.
+	// caller with a fatal "websocket closed before open" and trigger fallback.
 	if (state.connection && !state.connection.isConnecting()) {
 		state.connection.close("fallback");
 		state.connection = undefined;
 	}
+	if (!activateFallback || isCodexWebSocketCoolingDown(state)) return;
 	state.lastFallbackAt = Date.now();
-	if (activateFallback && !state.disableWebsocket) {
-		state.disableWebsocket = true;
-		state.fallbackCount += 1;
-	}
+	state.websocketCooldownMs = state.websocketCooldownMs
+		? Math.min(state.websocketCooldownMs * 2, CODEX_WEBSOCKET_MAX_FALLBACK_MS)
+		: CODEX_WEBSOCKET_FALLBACK_MS;
+	state.fallbackCount += 1;
 }
 
 /**
@@ -3736,10 +3746,7 @@ function shouldUseCodexWebSocket(
 	state: CodexWebSocketSessionState | undefined,
 	preferWebsockets?: boolean,
 ): boolean {
-	// Explicitly disabled by the model or session state.
-	if (model.preferWebsockets === false) return false;
-	// Explicitly disabled by the session state.
-	if (!state || state.disableWebsocket) return false;
+	if (model.preferWebsockets === false || !state || isCodexWebSocketCoolingDown(state)) return false;
 	// Env val > Preference
 	const envVal = getOpenAICodexWebSocketEnvValue();
 	if (envVal !== undefined) return envVal;
