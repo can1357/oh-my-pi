@@ -13,6 +13,7 @@ import {
 	type UploadRoute,
 	UploadStaging,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/upload-files";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, Page } from "puppeteer-core";
 import { chromiumHost } from "../helpers/Ucodingagen3";
 import { rejectionOf } from "../helpers/rejection";
@@ -481,6 +482,94 @@ test("detaches a chooser session that attaches after the upload was cancelled", 
 	});
 	for (let turn = 0; turn < 5; turn++) await Promise.resolve();
 	expect(detached).toBe(true);
+});
+
+/** Just enough of a page, button handle and CDP session for a click that never opens a file chooser. */
+function chooserTestPage(options: { hangPress?: boolean; hangCleanup?: boolean; onMouseUp?: () => void }) {
+	const sent: Array<{ method: string; params: unknown }> = [];
+	let detachCount = 0;
+	const never = new Promise<never>(() => {});
+	const session = {
+		once: () => undefined,
+		send: (method: string, params?: unknown): Promise<unknown> => {
+			sent.push({ method, params });
+			const disable =
+				method === "Page.setInterceptFileChooserDialog" &&
+				(params as { enabled?: boolean } | undefined)?.enabled === false;
+			return options.hangCleanup && disable ? never : Promise.resolve();
+		},
+		detach: (): Promise<void> => {
+			detachCount++;
+			return options.hangCleanup ? never : Promise.resolve();
+		},
+	};
+	const watch = {
+		evaluate: async (fn: (state: unknown) => unknown) => String(fn).includes("delivered"),
+		dispose: async () => {},
+	};
+	const frame: { page: () => Page } = { page: () => page };
+	const page: Page = {
+		createCDPSession: async () => session,
+		mainFrame: () => frame,
+		frames: () => [frame],
+		mouse: {
+			move: async () => {},
+			down: () => (options.hangPress ? never : Promise.resolve()),
+			up: async () => {
+				options.onMouseUp?.();
+			},
+		},
+	} as unknown as Page;
+	let reads = 0;
+	const handle = {
+		frame,
+		boundingBox: async () => ({ x: 0, y: 0, width: 100, height: 30 }),
+		evaluate: async () => {
+			reads++;
+			if (reads === 1) return { tag: "BUTTON", type: "" };
+			if (reads === 2) return undefined;
+			return { ok: true, x: 10, y: 5 };
+		},
+		evaluateHandle: async () => watch,
+	} as unknown as ElementHandle;
+	return { page, handle, sent, detachCount: () => detachCount };
+}
+
+test("cell cancellation during the chooser wait aborts the upload and cleans up the chooser session", async () => {
+	const action = new AbortController();
+	const cell = new AbortController();
+	const { page, handle, sent, detachCount } = chooserTestPage({
+		onMouseUp: () => setTimeout(() => cell.abort(new Error("cell cancelled")), 10),
+	});
+	const file = path.join(tempDir, "cell-cancel.txt");
+	await Bun.write(file, "cancel");
+	const staging = new UploadStaging(path.join(tempDir, "cell-cancel-staging"));
+	const error = (await rejectionOf(
+		prepareElementUpload(page, handle, [file], "upload", "contents", staging, action.signal, cell.signal),
+	)) as Error;
+	expect(error.name).toBe("AbortError");
+	expect(sent).toContainEqual({ method: "Page.setInterceptFileChooserDialog", params: { enabled: false } });
+	expect(detachCount()).toBe(1);
+});
+
+test("an upload aborted on a stuck page does not wait for chooser cleanup before failing", async () => {
+	const action = new AbortController();
+	const cell = new AbortController();
+	const { page, handle, sent, detachCount } = chooserTestPage({ hangPress: true, hangCleanup: true });
+	setTimeout(() => action.abort(new Error("action deadline")), 60);
+	const file = path.join(tempDir, "stuck-cleanup.txt");
+	await Bun.write(file, "stuck");
+	const staging = new UploadStaging(path.join(tempDir, "stuck-cleanup-staging"));
+	const error = (await rejectionOf(
+		withTimeout(
+			prepareElementUpload(page, handle, [file], "upload", "contents", staging, action.signal, cell.signal),
+			2_000,
+			"Upload still waited on chooser cleanup after its action deadline",
+		),
+	)) as Error;
+	expect(error.name).toBe("AbortError");
+	expect(sent).toContainEqual({ method: "Page.setInterceptFileChooserDialog", params: { enabled: false } });
+	expect(detachCount()).toBe(1);
 });
 
 /** A page whose route check reads its token through `read`, counting the checks. */
