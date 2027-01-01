@@ -1140,7 +1140,8 @@ impl Shell {
 	/// Every live external this shell session holds, whether a run is in
 	/// flight or not: background jobs (`cmd &`, `nohup cmd &`) earlier runs
 	/// left running included. Each is unreaped while held, so its pid names
-	/// it. Empty once the session is gone.
+	/// it. Empty once the session is gone. Synchronous: waits for a program
+	/// being started, never for a running command.
 	#[napi]
 	pub fn held_processes(&self) -> Vec<HeldProcess> {
 		self
@@ -1219,8 +1220,8 @@ impl Shell {
 	/// `run`, in spawn order: foreground commands, pipeline stages, and `&`
 	/// jobs started by that run. Builtins run in-process and never appear.
 	/// Empty when no run is executing; children that outlive their run are no
-	/// longer reported once it returns. Synchronous and never waits on the
-	/// running command.
+	/// longer reported once it returns. Synchronous: waits for a program being
+	/// started, never for the running command.
 	#[napi]
 	pub fn pids(&self) -> Vec<i32> {
 		self.inner.pids()

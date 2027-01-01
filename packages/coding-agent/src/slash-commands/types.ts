@@ -110,12 +110,16 @@ export interface SlashCommandRuntime {
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
 	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
 	setPlanMode?: (enabled: boolean) => Promise<void>;
+	/** Ask again for the approval of the newest plan; settles once answered. Refusals throw; absent where the host cannot. */
+	reviewPlan?: () => Promise<void>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
 	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+	/** Dispatch `/tan` work with the submitted images, reporting the outcome itself; absent where the host runs no tans. */
+	runTanCommand?: (work: string) => Promise<void>;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
@@ -166,8 +170,14 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }
 
-/** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "loop" | "goal";
+/** Text-mode host features a builtin can depend on, named by the {@link SlashCommandRuntime} member that runs them. */
+export type SlashCommandHostFeature =
+	| "setPlanMode"
+	| "reviewPlan"
+	| "runLoopCommand"
+	| "runGoalCommand"
+	| "startGuidedGoal"
+	| "runTanCommand";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =
