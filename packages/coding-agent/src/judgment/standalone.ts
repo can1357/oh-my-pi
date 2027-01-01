@@ -5,6 +5,7 @@
  */
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
+import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { type ChainJudge, type JudgeDeps, resolveJudge, sharedJudgmentCache } from ".";
 
@@ -12,6 +13,8 @@ export interface StandaloneJudge {
 	judge: ChainJudge;
 	/** The project settings the judge was resolved from, for the command's own options. */
 	settings: Settings;
+	/** The auth store shared by the judge and the command's auxiliary models. */
+	authStorage: AuthStorage;
 	/** Another judge over the same registry, session, and cache that tries `leadModel` first. */
 	leadJudge(leadModel: string): ChainJudge;
 	/** Release the auth store; the judge must not be used afterwards. */
@@ -40,6 +43,7 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 		return {
 			judge: resolveJudge(deps),
 			settings,
+			authStorage,
 			leadJudge: leadModel => resolveJudge({ ...deps, leadModel }),
 			close: () => authStorage.close(),
 		};
