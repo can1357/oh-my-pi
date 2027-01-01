@@ -324,7 +324,7 @@ describe("speech role", () => {
 		]);
 	});
 
-	it("speaks on this device, with no other vendor, when the role cannot run", async () => {
+	it("speaks on this device first when the role cannot run", async () => {
 		mockLocalSpeech();
 		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
 		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
@@ -346,17 +346,17 @@ describe("speech role", () => {
 		expect(requests).toEqual([]);
 	});
 
-	it("falls back to the default model of the role's own provider only", async () => {
-		const local = mockLocalSpeech();
-		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
-		await auth.credentials.set("xai-oauth", [{ type: "api_key", key: "sk-oauth" }]);
-		registry = new ModelRegistry(auth);
-		local.mockRejectedValue(new Error("no local voice"));
-		// mp3 orders omp's cloud defaults before the on-device one.
-		const speak = run("speak", { text: "Hi", format: "mp3" }, roles({ speech: "xai/retired-tts" }));
-		await expect(speak).rejects.toThrow();
-		expect(requests).toHaveLength(1);
-	});
+	it.each(["anthropic/claude-sonnet-4-5", "@task", "openai/retired-tts"])(
+		"tries the default cloud model first for mp3 when the role %s names no speech model",
+		async speech => {
+			const local = mockLocalSpeech();
+			await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
+			registry = new ModelRegistry(auth);
+			await run("speak", { text: "Hi", format: "mp3" }, roles({ speech }));
+			expect(requests.map(url => new URL(url).hostname)).toEqual(["api.x.ai"]);
+			expect(local).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("does not run a second model after a job was sent, even a configured one", async () => {
 		const local = mockLocalSpeech();

@@ -358,7 +358,7 @@ pi.registerProvider("studio-voice", {
 ```
 
 - `capabilities.formats` lists what it can return, its default first. `options` names what it reads out of `voice`, `language`, `speed`, `sampleRate`, `bitRate` and `instructions`; omp drops the rest and tells the agent. `maxChars` caps the text of one request.
-- After an error with a numeric `status`, the next model the `speech` role allows is tried, even if the provider billed the failed request; 401 first refreshes the key. An error without `status` ends the request.
+- After an error with a numeric `status`, the next model of the `speech` role, its fallback chain or the built-in defaults is tried, even if the provider billed the failed request; 401 first refreshes the key. An error without `status` ends the request.
 - Only `media.speech.speak` uses this hook.
 
 #### Lending credentials

@@ -43,10 +43,10 @@ function mediaKind(op: string): MediaKind {
 }
 
 /** Providers `role` names, except by entries to `skip`: a default model there bills an account the user chose for the role. */
-export function roleProviders(role: string, settings: Settings, skip?: (id: string) => boolean): Set<string> {
+export function roleProviders(role: string, settings: Settings, skip: (id: string) => boolean): Set<string> {
 	const providers = new Set<string>();
 	for (const selector of roleSelectors(role, settings)) {
-		if (skip?.(selector)) continue;
+		if (skip(selector)) continue;
 		const slash = selector.indexOf("/");
 		if (normalizeHostedModelId(selector).startsWith("fal/")) providers.add(STENCIL_PROVIDER);
 		else if (slash > 0) providers.add(selector.slice(0, slash));

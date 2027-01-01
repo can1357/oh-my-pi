@@ -21,7 +21,7 @@ import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
-import { resolveModelRoleValue, resolveRoleChain, type RoleChainCandidate } from "../../config/model-resolver";
+import { resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { settings as defaultSettings, type Settings } from "../../config/settings";
 import { cfgRetryFallbackChains } from "../../session/settings";
@@ -60,7 +60,7 @@ import {
 	snapToNumericEnum,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { type MediaRoute, resolveMediaRoute, roleProviders, roleRoutes } from "./role-routing";
+import { type MediaRoute, resolveMediaRoute, roleRoutes } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
@@ -3138,8 +3138,9 @@ function selectTarget(
 }
 
 /**
- * What to try for a request, best first: only an explicit `selector`, else every entry of the role and its fallback
- * chain, then `defaults`. `refusal` is why a job model among the entries cannot run.
+ * What to try for a request, best first: only an explicit `selector`, else `defaults`, which follow the role and its
+ * fallback chain among the catalog models. When those name a job model or an extension's voice, every entry comes
+ * first. `refusal` is why a job model among the entries cannot run.
  */
 function chooseTargets(
 	selector: string | undefined,
@@ -3161,6 +3162,11 @@ function chooseTargets(
 	}
 	const role = action === "speak" ? "speech" : "dictation";
 	const { routes, refusal } = roleRoutes(op, available, routeCtx);
+	const beyondCatalog = routes.some(
+		({ kind, model }) =>
+			kind !== "catalog" || ctx.modelRegistry.getProviderSpeech(model.slice(0, model.indexOf("/"))) !== undefined,
+	);
+	if (!refusal && !beyondCatalog) return { targets: defaults() };
 	// The fallback chain of an unset role follows the default model it is a fallback for, even when it lists that model.
 	if (routes.length > 0 && !settingsInstance.getModelRole(role)?.trim()) {
 		routes.unshift({ kind: "catalog", model: formatModelRoleAlias(role) });
@@ -3177,22 +3183,6 @@ function chooseTargets(
 	}
 	const others = defaults().filter(target => !listed.has(targetLabel(target)));
 	return { targets: [...listed.values(), ...others], refusal };
-}
-
-/**
- * Chain entries that may run. Once the user sets the role, omp's own defaults stand in for it only on this device or
- * at a provider the role names: another one would bill an account the user did not choose.
- */
-function configuredCandidates(
-	role: "speech" | "dictation",
-	settingsInstance: Settings,
-	candidates: RoleChainCandidate[],
-): RoleChainCandidate[] {
-	if (!settingsInstance.getModelRole(role)?.trim()) return candidates;
-	const providers = roleProviders(role, settingsInstance);
-	// A selector without a provider names the one it resolved to.
-	for (const { explicit, model } of candidates) if (explicit) providers.add(model.provider);
-	return candidates.filter(({ model }) => model.api === "local-inference" || providers.has(model.provider));
 }
 
 function noTargetError(role: "speech" | "dictation", settingsInstance: Settings): ToolError {
@@ -3218,11 +3208,9 @@ function defaultSpeakTargets(
 		!parsedLanguage.auto &&
 		parsedLanguage.code !== undefined &&
 		parsedLanguage.code !== "en";
-	let models = configuredCandidates(
-		"speech",
-		settingsInstance,
-		resolveSpeechCandidates(settingsInstance, ctx.modelRegistry, wantsMp3),
-	).map(candidate => candidate.model);
+	let models = resolveSpeechCandidates(settingsInstance, ctx.modelRegistry, wantsMp3).map(
+		candidate => candidate.model,
+	);
 	if (!explicit && (wantsMp3 || wantsNonEnglish)) {
 		models = [
 			...models.filter(model => model.api !== "local-inference"),
@@ -3255,8 +3243,7 @@ function defaultTranscribeTargets(
 	const hostedStt = hostedAllowed(available, ["stt"], ctx);
 	if (explicit) {
 		const explicitTargets: SpeechTarget[] = [];
-		const chain = resolveRoleChain("dictation", settingsInstance, pool);
-		for (const { model } of configuredCandidates("dictation", settingsInstance, chain)) {
+		for (const { model } of resolveRoleChain("dictation", settingsInstance, pool)) {
 			if (offline && model.provider !== ctx.model?.provider) continue;
 			if (model.provider === STENCIL_PROVIDER && model.id.startsWith("fal/")) {
 				if (hostedStt) explicitTargets.push({ kind: "hosted", id: model.id });
