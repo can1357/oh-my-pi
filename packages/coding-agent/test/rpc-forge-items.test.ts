@@ -17,7 +17,9 @@ const row = (number: number, title: string, updatedAt: string, extra: object = {
 
 const REPO_VIEW = `"repo view") echo https://github.com/owner/repo ;;`;
 const fail = (message: string) => `echo "${message}" >&2; exit 1`;
-const GH_SIGNED_OUT = fail("gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.");
+const GH_SIGNED_OUT = fail("To get started with GitHub CLI, please run:  gh auth login");
+/** What `gh` prints instead when `CI` is set. */
+const GH_SIGNED_OUT_IN_CI = fail("gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.");
 /** What the real CLIs print when an environment variable names a host that no remote is on. */
 const GH_HOST_MISMATCH = fail(
 	"none of the git remotes configured for this repository correspond to the GH_HOST environment variable. Try adding a matching remote or unsetting the variable",
@@ -134,6 +136,7 @@ describe.skipIf(process.platform === "win32")("RPC get_forge_items", () => {
 	}, 30_000);
 
 	test("lists GitLab merge requests and issues when no remote is on GitHub", async () => {
+		git("remote", "set-url", "origin", "https://gitlab.com/group/sub/project.git");
 		await fakeCli("gh", GH_UNKNOWN_HOST);
 		const item = (iid: number, state: string, updated_at: string, extra: object = {}) => ({
 			iid,
@@ -185,6 +188,7 @@ esac`,
 	/** `gh` and `glab` are script bodies; `undefined` leaves the CLI out. */
 	test.each([
 		["a signed-out gh on GitHub", GITHUB, GH_SIGNED_OUT, GLAB_UNKNOWN_HOST, "signed_out", "gh auth login"],
+		["a gh without a token in CI", GITHUB, GH_SIGNED_OUT_IN_CI, undefined, "signed_out", "set the GH_TOKEN"],
 		["a wrong GH_HOST on GitHub without glab", GITHUB, GH_HOST_MISMATCH, undefined, "no_repository", "GH_HOST"],
 		["a missing glab on GitLab with a signed-out gh", GITLAB, GH_SIGNED_OUT, undefined, "cli_missing", "(glab)"],
 		[
