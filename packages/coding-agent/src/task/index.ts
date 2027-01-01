@@ -1774,11 +1774,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						singleResult.error !== undefined;
 					progress.status = singleResult?.aborted ? "aborted" : resultFailed ? "failed" : "completed";
 					progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - startedAt);
-					progress.tokens = singleResult?.tokens ?? 0;
-					progress.requests = singleResult?.requests ?? 0;
-					progress.contextTokens = singleResult?.contextTokens;
-					progress.contextWindow = singleResult?.contextWindow;
-					progress.cost = singleResult?.usage?.cost.total ?? 0;
+					// Preserve live-accumulated counters when a task fails without a final result (e.g. results: []).
+					if (singleResult) {
+						progress.tokens = singleResult.tokens;
+						progress.requests = singleResult.requests;
+						progress.contextTokens = singleResult.contextTokens ?? progress.contextTokens;
+						progress.contextWindow = singleResult.contextWindow ?? progress.contextWindow;
+						progress.cost = singleResult.usage?.cost.total ?? progress.cost;
+					}
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.retryState = undefined;

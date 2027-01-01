@@ -23,8 +23,11 @@ function finiteNumber(value: unknown): number | undefined {
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
+	// `agentProgress()` matches `agentId` in a shared batch array and falls back to the first entry.
 	const progress = job.type === "task" ? agentProgress(job.latestDetails, job.agentId ?? job.id) : undefined;
 	const completionPercent = job.status === "running" ? finiteNumber(progress?.completionPercent) : undefined;
+	// `tokens` is initialized to 0 on task spawns and gates `usage`: if it is missing or non-finite,
+	// omit `usage` instead of synthesizing a partial record without a total token counter.
 	const tokens = finiteNumber(progress?.tokens);
 	const contextTokens = finiteNumber(progress?.contextTokens);
 	const contextWindow = finiteNumber(progress?.contextWindow);

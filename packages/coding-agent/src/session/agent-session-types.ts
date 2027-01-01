@@ -94,7 +94,11 @@ export interface AgentSessionDisposeOptions {
 
 /** Listener notified when command metadata changes. */
 export type CommandMetadataChangedListener = () => void | Promise<void>;
-/** Token, context-window, and cost counters from a task job's progress record. */
+/**
+ * Token, context-window, and cost counters from a task job's progress record.
+ * `agentProgress()` matches `agentId` inside a shared batch `progress` array and
+ * falls back to the first entry when a job reports only its own spawn.
+ */
 export interface AsyncJobUsage {
 	/** Cumulative input + output + cacheWrite tokens across turns (excludes cacheRead). */
 	tokens: number;
@@ -122,7 +126,8 @@ export type AsyncJobSnapshotItem = Pick<
 	completionPercent?: number;
 	/**
 	 * Latest usage counters reported by a task job's subagent progress record.
-	 * Retained on recently settled jobs; omitted for non-task jobs or when `tokens` is absent.
+	 * Retained on recently settled jobs (including tasks that fail without a final result).
+	 * Omitted for non-task jobs or when `tokens` is missing or non-finite.
 	 */
 	usage?: AsyncJobUsage;
 };
