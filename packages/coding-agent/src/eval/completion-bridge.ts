@@ -19,13 +19,14 @@ import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
+import { getRoleInfo } from "../config/model-roles";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	extractExplicitThinkingSelector,
@@ -43,6 +44,7 @@ import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { Semaphore } from "../task/parallel";
 import { registerLocalInferenceApi } from "../tiny/local-inference-api";
+import { COMPLETION_MAX_NEW_TOKENS } from "../tiny/title-client";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import {
@@ -220,15 +222,18 @@ function completionModelLookup(session: ToolSession, registry: ModelRegistry, ro
 	const provider = offline ? session.getActiveModel?.()?.provider : undefined;
 	if (offline && !provider) return { getAvailable: () => [] };
 
-	// These text roles also accept tiny models. Keep the same pool for retries.
-	if (role === "tiny" || role === "memory") {
-		const models = provider
-			? providerRoleCandidatePool(role, session.settings, registry, provider)
-			: roleCandidatePool(role, session.settings, registry);
-		return { getAvailable: () => models };
-	}
-	if (!provider) return registry;
-	const models = registry.getAvailableForProviders(new Set([provider]));
+	if (!role && !provider) return registry;
+	const available = provider
+		? registry.getAvailableForProviders(new Set([provider]), role ? "all" : "chat")
+		: registry.getAvailable("all");
+	if (!role) return { getAvailable: () => available };
+
+	// Keep chat candidates and admit role-compatible tiny models, never native runners such as judges.
+	const { accepts } = getRoleInfo(role, session.settings);
+	const models = available.filter(model => {
+		const kind = modelKind(model);
+		return kind === "chat" || (kind === "tiny" && accepts(model));
+	});
 	return { getAvailable: () => models };
 }
 
@@ -526,7 +531,8 @@ async function executeCompletion(
 				continue;
 			}
 			// Standalone EvalTool callers don't go through CLI or createAgentSession setup.
-			if (model.api === "local-inference" && !getCustomApi(model.api)) registerLocalInferenceApi();
+			const local = model.api === "local-inference";
+			if (local && !getCustomApi(model.api)) registerLocalInferenceApi();
 			if (index > 0) retriesUsed += 1;
 			response = await instrumentedCompleteSimple(
 				model,
@@ -538,6 +544,7 @@ async function executeCompletion(
 				{
 					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
+					...(local && { maxTokens: COMPLETION_MAX_NEW_TOKENS }),
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
@@ -646,6 +653,11 @@ export async function runEvalCompletion(
 		}
 		if (roleRequested) {
 			const name = role ?? splitThinkingSuffix(requested.slice(1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+			if (schema && role) {
+				throw new ToolError(
+					`completion() structured output requires an available chat model in modelRoles.${role}.`,
+				);
+			}
 			throw new ToolError(
 				`completion() could not resolve model role "${name}". Configure modelRoles.${name} with a model that is available.`,
 			);

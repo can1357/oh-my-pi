@@ -864,23 +864,45 @@ describe("runEvalCompletion model roles", () => {
 		const tiny = getBundledModel("local", "lfm2.5-230m")!;
 		const session = makeSession({ available: [tiny] });
 		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
-		vi.spyOn(tinyModelClient, "chat").mockResolvedValue("Local title");
+		const chat = vi.spyOn(tinyModelClient, "chat").mockResolvedValue("Local title");
 
 		const result = await complete(session, { model: "@tiny" });
 
 		expect(result.text).toBe("Local title");
 		expect(result.details.model).toBe("local/lfm2.5-230m");
+		expect(chat.mock.calls[0]?.[2]?.maxTokens).toBe(1024);
 	});
 
-	it.each(["tiny", "memory"])("uses the first eligible text model for @%s", async role => {
+	it.each(["tiny", "memory", "judge"])("uses the first eligible text model for @%s", async role => {
 		const spy = mockCompletions(0);
 		const tiny = getBundledModel("local", "lfm2.5-230m")!;
 		const speech = getBundledModel("local", "phonon-31m")!;
-		const session = makeSession({ available: [speech, tiny, FAST_1] });
-		session.settings.setModelRole(role, "local/phonon-31m,local/lfm2.5-230m,p/fast1");
+		const judge = getBundledModel("typesafe", "jev-1.14.0")!;
+		const session = makeSession({ available: [speech, judge, tiny, FAST_1] });
+		session.settings.setModelRole(role, "local/phonon-31m,typesafe/jev-1.14.0,local/lfm2.5-230m,p/fast1");
 
 		await complete(session, { model: `@${role}` });
 		expect(calledIds(spy)).toEqual([tiny.id]);
+	});
+
+	it("does not offer tiny models to chat-only roles", async () => {
+		const spy = mockCompletions(0);
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = roleSession([tiny, FAST_1], "local/lfm2.5-230m,p/fast1");
+
+		await complete(session, { model: "@fastrole" });
+		expect(calledIds(spy)).toEqual([FAST_1.id]);
+		expect(spy.mock.calls[0]?.[2]).not.toHaveProperty("maxTokens");
+	});
+
+	it("explains why a tiny-only role cannot return structured output", async () => {
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = makeSession({ available: [tiny] });
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
+
+		await expect(complete(session, { model: "@tiny", schema: { type: "object" } })).rejects.toThrow(
+			"structured output requires an available chat model in modelRoles.tiny",
+		);
 	});
 
 	it("keeps structured @tiny requests on the configured chat model that receives the schema", async () => {
@@ -912,6 +934,7 @@ describe("runEvalCompletion model roles", () => {
 
 		await complete(session, { model: "@tiny" });
 		expect(calledIds(spy)).toEqual([tiny.id, backup.id]);
+		expect(spy.mock.calls[1]?.[2]?.maxTokens).toBe(1024);
 	});
 
 	it("resolves the configured first available model and calls completeSimple with that model", async () => {
