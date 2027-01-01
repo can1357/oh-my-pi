@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
+import { AgentHub } from "../../../../src/ui/overlays/pickers/agent-hub";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelBrowserSource } from "../../../../src/modes/view-model/overlays/model-browser";
@@ -109,6 +110,26 @@ async function showHub(host: AgentsHubDeps) {
 	await hub.reload();
 	return { ui, reload: () => hub.reload(), [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 }
+
+test("native /agents and /hub open under different titles", async () => {
+	await using settings = await showHub(deps("normal"));
+	await using hub = await nativeShell();
+	hub.shell.overlays.show(() => (
+		<AgentHub
+			registry={{ list: () => [], get: () => undefined, onChange: () => () => {} }}
+			observers={{ getSessions: () => [], getSession: () => undefined, onChange: () => () => {} }}
+			activity={{ setLive: () => {}, sync: async () => {}, query: () => [], recent: () => [] }}
+			irc={{ unreadCount: () => 0 }}
+			lifecycle={() => ({ ensureLive: async () => {}, release: async () => false })}
+			loadPersisted={async () => {}}
+			hubKeys={[]}
+			rows={() => 30}
+			onDone={() => {}}
+		/>
+	));
+	expect(settings.ui.node("picker").p.title).toBe("Agent settings");
+	expect(hub.node("picker").p.title).toBe("Agents");
+});
 
 test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
 	const changed: string[] = [];
