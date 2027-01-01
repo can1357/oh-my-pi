@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
@@ -7,13 +8,17 @@ import { loginSnowflake, refreshSnowflakeToken } from "@oh-my-pi/pi-ai/registry/
 import type { OAuthController, OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { normalizeSnowflakeAccountUrl } from "@oh-my-pi/pi-ai/registry/snowflake";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, ProviderSessionState, Tool } from "@oh-my-pi/pi-ai/types";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { sse, textEvents } from "./fixtures/openai-responses-server";
 import { withEnv } from "./helpers";
 
 const ACCOUNT = "https://myorg-acct.snowflakecomputing.com";
 const CLAUDE = getBundledModel<"anthropic-messages">("snowflake", "claude-sonnet-4-6");
 const OPENAI = getBundledModel<"openai-completions">("snowflake", "openai-gpt-5.1");
+const RESPONSES = getBundledModel<"openai-responses">("snowflake", "openai-gpt-6.2-sol");
+const READ: Tool = { name: "read", description: "Read a file", parameters: type({ path: "string" }) };
 const CONTEXT: Context = {
 	systemPrompt: ["Answer concisely."],
 	messages: [{ role: "user", content: "Say hello", timestamp: 0 }],
@@ -79,6 +84,57 @@ describe("Snowflake Cortex requests", () => {
 			expect(captured.url).toBe(`${ACCOUNT}/api/v2/cortex/v1/messages`);
 			expect(captured.headers?.get("authorization")).toBe("Bearer tok");
 			expect(captured.headers?.get("x-api-key")).toBeNull();
+		});
+	});
+
+	test("Responses rows send Bearer auth to /responses with function tools only and no stored session", async () => {
+		await withEnv({ SNOWFLAKE_PAT: "pat", SNOWFLAKE_ACCOUNT: "myorg-acct" }, async () => {
+			const captured: CapturedRequest = {};
+			await stream(
+				RESPONSES,
+				{ ...CONTEXT, tools: [READ] },
+				{ apiKey: "pat", maxTokens: 1024, reasoning: Effort.High, fetch: captureRequest(captured) },
+			).result();
+			expect(captured.url).toBe(`${ACCOUNT}/api/v2/cortex/v1/responses`);
+			expect(captured.headers?.get("authorization")).toBe("Bearer pat");
+			const body = JSON.parse(captured.body!);
+			expect(body.reasoning?.effort).toBe("high");
+			expect(body.store).not.toBe(true);
+			expect(body).not.toHaveProperty("previous_response_id");
+			expect(Array.isArray(body.tools)).toBe(true);
+			expect(body.tools.length).toBeGreaterThan(0);
+			expect(body.tools.every((spec: { type?: string }) => spec.type === "function")).toBe(true);
+		});
+	});
+
+	test("a mid-session effort change goes on the request, not as a configuration_update item", async () => {
+		await withEnv({ SNOWFLAKE_PAT: "pat", SNOWFLAKE_ACCOUNT: "myorg-acct" }, async () => {
+			const context: Context = { ...CONTEXT, messages: [{ role: "user", content: "Say hello", timestamp: 0 }] };
+			const states = new Map<string, ProviderSessionState>();
+			const captured: CapturedRequest[] = [];
+			const turn = (reasoning: Effort, responseId: string) => {
+				const turnCapture: CapturedRequest = {};
+				captured.push(turnCapture);
+				return stream(RESPONSES, context, {
+					apiKey: "pat",
+					maxTokens: 1024,
+					reasoning,
+					sessionId: "sess-1",
+					providerSessionState: states,
+					fetch: captureRequest(turnCapture, () => sse(textEvents("ok", responseId))),
+				}).result();
+			};
+			context.messages.push(await turn(Effort.Low, "resp_1"), {
+				role: "user",
+				content: "again",
+				timestamp: 2,
+			});
+			await turn(Effort.High, "resp_2");
+
+			const second = JSON.parse(captured[1].body!);
+			expect(second.reasoning?.effort).toBe("high");
+			const input = (second.input ?? []) as Array<{ type?: string }>;
+			expect(input.filter(item => item.type === "configuration_update")).toEqual([]);
 		});
 	});
 

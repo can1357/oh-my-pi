@@ -1,8 +1,10 @@
 // Documented account-billed Cortex REST API, not verified CoCo-subscription usage.
 // Model IDs and compatibility: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api
-// Output is capped at the Cortex REST API's documented 16,384-token maximum (rate-limit table;
-// newer models absent from that table are assumed to share it). Context windows are conservative
-// AI_COMPLETE configured ceilings, not verified REST maxima:
+// The rate-limit table documents a 16,384-token output maximum, but `/messages` does not
+// enforce it: on 2026-12-30 every Claude row accepted the max-tokens below and answered 400
+// one token above it, naming that value as the maximum. GPT-5.2 and older keep the documented
+// cap; GPT-5.4 and later are missing from the table and are assumed to share it. Context windows
+// are conservative AI_COMPLETE configured ceilings, not verified REST maxima:
 // https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#label-cortex-rest-api-rate-limits
 // https://docs.snowflake.com/en/user-guide/snowflake-cortex/aisql-regional-availability
 // USD per million tokens estimates: Consumption Table 6(b) AI Credits x $2.00
@@ -20,61 +22,151 @@ provider "snowflake" {
 			reasoning #true
 			input "text" "image"
 			cost input=4 output=20 cache-write=5 cache-read=0.2
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
+		}
+		model "claude-sonnet-5-5" name="Claude Sonnet 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-write=2.5 cache-read=0.1
+			limits context=1000000 max-tokens=128000
+		}
+		model "claude-haiku-5-5" name="Claude Haiku 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-write=0.126 cache-read=0.01
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-opus-5" name="Claude Opus 5" {
 			reasoning #true
 			input "text" "image"
 			cost input=5 output=25 cache-write=6.25 cache-read=0.5
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-opus-4-8" name="Claude Opus 4.8" {
 			reasoning #true
 			input "text" "image"
 			cost input=5 output=25 cache-write=6.25 cache-read=0.5
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-opus-4-7" name="Claude Opus 4.7" {
 			reasoning #true
 			input "text" "image"
 			cost input=5 output=25 cache-write=6.25 cache-read=0.5
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-opus-4-6" name="Claude Opus 4.6" {
 			reasoning #true
 			input "text" "image"
 			cost input=5 output=25 cache-write=6.25 cache-read=0.5
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-opus-4-5" name="Claude Opus 4.5" {
 			reasoning #true
 			input "text" "image"
 			cost input=5 output=25 cache-write=6.25 cache-read=0.5
-			limits context=200000 max-tokens=16384
+			limits context=200000 max-tokens=64000
 		}
 		model "claude-sonnet-5" name="Claude Sonnet 5" {
 			reasoning #true
 			input "text" "image"
 			cost input=2 output=10 cache-write=2.5 cache-read=0.2
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-sonnet-4-6" name="Claude Sonnet 4.6" {
 			reasoning #true
 			input "text" "image"
 			cost input=3 output=15 cache-write=3.75 cache-read=0.3
-			limits context=1000000 max-tokens=16384
+			limits context=1000000 max-tokens=128000
 		}
 		model "claude-sonnet-4-5" name="Claude Sonnet 4.5" {
 			reasoning #true
 			input "text" "image"
 			cost input=3 output=15 cache-write=3.75 cache-read=0.3
-			limits context=200000 max-tokens=16384
+			limits context=200000 max-tokens=64000
 		}
 		model "claude-haiku-4-5" name="Claude Haiku 4.5" {
 			reasoning #true
 			input "text" "image"
 			cost input=1 output=5 cache-write=1.25 cache-read=0.1
-			limits context=200000 max-tokens=16384
+			limits context=200000 max-tokens=64000
+		}
+		model "openai-gpt-6.3-astra" name="GPT-6.3 Astra" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=8 output=40 cache-write=10 cache-read=0.4
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6.2-astra" name="GPT-6.2 Astra" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=8 output=40 cache-write=10 cache-read=0.4
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6.2-sol" name="GPT-6.2 Sol" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-write=2.5 cache-read=0.1
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6.1-sol" name="GPT-6.1 Sol" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-write=2.5 cache-read=0.1
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6.1-terra" name="GPT-6.1 Terra" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=1 output=5 cache-write=1.25 cache-read=0.05
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6-astra" name="GPT-6 Astra" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=10 output=50 cache-write=12.5 cache-read=1
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6-sol" name="GPT-6 Sol" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-write=2.5 cache-read=0.2
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-6-luna" name="GPT-6 Luna" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-write=0.126 cache-read=0.01
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-5.6-sol" name="GPT-5.6 Sol" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=5 output=30 cache-write=6.25 cache-read=0.5
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-5.6-terra" name="GPT-5.6 Terra" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=12 cache-write=2.5 cache-read=0.2
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-5.6-luna" name="GPT-5.6 Luna" api="openai-responses" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.2 output=1.2 cache-write=0.25 cache-read=0.02
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-5.4" name="GPT-5.4" api="openai-completions" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=2.5 output=15 cache-write=0 cache-read=0.25
+			limits context=1050000 max-tokens=16384
+		}
+		model "openai-gpt-5.2" name="GPT-5.2" api="openai-completions" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.75 output=14 cache-write=0 cache-read=0.18
+			limits context=272000 max-tokens=16384
 		}
 		model "openai-gpt-5.1" name="GPT-5.1" api="openai-completions" base-url="https://snowflake-account.invalid/api/v2/cortex/v1" {
 			reasoning #true
@@ -108,6 +200,53 @@ provider "snowflake" {
 		}
 	}
 
+	// Not seeded: Grok, Kimi, GLM, DeepSeek, Llama and Mistral (the Cortex
+	// compatibility chart lists `tools` as an error for them, so none can drive
+	// omp's agent loop); Fable and `openai-gpt-5.5` (private preview only);
+	// GPT-5.4 mini/nano (priced in Table 6(b) but not listed for Cortex
+	// Inference); Gemini (not served on Cortex Inference); `claude-opus-5-6` and
+	// `claude-sonnet-5-6` (announced for Cortex AI and priced, but on 2026-12-30
+	// absent from the model docs and SHOW CORTEX BASE MODELS, and `/messages`
+	// answered 403 as it does for an unknown id).
+	//
+	// GPT-5.6 and later follow Snowflake's docs and are not live-tested: Snowflake
+	// enables them per account, and the 2026-12-30 test account got "not eligible
+	// for this model" (5.6 to 6.1) or "Model not authorized" (6.2 and 6.3).
+	// https://docs.snowflake.com/en/user-guide/snowflake-cortex/model-availability
+	//
+	// Snowflake's Responses endpoint rejects `configuration_update` items, which
+	// omp sends to change reasoning effort mid-session (#19188), and accepts only
+	// `type: "function"` tools, so hosted image generation has no target here.
+	// Its documented `reasoning.effort` values are `none` and `minimal` to `high`, so
+	// the OpenAI lineage's `xhigh` and `max` stay off until someone can test them.
+	models "openai-gpt-5.6-*" "openai-gpt-6*" {
+		supports-configuration-update #false
+		reasoning-disable-mode "none-effort"
+		hosted-image #false
+		image-model #false
+		web-search #false
+		thinking-efforts "low" "medium" "high"
+		// Snowflake publishes the long-context ratios (2x input, 1.5x output)
+		// without a threshold; 272K is OpenAI's published breakpoint.
+		long-context-cost {
+			input-threshold 272000
+			multiplier 2.0
+			output-multiplier 1.5
+		}
+	}
+	// GPT-5.4 runs on Azure, which `/responses` refuses ("not supported via this
+	// provider"); `/chat/completions` takes its tools at every effort (2026-12-30).
+	models "openai-gpt-5.4" {
+		long-context-cost {
+			input-threshold 272000
+			multiplier 2.0
+			output-multiplier 1.5
+		}
+	}
+	// Both accept `none` with tools and then bill no reasoning tokens (2026-12-30).
+	models "openai-gpt-5.2" "openai-gpt-5.4" {
+		reasoning-disable-mode "none-effort"
+	}
 	// Claude thinking modes and effort ladders come from the Anthropic lineage rules
 	// (classes/anthropic.kdl). Live Cortex probes matched them: Opus 4.7+/Sonnet 5
 	// accept xhigh and max; Opus 4.6 and Sonnet 4.6 reject xhigh.
@@ -121,6 +260,11 @@ provider "snowflake" {
 		request-body-byte-limit 20971520
 		supports-eager-tool-input-streaming #false
 		supports-long-cache-retention #false
+		// `/messages` rejects `web_search_20250305` as an unknown tool type
+		// (2026-12-30). Priority breaks the tie with the class-wide Claude 4+ grant.
+		revision ">=4" priority=1 {
+			web-search #false
+		}
 	}
 	// Cortex documents reasoning_effort none/minimal/low/medium/high. Prefixed ids
 	// (openai-gpt-*) carry no `gpt` family, so the <5.2 lineage ladder is restated
