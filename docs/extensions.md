@@ -702,6 +702,34 @@ to customize summary context, the summarizer prompt, and stored compaction data.
 It is skipped when `session_before_compact` already supplied a replacement
 compaction result.
 
+`spotlight_plan` lets an extension propose which tool output lines to keep
+after Spotlight ranks a manual or automatic compaction. It requires a token
+target, a recovery file reservation, and at least one eligible result. Plain
+Shake and other compaction methods skip it.
+
+```ts
+pi.on("spotlight_plan", event => {
+	// Try keeping just the first and last lines of long shell outputs.
+	const selections = event.results.flatMap(({ entryId, toolName, text }) => {
+		const count = text.split("\n").length;
+		return toolName === "bash" && count > 100 ? [{ entryId, keepLines: [1, count] }] : [];
+	});
+	if (selections.length) return { selections };
+});
+```
+
+The event includes `tokensBefore`, `targetTokens`, optional `query` and `signal`,
+and detached `results` outside the protected tail. Each eligible single-text
+result has `entryId`, `toolCallId`, `toolName`, `text`, `tokens`, and a Spotlight
+`score`. Honor cancellation and do not await another compaction inside the handler.
+
+The first handler to return a proposal supplies the entire plan. List each
+selected entry once. `keepLines` must be a strictly increasing subset of
+one-based line numbers. An empty array omits all lines. Unlisted entries stay
+intact. OMP renders the original lines, prices the result, and handles recovery
+and persistence. Invalid selections, replacements that save no tokens, or plans
+that miss the target or minimum savings fall back to the built-in plan.
+
 Cancelable pre-events:
 
 - `session_before_switch` → `{ cancel?: boolean }`
