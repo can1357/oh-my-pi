@@ -79,6 +79,26 @@ function textPdf(text: string): Uint8Array {
 	return Buffer.from(document);
 }
 
+// A synchronous stop can block the JS thread, so enforce the deadline from another process.
+it.skipIf(notDarwin)(
+	"MacAppearanceObserver exits cleanly when stopped immediately after start",
+	async () => {
+		const { exitCode, stderr } = await evalScript(
+			`
+import { MacAppearanceObserver } from ${JSON.stringify(addonUrl)};
+for (let i = 0; i < 20; i++) {
+	const observer = MacAppearanceObserver.start(() => {});
+	observer.stop();
+	observer.stop();
+}
+`,
+			{ killAfterMs: 5_000 },
+		);
+		expect(exitCode, stderr).toBe(0);
+	},
+	10_000,
+);
+
 describe("macOS spelling", () => {
 	it("reports platform capability and uses UTF-16 ranges", async () => {
 		const nonsense = "qzxvplmokn";
