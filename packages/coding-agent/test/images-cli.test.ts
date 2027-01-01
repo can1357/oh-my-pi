@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { writeAuthBrokerSnapshotCache } from "@oh-my-pi/pi-ai/auth-broker";
 import type {
 	BlobBrokerDoctorCheck,
 	BlobBrokerPurgeRequest,
@@ -17,7 +18,8 @@ import {
 	runImagesCommand,
 } from "@oh-my-pi/pi-coding-agent/cli/images-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, getAgentDbPath, getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { saveEnv, startTestBroker, type TestBroker } from "./helpers/t-coding-agen-41";
 
 let root: string;
 let requests: Array<{ pathname: string; body: unknown }>;
@@ -111,6 +113,7 @@ function dependencies(overrides: Partial<ImagesCliDependencies> = {}): Partial<I
 		queryDoctor: (_projectDir, request) => daemon("/doctor", request),
 		queryProbe: (_projectDir, _config, options) => daemon("/probe", options),
 		queryPurge: (_projectDir, request) => daemon("/purge", request),
+		openLocalCredentials: async () => ({ listAuthCredentials: () => [], close() {} }),
 		...overrides,
 	};
 }
@@ -241,6 +244,96 @@ test("images probe renders successful and failed probes and forwards the timeout
 	expect(await run("probe")).toMatchObject({ action: "probe", exitCode: 1, ok: false, durationMs: 51 });
 	expect(output()).toContain("Image probe failed in 51 ms");
 	expect(stderr).toEqual([]);
+});
+
+describe("images purge with an auth broker", () => {
+	const TOKEN = "images-purge-broker-token";
+	const UPLOADED_WITH = "uploaded-with-this-key";
+	const previousAgentDir = getAgentDir();
+	let restoreEnv: () => void;
+	let broker: TestBroker;
+	let cachePath: string;
+
+	beforeEach(async () => {
+		restoreEnv = saveEnv([
+			"OMP_AGENT_DIR",
+			"OMP_AUTH_BROKER_URL",
+			"OMP_AUTH_BROKER_TOKEN",
+			"OMP_AUTH_BROKER_SNAPSHOT_CACHE",
+			"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
+			"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
+		]);
+		delete process.env.OMP_AUTH_BROKER_ACCOUNT_POOL_FILE;
+		setAgentDir(path.join(root, "agent"));
+		cachePath = path.join(root, "snapshot.enc");
+		broker = await startTestBroker(path.join(root, "broker.db"), TOKEN);
+		process.env.OMP_AUTH_BROKER_URL = broker.url;
+		process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
+		process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE = cachePath;
+		process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "3600000";
+	});
+
+	afterEach(async () => {
+		await broker[Symbol.asyncDispose]();
+		setAgentDir(previousAgentDir);
+		restoreEnv();
+	});
+
+	const brokerLogin = async (key: string) => {
+		await broker.store.saveApiKey("openai", key);
+		await broker.storage.credentials.reload();
+	};
+
+	const cases: Array<[string, () => Promise<void>]> = [
+		["only the broker holds the credential", () => brokerLogin(UPLOADED_WITH)],
+		[
+			"the broker serves another login than the local one that uploaded it",
+			async () => {
+				await brokerLogin("another-key");
+				const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
+				await local.saveApiKey("openai", UPLOADED_WITH);
+				local.close();
+			},
+		],
+		[
+			"the cached broker snapshot predates the login",
+			async () => {
+				await brokerLogin(UPLOADED_WITH);
+				const now = Date.now();
+				await writeAuthBrokerSnapshotCache({
+					path: cachePath,
+					token: TOKEN,
+					url: broker.url,
+					snapshot: {
+						generation: 0,
+						generatedAt: now,
+						serverNowMs: now,
+						refresher: { enabled: false, intervalMs: 60_000, skewMs: 300_000, nextSweepInMs: 60_000 },
+						credentials: [],
+					},
+				});
+			},
+		],
+	];
+	test.each(cases)("--apply deletes a file when %s", async (_label, seed) => {
+		await seed();
+		writeProviderFile(UPLOADED_WITH);
+		routes.set("/purge", () => purgeResponse());
+		const deleted: string[] = [];
+		const { openLocalCredentials: _stub, ...deps } = dependencies({
+			fetch: async (input, init) => {
+				deleted.push(`${init?.method} ${String(input)}`);
+				return Response.json({ deleted: true });
+			},
+		});
+
+		expect(await run("purge", { apply: true, all: true }, deps)).toMatchObject({
+			exitCode: 0,
+			providerFiles: { selected: 1, deleted: 1, skippedAuth: 0 },
+		});
+		expect(deleted).toEqual(["DELETE https://api.openai.com/v1/files/file-test-1"]);
+		expect(providerFileEntries()).toBe(0);
+	});
 });
 
 describe("images purge", () => {

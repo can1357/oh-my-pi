@@ -1,10 +1,10 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import type { AuthCredentialStore, AuthStorage, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
-import { $which, type FetchImpl, formatBytes, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { $which, type FetchImpl, formatBytes, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	type BlobDestinationId,
 	type BlobDestinationMetadata,
@@ -39,7 +39,7 @@ import {
 import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
-import { applyUnpausedProviders, resolveEffectiveSettings } from "../session/auth-broker-config";
+import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 
 export const IMAGES_ACTIONS = ["status", "doctor", "probe", "purge"] as const;
 export type ImagesAction = (typeof IMAGES_ACTIONS)[number];
@@ -82,6 +82,8 @@ export interface ImagesCliDependencies {
 	readonly readProviderFileSnapshot: (indexPath: string) => Promise<ImagesProviderFileSnapshot>;
 	readonly loadProviderFileCache: (indexPath: string) => ProviderFileCache;
 	readonly openAuthStorage: () => Promise<AuthStorage>;
+	/** This machine's own logins, including those a configured auth broker hides from {@link openAuthStorage}. */
+	readonly openLocalCredentials: () => Promise<Pick<AuthCredentialStore, "listAuthCredentials" | "close">>;
 	readonly createProviderFileClient: (
 		provider: ProviderFileProvider,
 		credential: string,
@@ -219,12 +221,8 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 	readSavings: readBlobBrokerSavingsStatus,
 	readProviderFileSnapshot: defaultReadProviderFileSnapshot,
 	loadProviderFileCache: indexPath => new ProviderFileCache(indexPath),
-	openAuthStorage: async () => {
-		applyUnpausedProviders(await resolveEffectiveSettings());
-		const storage = new AuthStorage(await openLocalAuthCredentialStore());
-		await storage.credentials.reload();
-		return storage;
-	},
+	openAuthStorage: () => discoverSessionAuthStorage(),
+	openLocalCredentials: () => openLocalAuthCredentialStore(),
 	createProviderFileClient: (provider, credential, fetchImpl) => {
 		const create =
 			provider === "openai"
@@ -480,19 +478,73 @@ async function collectProbe({ projectDir, config, deps, flags }: ImagesContext):
 	};
 }
 
-async function credentialForEntry(storage: AuthStorage, entry: ProviderFileCacheEntry): Promise<string | undefined> {
-	const values = storage.credentials
-		.list(entry.provider)
-		.flatMap(({ credential }) =>
-			credential.type === "api_key" ? [credential.key] : credential.access ? [credential.access] : [],
-		);
-	try {
-		const resolved = await storage.keys.get(entry.provider);
-		if (resolved) values.push(resolved);
-	} catch {
-		// A failed refresh is reported as skipped authentication, never with credential detail.
+/** The stored credential whose digest `entry` was uploaded with. */
+function uploadCredential(rows: readonly StoredAuthCredential[], entry: ProviderFileCacheEntry): string | undefined {
+	for (const { credential } of rows) {
+		const secret = credential.type === "api_key" ? credential.key : credential.access;
+		if (secret && hashProviderFileCredential(secret) === entry.credentialHash) return secret;
 	}
-	return values.find(value => hashProviderFileCredential(value) === entry.credentialHash);
+	return undefined;
+}
+
+/**
+ * The credential each of `entries` was uploaded with, where one is still available. This machine's logins are read
+ * as stored and never refreshed: an auth broker may own their refresh tokens now. The rest come from the session's
+ * credentials, whose cached broker snapshot may predate a login and is revalidated before a miss counts.
+ */
+async function uploadCredentials(
+	deps: ImagesCliDependencies,
+	entries: readonly ProviderFileCacheEntry[],
+): Promise<Map<ProviderFileCacheEntry, string>> {
+	const found = new Map<ProviderFileCacheEntry, string>();
+	const match = (rowsOf: (provider: ProviderFileProvider) => readonly StoredAuthCredential[]): boolean => {
+		for (const entry of entries) {
+			const secret = found.has(entry) ? undefined : uploadCredential(rowsOf(entry.provider), entry);
+			if (secret) found.set(entry, secret);
+		}
+		return found.size === entries.length;
+	};
+
+	try {
+		const local = await deps.openLocalCredentials();
+		try {
+			if (match(provider => local.listAuthCredentials(provider))) return found;
+		} finally {
+			local.close();
+		}
+	} catch (error) {
+		logger.debug("images purge: local credentials unavailable", { error: safeDetail(error) });
+	}
+
+	let session: AuthStorage;
+	try {
+		session = await deps.openAuthStorage();
+	} catch (error) {
+		logger.debug("images purge: session credentials unavailable", { error: safeDetail(error) });
+		return found;
+	}
+	try {
+		const listed = (provider: ProviderFileProvider) => session.credentials.list(provider);
+		if (match(listed)) return found;
+		try {
+			await session.credentials.revalidate();
+			if (match(listed)) return found;
+		} catch (error) {
+			logger.debug("images purge: credential revalidation failed", { error: safeDetail(error) });
+		}
+		for (const entry of entries) {
+			if (found.has(entry)) continue;
+			try {
+				const resolved = await session.keys.get(entry.provider);
+				if (resolved && hashProviderFileCredential(resolved) === entry.credentialHash) found.set(entry, resolved);
+			} catch {
+				// A failed refresh is reported as skipped authentication, never with credential detail.
+			}
+		}
+	} finally {
+		session.close();
+	}
+	return found;
 }
 
 async function purgeProviderFiles(
@@ -509,32 +561,23 @@ async function purgeProviderFiles(
 	};
 	if (!apply || entries.length === 0) return result;
 	const cache = deps.loadProviderFileCache(config.providerFileCachePath);
-	let storage: AuthStorage;
-	try {
-		storage = await deps.openAuthStorage();
-	} catch {
-		return { ...result, skippedAuth: entries.length };
-	}
-	try {
-		for (const entry of entries) {
-			const credential = await credentialForEntry(storage, entry);
-			const client = credential ? deps.createProviderFileClient(entry.provider, credential, deps.fetch) : null;
-			if (!credential || !client) {
-				result.skippedAuth++;
-				continue;
-			}
-			try {
-				await client.delete(entry.handle);
-				cache.delete(entry.provider, credential, entry.contentHash);
-				result.deleted++;
-			} catch (error) {
-				result.errors.push(`${entry.provider}: ${safeDetail(error)}`);
-			}
+	const credentials = await uploadCredentials(deps, entries);
+	for (const entry of entries) {
+		const credential = credentials.get(entry);
+		const client = credential ? deps.createProviderFileClient(entry.provider, credential, deps.fetch) : null;
+		if (!credential || !client) {
+			result.skippedAuth++;
+			continue;
 		}
-		if (result.deleted > 0) cache.save();
-	} finally {
-		storage.close();
+		try {
+			await client.delete(entry.handle);
+			cache.delete(entry.provider, credential, entry.contentHash);
+			result.deleted++;
+		} catch (error) {
+			result.errors.push(`${entry.provider}: ${safeDetail(error)}`);
+		}
 	}
+	if (result.deleted > 0) cache.save();
 	return result;
 }
 
