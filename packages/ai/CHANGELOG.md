@@ -5,6 +5,7 @@
 ### Fixed
 
 - Antigravity CLI no longer fails a step with `Antigravity CLI did not confirm cancellation` when agy stays silent on a cancelled tool call: the unresponsive process is restarted and the supplied transcript is replayed instead ([#25189](https://github.com/can1357/oh-my-pi/pull/25189) by [@eggpeat](https://github.com/eggpeat))
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 

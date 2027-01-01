@@ -258,7 +258,13 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import {
+	type BtwAsideStage,
+	BtwController,
+	type BtwSpanMessage,
+	runOutcome,
+	turnEndFacts,
+} from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -914,13 +920,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Session owning {@link todoPhases}; HUD visibility persists here, since `viewSession` flips before `reloadTodos`. */
 	#todoPhasesOwner?: AgentViewSession;
 	#todoHudHidden = false;
-	#hideThinkingBlock = false;
+	readonly #hideThinkingBlock = signal(false);
 	/** Ctrl+T: thinking hidden (blocks read {@link effectiveHideThinkingBlock}). */
 	get hideThinkingBlock(): boolean {
-		return this.#hideThinkingBlock;
+		return this.#hideThinkingBlock();
 	}
 	set hideThinkingBlock(hidden: boolean) {
-		this.#hideThinkingBlock = hidden;
+		this.#hideThinkingBlock.set(hidden);
 		this.#syncHideThinking();
 	}
 	#syncHideThinking(): void {
@@ -2785,25 +2791,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
 				if (event.type === "turn_end" && event.message.role === "assistant") {
-					const hasToolCalls =
-						event.toolResults.length > 0 || event.message.content.some(part => part.type === "toolCall");
-					const hasText = event.message.content.some(part => part.type === "text" && part.text.trim().length > 0);
-					this.#btwController.noteMainTurnEnd({
-						hasToolCalls,
-						hasText,
-						aborted: event.message.stopReason === "aborted" || event.message.stopReason === "error",
-					});
+					this.#btwController.noteMainTurnEnd(turnEndFacts(event.message, event.toolResults.length));
 				}
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
 					// The run closed: its /btw side topic hands back what it has not judged.
-					if (!this.session.isRunActive)
-						// A stop or a provider failure gives its unjudged messages back, rather than sending them
-						// into the same failure.
-						this.#btwController.endWorkingSpan(
-							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
-						);
+					if (!this.session.isRunActive) this.#btwController.endWorkingSpan(runOutcome(last));
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
