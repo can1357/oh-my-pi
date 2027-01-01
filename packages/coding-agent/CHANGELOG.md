@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A background compaction no longer tells the model that parallel tool calls returned nothing when their results were still being saved ([#25276](https://github.com/can1357/oh-my-pi/pull/25276) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Added
