@@ -5,6 +5,7 @@
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	KIND_ROLE_IDS,
+	MEDIA_JOB_ROLE_IDS,
 	MODEL_ROLE_IDS,
 	type ModelBrowserRegistry,
 	type ModelRole,
@@ -77,6 +78,14 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "image",
 	},
+	// The catalog does not say which image models can edit, so this lists what `image` does.
+	imageEdit: {
+		tag: "IMAGE EDIT",
+		name: "Image editing",
+		color: "accent",
+		section: "kind",
+		accepts: model => modelKind(model) === "image",
+	},
 	web: { tag: "WEB", name: "Web search", color: "success", section: "kind", accepts: acceptsWeb },
 	speech: {
 		tag: "SPEECH",
@@ -111,6 +120,11 @@ export type RoleInfo = ModelRoleInfo;
 /** Whether a role belongs to the non-chat model-kind section. */
 export function isKindRole(role: string): boolean {
 	return KIND_ROLE_IDS.some(id => id === role);
+}
+
+/** Whether a role selects the model of a `media` generation action, unless the user has the name for chat models. */
+export function isMediaJobRole(role: string): boolean {
+	return MEDIA_JOB_ROLE_IDS.some(id => id === role);
 }
 
 function isModelRole(role: string): role is ModelRole {
@@ -160,7 +174,15 @@ export function getKnownRoleIds(settings: Settings): string[] {
  * Configured metadata overrides built-in defaults when present.
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
-	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	return describeRole(role, settings, isModelRole(role) ? MODEL_ROLES[role] : undefined);
+}
+
+/** {@link getRoleInfo} of a role the user defined, even under a built-in name. */
+export function getCustomRoleInfo(role: string, settings: Settings): RoleInfo {
+	return describeRole(role, settings, undefined);
+}
+
+function describeRole(role: string, settings: Settings, builtIn: RoleInfo | undefined): RoleInfo {
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 

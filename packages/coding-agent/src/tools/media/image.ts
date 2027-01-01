@@ -14,7 +14,7 @@ import { resolveReadPath } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { type HealResult, leaves, type RootSchema, type SchemaNode } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { resolveMediaRoute, roleRoutes } from "./role-routing";
+import { mediaRole, resolveMediaRoute, roleRoutes } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -2220,7 +2220,7 @@ async function runRoleBasedImage(
 		call_id: callId,
 	};
 
-	const outcome = await generateImageMedia(params, ctx, signal);
+	const outcome = await generateImageMedia(params, ctx, signal, mediaRole(`image.${action}`, ctx));
 	const details = outcome.details;
 	const files: MediaFile[] = [];
 	for (const [index, filePath] of details.imagePaths.entries()) {
@@ -2523,6 +2523,7 @@ export async function runMediaImageAction(
 	}
 	if (route) activeRequest = { ...activeRequest, model: route.model };
 
+	const catalogImage = (activeAction === "edit" ? available.imageEdit : undefined) ?? available.image;
 	const hostedImage = available.kinds.includes("image");
 	const specialized = activeAction !== "gen" && activeAction !== "edit";
 	const explicitModel = activeRequest.model;
@@ -2552,20 +2553,20 @@ export async function runMediaImageAction(
 	}
 
 	if (explicitModel !== undefined) {
-		if (available.image === undefined) {
+		if (catalogImage === undefined) {
 			throw new ToolError("No image model can run; log in to a provider that has one.");
 		}
 		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
 	}
 
-	if (available.image === "default") {
+	if (catalogImage === "default") {
 		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
 	}
 	if (hostedImage) {
 		const model = pickDefaultModel(activeRequest, activeAction);
 		return runHostedImage(activeAction, activeRequest, model, callId, ctx, signal);
 	}
-	if (available.image === "explicit" || available.extensionJobs?.includes("image")) {
+	if (catalogImage === "explicit" || available.extensionJobs?.includes("image")) {
 		throw new ToolError("No default image model is configured; pass `model`.");
 	}
 	throw new ToolError("No image model can run; log in to a provider that has one.");

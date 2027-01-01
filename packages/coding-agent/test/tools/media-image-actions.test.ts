@@ -8,8 +8,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
 import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import { type MediaImageAction, runMediaImageAction } from "@oh-my-pi/pi-coding-agent/tools/media/image";
+import { createMediaPrelude } from "@oh-my-pi/pi-coding-agent/tools/media/prelude-definition";
 import type {
 	MediaActionDetails,
 	MediaActionOutcome,
@@ -1390,7 +1392,9 @@ describe("media.image extension providers", () => {
 			"fal/flux-pro/v1/fill",
 			obj(["prompt", "image_url", "mask_url"], { prompt: STR, image_url: STR, mask_url: STR }),
 		);
-		const ctx = await extensionContext(imageRole("acme", "still"));
+		const ctx = await extensionContext(
+			Settings.isolated({ modelRoles: { image: "acme/still", imageEdit: "acme/still" } }),
+		);
 		await runImage(
 			"edit",
 			{ images: [URL_IMAGE], mask: MASK_URL, prompt: "grass", outputPath: outputPath() },
@@ -1404,6 +1408,31 @@ describe("media.image extension providers", () => {
 		await expect(runImage("removeBg", removeBg, EXTENSION_ONLY, ctx)).rejects.toThrow(/Stencil Cloud/);
 		await runImage("removeBg", { ...removeBg, model: "acme/still" }, EXTENSION_ONLY, ctx);
 		expect(jobs.map(job => job.input.image_url)).toEqual([URL_IMAGE]);
+	});
+
+	it("edits with the first entry of the imageEdit role that can run, never with the image role", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+		const settings = Settings.isolated({
+			modelRoles: { image: "stencil/fal/flux-2-pro", imageEdit: "acme/missing" },
+			"retry.fallbackChains": { imageEdit: ["acme/still"] },
+		});
+		const edit = { images: [URL_IMAGE], prompt: "make it blue", outputPath: outputPath() };
+		await runImage("edit", edit, HOSTED_ONLY, await extensionContext(settings));
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+
+		await expect(runImage("edit", edit, HOSTED_ONLY, await extensionContext(settings, ""))).rejects.toThrow(/acme/);
+		expect(jobs).toHaveLength(1);
+		expect(seen).toHaveLength(0);
+
+		await runImage(
+			"gen",
+			{ prompt: "a fox", outputPath: outputPath() },
+			HOSTED_ONLY,
+			await extensionContext(settings),
+		);
+		expect(jobs).toHaveLength(1);
+		expect(submitted()?.model).toBe("fal/flux-2-pro");
 	});
 
 	it("does not use a hosted default when the extension model of the role cannot run", async () => {
@@ -1536,6 +1565,53 @@ describe("media.image role-based providers", () => {
 			expect(path.dirname(file.path)).toBe(path.join(dir.path(), "frames"));
 			expect(await Bun.file(file.path).exists()).toBe(true);
 		}
+	});
+
+	describe("with an imageEdit role", () => {
+		const models = [
+			catalogModel("maker", "picture", "openai-images"),
+			catalogModel("editor", "retouch", "openai-images"),
+			catalogModel("talker", "talk", "ollama-chat", "chat"),
+		];
+		const EDIT = { images: `data:image/png;base64,${PNG_BASE64}`, prompt: "make it blue" };
+
+		/** Runs each action with `modelRoles`; the hosts that got a request, and the guide of the session. */
+		async function hosts(modelRoles: Record<string, string>, ...runs: Array<["gen" | "edit", string?]>) {
+			const requested: string[] = [];
+			const ctx = roleContext(Settings.isolated({ modelRoles }), models, async input => {
+				requested.push(new URL(String(input)).hostname);
+				return imageJsonResponse();
+			});
+			const available = mediaAvailability(ctx.settings!, ctx.modelRegistry, undefined, []);
+			for (const [action, model] of runs) {
+				const outputPath = path.join(dir.path(), "out.png");
+				const params = action === "gen" ? { prompt: "a fox" } : EDIT;
+				await runImage(action, { ...params, model, outputPath }, available, ctx);
+			}
+			return { requested, available, ctx };
+		}
+
+		it("edits with imageEdit and generates with image", async () => {
+			const roles = { image: "maker/picture", imageEdit: "editor/retouch" };
+			const { requested } = await hosts(roles, ["gen"], ["edit"], ["edit", "maker/picture"]);
+			expect(requested).toEqual(["maker.example", "editor.example", "maker.example"]);
+		});
+
+		it.each<Record<string, string>>([{}, { imageEdit: "talker/talk" }])(
+			"edits with image when imageEdit is %p",
+			async extra => {
+				const { requested } = await hosts({ image: "maker/picture", ...extra }, ["gen"], ["edit"]);
+				expect(requested).toEqual(["maker.example", "maker.example"]);
+			},
+		);
+
+		it("needs a model only for gen when just imageEdit is set", async () => {
+			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, ["edit"]);
+			expect(requested).toEqual(["editor.example"]);
+			await expect(runImage("gen", { prompt: "a fox" }, available, ctx)).rejects.toThrow(/pass `model`/);
+			const topics = createMediaPrelude({ available: () => available, context: () => ctx }).topics;
+			expect(JSON.stringify(topics)).toContain("`model` is required on `gen` (");
+		});
 	});
 
 	it("requires a prompt on role-based edits", async () => {

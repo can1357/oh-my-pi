@@ -32,6 +32,7 @@ export type ModelRole =
 	| "advisor"
 	| "widget"
 	| "image"
+	| "imageEdit"
 	| "web"
 	| "speech"
 	| "dictation"
@@ -55,6 +56,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"advisor",
 	"widget",
 	"image",
+	"imageEdit",
 	"web",
 	"speech",
 	"dictation",
@@ -80,18 +82,13 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"widget",
 ];
 
-export const KIND_ROLE_IDS: ModelRole[] = [
-	"image",
-	"web",
-	"speech",
-	"dictation",
-	"video",
-	"videoEdit",
-	"music",
-	"sfx",
-	"mesh",
-	"judge",
-];
+export const KIND_ROLE_IDS: ModelRole[] = ["image", "imageEdit", "web", "speech", "dictation", "judge"];
+
+/**
+ * Media roles whose names people may already use for chat models. They are kept out of {@link KIND_ROLE_IDS}, so chat
+ * sessions, subagents and fallback chains treat them like any custom role.
+ */
+export const MEDIA_JOB_ROLE_IDS: ModelRole[] = ["video", "videoEdit", "music", "sfx", "mesh"];
 
 /** Role lookup used for scoped model resolution. */
 export interface ModelRoleLookup {

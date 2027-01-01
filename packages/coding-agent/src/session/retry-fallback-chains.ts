@@ -13,8 +13,8 @@ import {
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
 } from "../config/model-resolver";
-import { getRoleInfo, isKindRole } from "../config/model-roles";
-import { extensionModelTarget } from "../tools/media/extension-definition";
+import { getRoleInfo, isKindRole, isMediaJobRole } from "../config/model-roles";
+import { jobTarget } from "../config/media-roles";
 import { normalizeHostedModelId } from "../tools/media/types";
 
 import type { InitialRetryFallbackState } from "./agent-session-types";
@@ -334,10 +334,10 @@ export function validateRetryFallbackChains(
 		// Compatibility is a catalog property, independent of credentials and enabled providers.
 		const kindRole = keyKind === "role" && isKindRole(key) ? getRoleInfo(key, settings) : undefined;
 		// Media roles also take the job models of extensions and Stencil Cloud, which are no catalog rows.
+		const mediaRole = keyKind === "role" && (isMediaJobRole(key) || (kindRole && key !== "web" && key !== "judge"));
 		const isMediaJob = (pattern: string): boolean => {
-			if (key === "web" || key === "judge") return false;
 			if (normalizeHostedModelId(pattern).startsWith("fal/")) return true;
-			const target = extensionModelTarget(modelRegistry, pattern);
+			const target = jobTarget(modelRegistry, pattern);
 			return !!target && (!!target.jobs.schema || target.jobs.models.some(model => model.id === target.id));
 		};
 		// Provider-qualified selectors are checked against their providers' slices
@@ -353,9 +353,9 @@ export function validateRetryFallbackChains(
 				report(`Fallback chain for ${keyKind} '${key}' contains a non-string selector.`);
 				continue;
 			}
+			if (mediaRole && resolveConfiguredModelPatterns(selectorStr, settings).some(isMediaJob)) continue;
 			if (kindRole) {
 				const patterns = resolveConfiguredModelPatterns(selectorStr, settings);
-				if (patterns.some(isMediaJob)) continue;
 				if (resolvesForKindRole(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
 				kindRoleCatalog ??= modelRegistry.getAll("all");
 				if (resolvesForKindRole(selectorStr, kindRoleCatalog)) continue;

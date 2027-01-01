@@ -17,9 +17,9 @@ Every method returns `{ files: [{ path, size, contentType?, field?, width?, heig
   - Multiple references: refer to them in `prompt` as `Image 1`, `Image 2`, etc.
   - Options: same as `gen`, plus `strength` (`0..1`), `references` (secondary style/character refs){% if hosted_image or extension_image %}, `mask` (routes to inpaint){% endif %}.
 {% if image_model_required and extension_image %}
-- Pass `model` to `gen` and `edit` unless the user set the `image` role: there is no default. Find one with `media.job.models(query, { kind: "image" })`.
+- Pass `model` to {{image_model_required}} unless the user set the `image` role, or `imageEdit` for `edit`: there is no default. Find one with `media.job.models(query, { kind: "image" })`.
 {% elif image_model_required %}
-- `model` is required on `gen` and `edit` (no default image role is configured).
+- `model` is required on {{image_model_required}} (no default image role is configured).
 {% elif hosted_image %}
 - Omit `model` for the default image model; pass a catalog selector or any `fal/<slug>` (discover with `media.job.models(query, { kind: "image" })`).
 {% else %}

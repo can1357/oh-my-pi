@@ -42,6 +42,8 @@ export interface MediaActionOutcome extends AgentToolResult<MediaActionDetails> 
 /** What the session can run across all media namespaces right now. */
 export interface MediaAvailability {
 	readonly image: "default" | "explicit" | undefined;
+	/** The same for `edit`, when the `imageEdit` role picks its model. */
+	readonly imageEdit?: "default" | "explicit";
 	/** Speech-synthesis backends available to the session. */
 	readonly speechTts: readonly SpeechBackend[];
 	/** Speech-to-text backends available to the session. */

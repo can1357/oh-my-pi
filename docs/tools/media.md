@@ -43,6 +43,7 @@ Set `modelRoles` in `config.yml` to choose providers independently. Replace thes
 ```yaml
 modelRoles:
   image: studio/illustration
+  imageEdit: studio/retouch
   video: studio/video
   videoEdit: studio/video-edit
   music: sound/music
@@ -52,9 +53,18 @@ modelRoles:
   dictation: studio/transcribe
 ```
 
-An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Entries that cannot run now are skipped. Once a media job was submitted, no other entry is tried, because the job may be billed. Catalog image, speech and dictation models send no job: when a provider answers with an error, the next one is tried, for `image` also one the role does not name. `music` applies only to `media.audio.music`, `sfx` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`.
+An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Entries that cannot run now are skipped. Once a media job was submitted, no other entry is tried, because the job may be billed. Catalog image, speech and dictation models send no job: when a provider answers with an error, the next one is tried, for `image` and `imageEdit` also one the role does not name. `image` applies to `media.image.gen` and `media.image.edit`, or only to `gen` once you set `imageEdit`; an `edit` with a `mask` uses neither. `music` applies only to `media.audio.music`, `sfx` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`.
 
-When no listed entry can run, `video` uses the default model of a provider the role names, `speech` and `dictation` that or the on-device model. `image` tries the other image models of the catalog, whichever provider they belong to, then the hosted `fal/` default; if it lists a job model of a loaded extension or of `fal/`, it fails instead. `videoEdit`, `music`, `sfx` and `mesh` fail. `/model` lists catalog models only, so set those four roles, and any extension or `fal/` job model, in `config.yml`. `referenceAudio` uses the first job model of the `speech` role that can clone a voice, else a hosted cloning model.
+When no listed entry can run, `video` uses the default model of a provider the role names, `speech` and `dictation` that or the on-device model. `image` tries the other image models of the catalog, whichever provider they belong to, then the hosted `fal/` default; if it lists a job model of a loaded extension or of `fal/`, it fails instead. `imageEdit` does the same and never turns to the entries of `image`. `videoEdit`, `music`, `sfx` and `mesh` fail. `/model` lists catalog models only, so set those four roles, and any extension or `fal/` job model, in `config.yml`. `referenceAudio` uses the first job model of the `speech` role that can clone a voice, else a hosted cloning model.
+
+A role that names only catalog models for other work, such as `video` set to a chat model that answers questions about videos, counts as unset here. In a mixed list those entries are skipped. An `imageEdit` like that leaves edits to `image`. So an edit uses the first of these that applies:
+
+1. The explicit `model`.
+2. The entries of `imageEdit`, then of `retry.fallbackChains.imageEdit`. When `imageEdit` is unset or names only models for other work, the same two lists of `image` instead.
+3. The active provider's image model, then the other default image models of the catalog.
+4. The hosted `fal/` default.
+
+Steps 3 and 4 do not apply when the list in step 2 has a job model of a loaded extension or of `fal/`.
 
 With no role, the existing input-based defaults apply:
 

@@ -3,7 +3,7 @@ Generate, separate, isolate, and edit non-speech audio (SFX, music, stems, foley
 All methods return `{ files: [{ path, size, contentType?, field? }], model, provider?, jobId?, adjustments?, raw? }`; `separate` also returns `stems` keyed by output field (`vocals`, `drums`, `target`, `residual`, …). File inputs accept a local path, `{ path }` (e.g. `res.files[0]`), or an `https://` URL. Shared options on every method: `outputPath` (file or `dir/`; extension infers `format`), `format`, `bitrate`, `model` (`fal/<slug>`), `silent`, `extra` (raw model-specific fields).
 
 {% if not hosted_audio %}
-**Stencil Cloud audio is not available here, so the `fal/` models and defaults below do not apply.** Always pass a `model` from `media.job.models("", { kind: "audio" })`. Only `music` and `sfx` may omit it, when the user set the `music` or `audio` role.
+**Stencil Cloud audio is not available here, so the `fal/` models and defaults below do not apply.** Always pass a `model` from `media.job.models("", { kind: "audio" })`. Only `music` and `sfx` may omit it, when the user set the `music` or `sfx` role.
 {% endif %}
 
 - `media.audio.sfx(prompt, opts?)` — sound effects and foley. Default `fal/elevenlabs/sound-effects/v2` (0.5–22s, `loop`, `promptInfluence`); `duration` > 22s auto-routes to `fal/stable-audio-3/small/sfx/text-to-audio` (≤120s).

@@ -27,6 +27,7 @@ import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
+import { namesOtherKind } from "../../config/media-roles";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { settings as globalSettings, type Settings } from "../../config/settings";
@@ -636,7 +637,9 @@ function findVideoModel(selector: string, pool: Model[], settingsInstance: Setti
 
 /** Default model for a `video` role that cannot run, of a provider the role names: no other account pays for it. */
 function roleProviderVideoModel(ctx: MediaContext, settingsInstance: Settings): Model | undefined {
-	const providers = roleProviders("video", settingsInstance);
+	const providers = roleProviders("video", settingsInstance, id =>
+		namesOtherKind(id, "video", settingsInstance, ctx.modelRegistry),
+	);
 	const pool = usableVideoModels(ctx, settingsInstance).filter(
 		model => providers.has(model.provider) && ctx.modelRegistry.hasConfiguredAuth(model),
 	);

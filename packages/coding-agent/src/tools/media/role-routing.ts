@@ -3,13 +3,11 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../../config/model-resolver";
-import type { ModelRegistry } from "../../config/model-registry";
+import { imageEditRole, isCustomMediaRole, jobTarget, roleSelectors } from "../../config/media-roles";
 import type { Settings } from "../../config/settings";
-import { cfgRetryFallbackChains } from "../../session/settings";
 import type { MediaKind } from "../../stencil/media-roster";
 import { ToolError } from "../tool-errors";
 import { type ExtensionMediaClient, extensionClient } from "./extension-client";
-import { extensionModelTarget, type ExtensionTarget } from "./extension-definition";
 import { type MediaAvailability, type MediaContext, normalizeHostedModelId } from "./types";
 
 /** A generation role never takes over a different operation such as stem separation or upscaling. */
@@ -25,6 +23,11 @@ const ROLES: Readonly<Record<string, string>> = {
 	"speech.transcribe": "dictation",
 };
 
+/** The role that picks the model of `op`; undefined when none does. */
+export function mediaRole(op: string, { settings, modelRegistry }: MediaContext): string | undefined {
+	return op === "image.edit" && settings ? imageEditRole(settings, modelRegistry) : ROLES[op];
+}
+
 export type MediaRoute =
 	| { kind: "extension"; model: string; client: ExtensionMediaClient; provider: string }
 	| { kind: "hosted"; model: string }
@@ -39,29 +42,16 @@ function mediaKind(op: string): MediaKind {
 	return "audio";
 }
 
-/** The selectors `role` names, then those of its fallback chain. */
-function roleSelectors(role: string, settings: Settings): string[] {
-	return [settings.getModelRole(role), cfgRetryFallbackChains.get(settings)[role]].flatMap(value =>
-		resolveConfiguredModelPatterns(value, settings),
-	);
-}
-
-/** Providers `role` names: a default model there bills an account the user chose for the role. */
-export function roleProviders(role: string, settings: Settings): Set<string> {
+/** Providers `role` names, except by entries to `skip`: a default model there bills an account the user chose for the role. */
+export function roleProviders(role: string, settings: Settings, skip?: (id: string) => boolean): Set<string> {
 	const providers = new Set<string>();
 	for (const selector of roleSelectors(role, settings)) {
+		if (skip?.(selector)) continue;
 		const slash = selector.indexOf("/");
 		if (normalizeHostedModelId(selector).startsWith("fal/")) providers.add(STENCIL_PROVIDER);
 		else if (slash > 0) providers.add(selector.slice(0, slash));
 	}
 	return providers;
-}
-
-/** The extension target of a job model; undefined for an id of the catalog, which can hold the provider's own rows. */
-function jobTarget(registry: ModelRegistry, id: string): ExtensionTarget | undefined {
-	const target = extensionModelTarget(registry, id);
-	if (!target || target.jobs.models.some(model => model.id === target.id)) return target;
-	return registry.find(target.provider, target.id) ? undefined : target;
 }
 
 /** Where `id` runs now; a ToolError says why its job model cannot, undefined that no model matches. */
@@ -113,7 +103,7 @@ export function roleRoutes(
 	available: MediaAvailability,
 	ctx: MediaContext,
 ): { routes: MediaRoute[]; refusal?: ToolError } {
-	const role = ROLES[op];
+	const role = mediaRole(op, ctx);
 	const routes: MediaRoute[] = [];
 	let refusal: ToolError | undefined;
 	for (const id of role && ctx.settings ? roleSelectors(role, ctx.settings) : []) {
@@ -133,8 +123,10 @@ export function resolveMediaRoute(
 ): MediaRoute | undefined {
 	const { settings, modelRegistry: registry } = ctx;
 	const explicit = typeof params.model === "string" ? params.model.trim() : "";
-	const role = ROLES[op];
+	const role = mediaRole(op, ctx);
 	if (!explicit && !(role && settings?.getModelRole(role)?.trim())) return undefined;
+	// The user has the name for other work, such as `video` for a chat model that answers questions about videos.
+	if (!explicit && role && settings && isCustomMediaRole(role, settings, registry)) return undefined;
 	const kind = mediaKind(op);
 	const selectors =
 		!explicit && role && settings

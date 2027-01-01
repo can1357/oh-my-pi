@@ -101,6 +101,52 @@ describe("media role dispatch", () => {
 		expect(() => select("audio.music", "studio/object")).toThrow(/audio/);
 	});
 
+	it("treats a role that names only models for other work as unset", () => {
+		registry.registerProvider(
+			"router",
+			{
+				apiKey: "sk-router",
+				baseUrl: "https://router.invalid/v1",
+				api: "openai-completions",
+				models: [
+					{
+						id: "talk",
+						name: "Talk",
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 1000,
+						maxTokens: 1000,
+					},
+				],
+			},
+			"test-media-role",
+		);
+		const chatRole = (role: string, ...others: string[]) =>
+			session(
+				Settings.isolated({
+					modelRoles: { [role]: "router/talk" },
+					"retry.fallbackChains": { [role]: others },
+				}),
+			);
+		for (const [op, role] of [
+			["video.gen", "video"],
+			["video.edit", "videoEdit"],
+			["audio.music", "music"],
+			["audio.sfx", "sfx"],
+			["mesh.gen", "mesh"],
+		] as const) {
+			expect(chatRole(role).select(op)).toBeUndefined();
+			// Meant for the job, so a broken setup never moves to a default another account pays for.
+			expect(() => chatRole(role, "missing/model").select(op)).toThrow(role);
+			expect(() => chatRole(role, "fal/some-model").select(op)).toThrow(role);
+		}
+		const [video] = registry.getAll("video");
+		expect(() => chatRole("video", `${video!.provider}/${video!.id}`).select("video.gen")).toThrow(
+			/modelRoles\.video/,
+		);
+		expect(chatRole("music", "studio/audio/song").select("audio.music")?.model).toBe("studio/audio/song");
+	});
+
 	it.each([false, true])("leaves catalog ids that start with the extension's name alone (schema hook: %p)", hook => {
 		const row = {
 			input: ["text" as const],

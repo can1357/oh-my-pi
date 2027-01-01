@@ -57,6 +57,8 @@ const registry = {
 	getAvailable: (kind?: string) => (kind === "chat" ? chat : [...chat, image]),
 };
 
+const chatRegistry = { getAll: () => chat, getAvailable: () => chat };
+
 function approved(
 	model: Model,
 	grants: PerCallModelGrants,
@@ -189,6 +191,24 @@ describe("per-call model advertisement", () => {
 			],
 			allowlist: ["mock/target", "unavailable/model@upstream"],
 			parentModelWithheld: false,
+		});
+	});
+
+	it("grants and advertises the chat models of a role named like a media job, not its job models", () => {
+		const settings = Settings.isolated({
+			modelRoles: { video: "mock/target", music: "studio/composer", image: "mock/painter", mesh: "target" },
+		});
+		expect(approved(target, { settings, agentName: "worker" })).toBe(true);
+		expect(getPerCallModelAdvertisement(settings, undefined, chatRegistry).roles).toEqual([
+			{ role: "video", patterns: ["mock/target"] },
+			{ role: "mesh", patterns: ["mock/target"] },
+		]);
+		// A model discovered later is advertised without a settings change.
+		const composer = createMockModel({ id: "composer", provider: "studio" });
+		const later = { getAll: () => [...chat, composer], getAvailable: () => [...chat, composer] };
+		expect(getPerCallModelAdvertisement(settings, undefined, later).roles).toContainEqual({
+			role: "music",
+			patterns: ["studio/composer"],
 		});
 	});
 

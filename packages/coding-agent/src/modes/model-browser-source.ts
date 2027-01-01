@@ -1,7 +1,8 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
 import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
-import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
+import { isCustomMediaRole, type MediaRoleRegistry } from "../config/media-roles";
+import { getCustomRoleInfo, getKnownRoleIds, getRoleInfo, isMediaJobRole } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
@@ -19,11 +20,26 @@ import type { ModelHubSource } from "./view-model/overlays/model-hub";
  * @param sessionServiceTier - The live session's effective tier for a model
  *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
+ * @param registry - Catalog that tells a media role apart from a custom chat role of the same name. Omit only where
+ *   no role is shown.
  */
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	registry?: MediaRoleRegistry,
 ): ModelHubSource {
+	let customRoles: { revision: number; catalog: Model[]; roles: Map<string, boolean> } | undefined;
+	const isCustom = (role: string): boolean => {
+		if (!registry || !isMediaJobRole(role)) return false;
+		const { revision } = settings;
+		const catalog = registry.getAll("all");
+		if (customRoles?.revision !== revision || customRoles.catalog !== catalog) {
+			customRoles = { revision, catalog, roles: new Map() };
+		}
+		let custom = customRoles.roles.get(role);
+		if (custom === undefined) customRoles.roles.set(role, (custom = isCustomMediaRole(role, settings, registry)));
+		return custom;
+	};
 	return {
 		get revision() {
 			return settings.revision;
@@ -70,7 +86,7 @@ export function createModelBrowserSource(
 		getProjectModelRole: role => settings.getProjectModelRole(role),
 		getGlobalModelRole: role => settings.getGlobalModelRole(role),
 		getModelRoleSource: role => settings.getModelRoleSource(role),
-		getRoleInfo: role => getRoleInfo(role, settings),
+		getRoleInfo: role => (isCustom(role) ? getCustomRoleInfo(role, settings) : getRoleInfo(role, settings)),
 		defaultRoleChain: role => rolePriorityDefaults(role),
 		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),

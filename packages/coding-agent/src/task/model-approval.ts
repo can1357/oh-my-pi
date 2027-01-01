@@ -29,7 +29,7 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import { isKindRole } from "../config/model-roles";
+import { isKindRole, isMediaJobRole } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
 
@@ -193,8 +193,8 @@ type AdvertisedGrants = Omit<PerCallModelAdvertisement, "parentModelWithheld"> &
 
 /** Whether startup prompt metadata must resolve a bare operator-granted model against the catalog. */
 export function modelGrantAdvertisementNeedsCatalog(settings: Settings): boolean {
-	return configuredRoleGrantPatterns(settings.grantAuthority()).some(({ patterns }) =>
-		patterns.some(pattern => !/[*?]/.test(pattern) && !pattern.includes("/")),
+	return configuredRoleGrantPatterns(settings.grantAuthority()).some(({ role, patterns }) =>
+		patterns.some(pattern => !/[*?]/.test(pattern) && (isMediaJobRole(role) || !pattern.includes("/"))),
 	);
 }
 
@@ -204,7 +204,7 @@ const advertisementCache = new WeakMap<Settings, ApprovalCacheKey & AdvertisedGr
  * Each granting role value as a selector a caller can send; globs never grant, so they are skipped.
  * Provider-qualified values are shown as written (compared to the allowlists
  * without a `:level`), so rendering never composes the full catalog; a bare value needs the registry
- * to name its provider.
+ * to name its provider. A media role can name generation models, so of its values only chat models are shown.
  */
 function advertisedGrants(
 	settings: Settings,
@@ -214,9 +214,14 @@ function advertisedGrants(
 	const allowlists = perCallAllowlists(settings);
 	const [operatorAllow, liveAllow] = allowlists;
 	let models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
-	const advertise = (pattern: string): string | undefined => {
+	let catalog: Model<Api>[] | undefined;
+	const advertise = (role: string, pattern: string): string | undefined => {
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
+			if (isMediaJobRole(role)) {
+				catalog = registry?.getAll();
+				if (!catalog || !exactIdentity(pattern, catalog)) return undefined;
+			}
 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
 			return allowlistsAdmitIdentity(allowlists, base) || allowlistsAdmitIdentity(allowlists, pattern)
 				? pattern
@@ -237,13 +242,15 @@ function advertisedGrants(
 			: identity;
 	};
 	const roles = configuredRoleGrantPatterns(authority).flatMap(({ role, patterns }) => {
-		const selectors = [...new Set(patterns.map(advertise).filter(selector => selector !== undefined))];
+		const selectors = [
+			...new Set(patterns.map(pattern => advertise(role, pattern)).filter(selector => selector !== undefined)),
+		];
 		return selectors.length > 0 ? [{ role, patterns: selectors }] : [];
 	});
 	return {
 		authority,
 		revision: settings.revision,
-		catalog: models?.catalog,
+		catalog: models?.catalog ?? catalog,
 		roles,
 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
 			entry => allowlistsAdmitIdentity(allowlists, entry),

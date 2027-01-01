@@ -143,7 +143,15 @@ register(
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
-function surface({ image, speechTts, speechStt, openrouterVideo, kinds, extensionJobs }: MediaAvailability) {
+function surface({
+	image,
+	imageEdit = image,
+	speechTts,
+	speechStt,
+	openrouterVideo,
+	kinds,
+	extensionJobs,
+}: MediaAvailability) {
 	// Only Stencil Cloud has default models for the hosted actions; an extension's run when the call or a role names one.
 	const hostedImage = kinds.includes("image");
 	const hostedVideo = kinds.includes("video");
@@ -177,7 +185,9 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds, extensio
 	return {
 		groups,
 		flags: {
-			image_model_required: image !== "default" && !hostedImage,
+			image_model_required: hostedImage
+				? ""
+				: [image !== "default" && "`gen`", imageEdit !== "default" && "`edit`"].filter(Boolean).join(" and "),
 			hosted_image: hostedImage,
 			extension_image: extensionImage,
 			hosted_video: hostedVideo,

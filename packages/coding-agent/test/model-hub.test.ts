@@ -366,6 +366,8 @@ describe("ModelHub", () => {
 			});
 			try {
 				expect(hub.roles.image?.model).toBe(IMAGE);
+				// Unset, it follows the image role.
+				expect(hub.roles.imageEdit?.model).toBe(IMAGE);
 				expect(hub.availableItems.map(item => item.model)).toContain(IMAGE);
 				expect(buildSessionModelScope(source, registry, [CHAT]).items.map(item => item.model)).toEqual([CHAT]);
 				expect(resolve).not.toHaveBeenCalled();

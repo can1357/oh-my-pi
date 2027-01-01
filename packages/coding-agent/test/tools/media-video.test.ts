@@ -1695,6 +1695,17 @@ describe("media.video", () => {
 				expect(env.submitted).toHaveLength(0);
 			});
 
+			it("ignores a chat model, also when looking for a provider to stand in", async () => {
+				const talk = catalogModel("openrouter", "vendor/talk", "openai-completions", "chat");
+				const options = { available: BOTH, models: [veo, talk] };
+				const fetchImpl = openRouterFetch({ calls: [], submit: completed });
+				const broken = { ...options, fetch: fetchImpl, settings: role("openrouter/vendor/talk, gone/x") };
+				await expect(env.run("gen", { prompt: "waves" }, broken)).rejects.toThrow(/modelRoles\.video/);
+				expect(env.submitted).toHaveLength(0);
+				await env.run("gen", { prompt: "waves" }, { ...options, settings: role("openrouter/vendor/talk") });
+				expect(env.submitted.map(job => job.model)).toEqual(["fal/veo3.1/fast"]);
+			});
+
 			it("runs provider/id on that provider when an earlier one lists the same id", async () => {
 				const calls: OpenRouterCall[] = [];
 				const options = {

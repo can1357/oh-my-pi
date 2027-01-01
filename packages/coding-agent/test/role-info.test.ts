@@ -82,6 +82,19 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("custom", settings)).toEqual(chatKinds);
 	});
 
+	test("a media role that names a chat model lists chat models", () => {
+		const settings = Settings.isolated({ modelRoles: { video: "fixture/chat", music: "studio/composer" } });
+		const registry = {
+			getAll: () => fixtures,
+			find: (provider: string, id: string) => fixtures.find(model => model.provider === provider && model.id === id),
+			getProviderMediaJobs: () => undefined,
+		};
+		const { getRoleInfo: info } = createModelBrowserSource(settings, undefined, registry);
+		expect(info("video").section).toBe("chat");
+		expect(fixtures.filter(info("video").accepts).map(model => model.id)).toContain("chat");
+		expect(info("music").hidden).toBe(true);
+	});
+
 	test("kind roles remain in the kind section when their presentation is overridden", () => {
 		const settings = Settings.isolated({
 			modelTags: {

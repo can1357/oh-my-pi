@@ -343,6 +343,17 @@ describe("retry fallback route validation", () => {
 });
 
 describe("retry fallback kind-role validation", () => {
+	it("gives a role named like a media job the default chain, as any custom role", () => {
+		const expanded = expandDefaultRetryFallbackChains({ default: ["openai/gpt-4o-mini"] }, [
+			"video",
+			"music",
+			"image",
+		]);
+		expect(expanded.video).toEqual(["openai/gpt-4o-mini"]);
+		expect(expanded.music).toEqual(["openai/gpt-4o-mini"]);
+		expect(expanded.image).toBeUndefined();
+	});
+
 	const chatModel = getBundledModel("openai", "gpt-4o-mini");
 	if (!chatModel) throw new Error("Expected bundled OpenAI test model");
 	const judgeModel: Model = { ...chatModel, id: "test-judge", name: "Test Judge", kind: "judge" };
