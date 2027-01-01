@@ -448,3 +448,42 @@ fn deep_delpaths() {
         assert!(node.delpaths(&arr(alloc::vec![arr(too)])).is_err());
     });
 }
+
+#[test]
+fn iterating_a_shared_container_preserves_order_and_exhaustion() {
+    let a = arr(alloc::vec![Val::from(1isize), Val::from(2isize)]);
+    let o = obj(alloc::vec![("k", Val::from(1isize)), ("a", Val::from(2isize))]);
+    for v in [a, o] {
+        let mut values = v.clone().values();
+        assert_eq!(values.next(), Some(Ok(Val::from(1isize))));
+        assert_eq!(values.next(), Some(Ok(Val::from(2isize))));
+        assert_eq!(values.next(), None);
+        assert_eq!(values.next(), None);
+        assert_eq!(v.values().next(), Some(Ok(Val::from(1isize))));
+    }
+}
+
+#[test]
+fn deleting_keys_keeps_the_others_in_order() {
+    let o = read::parse_single(br#"{"d":0,"b":1,"a":2,"c":3,"e":4}"#).unwrap();
+    for (paths, expected) in [
+        (br#"[["e"]]"#.as_slice(), r#"{"d":0,"b":1,"a":2,"c":3}"#),
+        (br#"[["c"],["e"],["e"],["x"]]"#.as_slice(), r#"{"d":0,"b":1,"a":2}"#),
+        (br#"[["d"]]"#.as_slice(), r#"{"b":1,"a":2,"c":3,"e":4}"#),
+        (br#"[["a"],["d"],["x"]]"#.as_slice(), r#"{"b":1,"c":3,"e":4}"#),
+        (br#"[["a"],["b"],["c"],["d"],["e"]]"#.as_slice(), "{}"),
+        (br#"[["x"]]"#.as_slice(), r#"{"d":0,"b":1,"a":2,"c":3,"e":4}"#),
+    ] {
+        let paths = read::parse_single(paths).unwrap();
+        let left = o.clone().delpaths(&paths).unwrap();
+        assert_eq!(alloc::format!("{left}"), expected);
+        let Val::Obj(left) = left else { unreachable!() };
+        assert!(left.iter().enumerate().all(|(i, (k, _))| left.get_index_of(k) == Some(i)));
+    }
+}
+
+#[test]
+fn removal_budget_stops_before_a_32_bit_sum_would_wrap() {
+    assert!(!super::within_shift_budget(98_304, 0..65_536));
+    assert!(super::within_shift_budget(5, [3, 4].into_iter()));
+}

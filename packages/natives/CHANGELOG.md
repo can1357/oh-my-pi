@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Reduced copying and repeated shifts in built-in `jq` for `del`, `map_values(select(…))`, `setpath` and repeated iteration over shared containers ([#25107](https://github.com/can1357/oh-my-pi/issues/25107), [#25160](https://github.com/can1357/oh-my-pi/pull/25160) by [@koeria](https://github.com/koeria)).
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 
 ## [19.9.1] - 2026-12-30
