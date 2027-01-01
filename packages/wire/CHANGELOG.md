@@ -4,7 +4,7 @@
 
 ### Added
 
-- `omp.composer.bar` rows accept an optional `profile` naming the profile the terminal shows; an empty string hides it.
+- `omp.composer.bar` rows accept an optional `profile` naming the profile the terminal shows; an empty string hides it ([#25348](https://github.com/can1357/oh-my-pi/pull/25348) by [@shgew](https://github.com/shgew)).
 
 ## [19.9.1] - 2026-12-30
 
