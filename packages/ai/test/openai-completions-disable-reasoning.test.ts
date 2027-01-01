@@ -212,6 +212,17 @@ describe("llama.cpp Qwen4 thinking switch", () => {
 		);
 	});
 
+	it("keeps an explicit chat-template format deciding the switch when thinking is on", async () => {
+		const body = await send({ reasoning: Effort.High }, { thinkingFormat: "chat-template" });
+		expect(body.chat_template_kwargs).toEqual({
+			preserve_thinking: true,
+			thinking: true,
+			enable_thinking: true,
+			reasoning_effort: "high",
+		});
+		expect(body.enable_thinking).toBeUndefined();
+	});
+
 	it("leaves a user-pinned template switch on the template when thinking is on", async () => {
 		const body = await send({ reasoning: Effort.High }, { reasoningDisableMode: "qwen-template-false" });
 		expect(body.chat_template_kwargs).toEqual({
