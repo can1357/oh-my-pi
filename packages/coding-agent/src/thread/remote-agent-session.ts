@@ -75,6 +75,7 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
 	RestoredQueuedMessage,
 	EphemeralTurnOptions,
@@ -950,6 +951,13 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
+	}
+
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean> {
+		return this.#command("promptCustomMessage", message, options);
 	}
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
