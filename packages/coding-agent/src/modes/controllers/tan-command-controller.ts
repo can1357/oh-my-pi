@@ -36,6 +36,25 @@ import { cfgTaskEnableLsp } from "../../task/settings";
 const TAN_AGENT: Pick<AgentDefinition, "name" | "source"> = { name: "tan", source: "user" };
 const TAN_LABEL_PREVIEW_LENGTH = 80;
 const TAN_NAME_SYSTEM_PROMPT = prompt.render(tanNamePrompt);
+/** The clone gets the parent's tools but not its plan mode, which keeps the plan-granted `write` off the working tree. */
+const TAN_PLAN_REFUSAL = "/tan is not available in plan mode.";
+const TAN_TAKEN_BACK = "/tan was not started: it was cancelled, or the session changed.";
+
+/** What a `/tan` dispatch needs of the mode it runs in: the terminal, or RPC. */
+export type TanHost = Pick<
+	InteractiveModeContext,
+	| "session"
+	| "sessionManager"
+	| "settings"
+	| "mcpManager"
+	| "eventBus"
+	| "subagentEventBus"
+	| "showStatus"
+	| "showError"
+> &
+	// Only the terminal draws a card while the tan is dispatched.
+	Partial<Pick<InteractiveModeContext, "dispatchTangent">>;
+
 /** How long dispatch waits on the small model for a name before falling back to a random one. */
 const TAN_NAME_TIMEOUT_MS = 30_000;
 /** Longest generated name, the task tool's bound on agent names. */
@@ -83,10 +102,15 @@ function tanNameFromTitle(title: string): string | undefined {
 
 /**
  * The small model's name for a tan, from its request and the parent's latest
- * turns; `undefined` when it names none, fails, or misses {@link TAN_NAME_TIMEOUT_MS}.
+ * turns; `undefined` when it names none, fails, is cancelled, or misses {@link TAN_NAME_TIMEOUT_MS}.
  */
-async function generateTanName(session: AgentSession, work: string): Promise<string | undefined> {
-	const timeout = AbortSignal.timeout(TAN_NAME_TIMEOUT_MS);
+async function generateTanName(
+	session: AgentSession,
+	work: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const deadline = AbortSignal.timeout(TAN_NAME_TIMEOUT_MS);
+	const timeout = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	try {
 		const context = tanNameContext(work, session.messages);
 		// The race bounds the wait even where a request path ignores the signal.
@@ -138,10 +162,13 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 }
 
 export class TanCommandController {
-	constructor(private readonly ctx: InteractiveModeContext) {}
+	constructor(private readonly ctx: TanHost) {}
 
-	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
-	async start(work: string, images?: ImageContent[]): Promise<boolean> {
+	/**
+	 * Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched.
+	 * `signal` takes the dispatch back while the agent is still being named.
+	 */
+	async start(work: string, images?: ImageContent[], signal?: AbortSignal): Promise<boolean> {
 		const trimmedWork = work.trim();
 		if (!trimmedWork) {
 			this.ctx.showStatus("Usage: /tan <work>");
@@ -149,6 +176,10 @@ export class TanCommandController {
 		}
 
 		const session = this.ctx.session;
+		if (session.getPlanModeState()?.enabled) {
+			this.ctx.showError(TAN_PLAN_REFUSAL);
+			return false;
+		}
 
 		const model = session.model;
 		if (!model) {
@@ -169,6 +200,7 @@ export class TanCommandController {
 		}
 
 		const parentSessionId = session.sessionId;
+		const parentEpoch = session.transcriptEpoch;
 		// Explicit keys stay pinned; automatic candidates must remain model-gated
 		// if the clone later switches models or falls back during authentication.
 		const taskPromptCacheKey = this.ctx.sessionManager.getHeader()?.taskPromptCacheKey;
@@ -227,10 +259,10 @@ export class TanCommandController {
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
-		const naming = generateTanName(session, trimmedWork);
+		const naming = generateTanName(session, trimmedWork, signal);
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
-		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
+		using card = this.ctx.dispatchTangent?.(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -245,6 +277,7 @@ export class TanCommandController {
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
 		let jobId = "";
+		let transcript: SessionManager | undefined;
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
 				trigger: "tan",
@@ -261,10 +294,24 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			transcript = cloneManager;
 			// Share the parent's spill root and id space, as a subagent does, so the
 			// clone's own spills are the files `local://<N>.log` reads.
 			cloneManager.adoptArtifactManager(parentArtifactManager);
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
+
+			// Hosts keep taking input while the tan is named. A session change cancels the old session's jobs before it
+			// replaces the transcript, so a job registered in between would outlive it: wait for the outcome first.
+			// No await may follow these checks before the job is registered.
+			while (session.isSessionTransitioning) await session.waitForSessionTransition();
+			if (
+				signal?.aborted ||
+				session.transcriptEpoch !== parentEpoch ||
+				this.ctx.sessionManager.getSessionId() !== parentLocalSessionId
+			) {
+				throw new Error(TAN_TAKEN_BACK);
+			}
+			if (session.getPlanModeState()?.enabled) throw new Error(TAN_PLAN_REFUSAL);
 
 			jobId = manager.register(
 				"task",
@@ -504,9 +551,13 @@ export class TanCommandController {
 				},
 				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
-			card.start(cloneId);
+			card?.start(cloneId);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			// Ends its append writer before the file goes.
+			await transcript?.close().catch(closeError => {
+				logger.warn("tan: closing the abandoned clone transcript failed", { error: String(closeError) });
+			});
+			await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}
