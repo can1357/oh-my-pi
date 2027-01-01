@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter.
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

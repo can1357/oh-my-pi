@@ -354,7 +354,11 @@ export class InputTokenizer {
 
 	#match(buf: string, i: number): Match {
 		const n = buf.length;
-		if (i + 1 >= n) return PARTIAL;
+		if (i + 1 >= n) {
+			// A new head: the previous one's terminator search does not apply to it.
+			this.#hint = 0;
+			return PARTIAL;
+		}
 		const next = buf[i + 1]!;
 		switch (next) {
 			case "[":
