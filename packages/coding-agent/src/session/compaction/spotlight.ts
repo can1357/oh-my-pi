@@ -17,6 +17,7 @@
 
 import {
 	collectAllShakeRegions,
+	isInstructionEntry,
 	planProgressiveShake,
 	type ProgressiveShakePlan,
 	type ShakeConfig,
@@ -146,13 +147,14 @@ export function extractSpotlightSessionContext(
 
 	for (let i = Math.max(0, boundaryIndex); i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry.type !== "message") continue;
+		const instructs = isInstructionEntry(entry);
+		if (!instructs && entry.type !== "message") continue;
 		const text = extractEntryPlainText(entry).trim();
 		if (!text) continue;
-		if (entry.message.role === "user") {
+		if (instructs) {
 			if (!firstUser) firstUser = text;
 			latestUser = text;
-		} else if (entry.message.role === "assistant") {
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			latestAssistant = text;
 		}
 	}
@@ -249,13 +251,14 @@ export function buildTurnBrief(
 	let curTurn = 0;
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry.type === "message" && entry.message.role === "user") curTurn++;
+		const instructs = isInstructionEntry(entry);
+		if (instructs) curTurn++;
 		if (i < boundaryIndex || curTurn !== turnIndex) continue;
-		if (entry.type !== "message") continue;
+		if (!instructs && entry.type !== "message") continue;
 		const text = collapseWhitespace(extractEntryPlainText(entry));
-		if (entry.message.role === "user" && text) {
+		if (instructs && text) {
 			userText = userText ? `${userText} ${text}` : text;
-		} else if (entry.message.role === "assistant" && text) {
+		} else if (entry.type === "message" && entry.message.role === "assistant" && text) {
 			assistantParts.push(text);
 		}
 	}

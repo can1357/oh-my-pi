@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { SessionMessageEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
+import type { CustomMessageEntry, SessionMessageEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	applyShakeRegion,
@@ -400,6 +400,35 @@ describe("planProgressiveShake", () => {
 		expect(ranked).not.toContain(entries[2]);
 		expect(changed.has(entries[0])).toBe(true);
 		expect(changed.has(entries[3])).toBe(true);
+	});
+
+	test("keeps a parent agent's newest message whole, unlike peer messages, broadcasts and progress notes", () => {
+		const incoming = (id: string, details: Record<string, unknown>): CustomMessageEntry => ({
+			type: "custom_message",
+			id,
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			customType: "irc:incoming",
+			content: `<irc>\n${"Check the pump driver, and never touch valve 7. ".repeat(100)}\n</irc>`,
+			display: true,
+			details,
+		});
+		const entries = [
+			messageEntry({ role: "user", content: "List the sensors.", timestamp: Date.now() }),
+			incoming("parent", { from: "Main", fromParent: true }),
+			incoming("broadcast", { from: "Main", fromParent: true, broadcast: true }),
+			incoming("progress", { from: "Main", fromParent: true, progress: true }),
+			incoming("peer", { from: "Peer" }),
+			messageEntry(assistantText("Checked.")),
+		];
+
+		const regions = collectAllShakeRegions(entries, tokenizer, cfg());
+
+		expect(regions.map(region => [region.entry.id, region.turnIndex])).toEqual([
+			["broadcast", 2],
+			["progress", 2],
+			["peer", 2],
+		]);
 	});
 
 	test("keeps older typed messages whole while trimming long assistant text and pasted blocks", () => {

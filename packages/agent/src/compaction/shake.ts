@@ -40,6 +40,7 @@
  */
 
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	compactShakeText,
 	DEFAULT_PROSE_MIN_TOKENS,
@@ -350,6 +351,22 @@ function toolResultText(
 		originalText: fragments.join("\n"),
 		tokens: tokenizer.countTokens(fragments),
 	};
+}
+
+/**
+ * Whether `entry` opens a turn: a user message, or a parent agent's message to an idle subagent, which is
+ * stored as a custom entry. Peer messages, broadcasts and progress notes are not requests.
+ */
+export function isInstructionEntry(entry: SessionEntry): boolean {
+	if (entry.type === "message") return entry.message.role === "user";
+	return (
+		entry.type === "custom_message" &&
+		entry.customType === "irc:incoming" &&
+		isRecord(entry.details) &&
+		entry.details.fromParent === true &&
+		entry.details.broadcast !== true &&
+		entry.details.progress !== true
+	);
 }
 
 /** Estimate the token contribution of an entry for branch totals and the protect-recent window. */
@@ -717,17 +734,15 @@ function scanBranchRegions(
 	const callOwnerById = new Map<string, { entry: SessionMessageEntry; entryIndex: number; call: ToolCall }>();
 	for (let i = 0; i < n; i++) {
 		const entry = entries[i];
-		if (entry.type === "message") {
-			if (entry.message.role === "user") {
-				currentTurn++;
-				lastUserEntryIndex = i;
-			} else if (entry.message.role === "assistant") {
-				lastAssistantEntryIndex = i;
-				if (i >= boundaryIndex) {
-					for (const block of entry.message.content) {
-						if (block.type === "toolCall") {
-							callOwnerById.set(block.id, { entry, entryIndex: i, call: block });
-						}
+		if (isInstructionEntry(entry)) {
+			currentTurn++;
+			lastUserEntryIndex = i;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			lastAssistantEntryIndex = i;
+			if (i >= boundaryIndex) {
+				for (const block of entry.message.content) {
+					if (block.type === "toolCall") {
+						callOwnerById.set(block.id, { entry, entryIndex: i, call: block });
 					}
 				}
 			}
