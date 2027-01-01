@@ -4,7 +4,7 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import { isHerdrDesktopTerminal } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { insideMultiplexer, isHerdrDesktopTerminal } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -383,7 +383,9 @@ export class SelectorController {
 			sheet
 				? view
 				: () =>
-						options.bottomSheet ? bottomSheetView(kind, view()) : fullscreenMenuView(kind, view(), options.onKey),
+						options.bottomSheet
+							? bottomSheetView(kind, view(), true)
+							: fullscreenMenuView(kind, view(), options.onKey),
 			{
 				focus: root => {
 					const screen = sheet ? root : layerContent(root);
@@ -1517,6 +1519,7 @@ export class SelectorController {
 		// move the visible viewport on entry and on each selection change in the desktop client.
 		const bottomSheet =
 			isHerdrDesktopTerminal(process.env) &&
+			!insideMultiplexer(process.env) &&
 			!this.ctx.shell.native() &&
 			cfgTuiScreen.get(this.ctx.settings) === "inline";
 		this.#showFullscreenMenu(

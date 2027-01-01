@@ -46,9 +46,9 @@ export function usageDashboardView(native: boolean, content: JSXNode, onKey: (ke
 }
 
 /** A sheet across the foot of the screen over the transcript (the session model picker). */
-export function bottomSheetView(key: string, content: JSXNode): JSXNode {
+export function bottomSheetView(key: string, content: JSXNode, modal?: boolean): JSXNode {
 	return (
-		<overlay key={key} anchor="bottom" size="lg" role="omp.app.screen" term={{ width: "full" }}>
+		<overlay key={key} anchor="bottom" size="lg" role="omp.app.screen" term={{ width: "full" }} modal={modal}>
 			{content}
 		</overlay>
 	);

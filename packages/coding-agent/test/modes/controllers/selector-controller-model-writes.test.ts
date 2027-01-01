@@ -22,9 +22,10 @@ import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { computed, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import * as terminalHost from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as modelHubModule from "../../../src/ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../../src/ui/overlays/pickers/model-hub-state";
@@ -142,11 +143,18 @@ describe("SelectorController model selector writes", () => {
 	}
 
 	it.each([
-		["Doriterm inline", true, false, "inline", false],
-		["direct terminal inline", false, false, "inline", true],
-		["Doriterm fullscreen", true, false, "fullscreen", true],
-	] as const)("keeps model navigation in the intended screen on %s", async (_name, herdr, native, screen, full) => {
-		vi.spyOn(terminalHost, "isHerdrDesktopTerminal").mockReturnValue(herdr);
+		["Doriterm inline", { HC_TERMINAL_ID: "test-pane" }, false, "inline", false],
+		["direct terminal inline", {}, false, "inline", true],
+		["Doriterm fullscreen", { HC_TERMINAL_ID: "test-pane" }, false, "fullscreen", true],
+		["Doriterm native", { HC_TERMINAL_ID: "test-pane" }, true, "inline", true],
+		["tmux in Doriterm", { HC_TERMINAL_ID: "test-pane", TMUX: "/tmp/test-tmux,1,0" }, false, "inline", true],
+		["screen in Doriterm", { HC_TERMINAL_ID: "test-pane", STY: "test-screen" }, false, "inline", true],
+		["zellij in Doriterm", { HC_TERMINAL_ID: "test-pane", ZELLIJ: "test-zellij" }, false, "inline", true],
+	] as const)("keeps model navigation in the intended screen on %s", async (_name, env, native, screen, full) => {
+		const detectHost = terminalHost.isHerdrDesktopTerminal;
+		const detectMux = terminalHost.insideMultiplexer;
+		vi.spyOn(terminalHost, "isHerdrDesktopTerminal").mockImplementation(() => detectHost(env));
+		vi.spyOn(terminalHost, "insideMultiplexer").mockImplementation(() => detectMux(env));
 		const settings = Settings.isolated({ tui: { screen } });
 		const { controller, shell, focused } = start(settings, model("claude-sonnet-4-5"), undefined, native);
 		const term = createTestTerminal(() => ({}), {
@@ -156,7 +164,7 @@ describe("SelectorController model selector writes", () => {
 			surface: {
 				main: () => [],
 				dock: () => [],
-				layer: shell.overlays.nodes,
+				layer: computed(shell.overlays.nodes),
 				focused,
 				focus: node => focused.set(node),
 				dispose: () => shell.overlays.closeAll(),
@@ -169,8 +177,14 @@ describe("SelectorController model selector writes", () => {
 			expect(headerRow()).toBeGreaterThanOrEqual(0);
 			expect(term.fullscreen() !== undefined).toBe(full);
 			const top = headerRow();
+			const marker = PLAIN_THEME.symbols.symbol("nav.cursor");
+			const selection = () => term.screen().find(row => row.includes(marker));
+			expect(selection()).toBeDefined();
 			for (const key of ["down", "up", "right", "down", "up", "left"]) {
+				const previous = selection();
 				term.press(key);
+				expect(selection()).toBeDefined();
+				expect(selection()).not.toBe(previous);
 				expect(headerRow()).toBe(top);
 				expect(term.fullscreen() !== undefined).toBe(full);
 			}
@@ -178,6 +192,54 @@ describe("SelectorController model selector writes", () => {
 			term.press("escape");
 			expect(shell.overlays.open()).toBe(false);
 			expect(term.fullscreen() !== undefined).toBe(screen === "fullscreen");
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("blocks transcript actions above the inline model hub and restores them on close", () => {
+		vi.spyOn(terminalHost, "isHerdrDesktopTerminal").mockReturnValue(true);
+		vi.spyOn(terminalHost, "insideMultiplexer").mockReturnValue(false);
+		const settings = Settings.isolated({ tui: { screen: "inline" } });
+		const { controller, shell, focused } = start(settings, model("claude-sonnet-4-5"));
+		const activate = vi.fn();
+		const main = [
+			jsx("button", {
+				text: "Transcript action",
+				actions: { click: "transcript-action" },
+				onAction: activate,
+			}) as UiNode,
+		];
+		const term = createTestTerminal(() => ({}), {
+			columns: 120,
+			rows: 40,
+			surface: {
+				main: () => main,
+				dock: () => [],
+				layer: computed(shell.overlays.nodes),
+				focused,
+				focus: node => focused.set(node),
+				dispose: () => shell.overlays.closeAll(),
+			},
+		});
+		const click = () => {
+			term.mouse({ action: "press", button: "left", row: 0, col: 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row: 0, col: 4, mods: [] });
+		};
+		try {
+			expect(term.screen()[0]).toContain("Transcript action");
+			click();
+			expect(activate).toHaveBeenCalledTimes(1);
+			controller.showModelSelector();
+			term.render();
+			expect(term.screen()[0]).toContain("Transcript action");
+			expect(term.screen().findIndex(row => row.includes("Models"))).toBeGreaterThan(0);
+			click();
+			expect(activate).toHaveBeenCalledTimes(1);
+			expect(shell.overlays.open()).toBe(true);
+			term.press("escape");
+			click();
+			expect(activate).toHaveBeenCalledTimes(2);
 		} finally {
 			term.dispose();
 		}
