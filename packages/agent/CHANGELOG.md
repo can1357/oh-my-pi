@@ -4,7 +4,27 @@
 
 ### Fixed
 
-- Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- Shake and Spotlight compaction keep everything the user typed, except large fenced or XML blocks in older messages. The newest message loses such a block only with the new `ShakeConfig.newestUserBlocks` option, which `RESCUE_SHAKE_CONFIG` and the new `MANUAL_SHAKE_CONFIG` turn on ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+
+## [19.9.2] - 2027-01-01
+
+### Added
+
+- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
+- `ShakeConfig.protectUnread` keeps everything after the latest assistant message out of a shake plan ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
+
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
+
+## [19.8.16] - 2026-12-29
+
+### Fixed
+
+- Cancelling conversation compaction no longer triggers a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 

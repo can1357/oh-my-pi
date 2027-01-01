@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long prompts sent from Tern being lost and their JSON typed into the composer when part of the message arrived late ([#25279](https://github.com/can1357/oh-my-pi/issues/25279)).
+- Fixed repeated screen switches and transcript redraws when resizing Warp on Windows or WSL ([#25303](https://github.com/can1357/oh-my-pi/pull/25303) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
+## [19.9.0] - 2026-12-29
+
+### Fixed
+
+- Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed

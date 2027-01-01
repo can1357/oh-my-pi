@@ -38,10 +38,11 @@
 //!
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
-//! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`TERM_GRACE`], `KILL` (no traps, status 137).
-//! Unwinding drops the externals the run waits for; the spawner sends their
-//! process groups `TERM` and `KILL` after [`TERM_GRACE`] in the background.
+//! (signal traps run, externals get `TERM`, status 143), then `KILL` after
+//! [`TERM_GRACE`]. A direct `SIGTERM` to a Unix process shell only forwards
+//! `TERM`. A hangup still starts the grace period, even after `SIGTERM`.
+//! That process owns its stop: every process it runs, `nohup`'s included, gets
+//! one `TERM`, and the run ends once they are all gone.
 //! The cancel request reaches the engine only from the driver, while the run
 //! it targets is still in flight, so a late cancel never leaks into the next
 //! command. What `nohup` started ([`crate::tools`]) is detached: neither a
@@ -52,8 +53,10 @@
 //! **Subshell jobs.** Unlike bash, a subshell's background jobs that run
 //! in-engine work (builtins, loops) end when the subshell exits
 //! ([`EngineConfig::end_orphan_jobs`]): no process stands for them, so
-//! nothing could reach them afterwards. A job that is just an external runs
-//! on as its own process, as in bash.
+//! nothing could reach them afterwards. So does what a job was waiting for
+//! (`cd d && ( … ) &`) when a signal to its pid ends it. A job that is just
+//! an external runs on as its own process, as in bash. So does the reader of
+//! a `>( … )` or a coprocess, to read what is left, and a trap, to its end.
 //!
 //! **Tools.** `timeout`, `nohup` and (with `PI_SMART_GIT`/`PI_GIT_GUARD`)
 //! `git` are host callouts: the driver hands them to its
@@ -63,11 +66,13 @@
 
 use std::{
 	future::poll_fn,
+	io,
+	pin::Pin,
 	sync::{
 		Arc, Weak,
 		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
-	task::{Wake, Waker},
+	task::{Context, Wake, Waker},
 	time::{Duration, Instant},
 };
 
@@ -78,13 +83,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	bash::{
-		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobToken,
-		Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script,
-		Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, ExtProc, Fs, ImageDiff,
+		JobToken, Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId,
+		Script, Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
+	cancel::CancelToken,
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
+	proctree::{KILL_SIGNAL, Process, TERM_SIGNAL},
 	sys::{OutputDecoding, Sessions},
 	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
@@ -130,6 +137,14 @@ pub struct SessionConfig {
 	pub output_decoding: Option<Arc<dyn OutputDecoding>>,
 }
 
+/// Variable records by name; `None` is an unset variable.
+type Overlay = Vec<(BString, Option<Record>)>;
+
+/// [`RunOptions::env`] as one run of a command left it, for the command's next
+/// run.
+#[derive(Clone, Default)]
+pub struct EnvCarry(Arc<Mutex<Option<Overlay>>>);
+
 /// One command of a [`Session`].
 #[derive(Clone, Default)]
 pub struct RunOptions {
@@ -140,6 +155,9 @@ pub struct RunOptions {
 	/// variable is back to what it was before, whatever the command did to
 	/// it.
 	pub env:            Vec<(BString, BString)>,
+	/// Shared by the runs of one command that a host splits: each starts with
+	/// the `env` variables as the previous one left them.
+	pub env_carry:      Option<EnvCarry>,
 	/// Working directory to change to before the command (absolute, or a
 	/// `scheme://` URL path the filesystem serves); like `cd`, it persists.
 	pub cwd:            Option<BString>,
@@ -191,6 +209,7 @@ impl RunOptions {
 		Self {
 			command:        command.into(),
 			env:            Vec::new(),
+			env_carry:      None,
 			cwd:            None,
 			pipe_tap:       None,
 			reported_error: None,
@@ -211,6 +230,7 @@ impl std::fmt::Debug for RunOptions {
 		f.debug_struct("RunOptions")
 			.field("command", &self.command)
 			.field("env", &self.env)
+			.field("env_carry", &self.env_carry.is_some())
 			.field("cwd", &self.cwd)
 			.field("pipe_tap", &self.pipe_tap.is_some())
 			.field("reported_error", &self.reported_error)
@@ -288,19 +308,23 @@ pub struct Children(Arc<ChildrenState>);
 #[derive(Default)]
 struct ChildrenState {
 	/// A run is in flight.
-	active: AtomicBool,
+	active:    AtomicBool,
+	/// Held from before an external starts until `pids` lists it: a reader
+	/// waits out a launch rather than miss a program that already runs.
+	launching: Mutex<()>,
 	/// Live pids in spawn order, each with whether it runs in a detached
 	/// (`nohup`) tree.
-	pids:   Mutex<Vec<(u32, Lineage)>>,
+	pids:      Mutex<Vec<(u32, Lineage)>>,
 }
 
 impl Children {
 	/// Pids of the live externals spawned by the run in flight, in spawn
-	/// order; empty while no run is in flight.
+	/// order; empty while no run is in flight. Waits out a launch under way.
 	pub fn pids(&self) -> Vec<i32> {
 		if !self.0.active.load(Ordering::Acquire) {
 			return Vec::new();
 		}
+		let _launched = self.0.launching.lock();
 		self
 			.0
 			.pids
@@ -314,7 +338,9 @@ impl Children {
 	/// not, background jobs (`cmd &`, `nohup cmd &`) that outlived their run
 	/// included: its pid, and whether it runs in a detached (`nohup`) tree.
 	/// A held external is unreaped, so its pid cannot name another process.
+	/// Waits out a launch under way.
 	pub fn held(&self) -> Vec<(i32, bool, Option<JobToken>)> {
+		let _launched = self.0.launching.lock();
 		self
 			.0
 			.pids
@@ -332,8 +358,15 @@ impl Children {
 }
 
 impl SpawnObserver for Children {
-	fn spawned(&self, pid: u32, lineage: Lineage) {
-		self.0.pids.lock().push((pid, lineage));
+	fn launch(
+		&self,
+		lineage: Lineage,
+		spawn: Box<dyn FnOnce() -> io::Result<Box<dyn ExtProc>> + '_>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		let _launching = self.0.launching.lock();
+		let child = spawn()?;
+		self.0.pids.lock().push((child.pid(), lineage));
+		Ok(child)
 	}
 
 	fn released(&self, pid: u32) {
@@ -793,7 +826,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 	) -> Result<RunOutcome, SessionError> {
-		self.run_in_group(options, stdio, cancel, None).await
+		self.run_in_group(options, stdio, cancel, None, None).await
 	}
 
 	pub(crate) async fn run_in_group(
@@ -802,6 +835,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 		group: Option<Arc<std::sync::OnceLock<RunId>>>,
+		process_term: Option<&CancelToken>,
 	) -> Result<RunOutcome, SessionError> {
 		if let Some(cwd) = &options.cwd
 			&& !is_absolute(cwd)
@@ -811,7 +845,9 @@ impl Session {
 		let jobs = self.jobs.as_ref().ok_or(SessionError::Closed)?;
 		let level = Arc::new(CancelLevel::default());
 		let (reply_tx, reply_rx) = flume::bounded(1);
-		let job = Job { options, stdio, group, cancel: Arc::clone(&level), reply: reply_tx };
+		let owns_stop = process_term.is_some();
+		let job =
+			Job { options, stdio, group, owns_stop, cancel: Arc::clone(&level), reply: reply_tx };
 		jobs
 			.send(Request::Run(Box::new(job)))
 			.map_err(|_| SessionError::Closed)?;
@@ -819,20 +855,31 @@ impl Session {
 		let mut guard = CancelOnDrop { level: &level, waker: &self.waker, armed: true };
 		let reply = reply_rx.recv_async();
 		tokio::pin!(reply);
+		let stop = async {
+			if let Some(term) = process_term {
+				// Forward TERM once, whichever signal came first. Only a
+				// hangup, interrupt or explicit cancellation starts the timer.
+				tokio::select! {
+					_ = term.wait() => {},
+					() = cancel.cancelled() => {},
+				}
+				guard.raise(CancelLevel::TERM);
+				cancel.cancelled().await;
+			} else {
+				cancel.cancelled().await;
+				guard.raise(CancelLevel::TERM);
+			}
+		};
 		let outcome = tokio::select! {
 			r = &mut reply => Some(r),
-			() = cancel.cancelled() => None,
-		};
-		let outcome = if let Some(r) = outcome {
-			Some(r)
-		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
+			() = stop => {
+				if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+					Some(r)
+				} else {
+					guard.raise(CancelLevel::KILL);
+					tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
+				}
+			},
 		};
 		guard.armed = false;
 		drop(guard);
@@ -997,11 +1044,103 @@ enum Request {
 
 /// One command for the driver.
 struct Job {
-	options: RunOptions,
-	group:   Option<Arc<std::sync::OnceLock<RunId>>>,
-	stdio:   RunStdio,
-	cancel:  Arc<CancelLevel>,
-	reply:   flume::Sender<RunOutcome>,
+	options:   RunOptions,
+	group:     Option<Arc<std::sync::OnceLock<RunId>>>,
+	stdio:     RunStdio,
+	/// A process shell's run: a cancel signals and awaits every process it
+	/// started ([`Stopping`]) instead of leaving them to the spawner.
+	owns_stop: bool,
+	cancel:    Arc<CancelLevel>,
+	reply:     flume::Sender<RunOutcome>,
+}
+
+/// Resolves once a process has exited.
+type Exit = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What a stopped process shell signalled and still waits for.
+#[derive(Default)]
+struct Stopping {
+	programs:    Vec<Box<dyn ExtProc>>,
+	/// What ran below `programs` at the `TERM`, each with its exit. A program
+	/// that ends first (`sh -c 'server; …'`) leaves them cleaning up.
+	descendants: Vec<(Process, Exit)>,
+}
+
+impl Stopping {
+	fn is_empty(&self) -> bool {
+		self.programs.is_empty() && self.descendants.is_empty()
+	}
+
+	/// Send `TERM` to `programs` and everything below them, once each. A script
+	/// hears of it before the program it waits for: with `set -e`, losing that
+	/// program first can start `EXIT`, which `TERM` would then interrupt.
+	fn term(&mut self, programs: Vec<Box<dyn ExtProc>>) {
+		// The stages of a job-controlled pipeline share a group: one signal
+		// reaches them all.
+		let mut groups = Vec::new();
+		for mut program in programs {
+			// Taken before any trap starts helpers, which get no signal.
+			let descendants = live_descendants(program.as_ref());
+			let group = program.pgid().and_then(|id| i32::try_from(id).ok());
+			// Members of its group get the program's own signal.
+			let reached: Vec<bool> = descendants
+				.iter()
+				.map(|p| group.is_some() && p.group_id() == group)
+				.collect();
+			if group.is_none_or(|id| !groups.contains(&id)) {
+				let _ = program.signal(Signal::Term);
+				let _ = program.cont();
+				groups.extend(group);
+			}
+			// Ordered leaves first.
+			for (process, reached) in descendants.into_iter().zip(reached).rev() {
+				if !reached {
+					let _ = process.signal(TERM_SIGNAL);
+				}
+				let pinned = process.clone();
+				let exit: Exit = Box::pin(async move {
+					let _ = pinned.wait_for_exit(None, CancelToken::default()).await;
+				});
+				self.descendants.push((process, exit));
+			}
+			self.programs.push(program);
+		}
+	}
+
+	/// `KILL` what is left, with `programs` started since the `TERM`.
+	fn kill(&mut self, programs: Vec<Box<dyn ExtProc>>) {
+		self.programs.extend(programs);
+		for program in &mut self.programs {
+			let descendants = live_descendants(program.as_ref());
+			let _ = program.signal(Signal::Kill);
+			for process in descendants {
+				let _ = process.signal(KILL_SIGNAL);
+			}
+		}
+		for (process, _) in &self.descendants {
+			for below in process.live_descendants() {
+				let _ = below.signal(KILL_SIGNAL);
+			}
+			let _ = process.signal(KILL_SIGNAL);
+		}
+	}
+
+	/// Let go of what has exited; the waker rings at the next exit.
+	fn poll(&mut self, cx: &mut Context<'_>) {
+		self
+			.programs
+			.retain_mut(|program| program.poll_wait(cx).is_pending());
+		self
+			.descendants
+			.retain_mut(|(_, exit)| exit.as_mut().poll(cx).is_pending());
+	}
+}
+
+fn live_descendants(program: &dyn ExtProc) -> Vec<Process> {
+	i32::try_from(program.pid())
+		.ok()
+		.and_then(Process::from_pid)
+		.map_or_default(|p| p.live_descendants())
 }
 
 /// The driver task's state: the shell and everything it is stepped with.
@@ -1106,10 +1245,11 @@ impl Driver {
 
 	/// Run one job to completion and send its outcome.
 	async fn run(&mut self, job: Job) {
-		let Job { options, stdio, group, cancel, reply } = job;
+		let Job { options, stdio, group, owns_stop, cancel, reply } = job;
 		let RunOptions {
 			command,
-			env,
+			mut env,
+			env_carry,
 			cwd,
 			pipe_tap,
 			reported_error,
@@ -1136,10 +1276,11 @@ impl Driver {
 			.set_event_mask(events.as_ref().map_or(EventMask::NONE, |sink| sink.mask()));
 		self.host.set_reported_error(reported_error);
 		// The values the overlay hides, restored after the run.
-		let saved: Vec<(BString, Option<Record>)> = env
-			.iter()
-			.map(|(name, _)| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
-			.collect();
+		let saved = self.overlay(env.iter().map(|(name, _)| name));
+		if let Some(carried) = env_carry.as_ref().and_then(|carry| carry.0.lock().take()) {
+			self.restore_overlay(carried);
+			env.clear();
+		}
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.
 		let run = self.shell.submit(Script {
@@ -1167,6 +1308,8 @@ impl Driver {
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
 		let mut applied = 0;
+		let mut stopping = Stopping::default();
+		let mut root_status = None;
 		let status = loop {
 			while let Ok(request) = self.jobs.try_recv() {
 				match request {
@@ -1177,12 +1320,24 @@ impl Driver {
 			self.service_units();
 			let wanted = cancel.get();
 			if wanted > applied {
-				applied = wanted;
 				let sig = if wanted >= CancelLevel::KILL {
 					Signal::Kill
 				} else {
 					Signal::Term
 				};
+				if owns_stop {
+					let programs = self.shell.take_run_externals(run);
+					let spawns = self.host.spawn_log();
+					for program in &programs {
+						spawns.disown(program.pid());
+					}
+					if sig == Signal::Kill {
+						stopping.kill(programs);
+					} else {
+						stopping.term(programs);
+					}
+				}
+				applied = wanted;
 				for token in self.host.units.live_in(origin) {
 					if sig == Signal::Kill {
 						self.shell.signal_unit(token, sig);
@@ -1193,16 +1348,35 @@ impl Driver {
 				self.shell.control().cancel(sig);
 			}
 			self.poll_tools();
-			match self.step(Budget::default()) {
-				Step::Done { run: done, status } if done == run => break status,
+			let step = self.step(Budget::default());
+			let blocked = matches!(step, Step::Blocked | Step::Paused);
+			let idle = matches!(step, Step::Idle);
+			match step {
+				Step::Done { run: done, status } if done == run => root_status = Some(status),
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
 				Step::Yield => tokio::task::yield_now().await,
-				Step::Blocked | Step::Paused => self.wait().await,
-				Step::SuspendReady => {},
-				// Unreachable while the run is queued (its `Done` is reported
-				// before `Idle`); end the run rather than spin.
-				Step::Idle => break 1,
+				Step::Idle if stopping.is_empty() => break root_status.unwrap_or(1),
+				Step::Blocked | Step::Paused | Step::SuspendReady | Step::Idle => {},
+			}
+			if !stopping.is_empty() {
+				let waker = Waker::from(Arc::clone(&self.bell));
+				stopping.poll(&mut Context::from_waker(&waker));
+			}
+			// A process shell exits as soon as we reply: first let this run's
+			// traps and everything it signalled finish.
+			if let Some(status) = root_status
+				&& stopping.is_empty()
+				&& !(owns_stop && applied == CancelLevel::TERM && self.shell.cancellation_pending(run))
+			{
+				break status;
+			}
+			if blocked {
+				self.wait().await;
+			} else if idle {
+				// Only `stopping` is left. `wait` would return at once: an idle
+				// shell does not park its control handle.
+				self.idle().await;
 			}
 		};
 		if applied > 0 {
@@ -1248,6 +1422,9 @@ impl Driver {
 		self.shell.set_event_mask(EventMask::NONE);
 		self.host.set_reported_error(None);
 		self.host.close_touch_routes();
+		if let Some(carry) = env_carry {
+			*carry.0.lock() = Some(self.overlay(saved.iter().map(|(name, _)| name)));
+		}
 		self.restore_overlay(saved);
 		let mut jobs = self.source_jobs.clone();
 		jobs.extend(self.shell.live_jobs());
@@ -1280,9 +1457,16 @@ impl Driver {
 		}
 	}
 
+	/// The current records of the variables `names`.
+	fn overlay<'n>(&self, names: impl Iterator<Item = &'n BString>) -> Overlay {
+		names
+			.map(|name| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
+			.collect()
+	}
+
 	/// Put back the variables a run's env overlay replaced, newest first so
 	/// a name given twice ends at its original value.
-	fn restore_overlay(&mut self, saved: Vec<(BString, Option<Record>)>) {
+	fn restore_overlay(&mut self, saved: Overlay) {
 		for (name, record) in saved.into_iter().rev() {
 			let key = Key::Var(name.as_bstr());
 			match record {
@@ -1374,10 +1558,63 @@ impl Driver {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use std::{io, io::Read, os::unix::ffi::OsStrExt, time::Instant};
+	use std::{io::Read, os::unix::ffi::OsStrExt, sync::mpsc, task::Poll, thread, time::Instant};
 
 	use super::*;
-	use crate::sys::StdFs;
+	use crate::{
+		bash::{ExitStatus, ProcUsage},
+		sys::StdFs,
+	};
+
+	struct Started(u32);
+
+	impl ExtProc for Started {
+		fn pid(&self) -> u32 {
+			self.0
+		}
+
+		fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<ExitStatus> {
+			Poll::Pending
+		}
+
+		fn signal(&mut self, _sig: Signal) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn stop(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn cont(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn usage(&mut self) -> Option<ProcUsage> {
+			None
+		}
+	}
+
+	/// A program runs before its spawn returns, and a terminal interrupt then
+	/// asks what is running: an empty answer would end the command it runs in.
+	#[test]
+	fn a_reader_during_a_launch_sees_the_program_being_started() {
+		let children = Children::default();
+		children.set_active(true);
+		let (answer, answered) = mpsc::channel();
+		let reader = children.clone();
+		children
+			.launch(
+				Lineage::default(),
+				Box::new(|| {
+					thread::spawn(move || answer.send(reader.pids()).unwrap());
+					// A reader that does not wait answers within this time.
+					assert!(answered.recv_timeout(Duration::from_millis(300)).is_err());
+					Ok(Box::new(Started(7)))
+				}),
+			)
+			.unwrap();
+		assert_eq!(answered.recv_timeout(Duration::from_secs(10)).unwrap(), [7]);
+	}
 
 	fn session() -> Session {
 		let env = std::env::vars_os()
@@ -1580,6 +1817,138 @@ mod tests {
 			assert!(result.outcome.units.is_empty(), "{command}");
 		}
 		assert!(rx.try_recv().is_err());
+	}
+
+	/// Shell functions for jobs that `beat` by writing a file, and to `watch`
+	/// whether anything still does.
+	const BEATING: &str = r"beat() { while :; do : >beat; sleep 0.01; done; }
+watch() {
+	local n; rm -f beat
+	for ((n = 0; n < $1; n++)); do sleep 0.01; [[ -e beat ]] && return; done
+	return 1
+}";
+
+	// Failure mode: a signal to a job's pid ends only the shell that waits for
+	// a `( … )`, a pipeline or a `$( … )`; that runs on, with no job, unit or
+	// process left to name it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_killed_job_leaves_no_loop_running() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		for job in [
+			"true && ( beat )",
+			"{ ( beat ); }",
+			"( ( beat ); true )",
+			"{ yes | while read -r _; do : >beat; sleep 0.01; done; true; }",
+			"{ x=$(beat); }",
+			"bash -c 'while :; do : >beat; sleep 0.01; done; true'",
+			// The shell that started the loop is gone before the job is.
+			"{ ( : < <(beat) ); while :; do sleep 0.01; done; }",
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"{job} & p=$!; watch 1000 || echo never ran; kill $p; wait $p; echo st=$?; watch \
+					 10 && echo runs on"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "st=143\n", "{job}");
+			assert!(result.outcome.units.is_empty(), "{job}");
+		}
+	}
+
+	// Failure mode: a loop that never reads outlives its subshell because it was
+	// started as a coprocess or a `>( … )`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_reader_that_never_reads_leaves_no_loop_running() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		for command in ["( coproc { beat; } )", "( : > >(beat) )"] {
+			let result =
+				capture(&mut s, observed(format!("{command}; sleep 0.1; watch 10 && echo runs on")))
+					.await;
+			assert_eq!(result.stdout, "", "{command}");
+		}
+	}
+
+	// Failure mode: a job the session still lists ends with what the job that
+	// started it left behind.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_tracked_job_outlives_the_killed_job_that_started_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		let result = capture(
+			&mut s,
+			observed(
+				"true && ( beat & disown; while :; do :; done ) & p=$!; watch 1000 || echo never ran; \
+				 kill $p; wait $p; watch 1000 && echo beats",
+			),
+		)
+		.await;
+		assert_eq!(result.stdout, "beats\n");
+		assert_eq!(result.outcome.units.len(), 1);
+	}
+
+	// Failure mode: a trap that is due or running when the job's shell ends is
+	// cut short, because its process, or another one beside it, is in a loop.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_killed_jobs_subshell_finishes_its_trap() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		for (job, kill) in [
+			("{ ( trap 'sleep 0.05; echo cleaned >log' TERM; beat ); true; }", "kill %1"),
+			(
+				"{ ( { trap 'sleep 0.3; echo cleaned >log' USR1; kill -USR1 $BASHPID; } | beat ); \
+				 true; }",
+				"kill $p",
+			),
+			// The shell waiting for that process goes on after it.
+			(
+				"{ ( ( trap 'for n in {1..30}; do : >beat; sleep 0.01; done; exit' USR1; kill -USR1 \
+				 $BASHPID ); echo cleaned >log ); true; }",
+				"kill $p",
+			),
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"rm -f log; {job} & p=$!; watch 1000 || echo never ran; {kill}; wait $p; echo \
+					 st=$?; for ((n = 0; n < 1000; n++)); do [[ -s log ]] && break; sleep 0.01; done; \
+					 cat log; watch 10 && echo runs on"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "st=143\ncleaned\n", "{job}");
+		}
+	}
+
+	// Failure mode: a job that ends takes the readers it started with it, and
+	// what they have not read yet is lost.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_finished_jobs_readers_read_on() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'", dir.path().display())).await;
+		let reader = "(while read -r l; do sleep 0.02; echo \"got $l\"; done >out; : >done)";
+		for job in [
+			format!("( exec > >{reader}; echo a; echo b )"),
+			format!("{{ coproc {reader}; {{ echo a; echo b; }} >&${{COPROC[1]}}; }}"),
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"rm -f out done; {job} & wait $!; for _ in {{1..1000}}; do [[ -e done ]] && break; \
+					 sleep 0.01; done; cat out"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "got a\ngot b\n", "{job}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

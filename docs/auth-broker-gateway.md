@@ -57,7 +57,7 @@ omp auth-broker migrate   --from-local [--include-oauth] [--include-env] [--dry-
 omp auth-broker status    [--json]
 ```
 
-- `serve` opens the local SQLite store at `getAgentDbPath()` and binds an HTTP listener (default `127.0.0.1:8765`). On startup a token is ensured at `<config-dir>/auth-broker.token` (mode `0600`, newly created parent directory `0700`). The background refresher runs immediately and then every `refreshIntervalMs` (default 60 s), targeting OAuth credentials whose expiry is within `refreshSkewMs` (default 5 min).
+- `serve` opens the local SQLite store at `getAgentDbPath()` and binds an HTTP listener (default `127.0.0.1:8765`). On startup a token is ensured at `<config-dir>/auth-broker.token` (mode `0600`, newly created parent directory `0700`). The background refresher runs immediately and then every `refreshIntervalMs` (default 60 s), targeting OAuth credentials that have a refresh token and expire within `refreshSkewMs` (default 5 min).
 - On SIGTERM or SIGINT `serve` stops listening, then exits 0 once a refresh still in flight has saved its rotated token, waiting up to 125 s. Give a process supervisor a stop timeout above that wait (systemd `TimeoutStopSec=130` or more); a kill during the wait leaves the store with a spent refresh token.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer, and paths outside the broker's routes are logged as `<unrouted>`.
 - `token` prints the stored bearer or generates a new one. `--regenerate` replaces the token file; restart a running broker to load the replacement into its in-memory allow-list.
@@ -65,7 +65,7 @@ omp auth-broker status    [--json]
 - `logout [<provider>]` disables the provider's active rows with cause `logged out by user`; disabled tombstones remain available through the broker API. With no argument it shows an interactive numbered picker of stored providers.
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
 - `import <file|dir>` imports CLIProxyAPI-style JSON credentials into the local SQLite store. Maps `type` field → omp provider (`claude → anthropic`, `codex → openai-codex`).
-- `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. Re-runs are idempotent against the broker snapshot.
+- `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. API keys already on the broker are skipped. An OAuth login moves rather than copies, because two stores refreshing one rotating token would invalidate each other: the broker adopts it (`POST /v1/credential/adopt`), then the local row is disabled. If the broker cannot adopt it, the local row stays active and the command exits non-zero; a re-run finishes a move that was cut short. A login is skipped and stays active locally when the broker already has one for the account, or an API key for the provider. With a broker that lacks the adopt route, `migrate` refreshes the login on this machine, uploads it, and disables the local row once the broker serves it; it cannot check that such a broker is able to refresh the login later, e.g. one of an extension the broker does not load.
 - `status` health-pings the configured remote broker and flags a broker version that differs from the local omp; `--json` adds `clientVersion`.
 
 ### Endpoints
@@ -76,6 +76,7 @@ omp auth-broker status    [--json]
 | `GET`    | `/v1/snapshot`               | bearer | Redacted snapshot (refresh tokens replaced by sentinel)            |
 | `GET`    | `/v1/snapshot/stream`        | bearer | SSE snapshot stream with delta events and keepalives               |
 | `POST`   | `/v1/credential`             | bearer | Upsert one OAuth or API-key credential                             |
+| `POST`   | `/v1/credential/adopt`       | bearer | Take one OAuth login over from another store                       |
 | `POST`   | `/v1/credential/:id/refresh` | bearer | Force-refresh one OAuth credential                                 |
 | `POST`   | `/v1/credential/:id/disable` | bearer | Disable one credential with a recorded cause                       |
 | `GET`    | `/v1/credentials/disabled`   | bearer | List disabled credentials; optional `provider` query filter        |
@@ -99,6 +100,14 @@ The SSE stream starts with a full `snapshot` event, followed by changed `entry`
 and deleted/disabled `removed` events. The SSE event name also appears as JSON
 `kind`; deltas carry `generation`, `serverNowMs`, and `refresher`, plus `entry`
 or the removed `id`. Keepalives are SSE comments, not JSON events.
+
+`POST /v1/credential/adopt` takes `{ provider, credential, sourceLease: { credentialId, owner } }`,
+where `sourceLease` is the refresh lease the sending store holds on the login. The broker
+refreshes the login before answering, which can take about two minutes, and replies
+`{ outcome, reason? }`. Only `adopted` moves ownership; after `held` (the broker has another
+login for the account, or an API key for the provider), `same-store`, `rejected`, `unserved`
+or `failed` the sender keeps its login. An error status or a lost answer leaves the outcome unknown: send the same request
+again, and a login that was already adopted answers `adopted` without another refresh.
 
 Direct `POST /v1/credential/:id/refresh` forces a refresh. The
 `?reason=auth-recovery` form may reuse a still-usable token that the broker
@@ -157,7 +166,7 @@ Extension discovery in `serve`, `login` and `list` is off by default; set `auth.
 ### CLI
 
 ```
-omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--clients=<file>] [-e <path>]... [--no-extensions]
+omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--clients=<file>] [--session-memory=<MB>] [-e <path>]... [--no-extensions]
 omp auth-gateway stdio
 omp auth-gateway token   [--regenerate] [--json]
 omp auth-gateway status  [--json]
@@ -167,6 +176,7 @@ omp auth-gateway check   [--strict] [--json]
 - `serve` requires `OMP_AUTH_BROKER_URL` (or `auth.broker.url` in `config.yml`) — the gateway is itself a broker client. It fetches a live snapshot, wraps it in `RemoteAuthCredentialStore`, and constructs `AuthStorage` with the configured account pool and account policies. Unlike normal client discovery, gateway startup does not use the encrypted snapshot cache. Default bind is `127.0.0.1:4000`. The gateway token is stored at `<config-dir>/auth-gateway.token` (`0600`); `--no-auth` disables the bearer check entirely. Use that flag only on trusted loopback listeners; it does not enforce a loopback bind.
 - `serve` ignores the host's `models.yml`; set `auth.gateway.extensions: true` in `config.yml` (or pass `-e <path>`) to load extension providers so an extension provider the broker holds a login for is listed and routed like a bundled one. `-e <path>` / `--extension <path>` and `--no-extensions` choose the extensions as for `omp auth-broker serve`.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer. An authenticated request that also carries the gateway token, or its own client token, in its URL or in a forwarded, logged, or identity header is rejected with `400` before any credential lookup. Each `auth-gateway request` log line carries the broker `credentialId` the request started on, and `client` for a [client token](#client-tokens).
+- `--session-memory=<MB>` (default 1024) bounds the memory for conversations kept between turns so that a provider that supports it can be sent only what is new. The size is an estimate. Past the budget, or past 256 conversations, the least recently used one is dropped, and its next turn is sent to the provider in full. A conversation with a request in progress is never dropped. Lower it on a device with 2 GB of memory or less; the gateway itself uses memory on top.
 - `token` manages the token file; `--regenerate` requires a running gateway to restart before accepting the replacement. `status` checks the local token file and an authenticated broker snapshot; it does not probe the gateway listener.
 - `check` constructs its own broker-backed store and probes the credentials the gateway would use, without calling a running gateway. Without `--strict` it uses provider usage probes. `--strict` additionally tries suitable bundled chat models and can consume quota; providers with no suitable candidate (including pi-native forwarding, Bedrock, Vertex, and Cursor transports) cannot be completion-probed.
 
