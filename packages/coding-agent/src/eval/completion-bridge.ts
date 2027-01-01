@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -24,6 +25,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	extractExplicitThinkingSelector,
@@ -40,6 +42,7 @@ import {
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { Semaphore } from "../task/parallel";
+import { registerLocalInferenceApi } from "../tiny/local-inference-api";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import {
@@ -212,10 +215,20 @@ interface FallbackExpansion {
  * Where completion models resolve: the registry, or with offline mode
  * (`models.offline`) only the active model provider's models, none without an active model.
  */
-function completionModelLookup(session: ToolSession, registry: ModelRegistry): ModelLookupRegistry {
-	if (!cfgOffline.get(session.settings)) return registry;
-	const provider = session.getActiveModel?.()?.provider;
-	const models = provider ? registry.getAvailableForProviders(new Set([provider])) : [];
+function completionModelLookup(session: ToolSession, registry: ModelRegistry, role?: string): ModelLookupRegistry {
+	const offline = cfgOffline.get(session.settings);
+	const provider = offline ? session.getActiveModel?.()?.provider : undefined;
+	if (offline && !provider) return { getAvailable: () => [] };
+
+	// These text roles also accept tiny models. Keep the same pool for retries.
+	if (role === "tiny" || role === "memory") {
+		const models = provider
+			? providerRoleCandidatePool(role, session.settings, registry, provider)
+			: roleCandidatePool(role, session.settings, registry);
+		return { getAvailable: () => models };
+	}
+	if (!provider) return registry;
+	const models = registry.getAvailableForProviders(new Set([provider]));
 	return { getAvailable: () => models };
 }
 
@@ -327,10 +340,16 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
  * Resolve a configured model role (`@<role>`, optionally with a `:level` suffix) to its first
  * available listed model, plus the role's retry-fallback candidates.
  */
-function resolveRoleCandidates(requested: string, role: string, session: ToolSession): CompletionCandidate[] {
+function resolveRoleCandidates(
+	requested: string,
+	role: string,
+	session: ToolSession,
+	structured: boolean,
+): CompletionCandidate[] {
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) return [];
-	const lookup = completionModelLookup(session, modelRegistry);
+	// Structured requests carry the schema in the respond tool. Tiny workers only receive text.
+	const lookup = completionModelLookup(session, modelRegistry, structured ? undefined : role);
 	const resolved = resolveModelRoleValue(requested, lookup.getAvailable(), {
 		settings: session.settings,
 		matchPreferences: getModelMatchPreferences(session.settings),
@@ -506,6 +525,8 @@ async function executeCompletion(
 				);
 				continue;
 			}
+			// Standalone EvalTool callers don't go through CLI or createAgentSession setup.
+			if (model.api === "local-inference" && !getCustomApi(model.api)) registerLocalInferenceApi();
 			if (index > 0) retriesUsed += 1;
 			response = await instrumentedCompleteSimple(
 				model,
@@ -617,7 +638,7 @@ export async function runEvalCompletion(
 		: roleRequested
 			? role === undefined
 				? []
-				: resolveRoleCandidates(requested, role, options.session)
+				: resolveRoleCandidates(requested, role, options.session, Boolean(schema))
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
 		if (roleRequested && requested.includes(",")) {
