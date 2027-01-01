@@ -36,7 +36,7 @@
 - Ctrl+C in a terminal command (`pty`) no longer ends the command when a program that had just started handles the interrupt itself.
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
-- `archive.calls`, `grep`, `stats` and `messages` no longer load whole transcripts into memory, which took gigabytes with a very long session in scope and could end the process.
+- `archive.calls`, `grep`, `stats` and `messages` no longer load whole transcripts into memory, which took gigabytes with a very long session in scope and could end the process ([#25338](https://github.com/can1357/oh-my-pi/pull/25338) by [@BarryTheShen](https://github.com/BarryTheShen)).
 
 ## [19.9.1] - 2026-12-30
 

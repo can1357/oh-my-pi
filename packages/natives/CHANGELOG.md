@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
-- `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` need far less memory for long transcripts.
+- `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` need far less memory for long transcripts ([#25338](https://github.com/can1357/oh-my-pi/pull/25338) by [@BarryTheShen](https://github.com/BarryTheShen)).
 
 ## [19.9.1] - 2026-12-30
 
