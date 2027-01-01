@@ -85,7 +85,7 @@ const WS_BACKPRESSURE_DRAIN_THRESHOLD = 32 * 1024;
 const WS_BACKPRESSURE_DRAIN_RETRY_MS = 25;
 
 interface PendingSend {
-	frames: Iterator<CollabFrame | string>;
+	frames: Iterator<CollabFrame | string | undefined>;
 	targetPeer: number;
 	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived while this entry is the head. */
 	bytes: number;
@@ -280,11 +280,16 @@ export class CollabSocket {
 	 * Queue a welcome-plus-snapshot as one entry, so welcome and chunks are admitted
 	 * together and nothing interleaves with them. A newer batch for the same peer
 	 * supersedes a queued one.
+	 * Yield `undefined` before expensive work to resume on a later turn, only once writable.
 	 *
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
 	 * @returns whether the batch was admitted.
 	 */
-	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
+	sendBatch(
+		frames: Iterable<CollabFrame | EncodedFrame | undefined>,
+		targetPeer: number,
+		retainedBytes: number,
+	): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
@@ -513,6 +518,10 @@ export class CollabSocket {
 				if (!(await this.#waitForWritable(generation))) return;
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
+				if (next.value === undefined) {
+					await Bun.sleep(0);
+					continue;
+				}
 				const serialized = typeof next.value === "string" ? next.value : JSON.stringify(next.value);
 				const sealed = await sealText(this.#opts.key, serialized);
 				if (this.#closed || generation !== this.#sendGeneration) return;

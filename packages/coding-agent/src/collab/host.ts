@@ -29,6 +29,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { readColdTransiently } from "../session/cold-store";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
@@ -64,11 +65,12 @@ import {
 } from "./registry";
 import { CollabSocket } from "./relay-client";
 import {
+	captureReplicatedEntry,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
-	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	oversizedEntryNotice,
 	type ReplicatedEntry,
+	replicationByteLength,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
@@ -1034,17 +1036,16 @@ export class CollabHost {
 
 		const socket = this.#socket;
 		if (!socket) return;
-		// Serialize the snapshot synchronously: live traffic queued after this
-		// cannot overtake it, and host rewrites of an entry in place cannot leak
-		// into it later, so the live entries are read without a defensive deep
-		// copy. Chunk frames are assembled from these strings only as the
-		// transport drains.
+		// Fix membership, links and mutable fields before a rewrite or append can
+		// run. Cold fields remain immutable spill slots until the socket drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
-		);
+		const snapshotEntries: ReplicatedEntry[] = [];
+		const size = { retainedBytes: 0, minimumBytes: 0, unserializable: false };
+		const getEntry = (id: string) => this.#ctx.sessionManager.getEntry(id);
+		for (const entry of snapshot.entries) {
+			if (isWireSessionEntry(entry))
+				snapshotEntries.push(captureReplicatedEntry(linkToWireAncestors(entry, getEntry), size));
+		}
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
@@ -1052,17 +1053,17 @@ export class CollabHost {
 			header: snapshot.header,
 			state,
 			agents: this.#snapshotAgents(),
-			entryCount: snapshotEntries.json.length,
+			entryCount: snapshotEntries.length,
 			readOnly: canWrite ? undefined : true,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
 		const replayed = canWrite ? [...this.#pendingUi.values()].filter(pending => !pending.responsePending) : [];
 		const asks = replayed.map(pending => pending.frame);
-		let retainedBytes = Buffer.byteLength(welcome);
-		for (const bytes of snapshotEntries.bytes) retainedBytes += bytes;
+		let retainedBytes = Buffer.byteLength(welcome) + size.retainedBytes;
 		for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
-		if (!socket.sendBatch(this.#welcomeBatch(welcome, snapshotEntries, asks), fromPeer, retainedBytes)) {
+		const strip = size.unserializable || size.minimumBytes > WELCOME_IMAGE_STRIP_THRESHOLD;
+		if (!socket.sendBatch(this.#welcomeBatch(welcome, snapshotEntries, strip, asks), fromPeer, retainedBytes)) {
 			// The guest applies nothing before a welcome, so record nothing for it either.
 			if (registered) this.#peers.set(fromPeer, registered);
 			else this.#peers.delete(fromPeer);
@@ -1089,109 +1090,64 @@ export class CollabHost {
 	}
 
 	/**
-	 * Serialize every snapshot entry exactly once, bounded under
-	 * {@link MAX_REPLICATED_PAYLOAD_BYTES}. Only an entry that throws or exceeds
-	 * the ceiling pays for {@link serializeReplicatedEntry}'s shrink passes, so a
-	 * single oversized tool-result entry cannot ship as an oversized chunk that
-	 * trips the relay's per-frame `maxPayloadLength` (issue #3739), and an entry
-	 * that cannot be shrunk at all ships as a bounded placeholder instead of
-	 * stranding the guest without a terminator (issue #11433).
-	 *
-	 * When the snapshot exceeds {@link WELCOME_IMAGE_STRIP_THRESHOLD} — or holds
-	 * an entry that does not serialize as-is (a non-JSON leaf such as `BigInt`,
-	 * a throwing `toJSON`, nesting past the engine limit) — images are stripped
-	 * from private copies of the message entries first, so the chunker falls
-	 * back to clipping or placeholders only for what is still too large.
+	 * Large histories already exceed the image threshold on cold slots and strings
+	 * alone. For smaller ones, account for JSON escaping and keys as well. Never
+	 * warm the snapshot or retain serialized entries during this bounded probe.
 	 */
-	#serializeSnapshotEntries(entries: ReplicatedEntry[]): { json: string[]; bytes: number[] } {
-		const raw: (string | null)[] = [];
-		const bytes: number[] = [];
-		let total = 0;
-		let unserializable = false;
+	*#needsImageStrip(entries: readonly ReplicatedEntry[]): Generator<undefined, boolean> {
+		let bytes = 0;
+		let deadline = performance.now() + 5;
 		for (const entry of entries) {
-			let json: string | null = null;
-			let entryBytes = 0;
-			try {
-				// `byteLength` throws on the `undefined` a top-level `toJSON` may yield.
-				const text = JSON.stringify(entry);
-				entryBytes = Buffer.byteLength(text, "utf8");
-				json = text;
-			} catch {
-				unserializable = true;
+			const length = readColdTransiently(() => replicationByteLength(entry));
+			if (length === null) return true;
+			bytes += length;
+			if (bytes > WELCOME_IMAGE_STRIP_THRESHOLD) return true;
+			if (performance.now() >= deadline) {
+				yield undefined;
+				deadline = performance.now() + 5;
 			}
-			raw.push(json);
-			bytes.push(entryBytes);
-			total += entryBytes;
 		}
-		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
-		let stripped = 0;
-		const json: string[] = [];
-		for (const [i, entry] of entries.entries()) {
-			let text = raw[i] ?? null;
-			let source = entry;
-			// `"image` covers every image carrier the stripper handles: `image`
-			// content blocks, `images` arrays, and file-mention `image` fields.
-			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
-				// The JSON round-trip is exactly what a guest would receive; an entry
-				// that does not serialize goes through the depth-bounded walk instead.
-				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
-				if (removed > 0) {
-					stripped += removed;
-					source = copy;
-					text = null;
-				}
-			}
-			if (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES) {
-				// Never throws, and always returns a bounded payload: a throw here
-				// would end the train without its `final: true` terminator, and the
-				// guest would time out its join while the host lists it as joined.
-				text = serializeReplicatedEntry(source).json;
-				bytes[i] = Buffer.byteLength(text, "utf8");
-			}
-			json.push(text);
-		}
-		if (stripImages) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
-		return { json, bytes };
+		return false;
 	}
 
-	/** The welcome, its snapshot chunks, then the replayed asks, as one lazily drained batch. */
+	/** One ordered send: welcome, bounded chunks (including an empty terminator), then pending asks. */
 	*#welcomeBatch(
 		welcome: EncodedFrame,
-		entries: { json: string[]; bytes: number[] },
+		entries: ReplicatedEntry[],
+		strip: boolean,
 		asks: readonly EncodedFrame[],
-	): Generator<EncodedFrame> {
+	): Generator<EncodedFrame | undefined> {
 		yield welcome;
-		yield* this.#snapshotChunks(entries.json, entries.bytes);
-		yield* asks;
-	}
-
-	/**
-	 * Slice pre-serialized entries into byte-bounded `snapshot-chunk` frames.
-	 * Every batch carries at least one entry, and the last batch is tagged
-	 * `final: true` so the guest can finalize the replica. An empty snapshot
-	 * still emits one `final` chunk so the guest never blocks on a missing
-	 * terminator. Each batch's strings are released once its frame is built.
-	 */
-	*#snapshotChunks(entries: string[], bytes: number[]): Generator<EncodedFrame> {
-		if (entries.length === 0) {
-			yield encodeSnapshotChunk([], true);
-			return;
+		if (entries.length) {
+			yield undefined;
+			if (!strip) strip = yield* this.#needsImageStrip(entries);
 		}
-		let i = 0;
-		while (i < entries.length) {
-			const start = i;
-			let batchBytes = 0;
-			while (i < entries.length) {
-				const entryBytes = bytes[i] ?? 0;
-				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
-				batchBytes += entryBytes;
-				i++;
+		let batch: string[] = [];
+		let bytes = 0;
+		let deadline = performance.now() + 5;
+		const pending: (ReplicatedEntry | undefined)[] = entries;
+		for (let i = 0; i < pending.length; i++) {
+			const entry = pending[i]!;
+			pending[i] = undefined;
+			if (strip && entry.type === "message") stripImagesFromMessage(entry.message);
+			const { json } = serializeReplicatedEntry(entry);
+			const length = Buffer.byteLength(json);
+			if (batch.length && bytes + length > SNAPSHOT_CHUNK_BYTES) {
+				yield encodeSnapshotChunk(batch, false);
+				batch = [];
+				bytes = 0;
+				yield undefined;
+				deadline = performance.now() + 5;
 			}
-			const batch = entries.slice(start, i);
-			entries.fill("", start, i);
-			yield encodeSnapshotChunk(batch, i >= entries.length);
+			batch.push(json);
+			bytes += length;
+			if (performance.now() >= deadline) {
+				yield undefined;
+				deadline = performance.now() + 5;
+			}
 		}
+		yield encodeSnapshotChunk(batch, true);
+		yield* asks;
 	}
 
 	#handleUiResponse(reqId: number, value: CollabUiResponseValue, fromPeer: number): void {
