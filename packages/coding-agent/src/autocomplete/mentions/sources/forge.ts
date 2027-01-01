@@ -14,6 +14,7 @@
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { type GhListRow, listGithubRows } from "../../../tools/forge-items";
 import { tryResolveCurrentRepo } from "../../../tools/gh-common";
 import {
 	type ForgeIndexEntry,
@@ -46,15 +47,6 @@ function wantsGithub(subKind: MentionSubKind | undefined): boolean {
 	return subKind === undefined || subKind === "pr" || subKind === "issue" || subKind === "github";
 }
 
-interface GhListRow {
-	number?: number;
-	title?: string;
-	state?: string;
-	isDraft?: boolean;
-	author?: { login?: string } | string | null;
-	updatedAt?: string;
-}
-
 function stateBadge(kind: "pr" | "issue", rawState: string): { text: string; tone: TspTone } {
 	const state = rawState.toLowerCase();
 	if (state === "open") return { text: "open", tone: "success" };
@@ -62,12 +54,6 @@ function stateBadge(kind: "pr" | "issue", rawState: string): { text: string; ton
 	if (state === "draft") return { text: "draft", tone: "muted" };
 	if (state === "closed") return { text: "closed", tone: kind === "pr" ? "error" : "muted" };
 	return { text: state || "open", tone: "muted" };
-}
-
-function formatAuthor(raw: GhListRow["author"]): string {
-	if (!raw) return "";
-	if (typeof raw === "string") return raw;
-	return raw.login ?? "";
 }
 
 function forgeGlyph(kind: "pr" | "issue"): string {
@@ -149,7 +135,7 @@ function toIndexEntries(kind: "pr" | "issue", rows: readonly GhListRow[]): Omit<
 			number: row.number,
 			title,
 			state: rawState,
-			author: formatAuthor(row.author),
+			author: row.author?.login ?? "",
 			updatedAt: typeof row.updatedAt === "string" ? row.updatedAt : "",
 		});
 	}
@@ -207,36 +193,9 @@ export class GithubMentionPart implements MentionPart {
 		if (existing) return existing;
 		const promise = (async () => {
 			try {
-				const [prs, issues] = await Promise.all([
-					github
-						.json<GhListRow[]>(cwd, [
-							"pr",
-							"list",
-							"--repo",
-							repo,
-							"--state",
-							"all",
-							"--limit",
-							"40",
-							"--json",
-							"number,title,state,isDraft,author,updatedAt",
-						])
-						.catch(() => [] as GhListRow[]),
-					github
-						.json<GhListRow[]>(cwd, [
-							"issue",
-							"list",
-							"--repo",
-							repo,
-							"--state",
-							"all",
-							"--limit",
-							"40",
-							"--json",
-							"number,title,state,author,updatedAt",
-						])
-						.catch(() => [] as GhListRow[]),
-				]);
+				const list = (kind: "pr" | "issue") =>
+					listGithubRows(cwd, repo, kind, { state: "all", limit: 40 }).catch(() => [] as GhListRow[]);
+				const [prs, issues] = await Promise.all([list("pr"), list("issue")]);
 				const entries = [...toIndexEntries("pr", prs), ...toIndexEntries("issue", issues)];
 				if (entries.length > 0) upsertForgeIndex(repo, entries, authKey);
 			} catch {
@@ -398,52 +357,11 @@ export class GithubMentionPart implements MentionPart {
 		const wantPr = !q.subKind || q.subKind === "pr" || q.subKind === "github";
 		const wantIssue = !q.subKind || q.subKind === "issue" || q.subKind === "github";
 		try {
-			const [prs, issues] = await Promise.all([
-				wantPr
-					? github
-							.json<GhListRow[]>(
-								cwd,
-								[
-									"pr",
-									"list",
-									"--repo",
-									repo,
-									"--state",
-									"all",
-									"--search",
-									trimmed,
-									"--limit",
-									"10",
-									"--json",
-									"number,title,state,isDraft,author,updatedAt",
-								],
-								signal,
-							)
-							.catch(() => [] as GhListRow[])
-					: Promise.resolve([] as GhListRow[]),
-				wantIssue
-					? github
-							.json<GhListRow[]>(
-								cwd,
-								[
-									"issue",
-									"list",
-									"--repo",
-									repo,
-									"--state",
-									"all",
-									"--search",
-									trimmed,
-									"--limit",
-									"10",
-									"--json",
-									"number,title,state,author,updatedAt",
-								],
-								signal,
-							)
-							.catch(() => [] as GhListRow[])
-					: Promise.resolve([] as GhListRow[]),
-			]);
+			const search = (kind: "pr" | "issue") =>
+				listGithubRows(cwd, repo, kind, { query: trimmed, state: "all", limit: 10 }, signal).catch(
+					() => [] as GhListRow[],
+				);
+			const [prs, issues] = await Promise.all([wantPr ? search("pr") : [], wantIssue ? search("issue") : []]);
 			if (signal.aborted) return null;
 			const live = [...toIndexEntries("pr", prs), ...toIndexEntries("issue", issues)];
 			if (live.length > 0) upsertForgeIndex(repo, live, authKey);
