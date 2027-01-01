@@ -297,8 +297,12 @@ function resolveCodexSseMaxAttempts(value: number | undefined): number {
 	return Math.max(1, Math.trunc(value));
 }
 const CODEX_WEBSOCKET_CONNECT_TIMEOUT_MS = 10000;
-const CODEX_WEBSOCKET_FALLBACK_MS = 60_000;
 const CODEX_WEBSOCKET_MAX_FALLBACK_MS = 300_000;
+
+function initialCodexWebSocketCooldownMs(): number {
+	const ms = Number($env.PI_CODEX_WEBSOCKET_FALLBACK_COOLDOWN_MS);
+	return Number.isSafeInteger(ms) && ms > 0 ? Math.min(ms, CODEX_WEBSOCKET_MAX_FALLBACK_MS) : 60_000;
+}
 const CODEX_WEBSOCKET_PING_INTERVAL_MS = Number($env.PI_CODEX_WEBSOCKET_PING_INTERVAL_MS || 10_000);
 const CODEX_WEBSOCKET_PONG_TIMEOUT_MS = Number($env.PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS || 60_000);
 const CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY = Number($env.PI_CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY || 4096);
@@ -474,6 +478,7 @@ export type CodexWebSocketSessionState = {
 	sessionId: string;
 	/** Back off repeated failures until a WebSocket turn completes. SSE turns never extend the deadline. */
 	websocketCooldownMs?: number;
+	websocketProbeInFlight?: boolean;
 	lastRequest?: RequestBody;
 	/** Last completed response; an in-progress response cannot replace the retry baseline. */
 	lastResponseId?: string;
@@ -792,6 +797,7 @@ interface CodexRequestContext {
 	transportSessionId?: string;
 	providerSessionState?: CodexProviderSessionState;
 	closeCursor?: () => void;
+	isWebsocketProbe?: boolean;
 	recordSentLivePrefix?: (body: Readonly<RequestBody>) => void;
 	commitLivePrefix?: () => void;
 	websocketState?: CodexWebSocketSessionState;
@@ -1687,6 +1693,17 @@ async function openInitialCodexEventStream(
 }> {
 	const { transformedBody, websocketState } = requestContext;
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
+		if (websocketState.websocketCooldownMs !== undefined) {
+			// Claim before attestation: there may not even be a socket to reserve yet.
+			// Cursor cleanup covers setup failures, cancellation and both stream types.
+			websocketState.websocketProbeInFlight = true;
+			requestContext.isWebsocketProbe = true;
+			const close = requestContext.closeCursor;
+			requestContext.closeCursor = () => {
+				websocketState.websocketProbeInFlight = false;
+				close?.();
+			};
+		}
 		const websocketRetryBudget = codexWebSocketRetryBudget(websocketState);
 		let websocketRetries = 0;
 		while (true) {
@@ -1728,7 +1745,7 @@ async function openInitialCodexEventStream(
 				break;
 			}
 		}
-	} else if (websocketState) {
+	} else if (websocketState && !websocketState.websocketProbeInFlight) {
 		releaseIdleCodexWebSocket(websocketState);
 	}
 	try {
@@ -1820,17 +1837,13 @@ async function* streamCodexCompactionEvents(
 			try {
 				for await (const event of initial.eventStream) bufferedEvents.push(event);
 			} catch (error) {
-				if (
-					options.signal?.aborted ||
-					!(error instanceof CodexWebSocketTransportError) ||
-					options.allowPostSendSseReplay === false
-				) {
-					throw error;
+				if (options.signal?.aborted || !(error instanceof CodexWebSocketTransportError)) throw error;
+				if (websocketState && !(error instanceof CodexWebSocketBusyError)) {
+					recordCodexWebSocketFailure(websocketState, true);
 				}
-				const state = requestContext.websocketState;
-				if (state && !(error instanceof CodexWebSocketBusyError)) recordCodexWebSocketFailure(state, true);
-				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, state);
-				if (state) state.lastTransport = fallback.transport;
+				if (options.allowPostSendSseReplay === false) throw error;
+				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
+				if (websocketState) websocketState.lastTransport = fallback.transport;
 				yield* drainCodexCompactionEvents(fallback.eventStream, requestContext);
 				completed = true;
 				return;
@@ -3396,6 +3409,12 @@ class CodexStreamProcessor {
 	}
 
 	async #reopenWebSocketStream(state: CodexWebSocketSessionState): Promise<void> {
+		// The caller already decided replay is safe. Even retries with a separate
+		// provider budget must not upload a recovery probe over WebSocket twice.
+		if (this.requestContext.isWebsocketProbe) {
+			recordCodexWebSocketFailure(state, true);
+			return this.#reopenSseStream(state);
+		}
 		try {
 			const next = await openCodexWebSocketTransport(
 				this.model,
@@ -3724,7 +3743,7 @@ function recordCodexWebSocketFailure(state: CodexWebSocketSessionState, activate
 	state.lastFallbackAt = Date.now();
 	state.websocketCooldownMs = state.websocketCooldownMs
 		? Math.min(state.websocketCooldownMs * 2, CODEX_WEBSOCKET_MAX_FALLBACK_MS)
-		: CODEX_WEBSOCKET_FALLBACK_MS;
+		: initialCodexWebSocketCooldownMs();
 	state.fallbackCount += 1;
 }
 
@@ -3746,7 +3765,14 @@ function shouldUseCodexWebSocket(
 	state: CodexWebSocketSessionState | undefined,
 	preferWebsockets?: boolean,
 ): boolean {
-	if (model.preferWebsockets === false || !state || isCodexWebSocketCoolingDown(state)) return false;
+	if (
+		model.preferWebsockets === false ||
+		!state ||
+		state.websocketProbeInFlight ||
+		isCodexWebSocketCoolingDown(state)
+	) {
+		return false;
+	}
 	// Env val > Preference
 	const envVal = getOpenAICodexWebSocketEnvValue();
 	if (envVal !== undefined) return envVal;
