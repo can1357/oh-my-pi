@@ -86,7 +86,7 @@ export function htmlFormKeyHints(model: HtmlFormModel): string {
 	let action: string;
 	if (!field) {
 		const press = `${enter} ${model.pressed()?.label.toLowerCase() ?? "submit"}`;
-		action = model.actions.length > 0 ? `${formatKeyHints(["left", "right"])} choose · ${press}` : press;
+		action = `${formatKeyHints(["left", "right"])} choose · ${press}`;
 	} else if (field.kind === "text") action = `${enter} ${next}`;
 	else if (dropdown)
 		action = `${formatKeyHint("space")} open · ${formatKeyHint("left")}/${formatKeyHint("right")} change · ${enter} ${next}`;
@@ -798,7 +798,7 @@ function buildColumn(
 	const fix = errors > 0 ? theme.fg("error", `  ${errors} flagged`) : "";
 	// Submit, then a form's actions and Cancel in ←/→ order; the one Enter presses is highlighted while focused.
 	const pressed = model.pressed();
-	const entries = model.actions.length > 0 ? [undefined, ...model.actions, CANCEL_ENTRY] : [undefined];
+	const entries = [undefined, ...model.actions, CANCEL_ENTRY];
 	const buttons = entries
 		.map(entry => {
 			const label = entry?.label ?? "Submit";

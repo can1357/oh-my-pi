@@ -650,12 +650,6 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				}),
 			);
 		};
-		const cancelAsk = (): never => {
-			if (userSteering.signal.aborted) throw abortError();
-			context.abort();
-			throw new ToolAbortError("Ask tool was cancelled by the user");
-		};
-
 		// Send notification if waiting and not suppressed
 		this.#sendAskNotification();
 
@@ -689,7 +683,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
 			throw error;
 		}
-		if (!answered) return cancelAsk();
+		if (!answered) {
+			if (dialogSignal.aborted) throw abortError();
+			return { content: [{ type: "text", text: "cancelled" }] };
+		}
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
 			return {
