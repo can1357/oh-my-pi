@@ -15,6 +15,14 @@
 - `/usage` shows the omp pass media budget as its own 30-day limit
 - A spent omp pass media budget switches image and speech requests to another Stencil login, or names the reset time, and leaves chat models on the same login usable
 - Speech results report the audio container actually returned when it differs from the one requested
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
+- Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

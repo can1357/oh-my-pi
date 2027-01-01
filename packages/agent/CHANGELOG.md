@@ -5,6 +5,13 @@
 ### Changed
 
 - `Agent.normalizedTools` now accepts an optional target model so callers can inspect the tool declarations a candidate model would receive ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
+## [19.9.2] - 2027-01-01
+
+### Added
+
+- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
+- `ShakeConfig.protectUnread` keeps everything after the latest assistant message out of a shake plan ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
