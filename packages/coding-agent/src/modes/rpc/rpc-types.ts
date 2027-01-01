@@ -23,10 +23,12 @@ import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import type { LocalFileEntry } from "../../internal-urls/local-protocol";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { CompactionBoundaries } from "../../session/context-usage";
-import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntry, SessionTreeNode } from "../../session/session-entries";
+import type { SleepPreventionMode } from "../../session/settings";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
@@ -34,8 +36,10 @@ import type { AgentProgress } from "../../task/task-details";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "../../task";
 import type { TodoPhase } from "../../tools/details/todo";
+import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { LivePhase } from "../view-model/apps/live-visualizer";
+import type { RpcEntriesResult } from "./rpc-compat";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -51,6 +55,9 @@ import type { SavedBtwRecord } from "../../session/btw-history";
  * with the block a start event opens or an end event closes (see {@link RpcDeltaAssistantMessageEvent}).
  */
 export type RpcMessageUpdates = "full" | "delta";
+
+/** A `local://` file of the session. `url` is encoded, so it round-trips through `resolve_local_file`. */
+export type RpcLocalFile = Pick<LocalFileEntry, "name" | "url" | "size" | "mtimeMs">;
 
 export type RpcCommand =
 	// Protocol
@@ -82,6 +89,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_state" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+	| { id?: string; type: "set_paused"; paused: boolean }
 	| {
 			id?: string;
 			type: "goal";
@@ -91,7 +99,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
 	| { id?: string; type: "get_available_commands" }
-	| { id?: string; type: "get_entries"; since?: string }
+	| { id?: string; type: "get_entries"; since?: string; before?: string; limit?: number }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -142,6 +150,9 @@ export type RpcCommand =
 	// Cache warming
 	| { id?: string; type: "set_cache_warming"; mode: CacheWarmingMode }
 
+	// Sleep prevention
+	| { id?: string; type: "set_sleep_prevention"; mode: SleepPreventionMode }
+
 	// Retry
 	| { id?: string; type: "set_auto_retry"; enabled: boolean }
 	| { id?: string; type: "abort_retry" }
@@ -153,7 +164,10 @@ export type RpcCommand =
 	// Session
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_context_breakdown" }
+	| { id?: string; type: "get_forge_items"; query?: string; state?: ForgeItemFilter; limit?: number }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
+	| { id?: string; type: "get_local_files" }
+	| { id?: string; type: "resolve_local_file"; target: string }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| {
 			id?: string;
@@ -233,6 +247,8 @@ export interface RpcSessionState {
 	computerActive: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable: boolean;
+	/** Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -247,7 +263,7 @@ export interface RpcSessionState {
 	/** The advisor setting is on for this session, even when no advisor model resolved. */
 	advisorEnabled: boolean;
 	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
-	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model" | "reviewing">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
@@ -277,6 +293,8 @@ export interface RpcSessionState {
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */
 	loop: RpcLoopState | null;
+	/** The user pause is on (`set_paused`); omp's own short holds do not count. */
+	paused: boolean;
 }
 
 export interface RpcAvailableSlashCommand {
@@ -548,6 +566,7 @@ export type RpcResponse =
 			data: { enabled: boolean; active: boolean };
 	  }
 	| { id?: string; type: "response"; command: "set_slow_mode"; success: true; data: { enabled: boolean } }
+	| { id?: string; type: "response"; command: "set_paused"; success: true; data: { paused: boolean } }
 	| { id?: string; type: "response"; command: "goal"; success: true; data: RpcGoalResult }
 	| { id?: string; type: "response"; command: "set_ask_dialog"; success: true; data: { enabled: boolean } }
 	| {
@@ -562,7 +581,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_entries";
 			success: true;
-			data: { entries: SessionEntry[]; leafId: string | null };
+			data: RpcEntriesResult;
 	  }
 	| {
 			id?: string;
@@ -670,6 +689,15 @@ export type RpcResponse =
 	// Cache warming
 	| { id?: string; type: "response"; command: "set_cache_warming"; success: true; data: { mode: CacheWarmingMode } }
 
+	// Sleep prevention
+	| {
+			id?: string;
+			type: "response";
+			command: "set_sleep_prevention";
+			success: true;
+			data: { mode: SleepPreventionMode };
+	  }
+
 	// Retry
 	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }
 	| { id?: string; type: "response"; command: "abort_retry"; success: true }
@@ -687,7 +715,10 @@ export type RpcResponse =
 			success: true;
 			data: ContextCategoryBreakdown;
 	  }
+	| { id?: string; type: "response"; command: "get_forge_items"; success: true; data: ForgeItemList }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
+	| { id?: string; type: "response"; command: "get_local_files"; success: true; data: { files: RpcLocalFile[] } }
+	| { id?: string; type: "response"; command: "resolve_local_file"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "branch"; success: true; data: { text: string; cancelled: boolean } }
@@ -793,6 +824,12 @@ export interface RpcBtwDeltaFrame {
 export interface RpcLoopUpdatedFrame {
 	type: "loop_updated";
 	loop: RpcLoopState | null;
+}
+
+/** The user pause went on or off. */
+export interface RpcPausedChangedFrame {
+	type: "paused_changed";
+	paused: boolean;
 }
 
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */
