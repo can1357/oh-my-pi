@@ -742,8 +742,9 @@ describe("BtwController", () => {
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
 	});
 
-	it("includes a follow-up asked while the branch waits, once it is answered", async () => {
-		await withManager(async manager => {
+	describe("with a follow-up asked while the branch waits", () => {
+		/** A saved topic's branch queued behind a busy main, and a follow-up on it still answering. */
+		async function queuedBranch(manager: SessionManager) {
 			const state = { busy: true };
 			const followUp = Promise.withResolvers<TurnResult>();
 			const turn = answering();
@@ -769,19 +770,55 @@ describe("BtwController", () => {
 			const [topic] = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
 
 			const branching = controller.handleBranch(topic!);
-			turn.mockImplementation(() => followUp.promise);
+			turn.mockImplementationOnce(() => followUp.promise);
 			expect(await controller.startFollowUp(topic!.id, "And then?")).toBe(true);
-			state.busy = false;
-			const checks = waitForIdle.mock.calls.length;
-			await vi.waitFor(() => expect(waitForIdle.mock.calls.length).toBeGreaterThan(checks + 1));
-			expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
-
-			followUp.resolve(reply("Later answer"));
-			expect(await branching).toBe(true);
-			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, [
+			const turns = [
 				expect.objectContaining({ question: "Question?" }),
 				expect.objectContaining({ question: "And then?", answer: "Later answer" }),
-			]);
+			];
+			return { ctx, controller, state, followUp, waitForIdle, leafId, branching, turns };
+		}
+
+		it("includes it once it is answered", async () => {
+			await withManager(async manager => {
+				const { ctx, state, followUp, waitForIdle, leafId, branching, turns } = await queuedBranch(manager);
+				state.busy = false;
+				const checks = waitForIdle.mock.calls.length;
+				await vi.waitFor(() => expect(waitForIdle.mock.calls.length).toBeGreaterThan(checks + 1));
+				expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+
+				followUp.resolve(reply("Later answer"));
+				expect(await branching).toBe(true);
+				expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, turns);
+			});
+		});
+
+		it("includes it after a question on another topic", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, state, followUp, leafId, branching, turns } = await queuedBranch(manager);
+				followUp.resolve(reply("Later answer"));
+				await drain();
+				await controller.flush();
+				await controller.start("Something else?");
+				await drain();
+				state.busy = false;
+				expect(await branching).toBe(true);
+				expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, turns);
+			});
+		});
+
+		it("can still be called off while it answers", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, state, followUp, branching } = await queuedBranch(manager);
+				await controller.start("");
+				const history = historySheet(ctx.shell);
+				expect(history.text(160)).toContain("And then?");
+				history.press("b");
+				state.busy = false;
+				followUp.resolve(reply("Later answer"));
+				expect(await branching).toBe(false);
+				expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+			});
 		});
 	});
 

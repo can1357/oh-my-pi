@@ -430,8 +430,9 @@ export class BtwController {
 		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
 	}
 
-	/** Whether a topic shows a branch action at all: an answered one of main, asked at a message. */
+	/** Whether a topic shows a branch action at all: an answered one of main, asked at a message, or a queued one. */
 	#offersBranch(record: BtwHistoryRecord): boolean {
+		if (this.#queuedBranch?.recordId === record.id) return true;
 		return (
 			record.leafId !== null &&
 			!this.ctx.focusedAgentId &&
@@ -488,12 +489,14 @@ export class BtwController {
 	 * works, waits for it to settle first; asked again meanwhile, calls that off.
 	 */
 	async handleBranch(record: BtwHistoryRecord): Promise<boolean> {
-		const unavailableReason = this.#branchUnavailableReason(record);
-		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
+		// Before the checks below: a follow-up the branch waits for is still answering.
 		if (this.#queuedBranch?.recordId === record.id) {
 			this.#queuedBranch = undefined;
+			this.#bumpCard(record.id);
 			return this.#hint("/btw branch cancelled");
 		}
+		const unavailableReason = this.#branchUnavailableReason(record);
+		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
 		if (this.ctx.session.isBusyForSnapshot) {
 			const settled = await this.#branchOnceSettled(record);
 			return settled !== undefined && (await this.handleBranch(settled));
@@ -515,7 +518,9 @@ export class BtwController {
 	 * belongs to it, so its answer is waited for too. Undefined when it was called off or the session moved on.
 	 */
 	async #branchOnceSettled(record: BtwHistoryRecord): Promise<BtwHistoryRecord | undefined> {
-		const latest = () => this.#requestFor(record.id)?.record ?? record;
+		// From the history: a question on another topic takes this one's place as the session's request.
+		const store = this.#requestFor(record.id)?.store ?? this.#store;
+		const latest = () => (store && this.#historyRecords(store).find(({ id }) => id === record.id)) ?? record;
 		// An earlier card of the topic branches it as of that card.
 		const current = isBehind(record, latest()) ? () => record : latest;
 		const queued = { recordId: record.id };
