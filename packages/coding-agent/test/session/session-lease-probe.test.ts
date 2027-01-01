@@ -347,6 +347,89 @@ await lines.return?.();`,
 		expect(await realm.step()).toBe("refused");
 	}, 30_000);
 
+	it("saves held entries without a new edit once the competing writer leaves", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-recover-");
+		const profile = dir.path();
+		// Let the peer claim first, even when starting the daemon takes several ticks.
+		let ready = false;
+		const interval = globalThis.setInterval;
+		using _timer = vi
+			.spyOn(globalThis, "setInterval")
+			.mockImplementation(((run: () => void, ms?: number) =>
+				interval(ms === 500 ? () => ready && run() : run, ms)) as typeof setInterval);
+		const manager = await SessionManager.inMemory(profile).persistCopy(
+			{ sessionDir: profile, suppressBreadcrumb: true },
+			new FileSessionStorage(profile),
+		);
+		try {
+			manager.appendCustomEntry("before-refusal"); // Hold an open append descriptor too.
+			const journal = Bun.file(manager.getSessionFile()!);
+			const before = await journal.text();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const id = manager.getSessionId();
+			const claim = { profile, key: `session:${id}` };
+			expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+			ready = true;
+			const other = Bun.randomUUIDv7();
+			await waitFor(() => {
+				try {
+					tryAcquireSessionLease(other, profile)?.release();
+					return false;
+				} catch (error) {
+					if (!(error instanceof Error && error.message.includes("Another writer holds"))) throw error;
+					return true;
+				}
+			}, "refusal of the offline session");
+			manager.appendCustomEntry("pending-first");
+			manager.appendCustomEntry("pending-second");
+			await expect(manager.flush()).rejects.toThrow("Another writer holds");
+			expect(await journal.text()).toBe(before);
+			await peer.call(SESSION_LEASES_KIND, "release", claim);
+			await waitFor(async () => (await journal.text()).includes("pending-second"), "automatic journal recovery");
+			await manager.flush();
+			expect((await journal.text()).match(/pending-(first|second)/g)).toEqual(["pending-first", "pending-second"]);
+			expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([true]);
+			const next = tryAcquireSessionLease(other, profile);
+			expect(next).not.toBeNull();
+			next?.release();
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("returns a late grant when the last holder releases during a refusal retry", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-release-retry-");
+		const id = Bun.randomUUIDv7();
+		await using realm = await offlineRealm(
+			id,
+			dir,
+			`try { lease = tryAcquireSessionLease("other"); } catch (error) {
+	if (!error.message.includes("Another writer holds")) throw error;
+}
+process.stdout.write("refused");
+await lines.next();
+const now = Date.now();
+Date.now = () => now + 31_000;
+enroll();
+release();
+lease = tryAcquireSessionLease(id);`,
+		);
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const profile = getSessionsDir();
+		const claim = { profile, key: `session:${id}` };
+		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		expect(await realm.step()).toBe("refused");
+		await peer.call(SESSION_LEASES_KIND, "release", claim);
+		expect(await realm.step()).toBe("held");
+		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([true]);
+		expect(await realm.step()).toBe("released");
+		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([false]);
+	}, 30_000);
+
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
 		using dir = TempDir.createSync("omp-lease-offline-");

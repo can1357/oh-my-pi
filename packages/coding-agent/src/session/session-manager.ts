@@ -1668,7 +1668,27 @@ export class SessionManager {
 
 	#noteDiskFailure(errorLike: unknown): Error {
 		const error = toError(errorLike);
-		if (!this.#diskFailure) this.#diskFailure = error;
+		if (!this.#diskFailure) {
+			this.#diskFailure = error;
+			if (error instanceof SessionLeaseRefusal) {
+				// Enrollment can settle inside a synchronous storage operation. Retry outside
+				// that stack, only for the still-open journal that missed the write.
+				const owner = new WeakRef(this);
+				const claim = this.#sessionClaim;
+				void error.recovered.then(() => {
+					const manager = owner.deref();
+					if (!manager || manager.#released || manager.#diskFailure !== error || manager.#sessionClaim !== claim)
+						return;
+					manager.#clearDiskError();
+					try {
+						using _writer = manager.#moveWriter.enter();
+						manager.#rewriteSynchronously();
+					} catch (err) {
+						manager.#noteDiskFailure(err);
+					}
+				});
+			}
+		}
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
