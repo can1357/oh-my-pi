@@ -1871,6 +1871,12 @@ export type AssistantRetryRecovery =
 			attempt: number;
 			recovery: AssistantRetryRecoveryKind;
 			note: string;
+	  }
+	| {
+			/** The partial turn stays in model context: the next reply carries on from where it stopped. */
+			kind: "auto-retry";
+			status: "continued";
+			attempt: number;
 	  };
 
 export interface ContextSnapshot {
