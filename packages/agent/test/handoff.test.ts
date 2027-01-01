@@ -113,7 +113,11 @@ describe("handoff helpers", () => {
 		});
 		const prompt = context.messages.at(-1)!;
 		expect(prompt).toMatchObject({ role: "user", attribution: "agent" });
-		expect((prompt.content as { text: string }[])[0]!.text).toContain("preserve failing test name");
+		const promptText = (prompt.content as { text: string }[])[0]!.text;
+		expect(promptText).toContain("preserve failing test name");
+		expect(promptText).toContain(
+			"Your immediate next reply must contain the handoff document. Do NOT call any tools.",
+		);
 	});
 
 	test("generateHandoffFromContext forwards the context and cache routing, overriding reasoning and toolChoice", async () => {
