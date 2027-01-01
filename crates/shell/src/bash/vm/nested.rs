@@ -121,69 +121,12 @@ pub fn start(
 	let (src, stdin, origin) = match &args.input {
 		Input::Command(cmd) => (cmd.clone(), false, "c"),
 		Input::Stdin => (BString::default(), true, "s"),
-		Input::Script(name) => {
-			let mut path = probe::absolute(&vp.cwd, name);
-			// A `scheme://` script that is an alias of a host file runs as
-			// that file: `$0` is a path the script can take the directory of
-			// and hand to any program (`. "$(dirname "$0")/lib.sh"`). One the
-			// filesystem only serves is read through it, `$0` the URL.
-			if crate::bash::fs::url_root_len(&path).is_some() {
-				match command_probe(k, cx, vp, &Probe::Backing { path: path.clone() }) {
-					Err(key) => return Some(Flow::Block(key)),
-					Ok(ProbeResult::Path(Some(file))) => {
-						dollar0.clone_from(&file);
-						path = file;
-					},
-					Ok(_) => {},
-				}
-			}
-			if args.pathscript() && !name.contains(&b'/') {
-				match script_on_path(k, cx, vp, env, &path, name) {
-					Err(key) => return Some(Flow::Block(key)),
-					Ok(None) => {},
-					Ok(Some(file)) => {
-						path.clone_from(&file);
-						found = Some(file);
-					},
-				}
-			}
-			let max = super::command::EXEC_HEADER_PROBE_BYTES;
-			let head = match command_probe(k, cx, vp, &Probe::ReadHead { path: path.clone(), max }) {
-				Err(key) => return Some(Flow::Block(key)),
-				Ok(ProbeResult::Bytes(Ok(head))) => {
-					let prefix = &head[..head.len().min(80)];
-					let first = prefix.split(|&c| c == b'\n').next().unwrap_or(prefix);
-					if first.contains(&0) {
-						let text = message(&dollar0, name, b"cannot execute binary file");
-						return reply(vp, 2, text, 126);
-					}
-					head
-				},
-				Ok(ProbeResult::Bytes(Err(msg))) if msg.as_slice() == b"Is a directory" => {
-					return reply(vp, 2, message(&dollar0, name, &msg), 126);
-				},
-				Ok(ProbeResult::Bytes(Err(msg))) => {
-					let status = if msg.as_slice() == b"No such file or directory" {
-						127
-					} else {
-						126
-					};
-					return reply(vp, 2, message(&args.shell_name, name, &msg), status);
-				},
-				Ok(_) => BString::default(),
-			};
-			if head.len() < max || probe::dev_fd(&path).is_some() {
-				(head, false, "")
-			} else {
-				match command_probe(k, cx, vp, &Probe::Read { path }) {
-					Err(key) => return Some(Flow::Block(key)),
-					Ok(ProbeResult::Bytes(Ok(text))) => (text, false, ""),
-					Ok(ProbeResult::Bytes(Err(msg))) => {
-						return reply(vp, 2, message(&args.shell_name, name, &msg), 126);
-					},
-					Ok(_) => (BString::default(), false, ""),
-				}
-			}
+		Input::Script(name) => match read_script_input(k, vp, cx, env, &args, name, &mut dollar0) {
+			Ok((text, resolved)) => {
+				found = resolved;
+				(text, false, "")
+			},
+			Err(flow) => return flow,
 		},
 	};
 	// Bash rewrites an inherited `$PWD` only in the POSIX mode it starts in,
@@ -227,44 +170,192 @@ fn script_on_path(
 	Ok(None)
 }
 
+/// Read a script file named `name` as bash's `open_shell_script` does
+/// (resolving `scheme://` backing files and `PATH` lookups when `pathscript`
+/// is on, rejecting binaries and directories). Returns `Ok((text, path_found))`
+/// or `Err(flow)` when blocked or already answered.
+fn read_script_input(
+	k: &Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	env: &EnvView,
+	args: &ShellArgs,
+	name: &[u8],
+	dollar0: &mut BString,
+) -> Result<(BString, Option<BString>), Option<Flow>> {
+	let mut path = probe::absolute(&vp.cwd, name);
+	let mut found = None;
+	// A `scheme://` script that is an alias of a host file runs as that file:
+	// `$0` is a path the script can take the directory of and hand to any
+	// program (`. "$(dirname "$0")/lib.sh"`). One the filesystem only serves is
+	// read through it, `$0` the URL.
+	if crate::bash::fs::url_root_len(&path).is_some() {
+		match command_probe(k, cx, vp, &Probe::Backing { path: path.clone() }) {
+			Err(key) => return Err(Some(Flow::Block(key))),
+			Ok(ProbeResult::Path(Some(file))) => {
+				dollar0.clone_from(&file);
+				path = file;
+			},
+			Ok(_) => {},
+		}
+	}
+	if args.pathscript() && !name.contains(&b'/') {
+		match script_on_path(k, cx, vp, env, &path, name) {
+			Err(key) => return Err(Some(Flow::Block(key))),
+			Ok(None) => {},
+			Ok(Some(file)) => {
+				path.clone_from(&file);
+				found = Some(file);
+			},
+		}
+	}
+	let max = super::command::EXEC_HEADER_PROBE_BYTES;
+	let head = match command_probe(k, cx, vp, &Probe::ReadHead { path: path.clone(), max }) {
+		Err(key) => return Err(Some(Flow::Block(key))),
+		Ok(ProbeResult::Bytes(Ok(head))) => {
+			let prefix = &head[..head.len().min(80)];
+			let first = prefix.split(|&c| c == b'\n').next().unwrap_or(prefix);
+			if first.contains(&0) {
+				let text = message(dollar0, name, b"cannot execute binary file");
+				return Err(reply(vp, 2, text, 126));
+			}
+			head
+		},
+		Ok(ProbeResult::Bytes(Err(msg))) if msg.as_slice() == b"Is a directory" => {
+			return Err(reply(vp, 2, message(dollar0, name, &msg), 126));
+		},
+		Ok(ProbeResult::Bytes(Err(msg))) => {
+			let status = if msg.as_slice() == b"No such file or directory" {
+				127
+			} else {
+				126
+			};
+			return Err(reply(vp, 2, message(&args.shell_name, name, &msg), status));
+		},
+		Ok(_) => BString::default(),
+	};
+	let text = if head.len() < max || probe::dev_fd(&path).is_some() {
+		head
+	} else {
+		match command_probe(k, cx, vp, &Probe::Read { path }) {
+			Err(key) => return Err(Some(Flow::Block(key))),
+			Ok(ProbeResult::Bytes(Ok(text))) => text,
+			Ok(ProbeResult::Bytes(Err(msg))) => {
+				return Err(reply(vp, 2, message(&args.shell_name, name, &msg), 126));
+			},
+			Ok(_) => BString::default(),
+		}
+	};
+	Ok((text, found))
+}
+
 /// Run `text`, the file at `path` the OS would not execute (`ENOEXEC`), as
 /// bash's `shell_execve` does: the shell starts over as a new one (see the
 /// module docs) from the command's environment `env` and reads the file as
 /// its script, `$0` the path, the command's arguments its positional
 /// parameters. An `sh` starts an `sh`, as does zsh, which runs `/bin/sh`.
+///
+/// When `shebang` is `Some((shell, options))` (a Windows `#!` shell line),
+/// the nested shell starts as `shell` (`sh`, `bash` or `zsh`) with `options`
+/// parsed before `path` (preserving `-e`, `-n`, `zsh` mode, etc.).
 pub fn start_script(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
+	line: u32,
 	env: &EnvView,
 	path: &[u8],
 	text: &[u8],
+	shebang: Option<(&[u8], &[BString])>,
 ) -> Option<Flow> {
-	let shell = if vp.mode == ModeId::Bash {
-		"bash"
+	let default_shell: &[u8] = if vp.mode == ModeId::Bash {
+		b"bash"
 	} else {
-		"sh"
+		b"sh"
 	};
-	let mut argv = vec![BString::from(shell), BString::from("--"), BString::from(path)];
+	let mut argv =
+		Vec::with_capacity(3 + shebang.map_or(0, |(_, opts)| opts.len()) + st(vp).argv.len());
+	if let Some((shell, opts)) = shebang {
+		argv.push(BString::from(shell));
+		argv.extend_from_slice(opts);
+		// Protect option-like relative script paths (such as `-dir/s`) with
+		// `--` only when `opts` itself parses completely and `ShellArgs::parse`
+		// is still parsing options after `opts` (so `--rcfile`, `-`, zsh's `-b`,
+		// `--`, `-s foo`, `-c`, and explicit script operands never get a stray
+		// `--`).
+		if matches!(
+			ShellArgs::parse(&argv),
+			Ok(prefix) if matches!(prefix.input, Input::Stdin) && prefix.args.is_empty()
+		) {
+			let mut probe = argv.clone();
+			probe.push(BString::from("--"));
+			if matches!(
+				ShellArgs::parse(&probe),
+				Ok(prefix) if matches!(prefix.input, Input::Stdin) && prefix.args.is_empty()
+			) {
+				argv.push(BString::from("--"));
+			}
+		}
+	} else {
+		argv.push(BString::from(default_shell));
+		argv.push(BString::from("--"));
+	}
+	argv.push(BString::from(path));
 	argv.extend_from_slice(st(vp).argv.get(1..).unwrap_or_default());
 	let args = match ShellArgs::parse(&argv) {
 		Ok(args) => args,
 		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
 	};
+	if args.help {
+		return reply(vp, 1, args.help_text(), 0);
+	}
+	if args.version {
+		return reply(vp, 1, args.version_text(), 0);
+	}
+	if args.pretty_print {
+		let diag = crate::bash::diag::Diag::Unsupported {
+			what: std::borrow::Cow::Borrowed("--pretty-print in a nested shell"),
+		};
+		k.diag(cx, vp, line, diag);
+		let s = st(vp);
+		s.status = 2;
+		s.stage = Stage::Output;
+		return None;
+	}
 	let pairs = env_pairs(env);
-	let dollar0 = args.dollar0_in(&pairs);
-	// Bash starts it over with POSIX mode off when it reads `$PWD`.
+	let mut dollar0 = args.dollar0_in(&pairs);
+	let mut found = None;
+	let loaded;
+	let (src, stdin, origin) = match &args.input {
+		Input::Command(cmd) => (cmd.as_slice(), false, "c"),
+		Input::Stdin => (&b""[..], true, "s"),
+		Input::Script(selected) if selected.as_slice() == path => (text, false, ""),
+		Input::Script(selected) => {
+			match read_script_input(k, vp, cx, env, &args, selected, &mut dollar0) {
+				Ok((other, resolved)) => {
+					loaded = other;
+					found = resolved;
+					(loaded.as_slice(), false, "")
+				},
+				Err(flow) => return flow,
+			}
+		},
+	};
+	// Bash starts a shebang-less script with POSIX mode off when it reads
+	// `$PWD`; an explicit `#!` shell honors its own startup mode.
+	let posix =
+		shebang.is_some() && args.mode.dialect() != Dialect::Zsh && args.posix_at_start(&pairs);
 	let new = New {
 		args: &args,
 		env,
 		pairs: &pairs,
 		dollar0: &dollar0,
-		argv0: &dollar0,
-		origin: "",
-		posix: false,
+		argv0: found.as_ref().unwrap_or(&dollar0),
+		origin,
+		posix,
 		script_file: true,
 	};
-	launch(k, vp, cx, &new, text, false)
+	launch(k, vp, cx, &new, src, stdin)
 }
 
 /// The environment as name/value pairs.

@@ -22,8 +22,8 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		Budget, CallId, CallOutcome, ChildRedir, ChildRedirs, Cx, ExitStatus, ExtProc, Lineage,
-		OpenFlags, RunId, Script, ShellApi, Signal, SpawnSpec, Step, Vpid,
+		Budget, CallId, CallOutcome, ChildRedir, ChildRedirs, Cx, EngineConfig, ExitStatus, ExtProc,
+		Lineage, OpenFlags, Platform, RunId, Script, ShellApi, Signal, SpawnSpec, Step, Vpid,
 	},
 	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init, run::wait_runnable, run_script},
 };
@@ -426,4 +426,59 @@ fn a_redirection_that_would_wait_is_left_to_the_process() {
 	let (out, _) = run(host, "/fake/true > /out & echo $!; wait");
 	assert!(is_virtual(out.trim()), "{out}");
 	assert!(world.redirs.lock().iter().all(|(_, r)| r.is_none()));
+}
+
+/// On Windows a script's `#!` interpreter is started by the shell, not the OS:
+/// the job is still just that program. A shell script (including POSIX shell
+/// and `env -S` shell fallbacks) or host-builtin interpreter runs in-engine
+/// and keeps its virtual pid.
+#[test]
+fn a_windows_script_job_is_known_by_its_interpreters_pid() {
+	for (text, known) in [
+		("#!/usr/bin/env node\n", true),
+		("#!/bin/sh\n:\n", false),
+		("#!/bin/dash\n:\n", false),
+		("#!/usr/bin/env -S FOO=1 bash\n:\n", false),
+		("#!/usr/bin/perl\n", false),
+		("#!/usr/bin/sed -f\n", false),
+	] {
+		let fs = MemFs::new();
+		fs.add_file("/work/s", text.as_bytes(), 0o755);
+		fs.add_file("/tools/node.exe", b"MZ", 0o755);
+		let mut host =
+			FakeHost::new()
+				.with_fs(fs)
+				.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+					if !spec.path.ends_with(b".exe") {
+						return Err(io::Error::from_raw_os_error(193));
+					}
+					Ok(Box::new(Fake {
+						pid:     FIRST,
+						status:  Some(ExitStatus::Exited(0)),
+						trap:    None,
+						signals: Arc::default(),
+						waker:   None,
+					}) as Box<dyn ExtProc>)
+				}));
+		host.tool("perl", Arc::new(|_, _| CallOutcome::Exit(0)));
+		host.countdown("sed", 0, 0);
+		let mut init = skeleton_init(&[]);
+		init.env = vec![(BString::from("PATH"), BString::from("/tools"))];
+		init
+			.env
+			.push((BString::from("PATHEXT"), BString::from(".EXE")));
+		let cfg = EngineConfig { platform: Platform::Windows, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		let src = b"/work/s & p=$!; wait $p; echo $? $p".to_vec();
+		rig.run(Script::command(src), Fault::None);
+		let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+		let mut parts = out.split_whitespace();
+		assert_eq!(parts.next(), Some("0"), "{text:?}: {out:?}");
+		let pid = parts.next().unwrap_or_default();
+		if known {
+			assert_eq!(pid, "5001", "{text:?}: {out:?}");
+		} else {
+			assert!(is_virtual(pid), "{text:?}: expected virtual pid, got {pid:?}");
+		}
+	}
 }
