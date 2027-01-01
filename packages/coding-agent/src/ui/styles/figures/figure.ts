@@ -87,7 +87,7 @@ const VISIT = "[Visit]";
 export function paintEmbed(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<EmbedTerm>(node);
 	const picture = node.kind === "image" ? propsOf<{ blob: string; w: number; h: number }>(node) : term.still;
-	const text = !cx.hyperlinks && term.videoSrc ? `${term.videoSrc} (${term.label})` : term.label;
+	const text = cx.hyperlinks ? term.label : (term.plainLabel ?? term.label);
 	const label = sanitizeText(text ?? "").replace(/\s+/g, " ");
 	const page = term.page === true;
 	const visit = page && cx.hyperlinks ? term.link?.url : undefined;

@@ -12,7 +12,7 @@
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figures`).
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
-import { lexMarkdown, linkDefinitions } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { lexMarkdown, linkDefinitions, walkMarkdownTokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
@@ -52,8 +52,16 @@ export function holdPartialEmbed(text: string): string {
 	const start = text.lastIndexOf("\n") + 1;
 	const line = text.slice(start);
 	if (!EMBED_LINE.test(line) || parseEmbed(line.trim())) return text;
-	// An unfinished tag inside a code example is already literal Markdown.
-	if (/(?:```|~~~)/.test(text) && lexMarkdown(text).at(-1)?.type === "code") return text;
+	// A fence may be nested inside the last list item or another Markdown container.
+	if (/```|~~~/.test(text)) {
+		const tail = lexMarkdown(text).at(-1);
+		let inCode = false;
+		if (tail)
+			walkMarkdownTokens([tail], token => {
+				inCode = token.type === "code";
+			});
+		if (inCode) return text;
+	}
 	return text.slice(0, start);
 }
 

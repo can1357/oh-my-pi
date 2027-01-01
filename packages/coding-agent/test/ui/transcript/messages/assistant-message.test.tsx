@@ -93,7 +93,7 @@ let transcript: Transcript | undefined;
 afterEach(() => transcript?.clear());
 
 /** Mounts one assistant block on a SIXEL terminal, 80 columns wide. */
-function mountSixel(factory: () => JSXNode, hyperlinks = true) {
+function mountSixel(factory: () => JSXNode, { hyperlinks = true }: { hyperlinks?: boolean } = {}) {
 	const caps = signal({ ...KITTY, images: "sixel" } satisfies typeof KITTY);
 	const images = new TerminalImages({ capabilities: caps });
 	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks });
@@ -432,13 +432,38 @@ test("a video title containing src= does not choose the player path", async () =
 	expect(ui.node("media").p.path).toBe(Bun.fileURLToPath(new URL("clip.mp4", import.meta.url)));
 });
 
+test("a video title can contain > while streaming and after settlement", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const text = '<video src="clip.mp4" title="A > B"></video>';
+	const message = assistant([{ type: "text", text }], 2);
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, embedHost }} />
+	));
+	const clip = Bun.fileURLToPath(new URL("clip.mp4", import.meta.url));
+	expect(ui.node("media").p.path).toBe(clip);
+	finalized.set(true);
+	expect(ui.node("media").p.path).toBe(clip);
+});
+
+test("a video fallback strips control characters from the title without changing the destination", async () => {
+	const ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "media") });
+	await using _ = ui;
+	const clip = new URL("clip.mp4", import.meta.url);
+	const text = `<video src="${clip.href}" title="De\u0007mo"></video>`;
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
+	expect(ui.node("text", "embed:t0").p.spans).toEqual([{ t: "Demo", href: clip.href }]);
+});
+
 test("a terminal without hyperlinks prints the titled video's destination", async () => {
 	const text = '<video src="clip.mp4" title="Demo"></video>';
 	const message = assistant([{ type: "text", text }], 2);
-	const view = mountSixel(
-		() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />,
-		false,
-	);
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />, {
+		hyperlinks: false,
+	});
 	const rows = await view.draw();
 	expect(stripEscapes(rows)).toContain("clip.mp4 (Demo)");
 	expect(rows).not.toContain("\x1b]8;");
@@ -453,6 +478,8 @@ test("streaming fenced video examples keep the incomplete tag on their last line
 	ui.shell.transcript.append(() => (
 		<AssistantMessageBlock model={{ message, transient: true, finalized: false, renderEmbeds: true }} />
 	));
+	expect(ui.node("md", "t0").p.text).toContain(tag);
+	message.set(reply(`- Example:\n  \`\`\`html\n  ${tag}`));
 	expect(ui.node("md", "t0").p.text).toContain(tag);
 	message.set(reply(`~~~html\n${tag}`));
 	expect(ui.node("md", "t0").p.text).toContain(tag);
@@ -502,8 +529,8 @@ test("Tern leaves remote videos and unsupported containers out of the player", a
 	expect(notes.map(node => node.p.spans)).toEqual([
 		[{ t: "Demo", href: url }],
 		[{ t: "Demo", href: new URL("clip.mkv", import.meta.url).href }],
-		[{ t: "Demo" }],
-		[{ t: "Demo" }],
+		[{ t: "//host/share/clip.mp4 (Demo)" }],
+		[{ t: "file://host/share/clip.mp4 (Demo)" }],
 	]);
 });
 

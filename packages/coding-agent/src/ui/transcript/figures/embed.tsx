@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
 import { ternShowsMedia } from "../../../tools/tern-media";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { isVideoPath } from "../../../utils/video-preview";
@@ -62,19 +62,6 @@ function decodeEntities(text: string): string {
 	return text.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_match, name: string) => ENTITIES[name] ?? _match);
 }
 
-/** Consume whole attributes in order so a quoted title cannot supply another attribute. */
-function attributes(tag: string): Map<string, string> {
-	const values = new Map<string, string>();
-	const attr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/y;
-	attr.lastIndex = tag.search(/\s/);
-	for (let match = attr.exec(tag); match; match = attr.exec(tag)) {
-		const name = match[1]!.toLowerCase();
-		const value = match[2] ?? match[3] ?? match[4];
-		if (value !== undefined && !values.has(name)) values.set(name, decodeEntities(value));
-	}
-	return values;
-}
-
 function pixels(value: string | undefined): number | undefined {
 	const match = value === undefined ? null : /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$/.exec(value);
 	return match ? Number(match[1]) : undefined;
@@ -83,18 +70,34 @@ function pixels(value: string | undefined): number | undefined {
 /** A standalone embed with a `src`, else undefined. */
 export function parseEmbed(html: string): Embed | undefined {
 	const source = html.trim();
-	const img = /^<img\b[^>]*\/?>$/i.test(source);
-	const video = /^<video\s[^>]*(?:\/>|>[ \t]*<\/video>)$/i.test(source);
-	if (!img && !video && !/^<iframe\b[^>]*>\s*(?:<\/iframe>)?$/i.test(source)) return undefined;
-	const attrs = attributes(source);
+	const tag = /^<(img|iframe|video)(?=\s)/i.exec(source);
+	if (!tag) return undefined;
+	const kind = tag[1]!.toLowerCase();
+	// Only a complete attribute can advance the cursor. Both `>` and `src=` are literal inside quotes.
+	const attrs = new Map<string, string>();
+	const attr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/y;
+	let end = tag[0].length;
+	attr.lastIndex = end;
+	for (let match = attr.exec(source); match; match = attr.exec(source)) {
+		end = attr.lastIndex;
+		const name = match[1]!.toLowerCase();
+		const value = match[2] ?? match[3] ?? match[4];
+		if (value !== undefined && !attrs.has(name)) attrs.set(name, decodeEntities(value));
+	}
+	const suffix = source.slice(end).trimStart();
+	if (kind === "video") {
+		if (suffix !== "/>" && !/^>[ \t]*<\/video>$/i.test(suffix)) return undefined;
+	} else if (kind === "iframe") {
+		if (!/^\/?>(?:\s*<\/iframe>)?$/i.test(suffix)) return undefined;
+	} else if (suffix !== ">" && suffix !== "/>") return undefined;
 	const src = attrs.get("src");
 	if (!src) return undefined;
 	const w = pixels(attrs.get("width"));
 	const h = pixels(attrs.get("height"));
 	return {
-		kind: img ? "img" : video ? "video" : "iframe",
+		kind: kind === "img" || kind === "video" ? kind : "iframe",
 		src,
-		label: attrs.get(img ? "alt" : "title") ?? "",
+		label: attrs.get(kind === "img" ? "alt" : "title") ?? "",
 		...(w !== undefined || h !== undefined ? { size: { ...(w ? { w } : {}), ...(h ? { h } : {}) } } : {}),
 	};
 }
@@ -114,8 +117,8 @@ export type EmbedTerm = {
 	/** The terminal draws a visit link for a page, even without a live native web node. */
 	readonly page?: boolean;
 	readonly label: string;
-	/** Destination to print when a titled video cannot be linked. */
-	readonly videoSrc?: string;
+	/** Video note with a readable destination for terminals without hyperlinks. */
+	readonly plainLabel?: string;
 	/** Why it is not shown (`couldn't load: …`). */
 	readonly error?: string;
 	/** A frame's captured still. */
@@ -276,12 +279,10 @@ export function EmbedFigure(
 			) {
 				return <InlineMedia nodeKey={props.nodeKey} path={target.file} />;
 			}
-			const term: EmbedTerm = {
-				label,
-				link: target,
-				videoSrc: target && label !== embed.src ? embed.src : undefined,
-			};
-			return <text key={props.nodeKey} role="omp.embed" spans={[{ t: label, href: target?.url }]} term={term} />;
+			const plainLabel = label !== embed.src && !/^data:/i.test(embed.src) ? `${embed.src} (${label})` : label;
+			const note = sanitizeText(target ? label : plainLabel).replace(/\s+/g, " ");
+			const term: EmbedTerm = { label: note, link: target, plainLabel };
+			return <text key={props.nodeKey} role="omp.embed" spans={[{ t: note, href: target?.url }]} term={term} />;
 		}
 		const page = embed.kind === "iframe" ? url() : undefined;
 		const web = page !== undefined && read(props.showImages) && nativeSupports("web");
