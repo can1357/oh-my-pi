@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `antigravityCliReplayFits` to check whether a conversation can resume, restore a saved checkpoint, or replay within Antigravity CLI's 150 KB prompt limit before switching models ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
+- The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now hold edits to the edit tool's format as they write them, so an edit can no longer start with a markdown fence or a missing file header.
+- Added `ContextSnapshot.archiveFrames` to report how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
+- Codex usage reports now show the purchased credit balance, whether credits are still usable, and whether the plan reports any included usage remaining. These details are available in `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- Added support for serving-priority service tiers on Stencil models that expose them
+- `/usage` shows the omp pass media budget as its own 30-day limit
+- A spent omp pass media budget switches image and speech requests to another Stencil login, or names the reset time, and leaves chat models on the same login usable
+- Speech results report the audio container actually returned when it differs from the one requested
 ## [19.9.2] - 2027-01-01
 
 ### Fixed

@@ -5,6 +5,7 @@ import {
 	type Agent,
 	type AgentMessage,
 	type AgentTurnEndContext,
+	filterProviderReplayMessages,
 	lastContextIndex,
 	type MessageCountOptions,
 	resolveTelemetry,
@@ -62,13 +63,14 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	Context,
+	Effort,
 	Message,
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
-import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { antigravityCliReplayedDigests, antigravityCliReplayFits } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -110,7 +112,14 @@ import {
 } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
-import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	clampThinkingLevelToCeiling,
+	concreteThinkingLevel,
+	resolveThinkingLevelForModel,
+	shouldDisableReasoning,
+	toReasoningEffort,
+} from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
@@ -156,6 +165,7 @@ import {
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
+	wrapSteeringForModel,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
@@ -604,6 +614,22 @@ function handoffSummaryFromDocument(
 	};
 }
 
+export interface ContextFitsModelOptions {
+	pendingMessages?: readonly AgentMessage[];
+	/** Assembled live loop messages ahead of `agent.state.messages` (e.g. in `beforeModelCallHook`). */
+	liveMessages?: readonly AgentMessage[];
+	/** Target configured thinking level when switching to `model` also updates effort. */
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Tokens a reduction under consideration would take off the context. */
+	freedTokens?: number;
+}
+
+function isPendingMessageList(
+	value: readonly AgentMessage[] | ContextFitsModelOptions | number | undefined,
+): value is readonly AgentMessage[] {
+	return Array.isArray(value);
+}
+
 type AutoCompactionOptions = NonNullable<Parameters<SessionMaintenance["runAutoCompaction"]>[2]>;
 type SpeculationOptions = { startIfIdle: boolean };
 
@@ -622,6 +648,7 @@ export interface SessionMaintenanceHost {
 	preferWebsockets(model: Model): boolean | undefined;
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
+	thinkingLevelCeiling?(model: Model): Effort | undefined;
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
@@ -4072,7 +4099,7 @@ export class SessionMaintenance {
 		// the history at all. The post-turn threshold path already promotes before
 		// compacting; without this, the pre-prompt path would pre-empt promotion and
 		// compact (snapcompact/summary) a session that should have just been promoted.
-		if (await this.#promoteContextModel()) {
+		if (await this.#promoteContextModel(messages)) {
 			logger.debug("Pre-prompt context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,
@@ -5080,13 +5107,18 @@ export class SessionMaintenance {
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
-	async #promoteContextModel(): Promise<boolean> {
+	async #promoteContextModel(pendingMessages?: readonly AgentMessage[]): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
-		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow);
+		const targetModel = await this.resolveContextPromotionTarget(
+			currentModel,
+			contextWindow,
+			undefined,
+			pendingMessages,
+		);
 		if (!targetModel) return false;
 
 		try {
@@ -5106,11 +5138,7 @@ export class SessionMaintenance {
 		}
 	}
 
-	async resolveContextPromotionTarget(
-		currentModel: Model,
-		contextWindow: number,
-		signal?: AbortSignal,
-	): Promise<Model | undefined> {
+	#findConfiguredPromotionCandidate(currentModel: Model, contextWindow: number): Model | undefined {
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0) return undefined;
 
@@ -5120,18 +5148,53 @@ export class SessionMaintenance {
 		if (!candidate) return undefined;
 		if (modelsAreEqual(candidate, currentModel)) return undefined;
 		if (candidate.contextWindow == null || candidate.contextWindow <= contextWindow) return undefined;
+		return candidate;
+	}
+
+	/**
+	 * Resolve a keyed larger-context promotion target without checking the primary
+	 * session's transcript, so side runtimes (such as advisors) can evaluate the
+	 * candidate against their own history.
+	 */
+	async resolveContextPromotionCandidate(
+		currentModel: Model,
+		contextWindow: number,
+		signal?: AbortSignal,
+		providerSessionId = this.#host.sessionId(),
+	): Promise<Model | undefined> {
+		const candidate = this.#findConfiguredPromotionCandidate(currentModel, contextWindow);
+		if (!candidate) return undefined;
+		const apiKey = await this.#host.modelRegistry.getApiKey(candidate, providerSessionId, { signal });
+		if (!apiKey) return undefined;
+		return candidate;
+	}
+
+	async resolveContextPromotionTarget(
+		currentModel: Model,
+		contextWindow: number,
+		signal?: AbortSignal,
+		pendingMessages?: readonly AgentMessage[],
+	): Promise<Model | undefined> {
+		const candidate = this.#findConfiguredPromotionCandidate(currentModel, contextWindow);
+		if (!candidate) return undefined;
 		// A larger window only helps when the target reads this same context. One
 		// that cannot replay the compaction it stands on reads the history behind
 		// it instead, so promote only when that history fits too.
 		const branch = this.#host.sessionManager.getBranch();
-		if (
-			getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel) &&
-			!this.contextFitsModel(candidate)
-		) {
+		const requiresContextCheck =
+			candidate.api === "antigravity-acp" ||
+			getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel);
+		if (requiresContextCheck && !this.contextFitsModel(candidate, undefined, pendingMessages)) {
 			return undefined;
 		}
 		const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
 		if (!apiKey) return undefined;
+		if (
+			candidate.api === "antigravity-acp" &&
+			(signal?.aborted || !this.contextFitsModel(candidate, undefined, pendingMessages))
+		) {
+			return undefined;
+		}
 		return candidate;
 	}
 
@@ -6083,30 +6146,76 @@ export class SessionMaintenance {
 	 * `freedTokens` is what a reduction under consideration would take off the
 	 * context.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage, freedTokens = 0): boolean {
-		const contextWindow = model.contextWindow ?? 0;
-		if (contextWindow <= 0) return true;
-		const fitBudget = Math.max(
-			0,
-			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+	#antigravityReplayFits(
+		model: Model,
+		messages: AgentMessage[],
+		requestedThinkingLevel?: ConfiguredThinkingLevel,
+	): boolean {
+		if (model.api !== "antigravity-acp") return true;
+		const wrapped = wrapSteeringForModel(messages);
+		const converted = this.#host.convertToLlmForSideRequest
+			? this.#host.convertToLlmForSideRequest(wrapped, model)
+			: convertToLlm(wrapped, model);
+		const agent = this.#host.agent;
+		const sessionId = this.#host.sessionId ? this.#host.sessionId() : this.#host.sessionManager.getSessionId();
+		let reasoning = agent.state.thinkingLevel;
+		let disableReasoning = agent.state.disableReasoning;
+		if (requestedThinkingLevel !== undefined && requestedThinkingLevel !== AUTO_THINKING) {
+			const clamped = clampThinkingLevelToCeiling(
+				model,
+				requestedThinkingLevel,
+				this.#host.thinkingLevelCeiling?.(model),
+			);
+			const resolved = resolveThinkingLevelForModel(model, clamped);
+			reasoning = toReasoningEffort(resolved);
+			disableReasoning = shouldDisableReasoning(resolved);
+		} else if (reasoning !== undefined && !disableReasoning) {
+			const resolved = resolveThinkingLevelForModel(model, reasoning);
+			reasoning = toReasoningEffort(resolved);
+			disableReasoning = shouldDisableReasoning(resolved);
+		}
+		return antigravityCliReplayFits(
+			model,
+			{
+				messages: filterProviderReplayMessages(converted),
+				systemPrompt: agent.state.systemPrompt,
+				tools: agent.normalizedTools(model),
+			},
+			this.#host.providerSessionState,
+			sessionId,
+			{
+				cwd: this.#host.sessionManager.getCwd(),
+				reasoning,
+				disableReasoning,
+			},
 		);
-		const messages = this.#host.messages();
+	}
+
+	contextFitsModel(
+		model: Model,
+		excludedMessage?: AssistantMessage,
+		pendingOrOptions?: readonly AgentMessage[] | ContextFitsModelOptions | number,
+	): boolean {
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0 && model.api !== "antigravity-acp") return true;
+		const fitOptions: ContextFitsModelOptions | undefined =
+			typeof pendingOrOptions === "number"
+				? { freedTokens: pendingOrOptions }
+				: isPendingMessageList(pendingOrOptions)
+					? { pendingMessages: pendingOrOptions }
+					: pendingOrOptions;
+		const pendingMessages = fitOptions?.pendingMessages;
+		const requestedThinkingLevel = fitOptions?.thinkingLevel;
+		const freedTokens = fitOptions?.freedTokens ?? 0;
+		const persistedMessages = this.#host.messages();
+		const messages = fitOptions?.liveMessages ? [...fitOptions.liveMessages] : persistedMessages;
+		const unpersistedLiveTail = fitOptions?.liveMessages
+			? (() => {
+					const persistedSet = new Set(persistedMessages);
+					return messages.filter(message => !persistedSet.has(message));
+				})()
+			: undefined;
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// Provider usage describes the active model's last request, so the failed
-		// turn comes off it at the active model's count. The local floor counts
-		// what `model` itself would be sent: another reader drops the active
-		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader of text in place of frames gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
-		const tokenizerOptions = {
-			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
-		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
-		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-			: 0;
 		const branch = this.#host.sessionManager.getBranch();
 		if (
 			this.#model &&
@@ -6131,13 +6240,76 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
+			const trailingMessages = [
+				...(unpersistedLiveTail ? unpersistedLiveTail.filter(m => m !== activeExcludedMessage) : []),
+				...(pendingMessages ?? []),
+			];
+			const withPending = trailingMessages.length > 0 ? [...sentMessages, ...trailingMessages] : sentMessages;
+			const readMessages = this.#messagesAsRead(withPending, branch, model);
+			if (!this.#antigravityReplayFits(model, readMessages, requestedThinkingLevel)) return false;
+			if (contextWindow <= 0) return true;
+			const fitBudget = Math.max(
+				0,
+				contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+			);
+			const tokenizerOptions = {
+				nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+			};
+			const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
+				? this.#tokenizer
+				: new Tokenizer(model, tokenizerOptions);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+				tokenizer.countMessages(readMessages, {
 					excludeEncryptedReasoning: true,
 				});
 			return readerTokens - freedTokens <= fitBudget;
 		}
+		if (model.api === "antigravity-acp") {
+			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
+			const withPending =
+				pendingMessages && pendingMessages.length > 0 ? [...retained, ...pendingMessages] : retained;
+			if (
+				!this.#antigravityReplayFits(
+					model,
+					this.#messagesAsRead(withPending, this.#host.sessionManager.getBranchView(), model),
+					requestedThinkingLevel,
+				)
+			) {
+				return false;
+			}
+		}
+		if (contextWindow <= 0) return true;
+		const fitBudget = Math.max(
+			0,
+			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+		);
+		// Provider usage describes the active model's last request, so the failed
+		// turn comes off it at the active model's count. The local floor counts
+		// what `model` itself would be sent: another reader drops the active
+		// model's natively replayed reasoning, a cold session drops its own, and
+		// a reader of text in place of frames gets each archive as text.
+		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
+		const tokenizerOptions = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+		};
+		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
+			? this.#tokenizer
+			: new Tokenizer(model, tokenizerOptions);
+		const storedExcludedTokens = activeExcludedMessage
+			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+			: 0;
+		const pendingTokens =
+			pendingMessages && pendingMessages.length > 0
+				? tokenizer.countMessages([...pendingMessages], { excludeEncryptedReasoning: true })
+				: 0;
+		const unpersistedLiveTokens =
+			unpersistedLiveTail && unpersistedLiveTail.length > 0
+				? tokenizer.countMessages(
+						unpersistedLiveTail.filter(m => m !== activeExcludedMessage),
+						{ excludeEncryptedReasoning: true },
+					)
+				: 0;
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
@@ -6156,9 +6328,14 @@ export class SessionMaintenance {
 				(usage?.usedTokens ?? 0) -
 					providerExcludedTokens +
 					replayedReasoningShift +
-					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer, usage?.anchor),
+					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer, usage?.anchor) +
+					unpersistedLiveTokens +
+					pendingTokens,
 			),
-			Math.max(0, this.#estimateStoredContextTokens([], tokenizer, sentMessages) - storedExcludedTokens),
+			Math.max(
+				0,
+				this.#estimateStoredContextTokens([], tokenizer, sentMessages) - storedExcludedTokens + pendingTokens,
+			),
 		);
 		return residualTokens - freedTokens <= fitBudget;
 	}
