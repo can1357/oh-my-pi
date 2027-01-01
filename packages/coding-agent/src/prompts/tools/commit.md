@@ -47,5 +47,5 @@ await d.commit("docs: documented the streaming parser")
 </examples>
 
 <critical>
-NEVER build a commit in a shared worktree with `git add`, `git commit -a`, `git stash`, `git reset`, `git checkout -- <path>`, or `git restore`; use `commit`.
+NEVER build a commit in a shared worktree with `git add`, `git commit -a`, `git stash`, `git reset`, `git checkout -- <path>`, or `git restore`; use `commit`. Exception: while a merge, rebase, cherry-pick, revert or `git am` is in progress, finish it with plain `git` commands.
 </critical>
