@@ -86,6 +86,7 @@ function makeHarness(
 			retargetView: (target: unknown, runOpen: boolean) => log.retarget.push([target, runOpen]),
 			showAsyncWait: () => counts.asyncWait++,
 			restoreAdvisorWait() {},
+			restoreUsageWait() {},
 			compactionWorkingSpec: () => undefined,
 			clearStaleAutoCompactionSpec() {},
 			watchCompactionRows() {},

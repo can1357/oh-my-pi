@@ -1894,6 +1894,35 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("tells the client which quota a held request waits for, and when it goes on", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		const before = harness.extNotifications.length;
+		session.emit({
+			type: "usage_wait_start",
+			provider: "anthropic",
+			remainingPercent: 5,
+			depleted: false,
+			resetsAt: 3_600_000,
+			resumesAt: 1_800_000,
+		});
+		session.emit({ type: "usage_wait_end" });
+
+		expect(harness.extNotifications.slice(before)).toEqual([
+			{
+				method: "_omp/usage_wait/start",
+				params: {
+					sessionId,
+					provider: "anthropic",
+					remainingPercent: 5,
+					depleted: false,
+					resetsAt: 3_600_000,
+					resumesAt: 1_800_000,
+				},
+			},
+			{ method: "_omp/usage_wait/end", params: { sessionId } },
+		]);
+	});
+
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([

@@ -1,7 +1,9 @@
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { AssistantMessage, ModelUsageHealth } from "@oh-my-pi/pi-ai";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { PreferredModel } from "./retry-fallback-chains";
+import type { UsageWait } from "./agent-session-types";
 import type { ModelFallbackCause } from "./session-entries";
 
 /** A fallback cause before the switch adds the model it leaves. */
@@ -50,6 +52,36 @@ export function earliestUsageReset(health: ModelUsageHealth, now: number): numbe
 		}
 	}
 	return earliest;
+}
+
+/** When the first account in `health` should be out of its reserve (epoch ms), or `undefined` when none reports it. */
+export function earliestUsageRecovery(health: ModelUsageHealth, now: number): number | undefined {
+	let earliest: number | undefined;
+	for (const { recoversAt } of health.accounts) {
+		if (recoversAt !== undefined && recoversAt > now && (earliest === undefined || recoversAt < earliest)) {
+			earliest = recoversAt;
+		}
+	}
+	return earliest;
+}
+
+/** What a request held for its quota waits for: `waiting for Anthropic quota (5% left)`. */
+export function describeUsageWait({
+	provider,
+	remainingPercent,
+	depleted,
+}: Omit<UsageWait, "resetsAt" | "resumesAt">): string {
+	const left = depleted
+		? " (used up)"
+		: remainingPercent === undefined
+			? ""
+			: ` (${Math.round(remainingPercent)}% left)`;
+	return `waiting for ${providerDisplayName(provider)} quota${left}`;
+}
+
+/** {@link describeUsageWait} for somebody who can end the wait: names the command while it would help. */
+export function usageWaitPrompt(wait: UsageWait): string {
+	return `${describeUsageWait(wait)}${wait.depleted ? "" : " or /usage continue"}`;
 }
 
 /** What the current model stands in for, as status surfaces show it: "Standing in for … while …". */

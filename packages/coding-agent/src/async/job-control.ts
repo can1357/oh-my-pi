@@ -6,6 +6,7 @@
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { describeUsageWait } from "../session/retry-fallback-reason";
 import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
@@ -245,6 +246,7 @@ function readJobs(
 		let contextTokens: number | undefined;
 		let contextWindow: number | undefined;
 		let retry: JobSnapshot["retry"];
+		let usageWait: JobSnapshot["usageWait"];
 		if (latest.type === "task") {
 			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
 			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
@@ -278,6 +280,7 @@ function readJobs(
 				contextTokens = finiteNumber(progressRecord?.contextTokens);
 				contextWindow = finiteNumber(progressRecord?.contextWindow);
 				retry = retrySnapshot(progressRecord?.retryState, now);
+				usageWait = usageWaitSnapshot(progressRecord?.usageWait, now);
 			}
 		}
 		const running = current ? stillRunning(current) : latest.status === "running";
@@ -305,6 +308,7 @@ function readJobs(
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
 			...(retry && running ? { retry } : {}),
+			...(usageWait && running ? { usageWait } : {}),
 			...(widget ? { widget } : {}),
 			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
@@ -319,6 +323,14 @@ function readJobs(
 
 function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function usageWaitSnapshot(wait: unknown, now: number): JobSnapshot["usageWait"] {
+	if (!isRecord(wait) || typeof wait.provider !== "string") return undefined;
+	const resumesAt = finiteNumber(wait.resumesAt);
+	return resumesAt === undefined
+		? undefined
+		: { provider: wait.provider, depleted: wait.depleted === true, remainingMs: Math.max(0, resumesAt - now) };
 }
 
 /** Snapshot the retry countdown without reporting a failure while recovery is in progress. */
@@ -357,6 +369,10 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}`
 				: `retry ${attempt}/${maxAttempts} due`,
 		);
+	}
+	if (job.usageWait) {
+		const { remainingMs } = job.usageWait;
+		parts.push(`${describeUsageWait(job.usageWait)}, resumes in ${formatDuration(remainingMs)}`);
 	}
 	if (job.requests !== undefined && job.requests > 0) parts.push(`${job.requests} req`);
 	if (job.cost !== undefined && job.cost > 0) parts.push(job.cost < 0.005 ? "<$0.01" : `$${job.cost.toFixed(2)}`);

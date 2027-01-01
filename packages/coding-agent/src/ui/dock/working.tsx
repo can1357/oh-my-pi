@@ -46,6 +46,8 @@ export type WorkingVariant =
 			/** Epoch ms the account's usage limit resets: the reason ends with a live `resets in …`. */
 			readonly resetAt?: number;
 	  }
+	/** A request held for its quota, expected to go out at `resumesAt` (epoch ms); the label ends with the countdown. */
+	| { readonly kind: "usage-wait"; readonly resumesAt: number }
 	| { readonly kind: "compaction" };
 
 /** The session accent the label shimmers in (hex colors). */
@@ -113,7 +115,10 @@ export function workingLabel(spec: WorkingSpec, now: number): string {
 		const reason = retryReason(variant, now);
 		return reason ? `${attempt} · ${reason}` : attempt;
 	}
-	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
+	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
+	return variant?.kind === "usage-wait"
+		? `${label} · resumes in ${formatDuration(Math.max(0, variant.resumesAt - now))}`
+		: label;
 }
 
 /** The line a text terminal shows at wall time `now`. */
@@ -128,8 +133,7 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 		const reason = retryReason(variant, now);
 		return `${reason ? `${wait} · ${reason}` : `${wait}…`}${cancel}`;
 	}
-	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
-	return variant?.kind === "compaction" ? `${label}${cancel}` : label;
+	return variant === undefined ? workingLabel(spec, now) : `${workingLabel(spec, now)}${cancel}`;
 }
 
 /** See the module docs. */
@@ -141,7 +145,8 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	// Natively the terminal clocks spinner, elapsed and shimmer; omp only moves a retry ring and a live label.
 	const tick = signal(0);
 	const live = typeof spec.label === "function";
-	if (live || variant?.kind === "retry") {
+	const counts = variant?.kind === "retry" || variant?.kind === "usage-wait";
+	if (live || counts) {
 		const timer = setInterval(() => tick.set(tick.peek() + 1), live ? LIVE_LABEL_MS : NATIVE_TICK_MS);
 		timer.unref?.();
 		onCleanup(() => clearInterval(timer));
@@ -153,21 +158,27 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	const age = Math.max(0, untrack(now) - spec.startedAt);
 	const countdown: Accessor<number> = computed(() => {
 		tick();
-		if (variant?.kind !== "retry" || variant.delayMs <= 0) return 0;
-		const remaining = Math.max(0, variant.delayMs - (untrack(now) - spec.startedAt));
-		return Math.round((remaining / variant.delayMs) * 100) / 100;
+		const delayMs =
+			variant?.kind === "retry"
+				? variant.delayMs
+				: variant?.kind === "usage-wait"
+					? variant.resumesAt - spec.startedAt
+					: 0;
+		if (delayMs <= 0) return 0;
+		const remaining = Math.max(0, delayMs - (untrack(now) - spec.startedAt));
+		return Math.round((remaining / delayMs) * 100) / 100;
 	});
 	const accent = computed(() => read(spec.accent));
 	const palette = computed(() => (accent() ? ACCENT_PALETTE : DEFAULT_PALETTE));
 	const spans = (): TspSpan[] => (label() === "" ? [] : [{ t: label(), s: palette().mid }]);
-	const verb = variant?.kind === "retry" ? "Cancel" : "Stop";
+	const verb = counts ? "Cancel" : "Stop";
 	const term = (): WorkingTerm => ({
 		look: variant ? "maintenance" : "working",
 		key: spec.interruptKey,
-		tone: variant?.kind === "retry" ? "warning" : "accent",
+		tone: counts ? "warning" : "accent",
 		message: (time, keyLabel) => workingMessage(spec, time, keyLabel),
 		live,
-		...(variant?.kind === "retry" ? { countdown: true } : {}),
+		...(counts ? { countdown: true } : {}),
 		...(variant || shimmer === "disabled" ? {} : { shimmer }),
 		...(accent() ? { accent: accent() } : {}),
 		...(spec.trailer ? { trailer: spec.trailer } : {}),
@@ -183,7 +194,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 				if (act === "interrupt") props.onInterrupt?.();
 			}}
 		>
-			{variant?.kind === "retry" ? (
+			{counts ? (
 				<meter key="countdown" value={countdown} style="ring" size="sm" />
 			) : (
 				<spinner key="spinner" style="starburst" tone="accent" />

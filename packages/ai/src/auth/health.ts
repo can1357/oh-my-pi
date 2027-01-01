@@ -33,7 +33,7 @@ import type { UsageService } from "./usage";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
-import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
+import { isUsageLimitExhausted, reserveRecoveryAt, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
 
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
@@ -156,6 +156,7 @@ export class CredentialHealth implements HealthApi {
 						credentialType,
 						state: "depleted",
 						resetsAt: blockedUntil,
+						recoversAt: blockedUntil,
 					};
 				}
 
@@ -183,6 +184,7 @@ export class CredentialHealth implements HealthApi {
 						credentialType,
 						state: "depleted",
 						resetsAt: blockedUntil,
+						recoversAt: blockedUntil,
 					};
 				}
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
@@ -190,6 +192,7 @@ export class CredentialHealth implements HealthApi {
 				// `known` already dropped limits whose window reset after the report was fetched.
 				const limits = reserveUsageLimits(strategy, report, rankingContext);
 				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
+				const accountReserve = resolveReserveFraction(entry);
 				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 				if (activeExhausted.length > 0) {
 					const futureResets = activeExhausted
@@ -200,6 +203,7 @@ export class CredentialHealth implements HealthApi {
 						credentialType,
 						state: "depleted",
 						resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
+						recoversAt: reserveRecoveryAt(limits, accountReserve, nowMs),
 					};
 				}
 
@@ -210,11 +214,15 @@ export class CredentialHealth implements HealthApi {
 					return { credentialId: entry.id, credentialType, state: "unknown" };
 				}
 				const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
+				if (!isWithinUsageReserve(remainingFraction, accountReserve)) {
+					return { credentialId: entry.id, credentialType, state: "healthy", remainingFraction };
+				}
 				return {
 					credentialId: entry.id,
 					credentialType,
-					state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
+					state: "reserve",
 					remainingFraction,
+					recoversAt: reserveRecoveryAt(limits, accountReserve, nowMs),
 				};
 			}),
 		);

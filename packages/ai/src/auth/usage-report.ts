@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { MEDIA_USAGE_TIER, RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { isWithinUsageReserve, MEDIA_USAGE_TIER, RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -342,6 +342,28 @@ export function reserveUsageLimits(
 		const modelId = limit.scope.modelId;
 		return modelId === undefined || rankingContext.modelId === undefined || modelId === rankingContext.modelId;
 	});
+}
+
+/**
+ * When every window of `limits` that is exhausted or inside the reserve has reset (epoch ms);
+ * undefined when one of them has no future reset to wait for.
+ */
+export function reserveRecoveryAt(
+	limits: readonly UsageLimit[],
+	reserveFraction: number,
+	nowMs: number,
+): number | undefined {
+	let recoversAt: number | undefined;
+	for (const limit of limits) {
+		const used = resolveUsedFraction(limit);
+		const holds =
+			isUsageLimitExhausted(limit) || (used !== undefined && isWithinUsageReserve(1 - used, reserveFraction));
+		if (!holds) continue;
+		const resetsAt = limit.window?.resetsAt;
+		if (resetsAt === undefined || resetsAt <= nowMs) return undefined;
+		recoversAt = Math.max(recoversAt ?? 0, resetsAt);
+	}
+	return recoversAt;
 }
 
 /** Whether `limit` still describes the account: its window has not reset since `report` was fetched. */

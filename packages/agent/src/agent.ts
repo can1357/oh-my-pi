@@ -44,6 +44,7 @@ import {
 	resolveOwnedDialectFromEnv,
 	steeringQueueState,
 	unpairedToolCallTail,
+	waitForProcessPause,
 } from "./agent-loop";
 import { agentPauseGate } from "./pause";
 import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
@@ -506,6 +507,17 @@ export class Agent {
 	get isPaused(): boolean {
 		return this.#isPaused && agentPauseGate.paused && !this.#abortController?.signal.aborted;
 	}
+
+	/** Parks while the process is paused, as the loop does before a model call. For hooks that hold a request for long. */
+	parkWhilePaused(signal?: AbortSignal): Promise<void> {
+		return waitForProcessPause({ onPauseChange: this.#onPauseChange }, signal);
+	}
+
+	readonly #onPauseChange = (paused: boolean): void => {
+		if (this.#isPaused === paused) return;
+		this.#isPaused = paused;
+		this.#emitPauseChanged(paused);
+	};
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
@@ -2461,11 +2473,7 @@ export class Agent {
 			onTurnEndEmitted: () => {
 				requestModel = undefined;
 			},
-			onPauseChange: paused => {
-				if (this.#isPaused === paused) return;
-				this.#isPaused = paused;
-				this.#emitPauseChanged(paused);
-			},
+			onPauseChange: this.#onPauseChange,
 			getToolChoice,
 			softToolRequirementState: this.#softToolRequirementState,
 			onToolChoiceRejected: () => {

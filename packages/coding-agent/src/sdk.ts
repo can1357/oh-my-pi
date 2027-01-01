@@ -4088,7 +4088,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 						if (
 							modelFallbackEnabled &&
-							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
+							(usageReservePolicy === "auto" ||
+								usageReservePolicy === "wait" ||
+								(!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
 							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;

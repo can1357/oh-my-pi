@@ -38,6 +38,7 @@ import type {
 	TspPickerScope,
 	TspSpan,
 } from "@oh-my-pi/pi-wire";
+import { describeUsageWait } from "../../../session/retry-fallback-reason";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import {
 	type AgentActivityKind,
@@ -1011,6 +1012,7 @@ export function AgentHub<T extends AgentRecordLike>(
 				value.push(
 					span(`${SEP}retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`, "warning"),
 				);
+			else if (progress?.usageWait) value.push(span(`${SEP}${describeUsageWait(progress.usageWait)}`, "warning"));
 			facts.push({ k: "Current", v: value });
 		}
 		facts.push({ k: "Usage", v: metrics ? metricsText(metrics, SEP) : [span("usage —", "dim")] });
@@ -1301,7 +1303,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			current: agentCurrent(ref, session, SEP),
 			retry: progress?.retryState
 				? `retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`
-				: undefined,
+				: progress?.usageWait && describeUsageWait(progress.usageWait),
 			metrics,
 			parent: ref.parentId ?? MAIN_AGENT_ID,
 			children: (childrenByParent.get(ref.id) ?? []).map(child => child.id),

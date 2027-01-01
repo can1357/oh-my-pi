@@ -51,6 +51,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
+	UsageWait,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
@@ -140,6 +141,8 @@ export interface AgentSessionHandle {
 	readonly isStreaming: boolean;
 	/** When the current run started; undefined between runs. */
 	readonly runStartedAt: number | undefined;
+	/** The quota its next request is held for, while it is (`retry.usageReservePolicy: wait`). */
+	readonly usageWait: UsageWait | undefined;
 	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
 	readonly ircWakesPending: boolean;
 	/**

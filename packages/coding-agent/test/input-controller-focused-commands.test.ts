@@ -1,7 +1,8 @@
 /**
  * Focused subagent views run the commands that act on the viewed session: `/btw`
  * asks about the focused transcript, `/copy` picks from it, `/export` writes it,
- * `/jobs` lists its background jobs, `/usage` reports account-wide limits, and the
+ * `/jobs` lists its background jobs, `/usage` reports account-wide limits, `/usage
+ * continue` ends a wait for them, and the
  * model and thinking controls (`/model`, `/effort`, their keys) and `/retry` act on
  * it. Session reports (`/tools`, `/dump`, `/context`, `/session info`, `/stats`,
  * `/trace`, `/share`, `/dirs`, `/todo`, `/advisor status`, `/memory view`,
@@ -226,6 +227,14 @@ describe("focused subagent view slash commands", () => {
 		expect(t.view.cycleRoleModels).toHaveBeenCalledTimes(1);
 		expect(main.cycleThinkingLevel).not.toHaveBeenCalled();
 		expect(main.cycleRoleModels).not.toHaveBeenCalled();
+	});
+
+	it("runs /usage continue on the main session, whose settings every agent reads", async () => {
+		const releaseUsageReserve = vi.fn(() => []);
+		const t = createFocused({}, {}, { releaseUsageReserve });
+		await t.submit("/usage continue");
+		expect(releaseUsageReserve).toHaveBeenCalledTimes(1);
+		expect(t.editor.text()).toBe("");
 	});
 
 	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(

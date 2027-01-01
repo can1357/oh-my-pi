@@ -140,7 +140,11 @@ export function resolveToolEffect(
 	return typeof decision === "string" ? decision : (decision?.tier ?? "exec");
 }
 
-async function waitForProcessPause(config: AgentLoopConfig, signal?: AbortSignal): Promise<void> {
+/** Parks while the process is paused, reporting the park and its end through `onPauseChange`. */
+export async function waitForProcessPause(
+	config: Pick<AgentLoopConfig, "onPauseChange">,
+	signal?: AbortSignal,
+): Promise<void> {
 	try {
 		while (agentPauseGate.paused && !signal?.aborted) {
 			config.onPauseChange?.(true);

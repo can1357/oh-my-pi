@@ -461,6 +461,22 @@ describe("ACP builtin slash commands", () => {
 		expect(output[0]).toContain("Daily quota — 24 hours");
 	});
 
+	it("/usage continue says what was released, and what is used up", async () => {
+		const { output, runtime } = createRuntime();
+		const resetsAt = Date.now() + 3_600_000;
+		runtime.session.releaseUsageReserve = () => [
+			{ provider: "anthropic", remainingPercent: 5, depleted: false, resetsAt, resumesAt: resetsAt },
+			{ provider: "openai-codex", remainingPercent: 0, depleted: true, resetsAt, resumesAt: resetsAt },
+		];
+		await run("/usage continue", runtime);
+		expect(output).toHaveLength(1);
+		expect(output[0]).toMatch(/Using the rest of the Anthropic quota.*Codex\b.* is used up/);
+
+		runtime.session.releaseUsageReserve = () => [];
+		await run("/usage continue", runtime);
+		expect(output[1]).toBe("No agent is waiting for its quota.");
+	});
+
 	it("/usage show renders the same report as plain /usage", async () => {
 		const now = 1_700_000_000_000;
 		const nowSpy = spyOn(Date, "now").mockReturnValue(now);

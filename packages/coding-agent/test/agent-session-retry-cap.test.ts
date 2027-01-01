@@ -503,6 +503,20 @@ describe("AgentSession retry delay cap", () => {
 			delay: [7_000_000, 7_200_000],
 		},
 		{
+			// Other requests used up the reserve before the usage report showed it.
+			name: "past retry.maxDelayMs until a usage-limit reset when the reserve policy is wait",
+			model: "zai/glm-5.3",
+			error: () =>
+				`429 code 1308, Usage limit reached for 5 hour. Your limit will reset at ${wallStamp(7_200_000)} retry-after-ms=5000`,
+			settings: {
+				...WAIT_FOR_RESET,
+				"retry.waitForUsageReset": false,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "wait",
+			},
+			delay: [7_000_000, 7_200_000],
+		},
+		{
 			name: "until the Coding Plan endpoint reset for a custom provider",
 			model: codingPlan(""),
 			error: codingPlanError,

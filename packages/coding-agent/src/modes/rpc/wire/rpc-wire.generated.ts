@@ -1260,6 +1260,25 @@ export interface CacheWarmingEndEvent {
 	warmingStopReason?: string;
 }
 
+/** `retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes. */
+export interface UsageWaitStartEvent {
+	type: "usage_wait_start";
+	provider: string;
+	/** Nothing is left, so `/usage continue` does not end the wait. */
+	depleted: boolean;
+	/** Epoch ms this quota should be back. */
+	resetsAt: number;
+	/** Epoch ms the request should go out at the latest: when the first model it can use is back. */
+	resumesAt: number;
+	/** Quota left on the account, 0 to 100. */
+	remainingPercent?: number;
+}
+
+/** The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled. */
+export interface UsageWaitEndEvent {
+	type: "usage_wait_end";
+}
+
 export interface RetryFallbackAppliedEvent {
 	type: "retry_fallback_applied";
 	from: string;
@@ -1372,7 +1391,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | UsageWaitStartEvent | UsageWaitEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {

@@ -371,7 +371,10 @@ export class SessionFocusController {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
 			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
-			else this.ctx.eventController.restoreAdvisorWait();
+			else {
+				this.ctx.eventController.restoreAdvisorWait();
+				this.ctx.eventController.restoreUsageWait();
+			}
 		}
 		if (!target.isCompacting) {
 			this.ctx.eventController.clearStaleAutoCompactionSpec(target);

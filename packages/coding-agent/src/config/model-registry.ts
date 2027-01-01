@@ -6533,21 +6533,24 @@ export class ModelRegistry {
 		);
 	}
 
-	/**
-	 * Check if a model selector is currently suppressed due to rate limits.
-	 */
+	/** Check if a model selector is currently suppressed due to rate limits. */
 	isSelectorSuppressed(selector: string): boolean {
+		return this.selectorSuppressedUntil(selector) !== undefined;
+	}
+
+	/** When a suppressed selector's cooldown ends (epoch ms); undefined when it is not suppressed. */
+	selectorSuppressedUntil(selector: string): number | undefined {
 		const normalizedSelector = normalizeSuppressedSelector(
 			selector,
 			(provider, id) => this.find(provider, id) !== undefined,
 		);
 		const suppressedUntil = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppressedUntil) return false;
+		if (!suppressedUntil) return undefined;
 		if (suppressedUntil <= Date.now()) {
 			this.#suppressedSelectors.delete(normalizedSelector);
-			return false;
+			return undefined;
 		}
-		return true;
+		return suppressedUntil;
 	}
 
 	/**

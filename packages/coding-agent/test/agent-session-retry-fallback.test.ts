@@ -21,9 +21,15 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgRetryUsageAwareFallback,
+	cfgRetryUsageReservePolicy,
+	cfgRetryUsageReserveReleases,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import {
 	account,
@@ -58,7 +64,7 @@ import {
 } from "./helpers/retry-fallback-harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -86,6 +92,7 @@ const OVERLOADED_503 = "overloaded_error: provider returned error 503";
 const USAGE_AWARE = { "retry.usageAwareFallback": true };
 const RESERVE_CONFIRM = { ...USAGE_AWARE, "retry.usageReservePolicy": "confirm" };
 const RESERVE_AUTO = { ...USAGE_AWARE, "retry.usageReservePolicy": "auto" };
+const RESERVE_WAIT = { ...USAGE_AWARE, "retry.usageReservePolicy": "wait" };
 const RESERVED_SELECTED = account(1, "reserve", { selected: true, remainingFraction: 0.05 });
 const POOL_WITH_HEALTHY_SIBLING: ModelUsageHealth = {
 	state: "healthy",
@@ -1161,6 +1168,494 @@ describe("AgentSession retry fallback", () => {
 		expect(usageHealth).toHaveBeenCalledTimes(3);
 	});
 
+	describe("reserve policy wait", () => {
+		/** Anthropic inside its reserve until `recoversAt`, healthy from then on. */
+		function reservedUntil(recoversAt: number, state: "reserve" | "depleted" = "reserve") {
+			return stubAnthropicUsage(h.registry, () =>
+				Date.now() >= recoversAt
+					? usageHealthReport(false)
+					: { state, accounts: [account(1, state, { remainingFraction: 0.05, recoversAt })] },
+			);
+		}
+
+		it.each(["reserve", "depleted"] as const)(
+			"holds the request of a %s model until its quota is back",
+			async state => {
+				mockSchedulerWaitWithClock();
+				const recoversAt = Date.now() + 2 * 3_600_000;
+				reservedUntil(recoversAt, state);
+				const sentAt: number[] = [];
+				const { session, requested, events } = h.fallback({
+					settings: RESERVE_WAIT,
+					respond: () => {
+						sentAt.push(Date.now());
+						return { content: ["done"] };
+					},
+				});
+
+				await turn(session, "Work through the night");
+
+				expect(requested).toEqual([SONNET]);
+				expect(sentAt[0]).toBeGreaterThanOrEqual(recoversAt);
+				expect(events("usage_wait_start")).toEqual([
+					{
+						type: "usage_wait_start",
+						provider: "anthropic",
+						remainingPercent: 5,
+						depleted: state === "depleted",
+						resetsAt: recoversAt,
+						resumesAt: recoversAt,
+					},
+				]);
+				expect(events("usage_wait_end")).toHaveLength(1);
+				expect(lastAssistant(session).stopReason).toBe("stop");
+			},
+		);
+
+		it("moves to an eligible fallback instead of waiting", async () => {
+			reservedUntil(Date.now() + 3_600_000);
+			const { session, requested, events } = h.fallback({ chains: [MINI], settings: RESERVE_WAIT });
+
+			await turn(session);
+
+			expect(requested).toEqual([MINI]);
+			expect(events("usage_wait_start")).toEqual([]);
+		});
+
+		it("sends the request when no reset is reported", async () => {
+			stubAnthropicUsage(h.registry, reserveUsage);
+			const { session, requested, events } = h.fallback({ settings: RESERVE_WAIT });
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET]);
+			expect(events("usage_wait_start")).toEqual([]);
+		});
+
+		it.each([
+			{ how: "the turn is stopped", end: (session: AgentSession) => session.abort() },
+			{ how: "the session is closed", end: (session: AgentSession) => session.dispose() },
+		])("ends the wait without a request when $how", async ({ end }) => {
+			reservedUntil(Date.now() + 3_600_000);
+			const { session, requested } = h.fallback({ settings: RESERVE_WAIT });
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+
+			const prompt = session.prompt("Do not send this");
+			await waiting;
+			await end(session);
+			await prompt;
+
+			expect(requested).toEqual([]);
+			expect(session.usageWait).toBeUndefined();
+		});
+
+		it("stays parked through a pause that outlasts the reset", async () => {
+			mockSchedulerWaitWithClock();
+			const recoversAt = Date.now() + 3_600_000;
+			reservedUntil(recoversAt);
+			const { session, requested } = h.fallback({ settings: RESERVE_WAIT });
+			const parked = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") agentPauseGate.pause();
+			});
+			session.agent.onPauseChange(paused => {
+				if (paused) parked.resolve();
+			});
+			try {
+				const prompt = session.prompt("Wait, then pause");
+				await parked.promise;
+				expect(session.agent.isPaused).toBe(true);
+				vi.spyOn(Date, "now").mockImplementation(() => recoversAt + 1);
+				expect(requested).toEqual([]);
+
+				agentPauseGate.resume();
+				await prompt;
+				expect(requested).toEqual([SONNET]);
+				expect(session.agent.isPaused).toBe(false);
+			} finally {
+				agentPauseGate.resume();
+			}
+		});
+
+		it.each([
+			{
+				change: "the reserve policy changes",
+				apply: (s: Settings) => cfgRetryUsageReservePolicy.override(s, "confirm"),
+			},
+			{
+				change: "the usage checks are turned off",
+				apply: (s: Settings) => cfgRetryUsageAwareFallback.override(s, false),
+			},
+		])("goes on at once when $change", async ({ apply }) => {
+			reservedUntil(Date.now() + 3_600_000);
+			const { session, settings, requested } = h.fallback({ settings: RESERVE_WAIT });
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+
+			const prompt = session.prompt("Work through the night");
+			await waiting;
+			expect(session.usageWait?.provider).toBe("anthropic");
+			apply(settings);
+			await prompt;
+
+			expect(requested).toEqual([SONNET]);
+			expect(session.usageWait).toBeUndefined();
+		});
+
+		it("lets the released reserve be used until the reset waited for, and no other provider's", async () => {
+			mockSchedulerWaitWithClock();
+			const recoversAt = Date.now() + 3_600_000;
+			reservedUntil(recoversAt);
+			const { session, settings, requested, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") expect(session.releaseUsageReserve()).toHaveLength(1);
+			});
+
+			await turn(session);
+			expect(Date.now()).toBeLessThan(recoversAt);
+			await turn(session);
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(events("usage_wait_start")).toHaveLength(1);
+
+			cfgRetryUsageReserveReleases.override(settings, { anthropic: Date.now(), openai: recoversAt });
+			await turn(session);
+			expect(events("usage_wait_start")).toHaveLength(2);
+		});
+
+		it("waits again once a released reserve is used up", async () => {
+			mockSchedulerWaitWithClock();
+			const recoversAt = Date.now() + 3_600_000;
+			let state: "reserve" | "depleted" = "reserve";
+			stubAnthropicUsage(h.registry, () =>
+				Date.now() >= recoversAt
+					? usageHealthReport(false)
+					: { state, accounts: [account(1, state, { remainingFraction: 0.05, recoversAt })] },
+			);
+			const sentAt: number[] = [];
+			const { session, events } = h.fallback({
+				settings: RESERVE_WAIT,
+				respond: () => {
+					sentAt.push(Date.now());
+					return { content: ["done"] };
+				},
+			});
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+			expect(sentAt[0]).toBeLessThan(recoversAt);
+			state = "depleted";
+			await turn(session);
+			expect(sentAt[1]).toBeGreaterThanOrEqual(recoversAt);
+			expect(events("usage_wait_start").map(event => event.depleted)).toEqual([false, true]);
+		});
+
+		it("releases the reserve for a waiting subagent from its parent", async () => {
+			const recoversAt = Date.now() + 3_600_000;
+			reservedUntil(recoversAt);
+			const agentRegistry = new AgentRegistry();
+			const parent = h.fallback({ settings: RESERVE_WAIT, session: { agentRegistry, agentId: "Main" } });
+			const child = h.fallback({
+				session: {
+					agentRegistry,
+					agentId: "Child",
+					settings: createSubagentSettings(parent.settings),
+				},
+			});
+			agentRegistry.register({ id: "Main", displayName: "Main", kind: "main", session: parent.session });
+			agentRegistry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				parentId: "Main",
+				session: child.session,
+			});
+			const waiting = untilEvent(child.session, event => event.type === "usage_wait_start");
+
+			const prompt = child.session.prompt("Work through the night");
+			await waiting;
+			expect(parent.session.releaseUsageReserve()).toEqual([
+				{
+					provider: "anthropic",
+					remainingPercent: 5,
+					depleted: false,
+					resetsAt: recoversAt,
+					resumesAt: recoversAt,
+				},
+			]);
+			await prompt;
+
+			expect(child.requested).toEqual([SONNET]);
+		});
+
+		/** Each model in its reserve until its own time; a model without one is healthy. */
+		function reservedModels(until: Record<string, number>) {
+			vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (provider, { modelId }) => {
+				const recoversAt = until[`${provider}/${modelId}`] ?? 0;
+				return Date.now() >= recoversAt
+					? { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.8 })] }
+					: { state: "reserve", accounts: [account(1, "reserve", { remainingFraction: 0.05, recoversAt })] };
+			});
+		}
+
+		const HOUR = 3_600_000;
+
+		it("returns from a fallback to the session's own model as soon as that is back", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = { [SONNET]: start + HOUR };
+			reservedModels(until);
+			const { session, requested, events } = h.fallback({ chains: [MINI], settings: RESERVE_WAIT });
+
+			await turn(session);
+			until[MINI] = start + 10 * HOUR;
+			await turn(session);
+
+			expect(requested).toEqual([MINI, SONNET]);
+			expect(events("usage_wait_start").map(event => event.resumesAt)).toEqual([start + HOUR]);
+			expect(Date.now() - start).toBeLessThan(2 * HOUR);
+			expect(session.preferredModel).toBeUndefined();
+		});
+
+		it("says when a refused own model is back, not only its fallback", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = {};
+			reservedModels(until);
+			const { session, requested, events } = h.fallback({
+				chains: [MINI],
+				settings: RESERVE_WAIT,
+				respond: (model, { attempt }) => {
+					if (sel(model) !== SONNET || attempt > 0) return { content: ["done"] };
+					until[SONNET] = start + HOUR;
+					return { throw: `${USAGE_LIMIT} retry-after-ms=${HOUR}` };
+				},
+			});
+
+			await turn(session);
+			until[MINI] = start + 10 * HOUR;
+			await turn(session);
+
+			expect(requested).toEqual([SONNET, MINI, SONNET]);
+			const [wait, ...more] = events("usage_wait_start");
+			expect(more).toEqual([]);
+			// The cooldown counts from the refusal, a moment after `start`.
+			expect(wait!.resumesAt).toBeGreaterThanOrEqual(start + HOUR);
+			expect(wait!.resumesAt).toBeLessThan(start + 2 * HOUR);
+		});
+
+		it.each([
+			{ name: "refused the content", settings: {}, refuses: true },
+			{
+				name: "may not be returned to (retry.fallbackRevertPolicy)",
+				settings: { "retry.fallbackRevertPolicy": "never" },
+				refuses: false,
+			},
+		])("waits for the fallback when the session's own model $name", async ({ settings, refuses }) => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = refuses ? {} : { [SONNET]: start + HOUR };
+			reservedModels(until);
+			const { session, requested, events } = h.fallback({
+				chains: [MINI],
+				settings: { ...RESERVE_WAIT, ...settings },
+				respond: model =>
+					refuses && sel(model) === SONNET
+						? {
+								stopReason: "error",
+								stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
+								errorMessage: "Refusal (cyber): Classifier declined this turn.",
+							}
+						: { content: ["done"] },
+			});
+			await turn(session);
+			const before = requested.length;
+
+			until[MINI] = start + 2 * HOUR;
+			await turn(session);
+
+			expect(requested.slice(before)).toEqual([MINI]);
+			expect(events("usage_wait_start").map(event => event.resumesAt)).toEqual([start + 2 * HOUR]);
+			expect(Date.now()).toBeGreaterThanOrEqual(start + 2 * HOUR);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+
+		it.each([
+			{ name: "failing", error: "500 internal server error" },
+			{ name: "out of credit", error: "402 payment required: insufficient balance" },
+		])("tries an own model that is $name once, not again and again while its fallback waits", async ({ error }) => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			reservedModels({ [MINI]: start + 2 * HOUR });
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				settings: { ...RESERVE_WAIT, "retry.maxRetries": 2 },
+				respond: model => (sel(model) === SONNET ? { throw: error } : { content: ["done"] }),
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET, MINI]);
+			expect(Date.now()).toBeGreaterThanOrEqual(start + 2 * HOUR);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+
+		it("returns in a later turn to an own model that had failed, once it has cooled down", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = {};
+			reservedModels(until);
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				settings: { ...RESERVE_WAIT, "retry.maxRetries": 2 },
+				respond: (model, { attempt }) =>
+					sel(model) === SONNET && attempt === 0 ? { throw: "500 internal server error" } : { content: ["done"] },
+			});
+			await turn(session);
+			until[MINI] = start + 10 * HOUR;
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET, MINI, SONNET]);
+			expect(Date.now()).toBeLessThan(start + HOUR);
+		});
+
+		it("returns within the turn to an own model whose quota was refused", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			reservedModels({ [MINI]: start + 10 * HOUR });
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				settings: RESERVE_WAIT,
+				respond: (model, { attempt }) =>
+					sel(model) === SONNET && attempt === 0
+						? { throw: `${USAGE_LIMIT} retry-after-ms=${HOUR}` }
+						: { content: ["done"] },
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(Date.now()).toBeLessThan(start + 2 * HOUR);
+		});
+
+		it("returns to an own model left for its quota when the fallback fails and runs low", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = { [SONNET]: start + HOUR };
+			reservedModels(until);
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				settings: RESERVE_WAIT,
+				respond: model => {
+					if (sel(model) === SONNET) return { content: ["done"] };
+					until[MINI] = start + 10 * HOUR;
+					return { throw: "500 internal server error" };
+				},
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([MINI, SONNET]);
+			expect(Date.now()).toBeLessThan(start + 2 * HOUR);
+		});
+
+		it("releases a fallback's reserve until its own reset, not until another model is back", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const until: Record<string, number> = { [SONNET]: start + HOUR };
+			reservedModels(until);
+			const { session, settings, requested } = h.fallback({ chains: [MINI], settings: RESERVE_WAIT });
+			await turn(session);
+			until[MINI] = start + 10 * HOUR;
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([MINI, MINI]);
+			expect(cfgRetryUsageReserveReleases.get(settings)).toEqual({ openai: start + 10 * HOUR });
+		});
+
+		it.each([
+			{ name: "has quota again", low: true },
+			{ name: "has cooled down after a failure", low: false },
+		])("moves on to a later fallback as soon as it $name", async ({ low }) => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			reservedModels({ [SONNET]: start + 10 * HOUR, ...(low ? { [MINI]: start + HOUR } : {}) });
+			if (!low) h.registry.suppressSelector(MINI, start + HOUR);
+			const { session, requested, events } = h.fallback({ chains: [MINI], settings: RESERVE_WAIT });
+
+			await turn(session);
+
+			expect(requested).toEqual([MINI]);
+			expect(events("usage_wait_start")).toEqual([
+				expect.objectContaining({
+					provider: "anthropic",
+					resetsAt: start + 10 * HOUR,
+					resumesAt: start + HOUR,
+				}),
+			]);
+		});
+
+		it("does not return to an own model that cannot hold the context", async () => {
+			mockSchedulerWaitWithClock();
+			const model = await useWindowedRegistry(h);
+			const start = Date.now();
+			const until: Record<string, number> = { [MINI]: start + HOUR };
+			reservedModels(until);
+			const { session, requested } = h.fallback({
+				model: model(MINI),
+				chains: [SONNET],
+				settings: { ...RESERVE_WAIT, "compaction.enabled": false },
+				respond: () => ({ content: ["long answer ".repeat(5_000)] }),
+			});
+			await turn(session);
+
+			until[SONNET] = start + 2 * HOUR;
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+			const prompt = session.agent.prompt("Go on");
+			await waiting;
+			await prompt;
+
+			expect(requested).toEqual([SONNET, SONNET]);
+		});
+
+		it("reports a changed percentage during the wait", async () => {
+			mockSchedulerWaitWithClock();
+			const recoversAt = Date.now() + HOUR;
+			let remainingFraction = 0.05;
+			stubAnthropicUsage(h.registry, () =>
+				Date.now() >= recoversAt
+					? usageHealthReport(false)
+					: { state: "reserve", accounts: [account(1, "reserve", { remainingFraction, recoversAt })] },
+			);
+			const { session, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") remainingFraction = 0.03;
+			});
+
+			await turn(session);
+
+			expect(events("usage_wait_start").map(event => event.remainingPercent)).toEqual([5, 3]);
+		});
+
+		it("goes on at once with a model picked during the wait", async () => {
+			reservedUntil(Date.now() + 3_600_000);
+			const { session, requested } = h.fallback({ settings: RESERVE_WAIT });
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+
+			const prompt = session.prompt("Work through the night");
+			await waiting;
+			await session.setModel(bundled(MINI));
+			await prompt;
+
+			expect(requested).toEqual([MINI]);
+		});
+	});
+
 	it("reselects a healthy same-provider account before considering a model fallback", async () => {
 		vi.spyOn(h.registry.authStorage.health, "model").mockResolvedValue(POOL_WITH_HEALTHY_SIBLING);
 		const release = vi.spyOn(h.registry.authStorage.sessions, "release").mockReturnValue(true);
@@ -2209,6 +2704,12 @@ describe("AgentSession retry fallback", () => {
 			attempts: 1,
 		},
 		{ name: "a non-retryable error", failure: HARD_ERROR, attempts: 1 },
+		{
+			name: "a used-up quota under the reserve policy wait",
+			failure: { throw: `${USAGE_LIMIT} retry-after-ms=7200000` },
+			settings: { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "wait" },
+			attempts: 1,
+		},
 	])(
 		"reaches the Anthropic fallback after $attempts attempt(s) when the model replaying signed thinking fails with $name",
 		async ({ model = SONNET, failure, settings, attempts }) => {

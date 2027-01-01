@@ -117,8 +117,10 @@ To switch accounts (and then configured fallback models) *before* hitting a hard
 retry:
   usageAwareFallback: true
   usageReservePct: 10
-  usageReservePolicy: confirm   # confirm | auto | fail-closed
+  usageReservePolicy: confirm   # confirm | auto | wait | fail-closed
 ```
+
+With `wait`, an agent without an eligible fallback holds its next request until the quota is back, then goes on by itself. To use the rest of the quota instead of waiting, run `/usage continue`.
 
 When you want specific subagents to use only a subset of your OAuth accounts, list their identity keys (from `omp usage accounts`) in `task.agentAccountPools`:
 

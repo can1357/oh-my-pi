@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
-import type { HandedOffJob } from "../session/agent-session-types";
+import type { HandedOffJob, UsageWait } from "../session/agent-session-types";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -268,6 +268,8 @@ export interface AgentProgress extends WireAgentProgress {
 		errorMessage: string;
 		startedAtMs: number;
 	};
+	/** The next request waits for the provider's quota to reset (`retry.usageReservePolicy: wait`). */
+	usageWait?: UsageWait;
 	/**
 	 * Terminal retry failure surfaced once the subagent gave up retrying
 	 * (e.g. retry-after exceeded the cap, or all attempts exhausted). Carries

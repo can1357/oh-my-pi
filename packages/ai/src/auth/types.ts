@@ -474,6 +474,11 @@ export interface ModelUsageAccountHealth {
 	state: ModelUsageHealthState;
 	remainingFraction?: number;
 	resetsAt?: number;
+	/**
+	 * Epoch ms the account should be out of `reserve` or `depleted`: the last reset among the windows that
+	 * hold it there. Absent when one of them reports no reset.
+	 */
+	recoversAt?: number;
 }
 
 /** Aggregate model usage health and account detail. */

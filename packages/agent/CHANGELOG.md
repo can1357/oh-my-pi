@@ -5,6 +5,9 @@
 ### Fixed
 
 - Shake and Spotlight compaction keep everything the user typed, except large fenced or XML blocks in older messages. The newest message loses such a block only with the new `ShakeConfig.newestUserBlocks` option, which `RESCUE_SHAKE_CONFIG` and the new `MANUAL_SHAKE_CONFIG` turn on ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+### Added
+
+- `Agent.parkWhilePaused()` parks an agent that waits for something else for as long as the process is paused.
 
 ## [19.9.2] - 2027-01-01
 

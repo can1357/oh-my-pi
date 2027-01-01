@@ -57,6 +57,8 @@ export interface RetryFallbackResolutionContext {
 export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
+	/** The provider refused the primary for its quota, so only time stands between the session and its return. */
+	leftForQuota?: boolean;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new

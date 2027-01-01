@@ -1004,7 +1004,7 @@ export const cfgRetryUsageReservePct = register({
 export const cfgRetryUsageReservePolicy = register({
 	id: "retry.usageReservePolicy",
 	type: "enum",
-	values: ["confirm", "auto", "fail-closed"] as const,
+	values: ["confirm", "auto", "wait", "fail-closed"] as const,
 	default: "confirm",
 	ui: {
 		tab: "model",
@@ -1024,12 +1024,25 @@ export const cfgRetryUsageReservePolicy = register({
 				description: "Always select the next eligible configured fallback",
 			},
 			{
+				value: "wait",
+				label: "Fall back or wait",
+				description:
+					"Select the next eligible configured fallback; without one, hold each request until the quota resets or you run /usage continue. Waits for the reset after a usage-limit refusal too",
+			},
+			{
 				value: "fail-closed",
 				label: "Fail closed",
 				description: "Do not spend reserve quota or select a fallback",
 			},
 		],
 	},
+});
+
+/** Per provider, the epoch ms until which its reserve may be used up. Set for the running omp by `/usage continue`. */
+export const cfgRetryUsageReserveReleases = register({
+	id: "retry.usageReserveReleases",
+	type: "record",
+	default: {} as Record<string, number>,
 });
 
 export const cfgRetryFallbackChains = register({

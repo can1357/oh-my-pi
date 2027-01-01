@@ -1,4 +1,5 @@
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatMoment, sameLocalDay } from "../../../utils/local-date";
 import { sanitizeStatusText } from "../chrome/shared";
 import type { PromptCacheColdReason, PromptCacheReport, PromptCacheStatus, PromptCacheWarming } from "./host";
 
@@ -7,17 +8,6 @@ export interface PromptCacheDetailRow {
 	label: string;
 	value: string;
 	tone?: "warning";
-}
-
-function sameDay(at: number, nowMs: number): boolean {
-	return new Date(at).toDateString() === new Date(nowMs).toDateString();
-}
-
-/** `4:53 PM` on `nowMs`'s local day; `Oct 17, 5:12 PM` on any other, which a bare clock time would misdate. */
-function when(at: number, nowMs: number): string {
-	return sameDay(at, nowMs)
-		? new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-		: new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
 /** ` (in 41 min)` / ` (3 h ago)` / ` (12 days ago)`. */
@@ -41,7 +31,7 @@ function coldReasonText(reason: PromptCacheColdReason, nowMs?: number): string {
 	switch (reason.kind) {
 		case "expired":
 			if (nowMs === undefined) return "expired";
-			return `expired ${sameDay(reason.at, nowMs) ? "at " : ""}${when(reason.at, nowMs)}${relative(reason.at, nowMs)}`;
+			return `expired ${sameLocalDay(reason.at, nowMs) ? "at " : ""}${formatMoment(reason.at, nowMs)}${relative(reason.at, nowMs)}`;
 		case "refresh-missed":
 			return "omp's refresh found the entry gone";
 		case "model":
@@ -63,8 +53,10 @@ function warmingText(warming: PromptCacheWarming, nowMs: number): string {
 	switch (warming.state) {
 		case "scheduled": {
 			const next =
-				warming.nextWarmAt === undefined ? "refresh scheduled" : `next refresh ${when(warming.nextWarmAt, nowMs)}`;
-			return warming.stopsAt === undefined ? next : `${next}, gives up by ${when(warming.stopsAt, nowMs)}`;
+				warming.nextWarmAt === undefined
+					? "refresh scheduled"
+					: `next refresh ${formatMoment(warming.nextWarmAt, nowMs)}`;
+			return warming.stopsAt === undefined ? next : `${next}, gives up by ${formatMoment(warming.stopsAt, nowMs)}`;
 		}
 		case "refreshing":
 			return "refreshing now";
@@ -134,7 +126,7 @@ export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): read
 	}
 	const cached = status.inferred ? "Likely cached" : "Cached";
 	return [
-		`${cached} until ${when(status.expiresAt, nowMs)}`,
+		`${cached} until ${formatMoment(status.expiresAt, nowMs)}`,
 		`Next message reads ~${formatNumber(cachedReads(status))} from cache`,
 	];
 }
@@ -194,7 +186,7 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 	return [
 		{ label: "State", value: status.inferred ? "Likely cached" : "Cached" },
 		...lastReplyRows,
-		{ label: "Expires", value: `${when(expiresAt, nowMs)}${relative(expiresAt, nowMs)}` },
+		{ label: "Expires", value: `${formatMoment(expiresAt, nowMs)}${relative(expiresAt, nowMs)}` },
 		tier,
 		...warming,
 		{

@@ -9,6 +9,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { TodoItem, TodoPhase } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
+import type { UsageWait } from "./agent-session-types";
 
 /**
  * Session-specific events that extend the core AgentEvent.
@@ -91,6 +92,10 @@ export type AgentSessionEvent =
 	  }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)
+	// `retry.usageReservePolicy: wait` holds the next request; the matching end follows when it goes out, moves to
+	// another model, or is cancelled.
+	| ({ type: "usage_wait_start" } & UsageWait)
+	| { type: "usage_wait_end" }
 	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }

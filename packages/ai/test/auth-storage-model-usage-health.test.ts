@@ -250,6 +250,41 @@ describe("AuthStorage model usage health", () => {
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.05);
 	});
 
+	it.each([
+		// [remaining 5-hour, remaining 7-day, state, the window whose reset frees the account]
+		{ short: 0.05, long: 0.5, state: "reserve", until: "short" },
+		{ short: 0.05, long: 0.08, state: "reserve", until: "long" },
+		{ short: 0, long: 0.5, state: "depleted", until: "short" },
+		{ short: 0, long: 0.08, state: "depleted", until: "long" },
+	])("recovers when the last window holding it resets: $short / $long left", async ({ short, long, state, until }) => {
+		const resets = { short: Date.now() + 60_000, long: Date.now() + 600_000 };
+		const held = (id: "short" | "long", remaining: number): UsageLimit => ({
+			...limit(id, 1 - remaining),
+			window: { id, label: id, resetsAt: resets[id] },
+		});
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [held("short", short), held("long", long)]),
+		});
+
+		const health = await storage.health.model("anthropic", model);
+
+		expect(health.state).toBe(state as typeof health.state);
+		expect(health.accounts[0]?.recoversAt).toBe(resets[until as keyof typeof resets]);
+	});
+
+	it("reports no recovery while a window without a reset holds the account", async () => {
+		const open = limit("7-day", 0.95);
+		open.window = { id: "7-day", label: "7-day" };
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [limit("5-hour", 0.95), open]),
+		});
+
+		const health = await storage.health.model("anthropic", model);
+
+		expect(health.state).toBe("reserve");
+		expect(health.accounts[0]?.recoversAt).toBeUndefined();
+	});
+
 	it("expires short and long usage windows independently", async () => {
 		const now = Date.now();
 		const usageReport = report("account-1", [limit("5-hour", 1), limit("7-day", 0.95)]);

@@ -203,6 +203,20 @@ export interface PlanYolo {
 	thinkingLevel?: ConfiguredThinkingLevel;
 }
 
+/** A request held back until its model's quota leaves the reserve (`retry.usageReservePolicy: wait`). */
+export interface UsageWait {
+	/** Provider whose quota is waited for. */
+	provider: string;
+	/** Quota left on the account, 0 to 100, when it reports it. */
+	remainingPercent?: number;
+	/** Nothing of the quota is left: only its reset, another account or model ends the wait, not `/usage continue`. */
+	depleted: boolean;
+	/** Epoch ms this quota should be back, which `/usage continue` releases it until. */
+	resetsAt: number;
+	/** Epoch ms the agent should go on at the latest: this quota's reset, or that of a model it can move to when earlier. */
+	resumesAt: number;
+}
+
 /** Details shown when confirming a usage-reserve-triggered model fallback. */
 export interface UsageFallbackConfirmation {
 	from: string;
