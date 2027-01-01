@@ -1062,7 +1062,7 @@ interface BranchPromptCacheObservation {
 
 /** Key of the model a reply or head belongs to, for matching branch observations: provider and model id. */
 function cacheModelKey(provider: string, modelId: string): string {
-	return `${provider}\u0000${modelId}`;
+	return `${provider}^@${modelId}`;
 }
 
 /** Whether requests to `a` and `b` can share provider sessions: same routed model over the same transport. */
@@ -1552,6 +1552,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	readonly #silentNextTurnWakes = new WeakSet<CustomMessage>();
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
@@ -8208,7 +8209,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rewrite after it. Persistent caches stay warm. Decides whether a held head may fold.
 	 */
 	#promptCacheWarmFor(modelKey: string, nowMs = Date.now()): boolean {
-		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		const [provider = "", modelId = ""] = modelKey.split("^@");
 		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(provider, modelId));
 		if (!observed || observed.compacted || observed.refreshMissed) return false;
 		const model = this.#modelRegistry.find(provider, modelId);
@@ -8285,7 +8286,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
 		if (fold.cause !== "tool-change") {
-			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+			const [provider = "", modelId = ""] = fold.modelKey.split("^@");
 			this.#moveModelPrefix(provider, modelId);
 		}
 	}
@@ -8300,7 +8301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * for a cold cache that never comes, so its head changes always fold at once.
 	 */
 	#promptCachePersistentFor(modelKey: string): boolean {
-		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		const [provider = "", modelId = ""] = modelKey.split("^@");
 		const model = this.#modelRegistry.find(provider, modelId);
 		return model !== undefined && isPromptCachePersistent(model);
 	}
@@ -8314,7 +8315,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheBeingWritten(modelKey: string): boolean {
 		if (this.#replyPendingFor === undefined) return false;
 		if (!this.#replySettled && !this.agent.state.messages.some(message => message.role === "assistant")) return false;
-		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		const [provider = "", modelId = ""] = modelKey.split("^@");
 		return this.#replyPendingFor === cacheModelKey(provider, modelId);
 	}
 
@@ -8986,8 +8987,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
 	#requestShape(): string {
 		const model = this.model;
-		const route = model ? `${wireModelKey(model)}\u0000${model.api}\u0000${model.baseUrl ?? ""}` : "";
-		return `${route}\u0000${this.configuredThinkingLevel() ?? ""}`;
+		const route = model ? `${wireModelKey(model)}^@${model.api}^@${model.baseUrl ?? ""}` : "";
+		return `${route}^@${this.configuredThinkingLevel() ?? ""}`;
 	}
 
 	/** Called before a model or thinking change lands: remembers the shape the inherited key still matches. */
@@ -11477,7 +11478,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.replace(/\r/g, "\\r")
 			.replace(/\n/g, "\\n")
 			.replace(/\t/g, "\\t")
-			.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+			.replace(/[^@-^H\u000b^L^N-^_\u007f-^_\u2028\u2029]/g, " ");
 	}
 
 	#buildGoalTodoContext(): string | undefined {
@@ -12884,6 +12885,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			for (const msg of this.#pendingNextTurnMessages) {
+				if (!this.#silentNextTurnWakes.has(msg)) this.#recovery.setAcceptTerminalEmptyStop(false);
 				messages.push(msg);
 			}
 			this.#pendingNextTurnMessages = [];
@@ -13103,6 +13105,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
+			if (options?.acceptTerminalEmptyStop) this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
@@ -13747,6 +13750,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		// A user-authored steer or follow-up consumed into the live run revokes the accepted
+		// silent settle (#22876 review): the run's final stop may now be the reply to this
+		// human message, so it must keep normal empty/thinking-only recovery instead of being
+		// discarded as a caller-authorized terminal stop. Extension steer paths are untouched.
+		this.#recovery.setAcceptTerminalEmptyStop(false);
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -14081,10 +14089,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduledHiddenNextTurnGeneration = generation;
 		this.#schedulePostPromptTask(
-			async () => {
+			async signal => {
+				// Do not install a queued wake's recovery policy on the still-running prompt.
+				if (this.agent.state.isStreaming) await this.agent.waitForIdle();
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
+				if (signal.aborted || generation !== this.#promptGeneration) return;
 				if (this.#pendingNextTurnMessages.length === 0) {
 					return;
 				}
@@ -14122,6 +14133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#promptWithMessage(message, textContent, {
 				prependMessages,
+				acceptTerminalEmptyStop: queuedMessages.every(item => this.#silentNextTurnWakes.has(item)),
 				skipPostPromptRecoveryWait: true,
 			});
 		} catch (error) {
@@ -14475,7 +14487,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
-			if (options?.deliverAs === "nextTurn") {
+			// A notification requesting its own silent wake must never relax the active run.
+			const silentWake = options?.triggerTurn === true && options.acceptTerminalEmptyStop === true;
+			if (options?.deliverAs === "nextTurn" || (silentWake && options?.deliverAs === "followUp")) {
+				if (silentWake) this.#silentNextTurnWakes.add(normalizedAppMessage);
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
 				return false;
 			}
@@ -14558,7 +14573,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+			});
 			return outcome.sessionClaimed;
 		}
 
