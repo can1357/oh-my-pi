@@ -304,6 +304,31 @@ describe("runGcCommand blob sweep", () => {
 		expect(await Bun.file(file).text()).toBe(data);
 	});
 
+	test("--apply protects new and reused blobs throughout a slow transcript scan", async () => {
+		const orphan = await writeBlob("old orphan");
+		const reused = await writeBlob("reused");
+		const transcript = await writeSession("running");
+		const store = new BlobStore(getBlobsDir(root));
+		const file = Bun.file.bind(Bun);
+		const now = Date.now();
+		spyOn(Bun, "file").mockImplementation((source, options) => {
+			if (source === transcript) {
+				// Neither reference has reached the journal yet. The remaining scan takes six minutes.
+				store.putSync(Buffer.from("reused"));
+				store.putSync(Buffer.from("new"));
+				spyOn(Date, "now").mockReturnValue(now + 6 * 60_000);
+			}
+			return file(source as string, options);
+		});
+
+		const result = await blobGc();
+
+		expect(result.blobs).toMatchObject({ candidates: 3, wouldDelete: 1, deleted: 1 });
+		expect(await exists(orphan.file)).toBe(false);
+		expect(await Bun.file(reused.file).text()).toBe("reused");
+		expect(await Bun.file(path.join(getBlobsDir(root), hashFor("new"))).text()).toBe("new");
+	});
+
 	test("--apply removes staging files abandoned by interrupted blob writes", async () => {
 		const blobDir = getBlobsDir(root);
 		const abandoned = blobStagingPath(path.join(blobDir, `${hashFor("abandoned")}.png`));
