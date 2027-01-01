@@ -219,10 +219,18 @@ function extractRelativePath(url: InternalUrl): string {
 	return decoded;
 }
 
+/** Encode a filesystem name as `local://` path segments. `/` stays a separator; `%`, `#`, `?` are encoded once. */
+export function encodeLocalPath(name: string): string {
+	return name
+		.split("/")
+		.map(segment => encodeURIComponent(segment))
+		.join("/");
+}
+
 export interface LocalFileEntry {
 	/** Root-relative, `/`-separated name, e.g. `plans/x-plan.md`. */
 	name: string;
-	/** `local://${name}` */
+	/** The `local://` address, encoded by {@link encodeLocalPath} so that it resolves; show `name` to people. */
 	url: string;
 	/** Absolute path under the resolved local root. */
 	path: string;
@@ -249,7 +257,13 @@ export async function listLocalFiles(options: LocalProtocolOptions): Promise<Loc
 			const filePath = path.join(root, name);
 			try {
 				const stat = await fs.stat(filePath);
-				return { name, url: `local://${name}`, path: filePath, size: stat.size, mtimeMs: stat.mtimeMs };
+				return {
+					name,
+					url: `local://${encodeLocalPath(name)}`,
+					path: filePath,
+					size: stat.size,
+					mtimeMs: stat.mtimeMs,
+				};
 			} catch (err) {
 				if (isEnoent(err)) return null;
 				throw err;
