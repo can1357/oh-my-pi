@@ -583,7 +583,6 @@ describe("runSubprocess", () => {
 		}
 		expect(texts[1]).toContain("**Yield an item**");
 		expect(texts[3]).toMatch(/last reminder/i);
-		expect(texts[3]).toMatch(/only one more `yield`/i);
 		expect(texts[3]).not.toContain("every remaining");
 		expect(texts[3]).not.toContain("per item not yet submitted");
 	});

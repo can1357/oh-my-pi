@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -10,6 +11,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -263,6 +265,131 @@ describe("runSubprocess soft request budget", () => {
 		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
 		expect(fake.prompts[1]?.text).toContain(expected);
 		expect(fake.prompts[1]?.text).not.toContain(absent);
+	});
+
+	const keyedEnd = (
+		id: string,
+		key: number,
+		batch: { batchOpen?: true; complete?: true } = {},
+	): AgentSessionEvent => ({
+		type: "tool_execution_end",
+		toolCallId: id,
+		toolName: "yield",
+		result: {
+			content: [{ type: "text", text: "Result submitted." }],
+			details: { status: "success", key, data: `item ${key}`, type: ["notes"], ...batch },
+		},
+		isError: false,
+	});
+	const twoKeyedYields = {
+		role: "assistant",
+		content: [
+			{ type: "toolCall", id: "first", name: "yield", arguments: { key: 1, data: "item 1" } },
+			{ type: "toolCall", id: "second", name: "yield", arguments: { key: 2, data: "item 2" } },
+		],
+		stopReason: "toolUse",
+	};
+	const twoItemPool = {
+		getWorkPoolYieldItems: () => [
+			{ id: "batch#1", index: 1 },
+			{ id: "batch#2", index: 2 },
+		],
+	};
+
+	it.each([
+		["the forced last reminder", true],
+		["a free-running turn", false],
+	])("under %s, a sibling's result landing after the completing yield keeps the run delivered", async (_, forced) => {
+		// Key 1 reached the tool last and completed the pool, but key 2's slower `tool_result` hook
+		// delivers its non-completing result after it.
+		const fake = scoutSession((handle, index) => {
+			if (forced && index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			handle.say(twoKeyedYields);
+			handle.emit(keyedEnd("first", 1, { complete: true }));
+			handle.emit(keyedEnd("second", 2, forced ? { batchOpen: true } : {}));
+		});
+		Object.assign(fake.session, twoItemPool);
+
+		const result = await runScout("LateSiblingScout", fake, { outputSchema: {} });
+
+		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
+		expect(AgentRegistry.global().get("LateSiblingScout")?.lifecycle?.acceptedAt).toBeNumber();
+		expect(fake.prompts).toHaveLength(forced ? 2 : 1);
+		expect(result.extractedToolData?.yield).toHaveLength(2);
+	});
+
+	it("a forced message's earlier keyed yield does not run the budget check while a later yield is pending", async () => {
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			// Requests 4-7 sit inside the grace window; the forced message's own request is the 8th,
+			// where the hard abort (3 + 5) fires once nothing it carries is still pending.
+			burn(handle, 4, "extra request");
+			handle.say(twoKeyedYields);
+			handle.emit(keyedEnd("first", 1, { batchOpen: true }));
+			handle.emit(keyedEnd("second", 2));
+		});
+		Object.assign(fake.session, twoItemPool);
+
+		const result = await runScout("BatchBudgetScout", fake, { outputSchema: {} });
+
+		expect(result.abortReason).toBeUndefined();
+		expect(result.extractedToolData?.yield).toHaveLength(2);
+	});
+
+	it("a Cursor exec-resolved keyed yield that ran while its message streamed does not defer the budget forever", async () => {
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			// The yield's end counts a request and its message the 8th, the last the grace window (3 + 5)
+			// allows, so no later `message_start` can run the check for it.
+			burn(handle, 6);
+			// Cursor runs its tools while the message streams: the yield ends before `message_end` names it.
+			handle.emit({ type: "message_start", message: { role: "assistant", content: [] } });
+			handle.emit({
+				type: "tool_execution_start",
+				toolCallId: "c1",
+				toolName: "yield",
+				args: { key: 1, data: "a" },
+			});
+			handle.emit(yieldEnd("a", { id: "c1", type: ["notes"] }));
+			handle.say({
+				role: "assistant",
+				content: [
+					Object.assign(
+						{ type: "toolCall" as const, id: "c1", name: "yield", arguments: { key: 1, data: "a" } },
+						{ [kCursorExecResolved]: true as const },
+					),
+				],
+				stopReason: "toolUse",
+			});
+		});
+
+		const result = await runScout("CursorYieldScout", fake, { outputSchema: {} });
+
+		// A budget stop alone reports "budget"; the hard abort of a child that never yielded adds this suffix.
+		expect(result.abortReason).toMatch(/did not yield when force-stopped/);
+	});
+
+	it("a yield that never reports its end does not defer the budget past the next message", async () => {
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			handle.say({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "lost", name: "yield", arguments: { key: 1, data: "a" } }],
+				stopReason: "toolUse",
+			});
+			handle.emit({ type: "message_start", message: { role: "assistant", content: [] } });
+			burn(handle, 7);
+		});
+
+		const result = await runScout("LostYieldScout", fake, { outputSchema: {} });
+
+		expect(result.abortReason).toMatch(/Soft request budget exceeded/);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
