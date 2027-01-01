@@ -693,6 +693,32 @@ export interface StoredOAuthRefreshOptions<T extends OAuthCredential = OAuthCred
 	disabledCause?: (error: unknown) => string;
 }
 
+/** The refresh lease a store holds on the login it hands over. */
+export interface OAuthSourceLease {
+	credentialId: number;
+	owner: string;
+}
+
+/**
+ * How taking a login over from another store ended. Only `adopted` moves
+ * ownership; after any other outcome the source keeps its login.
+ *
+ * - `adopted`: this store refreshed the login and keeps it; the source's refresh token is spent.
+ * - `held`: this store already has another login for the same account, or an API key for the provider.
+ * - `same-store`: the source is this very store.
+ * - `rejected`: the provider refused the refresh token.
+ * - `unserved`: this store does not serve the provider.
+ * - `failed`: the refresh failed for another reason; nothing new was kept.
+ */
+export type OAuthAdoptionOutcome = "adopted" | "held" | "same-store" | "rejected" | "unserved" | "failed";
+
+/** Answer to {@link OAuthApi.adopt}. */
+export interface OAuthAdoption {
+	outcome: OAuthAdoptionOutcome;
+	/** Why the outcome is not `adopted`, where there is more to say. */
+	reason?: string;
+}
+
 /** Result of a stored OAuth refresh attempt. */
 export interface StoredOAuthRefreshResult<T extends OAuthCredential = OAuthCredential> {
 	credential: T | undefined;
@@ -865,11 +891,14 @@ export type RotateCredentialOptions = {
  * no sibling was free at the failure but rotation slept out a sibling's short
  * block (e.g. a capacity 429 that resets in under a second);
  * the freed credential may be one the caller already sent in this request, so
- * attempted-bearer dedupe must let it through once.
+ * attempted-bearer dedupe must let it through once. `retryAtMs` is
+ * {@link UsageLimitMarkResult.retryAtMs} when the soonest sibling unblocks too
+ * late for rotation to sleep it out.
  */
 export interface CredentialRotation {
 	switched: boolean;
 	afterSiblingWait?: boolean;
+	retryAtMs?: number;
 	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
 	poolUnavailableReason?: string;
 }
@@ -992,6 +1021,12 @@ export interface CredentialsApi {
 	 * Check if OAuth credentials are configured for a provider.
 	 */
 	hasOAuth(provider: string): boolean;
+	/**
+	 * Whether the provider has a stored login this process cannot decrypt (its
+	 * master key is locked away or another one). Such logins are missing from
+	 * every other read.
+	 */
+	isSealed(provider: string): boolean;
 	/** Check whether stored credentials use a subscription (OAuth or an opted-in login API key). */
 	hasSubscription(provider: string): boolean;
 	/**
@@ -1077,9 +1112,9 @@ export interface KeysApi {
 	 * 6. Stored API key (e.g. a broker-migrated copy) — last resort, so an explicit env var wins
 	 *
 	 * Resolves `undefined` when no permitted credential can serve, including when
-	 * OAuth refresh failed transiently (network, timeout, 5xx), so availability
-	 * probes move on to their next candidate. Request paths use
-	 * {@link KeysApi.getWithCredential}, which surfaces that failure.
+	 * OAuth refresh failed transiently (network, timeout, 5xx) or the stored login
+	 * cannot be decrypted, so availability probes move on to their next candidate.
+	 * Request paths use {@link KeysApi.getWithCredential}, which surfaces that failure.
 	 */
 	get(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined>;
 	/**
@@ -1093,7 +1128,8 @@ export interface KeysApi {
 	 * Same precedence as {@link KeysApi.get}, but rejects with
 	 * `OAuthRefreshUnavailableError` (transient, retryable) when OAuth refresh failed
 	 * with a retryable error and no other permitted source could serve the request;
-	 * the stored credential is kept.
+	 * the stored credential is kept. Rejects with `SealedCredentialError` when the
+	 * only login is one this process cannot decrypt.
 	 */
 	getWithCredential(
 		provider: string,
@@ -1310,6 +1346,11 @@ export interface OAuthApi {
 	 * {@link OAuthRefreshByIdOptions.reason} `"auth-recovery"` returns its recent mint.
 	 */
 	refresh(id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions): Promise<AuthCredentialSnapshotEntry>;
+	/**
+	 * Take a login over from another store, for the auth-broker `POST
+	 * /v1/credential/adopt` route. See {@link OAuthAdoptionOutcome}.
+	 */
+	adopt(provider: string, credential: OAuthCredential, sourceLease: OAuthSourceLease): Promise<OAuthAdoption>;
 	/**
 	 * Refresh one stored OAuth credential under durable row ownership.
 	 */

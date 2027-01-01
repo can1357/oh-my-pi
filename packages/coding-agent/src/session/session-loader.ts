@@ -54,10 +54,18 @@ const STREAM_READ_BYTES = 1 * 1024 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
 
 /**
- * Complete optional accounting fields from persisted/imported assistant turns.
- * Complete provider usage is left untouched; missing prices never discard reported tokens.
+ * Fill in the model id and accounting fields a persisted or imported assistant turn left out,
+ * so every later reader can rely on them. Returns whether anything was missing.
  */
-export function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+export function normalizeAssistantMessage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+	const missingModel = message.model === undefined;
+	// The id the foreign-session importers record for a turn whose model is not known.
+	if (missingModel) message.model = "unknown";
+	return normalizeAssistantUsage(message) || missingModel;
+}
+
+/** Complete provider usage is left untouched; missing prices never discard reported tokens. */
+function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
 	const usage = message.usage;
 	if (
 		usage &&
@@ -714,6 +722,29 @@ function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
 	});
 }
 
+/**
+ * Older remote compactions could cut a retained user message inside a surrogate
+ * pair. Providers reject the lone half on every replay, so replace it with
+ * U+FFFD. Opaque items (the encrypted compaction itself) stay untouched.
+ */
+function repairSplitRetainedText(entry: FileEntry): void {
+	if (entry.type !== "compaction") return;
+	const remote = entry.preserveData?.openaiRemoteCompaction;
+	if (!isRecord(remote) || !Array.isArray(remote.replacementHistory)) return;
+	for (const item of remote.replacementHistory) {
+		if (!isRecord(item) || item.role !== "user" || !Array.isArray(item.content)) continue;
+		for (const part of item.content) {
+			if (isRecord(part) && typeof part.text === "string") part.text = part.text.toWellFormed();
+		}
+	}
+}
+
+/** Repair compaction state that older versions persisted in a form providers reject. */
+function repairCompactionState(entry: FileEntry): void {
+	repairTruncatedSnapcompactFrames(entry);
+	repairSplitRetainedText(entry);
+}
+
 function blobRefSites(values: readonly unknown[]): BlobRefSite[] {
 	const sites: BlobRefSite[] = [];
 	for (const value of values) {
@@ -751,10 +782,10 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 	);
 }
 
-/** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
+/** The non-header entries, with legacy compaction state repaired before their blobs resolve. */
 function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	const sessionEntries = entries.filter(entry => entry.type !== "session");
-	for (const entry of sessionEntries) repairTruncatedSnapcompactFrames(entry);
+	for (const entry of sessionEntries) repairCompactionState(entry);
 	return sessionEntries;
 }
 
@@ -824,11 +855,11 @@ export async function loadSessionTranscriptReadOnly(
 	return buildSessionContext(sessionEntries, undefined, undefined, { transcript: true }).messages;
 }
 
-/** A session file's entries, migrated to the current version, legacy snapcompact frames repaired. */
+/** A session file's entries, migrated to the current version, legacy compaction state repaired. */
 async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
-	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	for (const entry of entries) repairCompactionState(entry);
 	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }

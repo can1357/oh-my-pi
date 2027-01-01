@@ -285,7 +285,10 @@ impl AtSpiAx {
 			let action = Self::action(&self.connection, &object)
 				.await
 				.map_err(failure)?;
-			let actions = self.reply(action_names(&action)).await?.map_err(failure)?;
+			let actions = self
+				.reply(action_names(&action, None))
+				.await?
+				.map_err(failure)?;
 			let index = command_index(actions.iter().map(String::as_str))?;
 			control::check()?;
 			if !self

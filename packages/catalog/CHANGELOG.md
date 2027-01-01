@@ -2,14 +2,53 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+## [19.9.1] - 2026-12-30
 
 ### Fixed
 
-- Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Added Anthropic's 2x Fast mode pricing multiplier for direct Anthropic models with published Fast mode rates (`claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-fable-5-2`, and `claude-mythos-5-2`) ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Muse Ember 1.1 and MiniMax M4 on Command Code now accept image attachments, expose thinking levels, and show their published prices without model overrides ([#24900](https://github.com/can1357/oh-my-pi/issues/24900)).
+
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Added the `supportsArgumentGrammars` compatibility flag for Chat Completions hosts that enforce `x-grammar` constraints on string tool arguments.
+- Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus `step-5` and `deepseek-v4.1-flash` on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
+
+### Fixed
+
+- Codex consumers can use `Usage.cacheReadMissing` to distinguish an unreported cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Chat model listings now include custom endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
+- Claude on Stencil no longer rejects and resends turns when tools, the system prompt, or earlier messages change. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
+- Added the `tool-redefinition` model capability to distinguish models that can redefine any tool mid-conversation from those that can only redefine tools added mid-conversation. GPT models on Stencil Cloud now preserve the prompt cache when you enable a tool mid-conversation.
+- Added `many-image-max-edge` to specify the maximum length of an image’s longest edge regardless of how many images are in the request ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+- Added the `video` input modality. The catalog now declares supported audio and video inputs for Gemini on Google APIs and OpenCode, and for MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715)).
+
+### Changed
+
+- Removed the expired Devin SWE-2 Flash enterprise promotion from fallback pricing. `omp models --json` no longer includes its `timeBased` field; the list price is unchanged ([#24434](https://github.com/can1357/oh-my-pi/pull/24434) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Devin’s official endpoint, Gemini 4 Hydrogen and Neon now support up to 80 images per request, and Carbon supports up to 72, up from 60. Limits for other models are unchanged, and custom Devin endpoints still allow up to 40 images per request ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed prompt-cache affinity on Fireworks, Fireworks Nexus, and Fire Pass, and preserved reasoning across tool calls for MiniMax, Qwen, GLM, router models, and Kimi K3.1 Pro’s `-ultrafast`, `-fast`, and `-us` variants. Kimi models also continue reasoning after tool calls that contain no reasoning, while preserving compatibility with Moonshot and Kimi Code ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
+- Custom chat models such as `deepseek` retain native tool calling and no longer inherit metadata from bundled search engines with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
+- Devin plan status now supports reporting dollar spend and ACU usage ([#24244](https://github.com/can1357/oh-my-pi/pull/24244) by [@DusKing1](https://github.com/DusKing1), [#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Kilo models without built-in limits now use gateway-reported context windows, output limits, and image support. Newly listed NanoGPT models also accept images when the gateway reports support ([#24424](https://github.com/can1357/oh-my-pi/pull/24424) by [@will-bogusz](https://github.com/will-bogusz)).
+- Long GPT-5.6 and later sessions on OpenAI or the omp pass (`stencil`) no longer compact prompts that are still cached when you return after 5–30 minutes of inactivity. Idle `wait` can now block for up to 10 minutes instead of 4 ([#24478](https://github.com/can1357/oh-my-pi/pull/24478) by [@will-bogusz](https://github.com/will-bogusz)).
+- Claude sessions on the omp pass (`stencil`) now keep the five-minute prompt cache warm while idle when `providers.cacheWarming` is enabled, matching direct Anthropic sessions ([#24479](https://github.com/can1357/oh-my-pi/pull/24479) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.14] - 2026-12-24
 
@@ -3003,81 +3042,4 @@
 
 - Fixed Antigravity `gemini-3.1-pro --thinking high` failing with `Cloud Code Assist API error (400): Request contains an invalid argument.` — the upstream `gemini-3.1-pro-high` deployment rejects every `streamGenerateContent` request on both CCA endpoints while discovery still advertises it. High effort now routes to `gemini-pro-agent` (the same "Gemini 3.1 Pro (High)" model, verified accepting the identical request body), and the model-cache fingerprint version was bumped (`merge-v2` → `merge-v3`) so existing fresh caches refetch discovery and pick up the corrected routing immediately.
 
-## [15.11.7] - 2026-06-12
-
-### Added
-
-- Added effort-tier variant collapsing (`variant-collapse`): providers that expose one logical model as several effort/thinking-suffixed upstream ids (Antigravity CCA `gemini-3.5-flash-extra-low`/`-low`/`gemini-3-flash-agent`, `gemini-3[.1]-pro-low|high`, `claude-*[-thinking]` pairs, `gpt-oss-120b-medium`) collapse into one logical entry carrying per-effort upstream routing in `thinking.effortRouting` (plus `thinking.suppressWhenOff` for Cloud Code Assist ids whose baked server default re-applies when `thinkingConfig` is omitted). Request-time code resolves the outbound id via `resolveWireModelId(model, effort)`; selection, caching, and usage attribution key on the logical id.
-- Added the automatic `X`/`X-thinking` pair rule (`deriveThinkingPairFamilies`): any provider's live bare/thinking twin collapses into the bare id, routing thinking-enabled requests to the `-thinking` backing id (trailing or infix token, so `kimi-k2-thinking-turbo` pairs with `kimi-k2-turbo`). Gated on same api and compatible pricing — all-zero cost rows count as unknown, while twins that both carry real, differing prices remain separate SKUs.
-- Added `collapseBuiltModelVariants` and wired collapsing at every materialization point — Antigravity discovery, the catalog generator, and the model-manager merge — so stale sources (old static beside collapsed dynamic results, mixed cache rows) converge on logical entries instead of unioning raw tier ids back into the catalog.
-- Added `thinking.requiresEffort`, baked for reasoning-only upstreams — Gemini 3.x (levels only, no off), Gemini 2.5 Pro (thinkingBudget floors at 128, rejects 0), OpenAI o-series, MiniMax M2, and thinking-variant SKUs (`*-thinking`/`*-reasoner`/`*-reasoning`, with a negation-aware token grammar so `non-thinking` ids never match). Identity derivation bakes it for new entries and `fillThinkingWireDefaults` backfills explicit/cached metadata; `minimumSupportedEffort` exposes the canonical floor. Pair-collapsed twins drop member flags (their off routes to the bare SKU), while identity re-flags pairs whose logical id is itself mandatory
-
-### Changed
-
-- Changed model display names to drop model-extrinsic decorations: gateway author prefixes (`OpenAI: …`, `Google: …`), `(latest)` alias markers, `(Antigravity)` provider attribution, price tiers (`($$$$)`), and promo/lifecycle tags (`(20% off)`, `(retires …)`). `cleanModelName` is applied in `buildModel` (covers live discovery and stale caches) and as a catalog-generator pass; Antigravity discovery no longer appends `(Antigravity)` to display names. Variant tags that map to distinct wire ids (`(Thinking)`, `(free)`, `(Fast)`, dates, regions) are preserved.
-- Changed the `google-antigravity` default model from `gemini-3-pro-high` to `gemini-3.1-pro`
-- Changed `gemini-2.5-flash-thinking` handling from discovery-denylist to collapsing into `gemini-2.5-flash` (thinking-enabled requests route to the `-thinking` backing id)
-- Bumped the model cache schema to v5 so rows predating effort-tier variant collapsing (raw `-low`/`-high`/`-thinking` member ids) are invalidated
-
-### Fixed
-
-- Fixed catalog generation to apply effort-tier variant collapsing before provider grouping to ensure collapsed model families are consistently materialized without being impacted by in-loop mutation
-- Fixed Kimi K2.6 OpenAI-compatible compat metadata to use a 300s stream watchdog floor, covering Fire Pass router ids as well as public `kimi-k2.6` ids so long reasoning starts do not hit the generic first-event timeout ([#2366](https://github.com/can1357/oh-my-pi/issues/2366)).
-
-## [15.11.4] - 2026-06-12
-
-### Fixed
-
-- Fixed MiniMax M2-family and OpenAI gpt-oss model metadata so OpenAI-compatible catalog entries declare only `low|medium|high` thinking efforts. Their upstreams reject `minimal`, `xhigh`, and Fireworks' `minimal → none` wire mapping, so `fireworks/minimax-m2.7` as the smol auto-thinking classifier model 400ed on every turn. OpenAI-compatible provider effort maps (`Groq qwen/qwen3-32b`, DeepSeek-family, OpenRouter Anthropic adaptive, Fireworks `minimal → none`) now bake into `thinking.effortMap` in catalog metadata instead of `buildOpenAICompat`, and request builders read that field directly. Regenerated `models.json` now makes `disableReasoning` choose `low` for those families while leaving GLM-5.x and other Fireworks models on the existing `minimal → none` path ([#2315](https://github.com/can1357/oh-my-pi/issues/2315)).
-
-### Added
-
-- Added `requiresJuiceZeroHack` Responses-API compat flag, resolved by `buildOpenAIResponsesCompat` from GPT-5-family model names and overridable via sparse model `compat` config. Replaces the request-time `model.name.startsWith("gpt-5")` sniff that gated the trailing `# Juice: 0 !important` no-reasoning developer item.
-
-## [15.11.3] - 2026-06-11
-
-### Added
-
-- Added `requestModelId` on `Model` to represent the upstream model id used when a catalog entry is a local variant
-- Added synthetic GitHub Copilot long-context model variants with `-1m` suffixes when tiered token pricing is advertised
-
-### Changed
-
-- Changed GitHub Copilot discovery to request `X-GitHub-Api-Version: 2026-06-01` from `api.githubcopilot.com`
-- Changed GitHub Copilot discovery to cap base model `contextWindow` to the default token tier and keep long-context access as the separate `-1m` model entry
-- Changed Copilot model mapping to omit non-chat `/models` entries and enable image input for models whose capabilities indicate vision support
-
-### Fixed
-
-- Fixed long-context variant pricing to use `billing.token_prices.long_context` rates instead of default model pricing
-- Fixed `mapModel` handling in OpenAI-compatible discovery so returning `null` now skips a model entry rather than falling back to defaults
-- Fixed model ID precedence so a real upstream Copilot model id is kept when it conflicts with a synthesized `-1m` variant
-
-## [15.11.1] - 2026-06-11
-
-### Fixed
-
-- Fixed NVIDIA NIM Qwen turns failing with `400 Validation: Unsupported parameter(s): enable_thinking`. NIM's chat-completions schema is `additionalProperties: false` and exposes thinking via the vLLM convention `chat_template_kwargs.enable_thinking`; `buildOpenAICompat` was sending top-level `enable_thinking` for every `qwen/*` id regardless of host. Registered `nvidia` as a known host (`integrate.api.nvidia.com`) and routed NVIDIA-hosted Qwen models to `thinkingFormat: "qwen-chat-template"` ([#2299](https://github.com/can1357/oh-my-pi/issues/2299)).
-- Fixed Moonshot/Kimi native OpenAI-compatible request metadata so Kimi K2 uses `max_tokens` and omits OpenAI-only `store`, restoring first-turn output with `MOONSHOT_API_KEY` ([#2289](https://github.com/can1357/oh-my-pi/issues/2289)).
-
-## [15.11.0] - 2026-06-10
-
-### Fixed
-
-- Fixed `buildModel` so malformed explicit thinking metadata without `efforts` is treated as sparse input and inferred instead of crashing during model resolution ([#2251](https://github.com/can1357/oh-my-pi/issues/2251)).
-
-## [15.10.12] - 2026-06-10
-
-### Added
-
-- Added `grok-composer-2.5-fast` (Cursor "Composer 2.5 Fast") to the xAI Grok OAuth (SuperGrok) catalog: non-reasoning, text-only, 200K context.
-
-### Changed
-
-- Set every xAI Grok OAuth (SuperGrok) curated model's max output tokens to mirror its context window (`grok-build`, `grok-4.3`, `grok-4.20-0309-{reasoning,non-reasoning}`, `grok-4.20-multi-agent-0309`, `grok-composer-2.5-fast`), replacing the `8888` `UNK_MAX_TOKENS` placeholder (and a stale `30000` on three grok-4.x entries). xAI's OAuth `/v1/models` reports no per-request output limit, so the curated catalog now owns `maxTokens` like `contextWindow`, deterministic on both the static-seed and online-overlay paths; the `openai-responses` wire still clamps the actual request to `OPENAI_MAX_OUTPUT_TOKENS` (64k).
-
-### Fixed
-
-- Excluded zero-cost `xai-oauth` subscription entries from the model reference indexes (`buildModelReferenceIndex`, `createReferenceResolver`), so their zero pricing and context-window-sized `maxTokens` cannot outrank paid/public Grok references when resolving custom-provider model identities.
-
-Older entries are archived in [packages/catalog/CHANGELOG.md@c6b1b7d9e186](https://github.com/can1357/oh-my-pi/blob/c6b1b7d9e186c4f32fd7a5062eaef76f57588aa4/packages/catalog/CHANGELOG.md).
+Older entries are archived in [packages/catalog/CHANGELOG.md@5b5e355c785f](https://github.com/can1357/oh-my-pi/blob/5b5e355c785f5ce29f2fab43b15931dffb414e67/packages/catalog/CHANGELOG.md).

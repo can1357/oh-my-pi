@@ -119,9 +119,19 @@ export interface SessionBeforeShutdownEvent {
 	signal: AbortSignal;
 }
 
-/** Fired on process exit (SIGINT/SIGTERM) */
+/**
+ * Fired on process exit (SIGINT/SIGTERM), and before an extension is torn down
+ * for a reload.
+ *
+ * `reason` distinguishes the two. Handlers that announce the session ending,
+ * flush a transcript, or otherwise tell something outside the process that the
+ * work is over should check it: on `"reload"` the session continues, only this
+ * extension instance is being replaced. Absent means `"shutdown"`, so existing
+ * handlers keep their current behaviour.
+ */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
+	reason?: "shutdown" | "reload";
 }
 
 /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
@@ -460,7 +470,7 @@ export interface ToolCallEventResult {
 	 * Replacement input the tool executes with, instead of the original arguments. Ignored when
 	 * `block` is true. This is the raw execution input passed to the tool's `execute` (the handler
 	 * owns its correctness) — not the normalized `event.input` view, which may carry derived
-	 * gate-only fields (e.g. hashline `edit` `path`/`paths`) that are not real parameters. When
+	 * gate-only fields (e.g. `edit` `path`/`paths`) that are not real parameters. When
 	 * multiple handlers set `input`, the last one wins; handlers do not observe each other's
 	 * revisions (each sees the original `event.input`). Not applied to `computer` tool calls.
 	 *
