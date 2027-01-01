@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Perplexity API-key web searches now send the `X-Pplx-Integration: oh-my-pi` attribution header on `/chat/completions` and `/v1/responses` requests ([#25310](https://github.com/can1357/oh-my-pi/pull/25310) by [@qirh](https://github.com/qirh)).
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 - Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
