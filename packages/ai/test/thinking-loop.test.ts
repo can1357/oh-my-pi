@@ -789,7 +789,7 @@ describe("repeated tool calls in one reply", () => {
 	}
 	const wait: Call = { name: "wait", args: "{}" };
 	const read = (file: string): Call => ({ name: "read", args: JSON.stringify({ path: file }) });
-	const times = (count: number, call: Call): Call[] => Array.from({ length: count }, () => call);
+	const times = (count: number, ...cycle: Call[]): Call[] => Array.from({ length: count }, () => cycle).flat();
 
 	/** A reply that writes `lead`, then streams `calls` in the given shape. */
 	const reply = (calls: Call[], shape: Shape, lead?: { type: "text" | "thinking"; words: string }) => {
@@ -868,16 +868,41 @@ describe("repeated tool calls in one reply", () => {
 		}
 	});
 
-	test.each<Shape>(["streamed", "closed"])("%s: cuts a flood after its 16th call, not at its end", async shape => {
-		const { requests, starts } = await run(times(40, wait), shape);
-		expect(requests).toHaveLength(2);
-		// The follow-up reply makes one more call.
-		expect(starts).toBe(16 + 1);
+	test.each<Shape>(["streamed", "closed"])("%s: cuts a flood after its 16th round, not at its end", async shape => {
+		for (const cycle of [[wait], [wait, read("a.ts")], [wait, read("a.ts"), read("b.ts"), read("c.ts")]]) {
+			const { requests, starts } = await run(times(40, ...cycle), shape);
+			expect(requests).toHaveLength(2);
+			// The follow-up reply makes one more call.
+			expect(starts).toBe(16 * cycle.length + 1);
+		}
 	});
 
-	test.each(shapes)("%s: keeps differing calls and runs of 15 identical ones", async shape => {
+	test.each(shapes)("%s: cuts two calls that alternate 16 times", async shape => {
+		const { content, requests } = await run(times(16, wait, read("a.ts")), shape);
+		expect(requests).toHaveLength(2);
+		expect(content).toHaveLength(1);
+	});
+
+	test.each(shapes)("%s: keeps 32 different calls", async shape => {
+		// Only the arguments tell the calls apart, because the two tools take turns.
+		const calls = Array.from({ length: 16 }, (_, i) => [
+			read(`${i}.ts`),
+			{ name: "bash", args: JSON.stringify({ command: `check ${i}` }) },
+		]).flat();
+		const { content, requests } = await run(calls, shape);
+		expect(requests).toHaveLength(1);
+		expect(content).toHaveLength(32);
+	});
+
+	test.each(shapes)("%s: keeps differing calls and 15 rounds of one or two calls", async shape => {
 		const reads = Array.from({ length: 40 }, (_, i) => read(`${i}.ts`));
-		const calls = [...reads, ...times(15, wait), read("a.ts"), ...times(15, wait)];
+		const calls = [
+			...reads,
+			...times(15, wait),
+			read("a.ts"),
+			...times(15, wait),
+			...times(15, read("a.ts"), read("b.ts")),
+		];
 		const { content, requests } = await run(calls, shape);
 		expect(requests).toHaveLength(1);
 		expect(content).toHaveLength(calls.length);
