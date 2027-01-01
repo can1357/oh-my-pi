@@ -1380,13 +1380,23 @@ impl Creator<'_> {
 		} else {
 			self.fs.symlink_metadata(path)
 		};
-		let metadata = match metadata {
+		let mut metadata = match metadata {
 			Ok(metadata) => metadata,
 			Err(err) => {
 				report(host, &display, "Cannot stat", &err);
 				return Ok(());
 			},
 		};
+		// Following a link into a directory being archived would never end: keep
+		// the link itself, as bsdtar does.
+		if self.config.dereference
+			&& self.is_ancestor(&metadata)
+			&& let Ok(link) = self.fs.symlink_metadata(path)
+			&& link.file_type().is_symlink()
+		{
+			warn(host, format_args!("{}: file system loop; archived as a symbolic link", quote(&display)));
+			metadata = link;
+		}
 		let file_type = metadata.file_type();
 		if file_type.is_dir() {
 			self.add_dir(host, path, &member, &display, &metadata)
@@ -1425,6 +1435,11 @@ impl Creator<'_> {
 		}
 	}
 
+	/// Whether `metadata` is of a directory now being archived.
+	fn is_ancestor(&self, metadata: &Metadata) -> bool {
+		metadata.file_id().is_some_and(|id| self.ancestors.contains(&id))
+	}
+
 	fn add_dir(
 		&mut self,
 		host: &mut Host,
@@ -1433,11 +1448,12 @@ impl Creator<'_> {
 		display: &[u8],
 		metadata: &Metadata,
 	) -> io::Result<()> {
-		let dir_id = metadata.file_id();
-		if dir_id.is_some_and(|id| self.ancestors.contains(&id)) {
+		// Only a loop without a symbolic link (a bind mount) gets here.
+		if self.is_ancestor(metadata) {
 			host.error(format_args!("{}: file system loop detected", quote(display)), 2);
 			return Ok(());
 		}
+		let dir_id = metadata.file_id();
 		let mut header = self.header(metadata, EntryType::Directory, 0);
 		let dir_name = join_member(member, b"");
 		self.append(host, &mut header, &dir_name, None, io::empty(), 0)?;
@@ -2503,7 +2519,7 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn dereference_skips_ancestor_directory_loops() {
+	fn dereference_keeps_looping_symlinks_as_links() {
 		let tree = tempfile::tempdir().unwrap();
 		fs::create_dir_all(tree.path().join("lk/src")).unwrap();
 		fs::write(tree.path().join("lk/src/f"), "data\n").unwrap();
@@ -2513,17 +2529,22 @@ mod tests {
 
 		let (code, capture) = run_with_timeout(&["-chf", "o.tar", "lk"], tree.path(), Duration::from_secs(2));
 		let size = fs::metadata(tree.path().join("o.tar")).unwrap().len();
-		assert_eq!(code, 2, "exit code {code}, archive size {size} bytes, stderr:\n{}", capture.err());
+		assert_eq!(code, 0, "exit code {code}, archive size {size} bytes, stderr:\n{}", capture.err());
 		assert_eq!(size, RECORD_SIZE);
 		assert_eq!(
 			capture.err(),
-			format!(
-				"tar: lk/src/self: file system loop detected\ntar: lk/src/up1: file system loop detected\ntar: \
-				 lk/src/up2: file system loop detected\n{FAILURE}"
-			)
+			"tar: lk/src/self: file system loop; archived as a symbolic link\n\
+			 tar: lk/src/up1: file system loop; archived as a symbolic link\n\
+			 tar: lk/src/up2: file system loop; archived as a symbolic link\n"
 		);
-		let (list_code, listed) = run(&["-tf", "o.tar"], "", tree.path());
-		assert_eq!((list_code, listed.out(), listed.err()), (0, "lk/\nlk/src/\nlk/src/f\n".to_owned(), String::new()));
+		let out = tree.path().join("out");
+		fs::create_dir(&out).unwrap();
+		let (extract_code, extracted) = run(&["-xf", "../o.tar"], "", &out);
+		assert_eq!((extract_code, extracted.err()), (0, String::new()));
+		assert_eq!(fs::read_to_string(out.join("lk/src/f")).unwrap(), "data\n");
+		for (name, target) in [("self", "."), ("up1", ".."), ("up2", "..")] {
+			assert_eq!(fs::read_link(out.join("lk/src").join(name)).unwrap(), Path::new(target));
+		}
 
 		let mutual = tempfile::tempdir().unwrap();
 		fs::create_dir_all(mutual.path().join("lk/a")).unwrap();
@@ -2534,20 +2555,19 @@ mod tests {
 		std::os::unix::fs::symlink("../a", mutual.path().join("lk/b/to_a")).unwrap();
 
 		let (code, capture) = run_with_timeout(&["-chf", "o.tar", "lk"], mutual.path(), Duration::from_secs(2));
-		assert_eq!(code, 2, "stderr:\n{}", capture.err());
+		assert_eq!(code, 0, "stderr:\n{}", capture.err());
 		assert_eq!(
 			capture.err(),
-			format!(
-				"tar: lk/a/to_b/to_a: file system loop detected\ntar: lk/b/to_a/to_b: file system loop \
-				 detected\n{FAILURE}"
-			)
+			"tar: lk/a/to_b/to_a: file system loop; archived as a symbolic link\n\
+			 tar: lk/b/to_a/to_b: file system loop; archived as a symbolic link\n"
 		);
 		let (list_code, listed) = run(&["-tf", "o.tar"], "", mutual.path());
 		assert_eq!(
 			(list_code, listed.out(), listed.err()),
 			(
 				0,
-				"lk/\nlk/a/\nlk/a/fa\nlk/a/to_b/\nlk/a/to_b/fb\nlk/b/\nlk/b/fb\nlk/b/to_a/\nlk/b/to_a/fa\n".to_owned(),
+				"lk/\nlk/a/\nlk/a/fa\nlk/a/to_b/\nlk/a/to_b/fb\nlk/a/to_b/to_a\nlk/b/\nlk/b/fb\nlk/b/to_a/\nlk/b/to_a/fa\nlk/b/to_a/to_b\n"
+					.to_owned(),
 				String::new()
 			)
 		);
