@@ -7,6 +7,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../../src/session/transcript/messages";
@@ -92,10 +93,10 @@ let transcript: Transcript | undefined;
 afterEach(() => transcript?.clear());
 
 /** Mounts one assistant block on a SIXEL terminal, 80 columns wide. */
-function mountSixel(factory: () => JSXNode) {
+function mountSixel(factory: () => JSXNode, { hyperlinks = true }: { hyperlinks?: boolean } = {}) {
 	const caps = signal({ ...KITTY, images: "sixel" } satisfies typeof KITTY);
 	const images = new TerminalImages({ capabilities: caps });
-	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks: true });
+	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks });
 	const shell = new Transcript();
 	transcript = shell;
 	const block = shell.append(factory);
@@ -389,6 +390,148 @@ test("in Tern a streaming reply lifts its pictures as their tags close, side by 
 	expect(ui.node("md", "t0").p.text).toBe("Look:");
 	expect(ui.node("md", "t0.2").p).toMatchObject({ text: "After" });
 	expect(ui.node("md", "t0.2").p.stream).toBeFalsy();
+});
+
+test("a streaming reply plays a local video in Tern only when the embed is complete and images are enabled", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const showImages = signal(true);
+	const finalized = signal(false);
+	const reply = (text: string) => assistant([{ type: "text", text }], 2);
+	const start = 'Before\n<video src="clips/A &amp; B.MP4" title="Demo">';
+	const message = signal(reply(start));
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock
+			model={{ message, transient: true, finalized, showImages, renderEmbeds: true, embedHost }}
+		/>
+	));
+	expect(ui.node("md", "t0").p.text).toBe("Before");
+	message.set(reply(`${start}</video>\nAfter`));
+	const player = ui.node("media", "embed:t0.1");
+	const clip = new URL("clips/A%20&%20B.MP4", import.meta.url);
+	expect(player.p.path).toBe(Bun.fileURLToPath(clip));
+	expect(ui.node("md", "t0.2").p.text).toBe("After");
+	finalized.set(true);
+	expect(ui.node("media").id).toBe(player.id);
+	showImages.set(false);
+	const hidden = ui.children(ui.get(player.parent!));
+	expect(hidden.map(node => node.k)).toEqual(["md", "text", "md"]);
+	expect(hidden[1]?.p.spans).toEqual([{ t: "Demo", href: clip.href }]);
+});
+
+test("a video title containing src= does not choose the player path", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const text = '<video title="Example src=sample.mp4" src="clip.mp4"></video>';
+	const message = assistant([{ type: "text", text }], 2);
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, embedHost }} />
+	));
+	expect(ui.node("media").p.path).toBe(Bun.fileURLToPath(new URL("clip.mp4", import.meta.url)));
+});
+
+test("a video title can contain > while streaming and after settlement", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const text = '<video src="clip.mp4" title="A > B"></video>';
+	const message = assistant([{ type: "text", text }], 2);
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, embedHost }} />
+	));
+	const clip = Bun.fileURLToPath(new URL("clip.mp4", import.meta.url));
+	expect(ui.node("media").p.path).toBe(clip);
+	finalized.set(true);
+	expect(ui.node("media").p.path).toBe(clip);
+});
+
+test("a video fallback strips control characters from the title without changing the destination", async () => {
+	const ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "media") });
+	await using _ = ui;
+	const clip = new URL("clip.mp4", import.meta.url);
+	const text = `<video src="${clip.href}" title="De\u0007mo"></video>`;
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
+	expect(ui.node("text", "embed:t0").p.spans).toEqual([{ t: "Demo", href: clip.href }]);
+});
+
+test("a terminal without hyperlinks prints the titled video's destination", async () => {
+	const text = '<video src="clip.mp4" title="Demo"></video>';
+	const message = assistant([{ type: "text", text }], 2);
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />, {
+		hyperlinks: false,
+	});
+	const rows = await view.draw();
+	expect(stripEscapes(rows)).toContain("clip.mp4 (Demo)");
+	expect(rows).not.toContain("\x1b]8;");
+});
+
+test("streaming fenced video examples keep the incomplete tag on their last line", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const reply = (text: string) => assistant([{ type: "text", text }], 2);
+	const tag = '<video src="clip.mp4">';
+	const message = signal(reply(`\`\`\`html\n${tag}`));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized: false, renderEmbeds: true }} />
+	));
+	expect(ui.node("md", "t0").p.text).toContain(tag);
+	message.set(reply(`- Example:\n  \`\`\`html\n  ${tag}`));
+	expect(ui.node("md", "t0").p.text).toContain(tag);
+	message.set(reply(`~~~html\n${tag}`));
+	expect(ui.node("md", "t0").p.text).toContain(tag);
+	message.set(reply(`~~~html\n${tag}\n~~~\n${tag}`));
+	expect(String(ui.node("md", "t0").p.text).trimEnd()).toBe(`~~~html\n${tag}\n~~~`);
+});
+
+test("a video stays a link in a terminal and a code example stays literal", async () => {
+	const text = '<video src="clip.mp4" title="Demo"></video>\n\n`<video src="example.mp4"></video>`';
+	const message = assistant([{ type: "text", text }], 2);
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
+	const rows = await view.draw();
+	expect(rows).toMatch(/\x1b\]8;;[^\x1b]*\/clip\.mp4\x1b\\/);
+	const visible = stripEscapes(rows);
+	expect(visible).toContain("▣ Demo");
+	expect(visible).not.toContain("clip.mp4");
+	expect(visible).toContain('<video src="example.mp4"></video>');
+});
+
+test("a Tern without media support gets a file link, and disabling embeds restores Markdown", async () => {
+	const ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "media") });
+	await using _ = ui;
+	const renderEmbeds = signal(true);
+	const clip = new URL("clip.mp4", import.meta.url);
+	const text = `<video src="${clip.href}" />`;
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds }} />);
+	expect(ui.node("text", "embed:t0").p.spans).toEqual([{ t: clip.href, href: clip.href }]);
+	renderEmbeds.set(false);
+	expect(ui.node("md").p.text).toBe(text);
+});
+
+test("Tern leaves remote videos and unsupported containers out of the player", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const url = "https://example.org/clip.mp4";
+	const sources = [url, "clip.mkv", "//host/share/clip.mp4", "file://host/share/clip.mp4"];
+	const text = sources.map(src => `<video src="${src}" title="Demo"></video>`).join("\n");
+	const message = assistant([{ type: "text", text }], 2);
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, embedHost }} />
+	));
+	const first = ui.node("text", "embed:t0");
+	const notes = ui.children(ui.get(first.parent!));
+	expect(notes.map(node => node.k)).toEqual(["text", "text", "text", "text"]);
+	expect(notes.map(node => node.p.spans)).toEqual([
+		[{ t: "Demo", href: url }],
+		[{ t: "Demo", href: new URL("clip.mkv", import.meta.url).href }],
+		[{ t: "//host/share/clip.mp4 (Demo)" }],
+		[{ t: "file://host/share/clip.mp4 (Demo)" }],
+	]);
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {

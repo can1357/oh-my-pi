@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Figures of side answers (`/btw`, asides): standalone `<img>` / `<iframe>` lines as embeds and, in a terminal,
+ * Figures of side answers (`/btw`, asides): standalone image, page and video embeds and, in a terminal,
  * ```` ```svg ```` fences as rasters, lifted out of the answer's Markdown as in the agent's replies.
  *
  * Terminal look: `src/ui/styles/panels/btw-pictures.ts` (`omp.btw.figure`).

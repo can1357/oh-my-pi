@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Embeds of a reply's HTML: `<img src alt width height>` and `<iframe src>`.
+ * Embeds of a reply's HTML: `<img>`, `<iframe>` and `<video>`.
+ * A video goes to the native media viewer by local path only, or stays a link.
  *
  * An image's file is loaded (a path from the session's working directory, a
  * `data:` URL or an `http(s)` URL) into an `image` node: natively its bytes
@@ -28,17 +29,20 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
+import { ternShowsMedia } from "../../../tools/tern-media";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
+import { isVideoPath } from "../../../utils/video-preview";
 import { holdSettle } from "../../shell/transcript";
+import { InlineMedia } from "../messages/image";
 import { closePartialSvg, type FigureRaster, PX_PER_ROW, trackFigureWork } from "./svg";
 import { type FigureOptions, SvgRaster } from "./svg-figure";
 
 /** An embed of a reply. */
 export interface Embed {
-	readonly kind: "img" | "iframe";
+	readonly kind: "img" | "iframe" | "video";
 	readonly src: string;
-	/** `alt` of an image, `title` of a frame; may be empty. */
+	/** `alt` of an image, `title` of a frame or video; may be empty. */
 	readonly label: string;
 	/** Stated size in CSS px. */
 	readonly size?: { readonly w?: number; readonly h?: number };
@@ -58,39 +62,54 @@ function decodeEntities(text: string): string {
 	return text.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_match, name: string) => ENTITIES[name] ?? _match);
 }
 
-function attribute(tag: string, name: string): string | undefined {
-	const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
-	return match ? decodeEntities(match[1] ?? match[2] ?? match[3] ?? "") : undefined;
-}
-
 function pixels(value: string | undefined): number | undefined {
 	const match = value === undefined ? null : /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$/.exec(value);
 	return match ? Number(match[1]) : undefined;
 }
 
-/** The embed an HTML block is (one `<img>` or `<iframe>` with a `src`), else undefined. */
+/** A standalone embed with a `src`, else undefined. */
 export function parseEmbed(html: string): Embed | undefined {
 	const source = html.trim();
-	const img = /^<img\b[^>]*\/?>$/i.exec(source);
-	const frame = /^<iframe\b[^>]*>\s*(?:<\/iframe>)?$/i.exec(source);
-	const tag = img?.[0] ?? (frame ? source.slice(0, source.indexOf(">") + 1) : undefined);
+	const tag = /^<(img|iframe|video)(?=\s)/i.exec(source);
 	if (!tag) return undefined;
-	const src = attribute(tag, "src");
+	const kind = tag[1]!.toLowerCase();
+	// Only a complete attribute can advance the cursor. Both `>` and `src=` are literal inside quotes.
+	const attrs = new Map<string, string>();
+	const attr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/y;
+	let end = tag[0].length;
+	attr.lastIndex = end;
+	for (let match = attr.exec(source); match; match = attr.exec(source)) {
+		end = attr.lastIndex;
+		const name = match[1]!.toLowerCase();
+		const value = match[2] ?? match[3] ?? match[4];
+		if (value !== undefined && !attrs.has(name)) attrs.set(name, decodeEntities(value));
+	}
+	const suffix = source.slice(end).trimStart();
+	if (kind === "video") {
+		if (suffix !== "/>" && !/^>[ \t]*<\/video>$/i.test(suffix)) return undefined;
+	} else if (kind === "iframe") {
+		if (!/^\/?>(?:\s*<\/iframe>)?$/i.test(suffix)) return undefined;
+	} else if (suffix !== ">" && suffix !== "/>") return undefined;
+	const src = attrs.get("src");
 	if (!src) return undefined;
-	const w = pixels(attribute(tag, "width"));
-	const h = pixels(attribute(tag, "height"));
+	const w = pixels(attrs.get("width"));
+	const h = pixels(attrs.get("height"));
 	return {
-		kind: img ? "img" : "iframe",
+		kind: kind === "img" || kind === "video" ? kind : "iframe",
 		src,
-		label: attribute(tag, img ? "alt" : "title") ?? "",
+		label: attrs.get(kind === "img" ? "alt" : "title") ?? "",
 		...(w !== undefined || h !== undefined ? { size: { ...(w ? { w } : {}), ...(h ? { h } : {}) } } : {}),
 	};
 }
 
-/** What an embed is called in its note: its label, else its URL (a nameless `data:` image is `image`). */
+/** What an embed is called in its note: its label, else its URL or media kind for inline data. */
 export function embedLabel(embed: Embed): string {
 	if (embed.label.trim()) return embed.label.trim();
-	return embed.kind === "img" && embed.src.startsWith("data:") ? "image" : embed.src;
+	if (/^data:/i.test(embed.src)) {
+		if (embed.kind === "video") return "video";
+		if (embed.kind === "img") return "image";
+	}
+	return embed.src;
 }
 
 /** Terminal facts of an embed. */
@@ -98,6 +117,8 @@ export type EmbedTerm = {
 	/** The terminal draws a visit link for a page, even without a live native web node. */
 	readonly page?: boolean;
 	readonly label: string;
+	/** Video note with a readable destination for terminals without hyperlinks. */
+	readonly plainLabel?: string;
 	/** Why it is not shown (`couldn't load: …`). */
 	readonly error?: string;
 	/** A frame's captured still. */
@@ -172,16 +193,25 @@ export function EmbedFigure(
 ): JSXNode {
 	const loaded = signal<Loaded>({ status: "idle" });
 	const svg = new SvgRaster(props);
-	const link = computed(() => {
+	const link = computed<EmbedLink | undefined>(() => {
 		const embed = read(props.embed);
-		return embed && embedLink(embed.src, props.host?.cwd() ?? process.cwd());
+		if (!embed) return undefined;
+		if (embed.kind === "video") {
+			// Don't resolve a network path against cwd or hand a remote share to the native player.
+			if (/^[/\\]{2}/.test(embed.src)) return undefined;
+			if (/^file:/i.test(embed.src)) {
+				const file = URL.parse(embed.src);
+				if (!file || file.hostname || file.pathname.startsWith("//")) return undefined;
+			}
+		}
+		return embedLink(embed.src, props.host?.cwd() ?? process.cwd());
 	});
 	const url = computed(() => link()?.url);
 	holdSettle(() => loaded().status === "pending");
 	effect(() => {
 		const embed = read(props.embed);
 		const show = read(props.showImages);
-		if (!embed || !show || (embed.kind === "iframe" && nativeRendering())) {
+		if (!embed || !show || embed.kind === "video" || (embed.kind === "iframe" && nativeRendering())) {
 			loaded.set({ status: "idle" });
 			return;
 		}
@@ -238,6 +268,22 @@ export function EmbedFigure(
 		const state = loaded();
 		const label = embedLabel(embed);
 		const target = link();
+		if (embed.kind === "video") {
+			if (
+				target &&
+				"file" in target &&
+				isVideoPath(target.file) &&
+				ternShowsMedia(target.file) &&
+				read(props.showImages) &&
+				nativeSupports("media")
+			) {
+				return <InlineMedia nodeKey={props.nodeKey} path={target.file} />;
+			}
+			const plainLabel = label !== embed.src && !/^data:/i.test(embed.src) ? `${embed.src} (${label})` : label;
+			const note = sanitizeText(target ? label : plainLabel).replace(/\s+/g, " ");
+			const term: EmbedTerm = { label: note, link: target, plainLabel };
+			return <text key={props.nodeKey} role="omp.embed" spans={[{ t: note, href: target?.url }]} term={term} />;
+		}
 		const page = embed.kind === "iframe" ? url() : undefined;
 		const web = page !== undefined && read(props.showImages) && nativeSupports("web");
 		const native = state.status === "svg" && nativeRendering();
