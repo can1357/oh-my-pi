@@ -74,7 +74,7 @@ Three cases keep a note as a card in the transcript instead of acting on it. The
 | `/advisor off` | Stop it for this session. |
 | `/advisor status` | Show each advisor's state, model, context use, and cost. |
 | `/advisor dump` | Copy the advisor's transcript to the clipboard. |
-| `/advisor configure` | Open the editor for multiple advisors. |
+| `/advisor configure` | Open the editor for multiple advisors. Its Advisors switch is the same session switch as `/advisor on` and `/advisor off`. Each advisor's own Enabled switch is saved in `WATCHDOG.yml`. |
 
 > [!NOTE]
 > A bare `/advisor` is a toggle, not a status command. None of these change your saved settings.

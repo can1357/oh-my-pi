@@ -735,6 +735,20 @@ export class SelectorController {
 				defaultModelLabel: defaultAdvisorModel
 					? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
 					: undefined,
+				sessionEnabled: () => this.ctx.session.isAdvisorEnabled(),
+				setSessionEnabled: enabled => {
+					const active = this.ctx.session.setAdvisorEnabled(enabled);
+					this.ctx.statusLine.refresh();
+					if (enabled) {
+						void this.ctx.session.reloadAdvisorConfigs().then(({ warnings }) => {
+							if (warnings.length > 0) {
+								this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(warnings).join("; ")}`);
+							}
+							this.ctx.statusLine.refresh();
+						});
+					}
+					return active;
+				},
 			};
 			const callbacks: AdvisorConfigCallbacks = {
 				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
