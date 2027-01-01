@@ -43,13 +43,13 @@ const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcre
 // after the code keeps USAGE_PRICING_REQUIRED_CHANGEABLE out.
 const PREPAID_BALANCE_EXHAUSTED_PATTERN =
 	/\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b/i;
-// OpenCode Go answers HTTP 402 with `type=invalid_request_error` when the plan
-// limit is spent and fallback balance cannot cover the request ("Your OpenCode
-// Go limit is used up. Use balance is on, but the workspace balance is
-// empty."). An empty balance is a billing cap on any status; the used-up Go
-// limit alone is quota exhaustion (and a billing cap when sent as HTTP 402).
+// Empty-balance wording: OpenCode Go answers HTTP 402 with
+// `type=invalid_request_error` when the plan limit is spent and fallback
+// balance cannot cover the request ("Your OpenCode Go limit is used up.
+// Use balance is on, but the workspace balance is empty."). Non-402 responses
+// that also carry a future reset window stay timed limits rather than billing
+// caps.
 const EMPTY_BALANCE_PATTERN = /\b(?:workspace|account|credit|prepaid)\s+balance\s+is\s+empty\b/i;
-const OPENCODE_GO_LIMIT_USED_UP_PATTERN = /\bopencode\s+go\s+limit\s+is\s+used\s+up\b/i;
 // Account billing ceilings: Anthropic "monthly spend limit" (#4787) and Google
 // "Your project has exceeded its monthly spending cap" (#13090). The `\b` after
 // `cap` keeps "spending capacity" — a throttle, not a billing ceiling — out.
@@ -354,11 +354,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "QUOTA_EXHAUSTED";
 	}
 
-	if (
-		PREPAID_BALANCE_EXHAUSTED_PATTERN.test(errorMessage) ||
-		EMPTY_BALANCE_PATTERN.test(errorMessage) ||
-		OPENCODE_GO_LIMIT_USED_UP_PATTERN.test(errorMessage)
-	) {
+	if (PREPAID_BALANCE_EXHAUSTED_PATTERN.test(errorMessage) || EMPTY_BALANCE_PATTERN.test(errorMessage)) {
 		return "QUOTA_EXHAUSTED";
 	}
 
@@ -515,7 +511,7 @@ export function isBillingCapUsageLimit(status: number | undefined, message: stri
 		INSUFFICIENT_BALANCE_PATTERN.test(message) ||
 		CREDITS_EXHAUSTED_PATTERN.test(message) ||
 		PREPAID_BALANCE_EXHAUSTED_PATTERN.test(message) ||
-		EMPTY_BALANCE_PATTERN.test(message) ||
+		(EMPTY_BALANCE_PATTERN.test(message) && !((extractRetryHint(undefined, message) ?? 0) > 0)) ||
 		SPEND_LIMIT_PATTERN.test(message) ||
 		ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(message) ||
 		/\binsufficient_quota\b/i.test(message) ||
@@ -613,7 +609,6 @@ export function matchesUsageLimitText(errorMessage: string): boolean {
 		ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(errorMessage) ||
 		PREPAID_BALANCE_EXHAUSTED_PATTERN.test(errorMessage) ||
 		EMPTY_BALANCE_PATTERN.test(errorMessage) ||
-		OPENCODE_GO_LIMIT_USED_UP_PATTERN.test(errorMessage) ||
 		CREDITS_EXHAUSTED_PATTERN.test(errorMessage) ||
 		(CN_QUOTA_EXHAUSTED_PATTERN.test(errorMessage) && !CN_TRANSIENT_CAP_PATTERN.test(errorMessage)) ||
 		BUDGET_EXCEEDED_PATTERN.test(errorMessage) ||
