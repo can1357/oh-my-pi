@@ -256,11 +256,10 @@ describe("RPC plan mode", () => {
 		});
 		await controller.setEnabled(true);
 		const execute = vi.fn(async (_approvedPrompt: string) => {});
-		const review = await controller.prepareReview(execute);
 		const leaving = Promise.withResolvers<void>();
 		session.setPlanProposalHandler = () => leaving.resolve();
 		const shown = nextApproval();
-		const reviewed = review();
+		const reviewed = controller.review(execute);
 		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
 		await leaving.promise;
 		await fs.writeFile(planPath, "changed after the approval");
@@ -280,9 +279,8 @@ describe("RPC plan mode", () => {
 		session.proposeHeadRefresh = async () => {
 			due.push(!planning() && !referenceSent());
 		};
-		const review = await controller.prepareReview(async () => {});
 		const shown = nextApproval();
-		const reviewed = review();
+		const reviewed = controller.review(async () => {});
 		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
 		await reviewed;
 		expect(planning()).toBe(false);
@@ -296,11 +294,10 @@ describe("RPC plan mode", () => {
 			});
 		await controller.setEnabled(true);
 		const execute = vi.fn(async (_approvedPrompt: string) => {});
-		const review = await controller.prepareReview(execute);
 		const leaving = Promise.withResolvers<void>();
 		session.setPlanProposalHandler = () => leaving.resolve();
 		const shown = nextApproval();
-		const reviewed = review();
+		const reviewed = controller.review(execute);
 		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
 		// The transcript changes while leaving plan mode still restores the tools.
 		await leaving.promise;

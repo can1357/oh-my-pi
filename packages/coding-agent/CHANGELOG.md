@@ -6,7 +6,7 @@
 
 - RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can show when an advisor is reviewing: each advisor in `get_state` has a `reviewing` flag, and an `advisor_reviewing_changed` event reports each change ([#25242](https://github.com/can1357/oh-my-pi/pull/25242) by [@pasquale95](https://github.com/pasquale95)).
-- RPC hosts can switch sleep prevention for a session: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can switch sleep prevention until omp exits, without changing the config: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can list the session's `local://` files (`get_local_files`) and get the path of one to open it (`resolve_local_file`), as `/local` does in the terminal. ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened ([#25233](https://github.com/can1357/oh-my-pi/pull/25233) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
@@ -30,6 +30,7 @@
 - In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
+- `/tan` is now refused in plan mode, where the background agent could have edited the working tree, and no longer starts after the session was cleared or switched while the agent was being named ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95)).
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.9.1] - 2026-12-30

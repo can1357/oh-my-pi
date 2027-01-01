@@ -272,17 +272,13 @@ export class RpcPlanController {
 	}
 
 	/**
-	 * Prepares `/plan-review`: finds the newest plan while the agent is idle. Throws the reason when there is
-	 * nothing to review now.
+	 * Runs `/plan-review`: asks the host to approve the newest plan while the agent is idle, and applies the answer.
+	 * A turn that starts before the answer closes the review. Throws the reason when there is nothing to review now.
 	 *
 	 * @param execute starts the turn that carries out an approved plan
 	 * @param signal closes the review
-	 * @returns asks the host and applies the answer; a turn that starts before the answer closes the review
 	 */
-	async prepareReview(
-		execute: (approvedPrompt: string) => Promise<void>,
-		signal?: AbortSignal,
-	): Promise<() => Promise<void>> {
+	async review(execute: (approvedPrompt: string) => Promise<void>, signal?: AbortSignal): Promise<void> {
 		const session = this.#session;
 		const state = session.getPlanModeState();
 		if (!this.#previousTools || !state?.enabled) throw new Error("Plan mode is not active.");
@@ -298,34 +294,33 @@ export class RpcPlanController {
 		const [planFilePath] = await listPlanFiles(planFileOptions);
 		const planContent = planFilePath ? await readPlanFile(planFilePath, planFileOptions) : null;
 		if (!planFilePath || !planContent?.trim()) throw new Error(NO_PLAN);
+		if (signal?.aborted) return;
 		if (ended()) throw new Error("Plan mode is not active.");
 		assertIdle();
 
 		const sessionId = session.sessionManager.getSessionId();
-		return async () => {
-			const turn = new AbortController();
-			const unsubscribe = session.subscribe(event => {
-				if (event.type === "agent_start") turn.abort();
-			});
-			let verdict: PlanVerdict;
-			try {
-				verdict = await this.#askApproval(
-					{ planFilePath, planContent, title: resolvePlanTitle({ planContent, planFilePath }).title },
-					ended,
-					signal,
-					turn.signal,
-				);
-			} finally {
-				unsubscribe();
-			}
-			if (typeof verdict === "string") return;
-			// Leaving plan mode took a while: a Stop or another transcript meanwhile must not get the plan's work.
-			if (signal?.aborted || session.sessionManager.getSessionId() !== sessionId) {
-				session.resetPlanReferenceSent();
-				throw new Error("the plan was approved, but stopped before its work started.");
-			}
-			await execute(verdict.approvedPrompt);
-		};
+		const turn = new AbortController();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start") turn.abort();
+		});
+		let verdict: PlanVerdict;
+		try {
+			verdict = await this.#askApproval(
+				{ planFilePath, planContent, title: resolvePlanTitle({ planContent, planFilePath }).title },
+				ended,
+				signal,
+				turn.signal,
+			);
+		} finally {
+			unsubscribe();
+		}
+		if (typeof verdict === "string") return;
+		// Leaving plan mode took a while: a Stop or another transcript meanwhile must not get the plan's work.
+		if (signal?.aborted || session.sessionManager.getSessionId() !== sessionId) {
+			session.resetPlanReferenceSent();
+			throw new Error("The plan was approved, but stopped before its work started.");
+		}
+		await execute(verdict.approvedPrompt);
 	}
 
 	/**

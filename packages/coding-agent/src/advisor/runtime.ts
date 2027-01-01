@@ -322,7 +322,7 @@ export class AdvisorRuntime {
 	 * resetting); the next dispatch sends them ahead of its own delta.
 	 */
 	#held: PendingDelta[] = [];
-	#busy = false;
+	#draining = false;
 	/** Last {@link reviewing} value the host was told. */
 	#notifiedReviewing = false;
 	#sessionTransitionPaused = false;
@@ -332,7 +332,7 @@ export class AdvisorRuntime {
 	/** Set by {@link supersede} for the batch collecting or in flight: it is held, not reviewed. */
 	#superseded = false;
 	#iterationAbort: AbortController | undefined;
-	#backlog = 0;
+	#unreviewed = 0;
 	#consecutiveFailures = 0;
 	#failureNotified = false;
 	/** Consecutive quarantined turns since the last success/reset (issue #6661). */
@@ -444,6 +444,25 @@ export class AdvisorRuntime {
 		return this.#busy && this.#backlog > 0;
 	}
 
+	// {@link reviewing} derives from these two, so every write reports a change of it.
+	get #busy(): boolean {
+		return this.#draining;
+	}
+
+	set #busy(busy: boolean) {
+		this.#draining = busy;
+		this.#notifyReviewing();
+	}
+
+	get #backlog(): number {
+		return this.#unreviewed;
+	}
+
+	set #backlog(turns: number) {
+		this.#unreviewed = turns;
+		this.#notifyReviewing();
+	}
+
 	/** Tell the host when {@link reviewing} differs from what it was last told. */
 	#notifyReviewing(): void {
 		const reviewing = this.reviewing;
@@ -500,8 +519,6 @@ export class AdvisorRuntime {
 			logger.warn("advisor delta render failed", { err: String(err) });
 		}
 		if (opts?.dispatch === false) {
-			// Rendering may have reset the context, which empties the backlog.
-			this.#notifyReviewing();
 			if (!rendered) return;
 			// The batch renders from `rawMessages` only when a later boundary
 			// dispatches it, after the primary's per-turn prune may have elided
@@ -547,7 +564,6 @@ export class AdvisorRuntime {
 			} catch {}
 		}
 		this.#notifyWaiters();
-		this.#notifyReviewing();
 		return true;
 	}
 
@@ -589,11 +605,7 @@ export class AdvisorRuntime {
 	#dispatch(latest: PendingDelta | undefined): void {
 		const parts = latest ? [...this.#held, latest] : this.#held;
 		this.#held = [];
-		if (parts.length === 0) {
-			// Rendering may have reset the context, which empties the backlog.
-			this.#notifyReviewing();
-			return;
-		}
+		if (parts.length === 0) return;
 		const last = parts[parts.length - 1]!;
 		this.#pending.push(
 			parts.length === 1
@@ -610,8 +622,6 @@ export class AdvisorRuntime {
 		this.#backlog++;
 		this.#notifyWaiters();
 		void this.#drain();
-		// A drain still unwinding from a reset picks this review up without starting anew.
-		this.#notifyReviewing();
 	}
 
 	/**
@@ -697,7 +707,6 @@ export class AdvisorRuntime {
 		try {
 			this.agent.abort("advisor disposed");
 		} catch {}
-		this.#notifyReviewing();
 	}
 
 	#clearSeenContext(): void {
@@ -834,7 +843,6 @@ export class AdvisorRuntime {
 		this.#refusalModelsTried.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
-		this.#notifyReviewing();
 	}
 
 	/**
@@ -1451,7 +1459,6 @@ export class AdvisorRuntime {
 	async #drain(): Promise<void> {
 		if (this.#busy || this.#sessionTransitionPaused) return;
 		this.#busy = true;
-		this.#notifyReviewing();
 		try {
 			this.#syncModelIdentity();
 			while (!this.disposed && !this.#sessionTransitionPaused && this.#pending.length) {
@@ -1871,7 +1878,6 @@ export class AdvisorRuntime {
 			this.#iterationAbort = undefined;
 			this.#busy = false;
 			this.#collecting = false;
-			this.#notifyReviewing();
 			// Notify on EVERY path that lands the runtime in the yielded state —
 			// not just an empty backlog. The quota branch requeues the failed
 			// batch (backlog/pending stay non-empty) yet `yielded` is true via

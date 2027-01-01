@@ -62,10 +62,11 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { listLocalFiles } from "../../internal-urls";
 import { sessionLocalProtocolOptions } from "../../internal-urls/context";
-import { encodeLocalPath, resolveLocalEditorTarget } from "../local-file-editor";
+import { resolveLocalEditorTarget } from "../local-file-editor";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import { computeSessionContextCategories } from "../../session/context-view";
-import { ForgeUnavailableError, listForgeItems } from "../../tools/forge-items";
+import { listForgeItems } from "../../tools/forge-items";
+import { ForgeCliError } from "../../utils/forge-cli";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -749,17 +750,10 @@ export class RpcShutdownCoordinator {
 	#tasks = new Set<Promise<void>>();
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
-	readonly #beforeDrain: () => Promise<void>;
 	readonly #performShutdown: () => Promise<void>;
 
-	/** `beforeDrain` must release every tracked task that waits for something only `performShutdown` ends. */
-	constructor(options: {
-		isShutdownRequested: () => boolean;
-		beforeDrain: () => Promise<void>;
-		performShutdown: () => Promise<void>;
-	}) {
+	constructor(options: { isShutdownRequested: () => boolean; performShutdown: () => Promise<void> }) {
 		this.#isShutdownRequested = options.isShutdownRequested;
-		this.#beforeDrain = options.beforeDrain;
 		this.#performShutdown = options.performShutdown;
 	}
 
@@ -781,7 +775,6 @@ export class RpcShutdownCoordinator {
 
 	/** Await every tracked task, including tasks tracked while draining. */
 	async drain(): Promise<void> {
-		await this.#beforeDrain();
 		while (this.#tasks.size > 0) {
 			await Promise.allSettled(Array.from(this.#tasks));
 		}
@@ -1982,14 +1975,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
-	/** Set as soon as stdin closes: accepted commands still drain, but no `/tan` may start. */
-	let clientDisconnected = false;
+	/** Aborted by {@link beginExit}: accepted commands still drain, but no `/tan` may start. */
+	const exiting = new AbortController();
 
 	/**
-	 * Accepted commands wait for a project move without a limit of their own, so an exit waits here before it
-	 * drains them. A move that never lets go leaves nothing that could still finish: report it and end the process.
+	 * The first step of every exit, before accepted commands drain: releases what would hold that drain. A waiting
+	 * `/reload` is dropped, since only the dispose after the drain ends the turn it waits for. A project move holds
+	 * commands without a limit of their own, so it gets one here; one that never lets go leaves nothing that could
+	 * still finish, which is reported before the process ends.
 	 */
-	const waitForProjectMoveOrExit = async (): Promise<void> => {
+	const beginExit = async (): Promise<void> => {
+		exiting.abort();
+		dictationBridge.dispose();
+		session.dropQueuedReload();
 		try {
 			await session.waitForProjectMove();
 		} catch (error) {
@@ -2286,11 +2284,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
-			dictationBridge.dispose();
-			// Settles the tracked `/reload`, which starts the shutdown when no other frame or task does.
-			session.dropQueuedReload();
-			// A command held by a project move settles only with the move, so its limit starts now.
-			void waitForProjectMoveOrExit();
+			// Also settles a tracked `/reload`, which starts the shutdown when no other frame or task does.
+			void beginExit();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2488,9 +2483,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							signal: builtinAbort.signal,
 							// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 							setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
-							preparePlanReview: options.headless
+							reviewPlan: options.headless
 								? undefined
-								: () => planController.prepareReview(executeApprovedPlan, builtinAbort.signal),
+								: () => planController.review(executeApprovedPlan, builtinAbort.signal),
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
@@ -2516,27 +2511,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 											showError: message =>
 												output({ type: "notice", level: "error", message, source: "tan" }),
 										});
-										await controller.start(work, images, {
-											signal: builtinAbort.signal,
-											pendingChange: () =>
-												clearingContext ??
-												(session.isSessionTransitioning ? session.waitForSessionTransition() : undefined),
-											refusal: () => {
-												// The clone has the parent's tools but not its plan mode, which keeps `write` off the working tree.
-												if (session.getPlanModeState()?.enabled)
-													return "/tan is not available in plan mode.";
-												const current =
-													inputGate.isCurrent(command) &&
-													!clientDisconnected &&
-													!shutdownState.requested &&
-													!builtinAbort.signal.aborted &&
-													session.sessionId === sessionId &&
-													session.sessionManager.getSessionId() === transcriptId;
-												return current
-													? undefined
-													: "/tan was not started: it was cancelled, or the session changed.";
-											},
-										});
+										await controller.start(
+											work,
+											images,
+											AbortSignal.any([builtinAbort.signal, exiting.signal]),
+										);
 									}
 								: undefined,
 							runCommandInBackground: task => {
@@ -3444,7 +3423,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const cwd = session.sessionManager.getCwd();
 					return success(id, "get_forge_items", await listForgeItems(cwd, { query: query?.trim(), state, limit }));
 				} catch (err) {
-					if (err instanceof ForgeUnavailableError) return error(id, "get_forge_items", err.message, err.code);
+					if (err instanceof ForgeCliError) return error(id, "get_forge_items", err.message, err.code);
 					throw err;
 				}
 			}
@@ -3460,12 +3439,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_local_files": {
 				const files = await listLocalFiles(sessionLocalProtocolOptions(session.sessionManager));
 				return success(id, "get_local_files", {
-					files: files.map(({ name, size, mtimeMs }) => ({
-						name,
-						url: `local://${encodeLocalPath(name)}`,
-						size,
-						mtimeMs,
-					})),
+					files: files.map(({ name, url, size, mtimeMs }) => ({ name, url, size, mtimeMs })),
 				});
 			}
 
@@ -3732,11 +3706,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// re-checks the request as each task settles.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
-		beforeDrain: async () => {
-			// `/reload` waits for the turn, which only the dispose below ends.
-			session.dropQueuedReload();
-			await waitForProjectMoveOrExit();
-		},
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
@@ -3773,16 +3742,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	await inputRead;
-	clientDisconnected = true;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
-	dictationBridge.dispose();
+	await beginExit();
 	await liveBridge.stop();
-	await waitForProjectMoveOrExit();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
 	// the drain: tear it down now that the client is gone.

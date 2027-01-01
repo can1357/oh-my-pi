@@ -8514,12 +8514,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether {@link reloadAll} would wait before it starts, rather than run at once. */
 	get reloadWouldWait(): boolean {
+		return this.#queuedReload !== undefined || this.#reloadMustWait;
+	}
+
+	/** Whether the session is in no state for a reload to start: a turn, its aftermath, or another reload runs. */
+	get #reloadMustWait(): boolean {
 		return (
 			this.isStreaming ||
 			this.hasAdmittedSubmission ||
-			this.#postPromptTasks.size > 0 ||
 			this.#reloadGate !== undefined ||
-			this.#queuedReload !== undefined
+			this.#recovery.retryPromise !== undefined ||
+			this.#hasUnsettledWork
 		);
 	}
 
@@ -8558,18 +8563,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
-			const busy = () => this.#reloadGate !== undefined || this.#admittedSubmissionCount > 0 || this.isStreaming;
+			const dropped = this.#reloadWaitAbort.signal;
 			do {
-				try {
-					await untilAborted(this.#reloadWaitAbort.signal, async () => {
-						await this.#reloadGate;
-						await this.waitForAdmittedSubmissions();
-						await this.waitForIdle();
-					});
-				} catch (error) {
-					if (!this.#reloadWaitAbort.signal.aborted || busy()) throw error;
-				}
-			} while (busy());
+				// Dropping a reload cancels its wait, not one that can start right now.
+				if (dropped.aborted && !this.#reloadMustWait) break;
+				await untilAborted(dropped, async () => {
+					await this.#reloadGate;
+					await this.waitForAdmittedSubmissions();
+					await this.waitForIdle();
+				});
+			} while (this.#reloadMustWait);
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -9967,16 +9970,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainInFlightEventHandlers();
 			await this.#waitForPostPromptRecovery();
 			// An abort can finish (and schedule its drain) after the waits above returned.
-			if (
-				!this.agent.state.isStreaming &&
-				this.#inFlightEventHandlers.size === 0 &&
-				this.#abortUnwinds.size === 0 &&
-				this.#preparingSteers.size === 0 &&
-				this.#postPromptTasks.size === 0
-			) {
-				return;
-			}
+			if (!this.#hasUnsettledWork) return;
 		}
+	}
+
+	/** Whether {@link waitForIdle} still has a turn, or work a turn left behind, to wait for. */
+	get #hasUnsettledWork(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.#inFlightEventHandlers.size > 0 ||
+			this.#abortUnwinds.size > 0 ||
+			this.#preparingSteers.size > 0 ||
+			this.#postPromptTasks.size > 0
+		);
 	}
 	/** Stop todo reminders from starting extra turns in a single-shot print run. */
 	disableStopTimeTodoReminders(): void {

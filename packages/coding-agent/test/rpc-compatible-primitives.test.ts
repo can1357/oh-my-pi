@@ -11,7 +11,7 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { userMessage } from "./helpers/agent-session-8";
@@ -32,11 +32,8 @@ const select = (
 	options: RpcEntriesOptions,
 	maxEntryBytes = MAX_RPC_FRAME_BYTES,
 ): RpcEntriesResult => {
-	const index = new SessionEntryIndex();
-	index.rebuild(entries);
 	const source: RpcEntriesSource = {
 		getEntriesView: () => entries,
-		getEntryPosition: id => index.position(id),
 		getLeafId: () => leafId,
 	};
 	return selectRpcEntries(source, options, maxEntryBytes);

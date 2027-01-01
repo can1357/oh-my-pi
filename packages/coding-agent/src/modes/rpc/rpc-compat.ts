@@ -47,11 +47,12 @@ export interface RpcTruncatedEntries extends RpcEntriesBase {
 export type RpcEntriesResult = RpcFullEntries | RpcTruncatedEntries;
 
 /** The canonical history that `get_entries` reads. */
-export type RpcEntriesSource = Pick<SessionManager, "getEntriesView" | "getEntryPosition" | "getLeafId">;
+export type RpcEntriesSource = Pick<SessionManager, "getEntriesView" | "getLeafId">;
 
-function positionOfCursor(source: RpcEntriesSource, id: string, code: RpcEntriesCursorErrorCode): number {
-	const position = source.getEntryPosition(id);
-	if (position === undefined) throw new RpcEntriesCursorError(id, code);
+/** Searches from the end: cursors name recent entries, and a page's serialization outweighs the scan. */
+function positionOfCursor(entries: readonly SessionEntry[], id: string, code: RpcEntriesCursorErrorCode): number {
+	const position = entries.findLastIndex(entry => entry.id === id);
+	if (position === -1) throw new RpcEntriesCursorError(id, code);
 	return position;
 }
 
@@ -79,13 +80,13 @@ export function selectRpcEntries(
 ): RpcEntriesResult {
 	const entries = source.getEntriesView();
 	const leafId = source.getLeafId();
-	const start = since === undefined ? 0 : positionOfCursor(source, since, "unknown_since") + 1;
+	const start = since === undefined ? 0 : positionOfCursor(entries, since, "unknown_since") + 1;
 	if (before === undefined && limit === undefined) return { entries: entries.slice(start), leafId };
 
 	const maxCount = limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT;
 	if (!Number.isSafeInteger(maxCount) || maxCount < 1 || maxCount > MAX_RPC_MESSAGE_PAGE_LIMIT)
 		throw new Error(`RPC entries page limit must be between 1 and ${MAX_RPC_MESSAGE_PAGE_LIMIT}`);
-	const end = before === undefined ? entries.length : positionOfCursor(source, before, "unknown_before");
+	const end = before === undefined ? entries.length : positionOfCursor(entries, before, "unknown_before");
 
 	// Always take one entry, even above the page budget, so paging advances.
 	const maxPageBytes = Math.min(MAX_RPC_MESSAGE_PAGE_BYTES, maxEntryBytes);

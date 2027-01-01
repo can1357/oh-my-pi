@@ -36,15 +36,9 @@ import { cfgTaskEnableLsp } from "../../task/settings";
 const TAN_AGENT: Pick<AgentDefinition, "name" | "source"> = { name: "tan", source: "user" };
 const TAN_LABEL_PREVIEW_LENGTH = 80;
 const TAN_NAME_SYSTEM_PROMPT = prompt.render(tanNamePrompt);
-/** How a host takes back a `/tan` it submitted while the agent is still being named. */
-export interface TanFence {
-	/** Aborted when the host cancels the command; ends the wait for the name. */
-	signal: AbortSignal;
-	/** The session change or context clear in flight, whose outcome decides whether the tan may start. */
-	pendingChange(): Promise<void> | undefined;
-	/** Why the tan must not start, if so. Read with no await before the job is registered, so nothing slips in between. */
-	refusal(): string | undefined;
-}
+/** The clone gets the parent's tools but not its plan mode, which keeps the plan-granted `write` off the working tree. */
+const TAN_PLAN_REFUSAL = "/tan is not available in plan mode.";
+const TAN_TAKEN_BACK = "/tan was not started: it was cancelled, or the session changed.";
 
 /** What a `/tan` dispatch needs of the mode it runs in: the terminal, or RPC. */
 export type TanHost = Pick<
@@ -170,21 +164,22 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 export class TanCommandController {
 	constructor(private readonly ctx: TanHost) {}
 
-	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
-	async start(work: string, images?: ImageContent[], fence?: TanFence): Promise<boolean> {
+	/**
+	 * Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched.
+	 * `signal` takes the dispatch back while the agent is still being named.
+	 */
+	async start(work: string, images?: ImageContent[], signal?: AbortSignal): Promise<boolean> {
 		const trimmedWork = work.trim();
 		if (!trimmedWork) {
 			this.ctx.showStatus("Usage: /tan <work>");
 			return false;
 		}
 
-		const refused = fence?.refusal();
-		if (refused) {
-			this.ctx.showError(refused);
+		const session = this.ctx.session;
+		if (session.getPlanModeState()?.enabled) {
+			this.ctx.showError(TAN_PLAN_REFUSAL);
 			return false;
 		}
-
-		const session = this.ctx.session;
 
 		const model = session.model;
 		if (!model) {
@@ -205,6 +200,7 @@ export class TanCommandController {
 		}
 
 		const parentSessionId = session.sessionId;
+		const parentEpoch = session.transcriptEpoch;
 		// Explicit keys stay pinned; automatic candidates must remain model-gated
 		// if the clone later switches models or falls back during authentication.
 		const taskPromptCacheKey = this.ctx.sessionManager.getHeader()?.taskPromptCacheKey;
@@ -263,7 +259,7 @@ export class TanCommandController {
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
-		const naming = generateTanName(session, trimmedWork, fence?.signal);
+		const naming = generateTanName(session, trimmedWork, signal);
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
 		using card = this.ctx.dispatchTangent?.(trimmedWork, startTime);
@@ -304,11 +300,16 @@ export class TanCommandController {
 
 			// Hosts keep taking input while the tan is named. A session change cancels the old session's jobs before it
 			// replaces the transcript, so a job registered in between would outlive it: wait for the outcome first.
-			if (fence) {
-				for (let change = fence.pendingChange(); change; change = fence.pendingChange()) await change;
-				const takenBack = fence.refusal();
-				if (takenBack) throw new Error(takenBack);
+			// No await may follow these checks before the job is registered.
+			while (session.isSessionTransitioning) await session.waitForSessionTransition();
+			if (
+				signal?.aborted ||
+				session.transcriptEpoch !== parentEpoch ||
+				this.ctx.sessionManager.getSessionId() !== parentLocalSessionId
+			) {
+				throw new Error(TAN_TAKEN_BACK);
 			}
+			if (session.getPlanModeState()?.enabled) throw new Error(TAN_PLAN_REFUSAL);
 
 			jobId = manager.register(
 				"task",

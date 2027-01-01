@@ -415,19 +415,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
 		hostFeature: "plan-review",
 		handle: async (_command, runtime) => {
-			const { preparePlanReview } = runtime;
-			if (!preparePlanReview) return usage("Plan review is not available in this mode.", runtime);
-			let review: () => Promise<void>;
-			try {
-				review = await preparePlanReview();
-			} catch (error) {
-				return usage(errorMessage(error), runtime);
-			}
+			const { reviewPlan } = runtime;
+			if (!reviewPlan) return usage("Plan review is not available in this mode.", runtime);
 			const run = async () => {
 				try {
-					await review();
+					await reviewPlan();
 				} catch (error) {
-					await runtime.output(`Plan review failed: ${errorMessage(error)}`);
+					await runtime.output(errorMessage(error));
 				}
 			};
 			// The review waits for the user; the host's input queue must not.
