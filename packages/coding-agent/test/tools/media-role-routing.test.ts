@@ -147,6 +147,27 @@ describe("media role dispatch", () => {
 		expect(chatRole("music", "studio/audio/song").select("audio.music")?.model).toBe("studio/audio/song");
 	});
 
+	it("treats a role set to an alias of a chat role as unset, whatever the alias expands to", () => {
+		const routes = (modelRoles: Record<string, string>) => session(Settings.isolated({ modelRoles }));
+		for (const [op, role] of [
+			["video.gen", "video"],
+			["video.edit", "videoEdit"],
+			["audio.music", "music"],
+			["audio.sfx", "sfx"],
+			["mesh.gen", "mesh"],
+		] as const) {
+			for (const alias of ["@task", "@vision", "@smol", "pi/slow:high", "@helper"]) {
+				expect(routes({ [role]: alias, helper: "@smol" }).select(op)).toBeUndefined();
+			}
+			// The broken entry next to the alias is still meant for the job.
+			expect(() => routes({ [role]: "@smol, missing/model" }).select(op)).toThrow(role);
+			expect(() => routes({ [role]: "@helper", helper: "missing/model" }).select(op)).toThrow(role);
+		}
+		expect(() => routes({ video: "@videoEdit" }).select("video.gen")).toThrow(/modelRoles\.video/);
+		expect(routes({ music: "@task, studio/audio/song" }).select("audio.music")?.model).toBe("studio/audio/song");
+		expect(routes({ image: "@task" }).select("image.gen")).toBeUndefined();
+	});
+
 	it.each([false, true])("leaves catalog ids that start with the extension's name alone (schema hook: %p)", hook => {
 		const row = {
 			input: ["text" as const],

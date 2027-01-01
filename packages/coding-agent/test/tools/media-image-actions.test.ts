@@ -1596,13 +1596,16 @@ describe("media.image role-based providers", () => {
 			expect(requested).toEqual(["maker.example", "editor.example", "maker.example"]);
 		});
 
-		it.each<Record<string, string>>([{}, { imageEdit: "talker/talk" }])(
-			"edits with image when imageEdit is %p",
-			async extra => {
-				const { requested } = await hosts({ image: "maker/picture", ...extra }, ["gen"], ["edit"]);
-				expect(requested).toEqual(["maker.example", "maker.example"]);
-			},
-		);
+		it.each<Record<string, string>>([
+			{},
+			{ imageEdit: "talker/talk" },
+			{ imageEdit: "@task" },
+			{ imageEdit: "@vision", default: "talker/talk" },
+			{ imageEdit: "@smol:high" },
+		])("edits with image when imageEdit is %p", async extra => {
+			const { requested } = await hosts({ image: "maker/picture", ...extra }, ["gen"], ["edit"]);
+			expect(requested).toEqual(["maker.example", "maker.example"]);
+		});
 
 		it("needs a model only for gen when just imageEdit is set", async () => {
 			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, ["edit"]);

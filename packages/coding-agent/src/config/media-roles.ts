@@ -4,8 +4,13 @@ import { cfgRetryFallbackChains } from "../session/settings";
 import { type ExtensionTarget, extensionModelTarget } from "../tools/media/extension-definition";
 import { normalizeHostedModelId } from "../tools/media/types";
 import type { ModelRegistry } from "./model-registry";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "./model-resolver";
-import { isMediaJobRole } from "./model-roles";
+import {
+	normalizeModelPatternList,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
+	resolveModelRoleValue,
+} from "./model-resolver";
+import { CHAT_MODEL_ROLE_IDS, isMediaJobRole } from "./model-roles";
 import type { Settings } from "./settings";
 
 /** The parts of the registry that say what a selector names. */
@@ -27,8 +32,8 @@ export function jobTarget(registry: MediaRoleRegistry, id: string): ExtensionTar
 
 /**
  * Whether the user has a media job role's name for something else, such as a chat model for questions about videos:
- * each entry is a catalog model of another kind. An unknown model, a job model and a video model without a credential
- * are meant for the job, so a broken setup is not mistaken for this.
+ * each entry is a catalog model of another kind or an alias of a chat role. An unknown model, a job model and a video
+ * model without a credential are meant for the job, so a broken setup is not mistaken for this.
  */
 export function isCustomMediaRole(role: string, settings: Settings, registry: MediaRoleRegistry): boolean {
 	if (!isMediaJobRole(role) || !settings.getModelRole(role)?.trim()) return false;
@@ -48,8 +53,21 @@ function namesOtherKinds(
 	settings: Settings,
 	registry: MediaRoleRegistry,
 ): boolean {
-	const selectors = roleSelectors(role, settings);
-	return selectors.length > 0 && selectors.every(id => namesOtherKind(id, makes, settings, registry));
+	const isSibling = (alias: string) =>
+		makes === "image" ? alias === "image" || alias === "imageEdit" : isMediaJobRole(alias);
+	// Judges what the user wrote: an alias can expand to nothing, or to built-in patterns no catalog model matches.
+	const allOther = (entries: string[], seen: readonly string[]): boolean =>
+		entries.length > 0 && entries.every(entry => isOther(entry, seen));
+	const isOther = (entry: string, seen: readonly string[]): boolean => {
+		const alias = resolveExplicitModelRole(entry, settings);
+		if (alias === undefined) return namesOtherKind(entry, makes, settings, registry);
+		if (CHAT_MODEL_ROLE_IDS.some(id => id === alias)) return true;
+		if (seen.includes(alias)) return false;
+		const configured = normalizeModelPatternList(settings.getModelRole(alias));
+		return configured.length > 0 ? allOther(configured, [...seen, alias]) : !isSibling(alias);
+	};
+	const chain = cfgRetryFallbackChains.get(settings)[role];
+	return allOther([settings.getModelRole(role), chain].flatMap(normalizeModelPatternList), [role]);
 }
 
 /** Whether `id` names a known catalog model that is neither a job model nor of the kind `makes`. */

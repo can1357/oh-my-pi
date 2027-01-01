@@ -57,7 +57,7 @@ An explicit `model` wins. Otherwise the matching role can name one selector or a
 
 When no listed entry can run, `video` uses the default model of a provider the role names, `speech` and `dictation` the built-in defaults, which for `speech` include xAI. An explicit `retry.fallbackChains` list for those two roles replaces the built-in defaults. `image` tries the other image models of the catalog, whichever provider they belong to, then the hosted `fal/` default; if it lists a job model of a loaded extension or of `fal/`, it fails instead. `imageEdit` does the same and never turns to the entries of `image`. `videoEdit`, `music`, `sfx` and `mesh` fail. `/model` lists catalog models only, so set those four roles, and any extension or `fal/` job model, in `config.yml`. `referenceAudio` uses the first job model of the `speech` role that can clone a voice, else a hosted cloning model.
 
-A role that names only catalog models for other work, such as `video` set to a chat model that answers questions about videos, counts as unset here. In a mixed list those entries are skipped. An `imageEdit` like that leaves edits to `image`. So an edit uses the first of these that applies:
+A role that names only catalog models for other work, such as `video` set to a chat model that answers questions about videos, or only aliases of chat roles such as `@smol`, counts as unset here. In a mixed list those entries are skipped. An `imageEdit` like that leaves edits to `image`. So an edit uses the first of these that applies:
 
 1. The explicit `model`.
 2. The entries of `imageEdit`, then of `retry.fallbackChains.imageEdit`. When `imageEdit` is unset or names only models for other work, the same two lists of `image` instead.

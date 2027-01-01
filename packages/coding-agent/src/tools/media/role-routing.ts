@@ -136,7 +136,6 @@ export function resolveMediaRoute(
 	const catalogRole = kind === "image" || kind === "tts" || kind === "stt";
 	if (
 		catalogRole &&
-		selectors.length &&
 		!selectors.some(
 			id =>
 				jobTarget(registry, id) ||
