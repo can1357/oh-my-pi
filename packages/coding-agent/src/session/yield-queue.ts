@@ -136,6 +136,17 @@ export class YieldQueue {
 		});
 	}
 
+	/**
+	 * Non-consuming check for an entry that {@link takeIdle} would deliver, so that waits for a turn of its own. It
+	 * does not run `build`, so a batch that its dispatcher's `build` skips still counts.
+	 */
+	hasIdleDeliverable(): boolean {
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (!dispatcher.skipIdleFlush && this.hasDeliverable(kind)) return true;
+		}
+		return false;
+	}
+
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {

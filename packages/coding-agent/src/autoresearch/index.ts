@@ -251,7 +251,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		dashboard.updateWidget(ctx, runtime);
 		dashboard.requestRender();
 		if (!runtime.autoresearchMode) return;
-		if (ctx.hasPendingMessages()) {
+		if (ctx.hasQueuedMessages()) {
 			runtime.autoResumeArmed = false;
 			return;
 		}

@@ -15,9 +15,7 @@ So this file documents the legacy hook subsystem implementation itself (types/lo
 
 A discovered factory receives `ExtensionAPI`/`ExtensionContext` in normal
 sessions, not an instance of `HookAPI`/`HookContext`. Shared `pi.on(...)`
-handlers work, but legacy-only context names are not shimmed: for example,
-use `ctx.hasPendingMessages()` in extensions rather than the legacy
-`ctx.hasQueuedMessages()`. Prefer [Extensions](./extensions.md) for new runtime
+handlers work, but legacy-only context names are not shimmed. Prefer [Extensions](./extensions.md) for new runtime
 integrations. The runner/wrapper behavior below is specifically the legacy
 library path unless stated otherwise.
 

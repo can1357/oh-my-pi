@@ -45,7 +45,7 @@ The loop runs on while something arms it, so it ends whenever nothing does. Thre
 
 | Precedence | Condition | Terminal? |
 | ---------- | --------- | --------- |
-| 1 | **Pending user input.** `agent_end` checks `ctx.hasPendingMessages()` before anything else and returns without re-prompting. | **No** |
+| 1 | **Pending user input.** `agent_end` checks `ctx.hasQueuedMessages()` before anything else and returns without re-prompting. | **No** |
 | 2 | **Iteration cap reached** for the current segment, checked in `log_experiment` after the run is recorded. | Yes, until re-enabled |
 | 3 | **Explicit `off` or `clear`.** | Yes |
 

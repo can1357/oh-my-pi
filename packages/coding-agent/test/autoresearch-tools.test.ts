@@ -1,7 +1,8 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type TextContent, type UserContentBlock, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { createAutoresearchExtension } from "@oh-my-pi/pi-coding-agent/autoresearch";
 import { createSessionRuntime } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
 import { closeAllAutoresearchStorages, openAutoresearchStorage } from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
 import { createInitExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/init-experiment";
@@ -10,10 +11,13 @@ import { createRunExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/
 import { createUpdateNotesTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/update-notes";
 import type { LogDetails, RunDetails } from "@oh-my-pi/pi-coding-agent/autoresearch/tool-details";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { type ReadonlySessionManager, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+import { createExtensionSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 function text(content: ReadonlyArray<UserContentBlock>): string {
 	const block = content.find((c): c is TextContent => c.type === "text");
@@ -132,6 +136,53 @@ function tools(dir: string) {
 		},
 	};
 }
+
+describe("the experiment loop at agent_end", () => {
+	afterEach(disposeTestSessions);
+
+	// If this regresses, a background result that waits for its turn ends the loop as if the user had written.
+	it.each([
+		["goes on beside a background result that waits for its turn", false, ["autoresearch-resume"]],
+		["gives way to queued input", true, []],
+	] as const)("%s", async (_name, queued, sent) => {
+		const dir = await repo("branch");
+		const loop = tools(dir);
+		await loop.init({ name: "speed", goal: "make x fast", primary_metric: "m", scope_paths: ["src"] });
+		await loop.seedRun();
+		const sessionManager = SessionManager.inMemory(dir);
+		sessionManager.appendCustomEntry("autoresearch-control", { mode: "on", goal: "make x fast" });
+		const { session } = await createExtensionSession(createAutoresearchExtension, {
+			sessionManager,
+			mock: { handler: () => ({ content: ["next experiment"] }) },
+		});
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const runner = session.extensionRunner!;
+		await runner.emit({ type: "session_start" });
+
+		// A background result waits for the turn the idle flush starts; queued input may wait beside it.
+		const result = (): CustomMessage => ({
+			role: "custom",
+			customType: "background-result",
+			content: "built",
+			display: false,
+			timestamp: Date.now(),
+		});
+		session.yieldQueue.register("background-result", { build: result });
+		session.yieldQueue.enqueue("background-result", {});
+		if (queued) session.agent.followUp({ role: "user", content: "stop there", timestamp: Date.now() });
+		expect({ pending: session.hasPendingMessages, queued: session.queuedMessageCount > 0 }).toEqual({
+			pending: true,
+			queued,
+		});
+
+		const sends = spyOn(session, "sendCustomMessage").mockResolvedValue(false);
+		await runner.emit({ type: "agent_end", messages: [] });
+		expect(sends.mock.calls.map(([message]) => (typeof message === "string" ? message : message.customType))).toEqual(
+			[...sent],
+		);
+		await session.waitForIdle();
+	});
+});
 
 describe("init_experiment", () => {
 	it("opens a new session and persists scope and metric metadata", async () => {

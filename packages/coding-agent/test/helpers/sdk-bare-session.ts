@@ -40,6 +40,7 @@ export const noopContextActions = (): ExtensionContextActions => ({
 	isIdle: () => true,
 	abort: () => {},
 	hasPendingMessages: () => false,
+	hasQueuedMessages: () => false,
 	shutdown: () => {},
 	getContextUsage: () => undefined,
 	compact: async () => {},
