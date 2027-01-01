@@ -1,3 +1,4 @@
+import { compareVersions } from "@oh-my-pi/pi-utils";
 import {
 	type Cell,
 	cellStatus,
@@ -502,6 +503,259 @@ const SEQUENCE_LABEL =
 	/^(?:(?:run|day|week|month|iter(?:ation)?|round|step|phase|epoch|v|version|n\s*=|wave|attempt|pass|batch)\s*\d+(?:\.\d+)*|q[1-4]|#\s*\d{1,2})\b/i;
 
 const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
+
+/** An English month's name or abbreviation (`Mar`, `March`, `Sept`), not a word it starts (`Market`). */
+const MONTH_NAME = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b`;
+
+/** Headers naming a month step, which {@link stepPosition} can place; {@link MONTH} also takes `Juni` and `Market`. */
+const MONTH_STEP = new RegExp(`^${MONTH_NAME}`, "i");
+
+/** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
+const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
+
+/** A year written before the quarter, half or month it places (`2026 Q1`, `FY26 H2`, `2026 Jan`). */
+const YEAR_FIRST = new RegExp(
+	`^(?:(?:fy\\s?)?(?:19|20)\\d\\d|fy\\s?\\d\\d)[\\s/-]+(?=(?:q[1-4]|h[12])\\b|${MONTH_NAME})`,
+	"i",
+);
+
+/**
+ * The kind of step `header` names, when it names one: `month`, `quarter`, `date`, `half`, `year` or a run word
+ * (`run`, `day`, `#`). Columns of one kind are an axis; `2025` beside `Q1 2026` is a year beside its quarters.
+ */
+function stepKind(header: string): string | undefined {
+	const step = header.replace(YEAR_FIRST, "");
+	if (MONTH_STEP.test(step)) return "month";
+	const sequence = SEQUENCE_LABEL.exec(step)?.[0];
+	if (sequence) return /^q/i.test(sequence) ? "quarter" : sequence.replace(/[\d.\s]+/g, "").toLowerCase();
+	if (parseCell(header).kind === "date") return "date";
+	const period = PERIOD_HEADER.exec(step)?.[0];
+	if (period) return /^h/i.test(period) ? "half" : "year";
+	return undefined;
+}
+
+/**
+ * A month step's name and the day after it, when it writes one (`Jan 3` in `Jan 3 2026`, `Jan 5` in `Jan 5 month to
+ * date`), not a number that sizes a window (the `7` of `Jan 7-day` or `Jan 7 day`).
+ */
+const MONTH_DAY =
+	/^[a-z]+\.?(?:\s+(\d{1,2})\b(?!\p{Pd}\p{L}|[\s\p{Pd}]*(?:second|minute|hour|day|week|month|year)s?\b(?![\s\p{Pd}]+(?:to|over)\b)))?/iu;
+
+/**
+ * {@link MONTH_DAY} for a run that writes each month once: text after the number could make it a window's size (`Jan 7
+ * sessions | Feb 14 sessions`), so it is a day only at the header's end or before a year (`Jan 31, 2026 Revenue`).
+ */
+const LONE_MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})(?=\s*$|[\s,]+(?:19|20)\d\d\b))?/i;
+
+/** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
+const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
+
+const STEP_YEARS = new RegExp(STEP_YEAR.source, "gi");
+
+/** A word of date or time text besides a month's name: digits and their separators, a weekday, `am`/`pm`, a zone. */
+const DATE_WORD = /^(?:[\d:.,/+-]+|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?|[ap]\.?m\.?|utc|gmt|z)$/i;
+
+const MONTH_WORD = new RegExp(`^${MONTH_NAME}\\.?,?$`, "i");
+
+/**
+ * The longest leading words of a date `header` that read as a date (`2026-01-02 18:00` in `2026-01-02 18:00 Revenue`).
+ * Only date and time words count: `Date.parse` reads a measure as more of the date (`Margin` as March, `(Revenue)` as a
+ * comment), so a header's date ends at its first other word, and a month name only names the month of a date that
+ * has written none.
+ */
+function leadingDate(header: string): string | undefined {
+	const words = header.trim().split(/\s+/);
+	let end = 0;
+	let month = /^\d{4}-\d{2}/.test(words[0] ?? "");
+	for (const word of words) {
+		if (MONTH_WORD.test(word) && !month) month = true;
+		else if (!DATE_WORD.test(word)) break;
+		end++;
+	}
+	for (; end > 0; end--) {
+		const date = words.slice(0, end).join(" ");
+		if (Number.isFinite(Date.parse(date))) return date;
+	}
+	return undefined;
+}
+
+/**
+ * What a step header of `kind` ({@link stepKind}) measures besides its step and year: `revenue` in `Q1 2026 Revenue`
+ * or `2026 Q1 Revenue`, `7 day retention` in `Q1 7-day retention`; empty for a bare step (`Q1 2026`). Only a word in
+ * lower or title case is folded to lower case: any other case is a unit's (`Mb/s` is not `MB/s`) and stays as written.
+ */
+function stepMeasure(header: string, kind: string, monthDay: RegExp): string {
+	const step = header.replace(YEAR_FIRST, "");
+	const lead =
+		kind === "date"
+			? leadingDate(step)
+			: (kind === "month" ? monthDay : kind === "half" || kind === "year" ? PERIOD_HEADER : SEQUENCE_LABEL).exec(
+					step,
+				)?.[0];
+	return step
+		.slice(lead?.length ?? 0)
+		.replace(STEP_YEARS, " ")
+		.split(/[\s/,.:–-]+/)
+		.filter(Boolean)
+		.map(word => (/^\p{Lu}?[^\p{Lu}]*$/u.test(word) ? word.toLowerCase() : word))
+		.join(" ");
+}
+
+/**
+ * Where a header of step `kind` ({@link stepKind}) falls: its month as the calendar day it writes (the first of the
+ * month when it writes none) in the year it writes (`Jan 31 | Feb 1` one day apart, like `Jan 30 | Jan 31`), else
+ * in a leap year when `leap` and a common year otherwise; its quarter or half as a month of the year it writes
+ * (`Q1 2026` after `Q4 2025`); its date and time, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
+ * its run's number (a version too past two parts, `Phase 1.1.2`); undefined when it writes nothing to place it by.
+ */
+function stepPosition(header: string, kind: string, leap: boolean, monthDay: RegExp): number | string | undefined {
+	if (kind === "date") {
+		const date = leadingDate(header);
+		return date === undefined ? undefined : Date.parse(date);
+	}
+	if (kind === "v" || kind === "version") return /\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?/i.exec(header)?.[0];
+	const written = STEP_YEAR.exec(header);
+	const year = written ? Number(written[1] ?? `20${written[2]}`) : undefined;
+	if (kind === "year") return year;
+	const step = header.replace(YEAR_FIRST, "");
+	if (kind === "month")
+		return (
+			Date.UTC(
+				year ?? (leap ? 2000 : 2001),
+				"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(step.slice(0, 3).toLowerCase()) / 3,
+				Number(monthDay.exec(step)?.[1] ?? 1),
+			) / CALENDAR_DAY_MS
+		);
+	// Both read `Q3`/`H2` at the start of the step (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
+	if (kind === "quarter" || kind === "half")
+		return 12 * (year ?? 0) + (kind === "quarter" ? 3 : 6) * (Number(step[1]) - 1);
+	// A run's number counts within the year the header writes besides it (`Week 2 2026`, not the `2000` of `N=2000`),
+	// so that year places it first: steps of two years stay in order, and a run crossing a year draws an uneven gap
+	// rather than a false neighbor.
+	const label = SEQUENCE_LABEL.exec(step)?.[0];
+	const run = label && /\d+(?:\.\d+)*/.exec(label)?.[0];
+	if (!run) return undefined;
+	const besides = STEP_YEAR.exec(step.slice(label.length));
+	const runYear = besides ? Number(besides[1] ?? `20${besides[2]}`) : 0;
+	return run.split(".").length > 2 ? `${runYear}.${run}` : 1000 * runYear + Number(run);
+}
+
+/** How step position `a` ({@link stepPosition}) falls against `b`: negative before it, positive after it. */
+function stepOrder(a: number | string, b: number | string): number {
+	return typeof a === "string" ? compareVersions(a, String(b)) : a - Number(b);
+}
+
+/**
+ * The measures when they are all step columns ({@link stepKind}) of one quantity: {@link MIN_LINE_ROWS} or more (a
+ * line through the columns needs as many points as one down the rows) naming one measure (`Q1 Revenue | Q2
+ * Revenue`, not `Q1 Revenue | Q1 Profit`) by steps of one kind in time order (`Q1 2026 | Q2 2026`, not
+ * `2025 | Q1 2026` or `Q1 2025 | Q1 2026 | Q2 2025`) in one unit throughout (`MB/s` in every cell: rates are not
+ * converted), with no `a → b` cells, beside 2 to {@link MAX_LINES} `rows` that share one scale (typical sizes
+ * within {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
+ * undefined otherwise. A step of the run among `columns` left out between the measures (`Mar` with every cell
+ * blank) is a gap the lines would bridge, so it keeps the table's other charts too. A measure beside the steps
+ * (`Average latency`) keeps the table's other charts: `measures` come with real aggregates of the steps already
+ * dropped.
+ */
+function stepRun(
+	measures: readonly TableColumn[],
+	rows: readonly number[],
+	columns: readonly TableColumn[],
+): readonly TableColumn[] | undefined {
+	const first = measures[0];
+	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
+	const kind = stepKind(first.header);
+	if (kind === undefined) return undefined;
+	const months = new Set(measures.map(column => column.header.replace(YEAR_FIRST, "").slice(0, 3).toLowerCase()));
+	const monthDay = months.size === measures.length ? LONE_MONTH_DAY : MONTH_DAY;
+	const measure = stepMeasure(first.header, kind, monthDay);
+	const ofRun = (column: TableColumn) =>
+		stepKind(column.header) === kind && stepMeasure(column.header, kind, monthDay) === measure;
+	const last = measures.at(-1)!.index;
+	const run =
+		measures.every(
+			column =>
+				ofRun(column) &&
+				!column.mixed &&
+				column.arrowShare === 0 &&
+				column.dim === first.dim &&
+				column.unit === first.unit,
+		) &&
+		!columns.some(
+			column =>
+				column.index > first.index &&
+				column.index < last &&
+				ofRun(column) &&
+				!measures.some(step => step.index === column.index),
+		);
+	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order, and a step
+	// with no position cannot show it is in order. Months, quarters or halves that write no year may wrap once into
+	// the next (`Nov | Dec | Jan | Feb`), around a year of 12 months or of 365 days (366 when the run writes `Feb 29`,
+	// so `Feb 28 | Mar 1` is one day apart unless it leaves that day out).
+	const yearless =
+		(kind === "month" || kind === "quarter" || kind === "half") &&
+		!measures.some(column => STEP_YEAR.test(column.header));
+	const leap = kind === "month" && measures.some(column => /^feb(?:ruary)?\.?\s+29\b/i.test(column.header));
+	const cycle = kind !== "month" ? 12 : leap ? 366 : 365;
+	const positions = measures.map(column => stepPosition(column.header, kind, leap, monthDay));
+	const placed = positions.filter(position => position !== undefined);
+	// A step level with the one before it, or that cannot be compared with it, is not after it.
+	const backs = placed.filter((position, at) => at > 0 && !(stepOrder(position, placed[at - 1]!) > 0)).length;
+	const forward =
+		placed.length === positions.length &&
+		(backs === 0 || (yearless && backs === 1 && stepOrder(placed.at(-1)!, placed[0]!) <= 0));
+	// The lines space their steps evenly, so the steps must be: `2020 | 2021 | 2030 | 2031` would draw a steady rise
+	// as a surge. Calendar months and dates vary a little (28 to 31 days), so gaps within a quarter of each other
+	// pass; versions have no distance between them.
+	const gaps: number[] = [];
+	for (let at = 1; at < placed.length; at++) {
+		const from = placed[at - 1];
+		const to = placed[at];
+		if (typeof from === "number" && typeof to === "number")
+			gaps.push(yearless ? (to - from + cycle) % cycle : to - from);
+	}
+	const even = gaps.length === 0 || Math.max(...gaps) <= 1.25 * Math.min(...gaps);
+	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, none without
+	// a number beside it (a lone sample between blanks is a dot a long line may not draw), and every cell blank or a
+	// plain number in the run's unit. A status word (`TIMEOUT`), an `a–b` interval, a `± error`, a bound (`<140`)
+	// or a note beside the number would vanish from the line, where the table's other charts show them.
+	const whole = rows.every(row => {
+		const cells = measures.map(column => column.cells[row]);
+		return (
+			cells.filter(isNumber).length >= 2 &&
+			cells.every((cell, at) => !isNumber(cell) || isNumber(cells[at - 1]) || isNumber(cells[at + 1])) &&
+			cells.every(
+				cell =>
+					!cell ||
+					cell.kind === "missing" ||
+					(isNumber(cell) && cell.fit === "pure" && !cell.approx && sameChartUnit(cell, first)),
+			)
+		);
+	});
+	return run && forward && even && whole && rowsShareScale(measures, rows) ? measures : undefined;
+}
+
+/**
+ * Whether the typical sizes of `rows` over `columns` stay within {@link QUANTITY_SPREAD}× of each other. A row's typical
+ * size is the median of its nonzero numbers without their signs: `-4500` is as far from `42` as `4500` is. A row of
+ * zeros fits any scale.
+ */
+function rowsShareScale(columns: readonly TableColumn[], rows: readonly number[]): boolean {
+	let least = Number.POSITIVE_INFINITY;
+	let most = 0;
+	for (const row of rows) {
+		const sizes: number[] = [];
+		for (const column of columns) {
+			const cell = column.cells[row];
+			if (isNumber(cell) && cell.value !== 0) sizes.push(Math.abs(cell.value));
+		}
+		if (sizes.length === 0) continue;
+		const typical = sizes.sort((a, b) => a - b)[sizes.length >> 1]!;
+		least = Math.min(least, typical);
+		most = Math.max(most, typical);
+	}
+	return most < QUANTITY_SPREAD * least;
+}
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
 const SERIES_COLORS = 6;
@@ -1039,6 +1293,14 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		if (before && after) return plan("paired", [before, after]);
 	}
 	if (rows.length === 2 && measures.length === 1) return undefined;
+	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
+	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
+	// own, where a heatmap's one hue or bars grouped by step hid each row's trend. Rows a status column badges
+	// (`PASS`/`FAIL`), a focused row (`**North**`) or a `Total` row sums keep a chart of the rows, where the badges,
+	// the highlight and the total have a place.
+	const steps = label && !order && table.totals.length === 0 ? stepRun(measures, rows, table.columns) : undefined;
+	const line = steps && plan("line", steps, true);
+	if (line && guessStatus(table, line) === undefined && guessFocus(table, label).length === 0) return line;
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
@@ -1754,7 +2016,8 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
-	// the columns are the ordered steps (`Jul | Aug | Sep` beside metric rows), each row is a panel across them.
+	// the columns are the ordered steps (`Jul | Aug | Sep` beside named rows), each row is a line through them when
+	// a few rows share one scale ({@link stepRun}), else a panel across them.
 	// Fewer than {@link MIN_LINE_ROWS} ordered rows draw a bend the table already states.
 	const ordered = (plan.kind === "line" || plan.kind === "scatter") && orderedRows(table, label);
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;
@@ -1762,9 +2025,15 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		if (ordered) return undefined;
 		const across = plan.series.every(index => {
 			const header = table.columns[index]?.header ?? "";
-			return parseCell(header).kind === "date" || MONTH.test(header) || SEQUENCE_LABEL.test(header);
+			return stepKind(header) !== undefined || MONTH.test(header);
 		});
-		return buildChart(table, across ? { ...plan, kind: "multiples", transpose: true } : { ...plan, kind: "grouped" });
+		if (!across) return buildChart(table, { ...plan, kind: "grouped" });
+		const steps = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
+		return buildChart(table, {
+			...plan,
+			kind: stepRun(steps, table.rows, table.columns) ? "line" : "multiples",
+			transpose: true,
+		});
 	}
 	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
 	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;
@@ -1939,7 +2208,12 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const intervals = plan.transpose ? undefined : foldEstimate(series);
 	const lead = intervals?.series[0];
 	let estimate: ChartSeries | undefined;
-	let kind = plan.transpose && plan.kind !== "stat" ? "multiples" : fitKind(plan.kind, series, x !== undefined);
+	// A transposed table's rows are panels of their own, except a transposed line's: rows of one scale through
+	// ordered steps ({@link stepRun}), drawn on a shared axis.
+	let kind =
+		plan.transpose && plan.kind !== "stat" && plan.kind !== "line"
+			? "multiples"
+			: fitKind(plan.kind, series, x !== undefined);
 	// Values mostly written `a–b` draw as intervals whatever bars, dumbbell or dots were asked for; panels
 	// of several quantities stay panels unless a range chart was asked for.
 	if (
@@ -3742,7 +4016,8 @@ function chartFacts(spec: ChartSpec): Fact[] {
 		for (const entry of series.slice(0, TAKEAWAY_SERIES)) {
 			const present = entry.points.flatMap((point, at) => (point ? [{ at, point }] : []));
 			const [first, last] = [present[0], present.at(-1)];
-			if (!first || !last || first === last || first.point.value <= 0) continue;
+			// A factor only reads between endpoints of one sign: `$120 → -$120` is no "-1× less".
+			if (!first || !last || first === last || first.point.value <= 0 || last.point.value < 0) continue;
 			const factor = last.point.value / first.point.value;
 			facts.push({
 				key: `trend:${entry.name}`,
