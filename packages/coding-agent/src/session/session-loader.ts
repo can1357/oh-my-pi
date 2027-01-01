@@ -739,10 +739,23 @@ function repairSplitRetainedText(entry: FileEntry): void {
 	}
 }
 
-/** Repair compaction state that older versions persisted in a form providers reject. */
-function repairCompactionState(entry: FileEntry): void {
+/**
+ * Older persistence versions truncated oversized media of `@` mentions in place.
+ * Drop it so the provider does not reject every later turn; the mention's text stays.
+ */
+function dropTruncatedMentionMedia(entry: FileEntry): void {
+	if (entry.type !== "message" || entry.message.role !== "fileMention") return;
+	for (const file of entry.message.files) {
+		if (isPersistenceTruncatedString(file.image?.data)) delete file.image;
+		if (isPersistenceTruncatedString(file.audio?.data)) delete file.audio;
+	}
+}
+
+/** Repair state that older versions persisted in a form providers reject. */
+function repairLegacyState(entry: FileEntry): void {
 	repairTruncatedSnapcompactFrames(entry);
 	repairSplitRetainedText(entry);
+	dropTruncatedMentionMedia(entry);
 }
 
 function blobRefSites(values: readonly unknown[]): BlobRefSite[] {
@@ -782,10 +795,10 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 	);
 }
 
-/** The non-header entries, with legacy compaction state repaired before their blobs resolve. */
+/** The non-header entries, with legacy state repaired before their blobs resolve. */
 function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	const sessionEntries = entries.filter(entry => entry.type !== "session");
-	for (const entry of sessionEntries) repairCompactionState(entry);
+	for (const entry of sessionEntries) repairLegacyState(entry);
 	return sessionEntries;
 }
 
@@ -855,11 +868,11 @@ export async function loadSessionTranscriptReadOnly(
 	return buildSessionContext(sessionEntries, undefined, undefined, { transcript: true }).messages;
 }
 
-/** A session file's entries, migrated to the current version, legacy compaction state repaired. */
+/** A session file's entries, migrated to the current version, legacy state repaired. */
 async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
-	for (const entry of entries) repairCompactionState(entry);
+	for (const entry of entries) repairLegacyState(entry);
 	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }
