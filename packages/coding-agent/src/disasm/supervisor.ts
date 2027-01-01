@@ -56,6 +56,8 @@ export interface DatabaseInfo {
 	format: string;
 	arch: string;
 	bitness: number;
+	/** Older Binary Ninja workers silently wrote two comments at an entry. */
+	scopedComments?: boolean;
 }
 
 /** Per-request cancellation and deadline; either one interrupts a running request. */
@@ -400,6 +402,7 @@ export class DisasmWorker {
 	#markOpen(opened: OpenResult): void {
 		this.#idbPath = opened.idb;
 		this.#info = { module: opened.module, format: opened.format, arch: opened.arch, bitness: opened.bitness };
+		if (opened.scopedComments) this.#info.scopedComments = true;
 		this.#opened = true;
 		this.#scheduleAutosave();
 	}

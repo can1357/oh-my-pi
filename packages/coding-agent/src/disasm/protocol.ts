@@ -112,7 +112,13 @@ export function parseHostResponse(line: string): HostResponse {
 
 const sliceSchema = type({ arch: "string", cpuType: "number", offset: "number", size: "number" });
 const fatSchema = type({ slice: sliceSchema, slices: sliceSchema.array() });
-const infoSchema = type({ module: "string", format: "string", arch: "string", bitness: "number" });
+const infoSchema = type({
+	module: "string",
+	format: "string",
+	arch: "string",
+	bitness: "number",
+	"scopedComments?": "boolean",
+});
 
 const hostStatusSchema = type({
 	id: "string",

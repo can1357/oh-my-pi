@@ -46,7 +46,7 @@
 			return this.#run("rename", { target, name });
 		}
 		async comment(target, text, settings = {}) {
-			return this.#run("comment", { target, text, ...options(settings, ["repeatable"]) });
+			return this.#run("comment", { target, text, ...options(settings, ["repeatable", "scope"]) });
 		}
 		async setType(target, decl) {
 			return this.#run("set_type", { target, decl });
