@@ -3956,6 +3956,12 @@ pub struct SessionEntries {
 	pub entries: Vec<Map<String, Value>>,
 	#[serde(rename = "leafId", deserialize_with = "Deserialize::deserialize")]
 	pub leaf_id: Option<String>,
+	/// Older entries remain before this page; set only on paged reads.
+	#[serde(rename = "hasMore", default, skip_serializing_if = "Option::is_none")]
+	pub has_more: Option<bool>,
+	/// The page's only entry was too large for one response, so its content was cut.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub truncated: Option<bool>,
 }
 
 /// Raw session tree roots.
@@ -6045,6 +6051,10 @@ pub struct GetAvailableCommandsResult {
 pub struct GetEntriesParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7394,11 +7404,15 @@ impl Command for GetAvailableCommandsCommand {
 	}
 }
 
-/// Read the append-history; with `since`, only entries strictly after that durable entry id.
+/// Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetEntriesCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
 }
 
 impl Command for GetEntriesCommand {

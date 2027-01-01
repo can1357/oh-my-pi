@@ -242,7 +242,7 @@
 			},
 			{
 				"name": "get_entries",
-				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id.",
+				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.",
 				"params": "GetEntriesParams",
 				"result": "SessionEntries",
 				"nullable": false,
@@ -4107,6 +4107,14 @@
 							"type": "null"
 						}
 					]
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "Older entries remain before this page; set only on paged reads."
+				},
+				"truncated": {
+					"type": "boolean",
+					"description": "The page's only entry was too large for one response, so its content was cut."
 				}
 			},
 			"required": [
@@ -7498,6 +7506,12 @@
 			"properties": {
 				"since": {
 					"type": "string"
+				},
+				"before": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
 				}
 			}
 		},

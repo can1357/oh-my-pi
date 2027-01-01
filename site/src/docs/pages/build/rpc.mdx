@@ -430,7 +430,7 @@ Commands run one at a time in the order received, with four exceptions that run 
 | `set_session_name` | `name` | None |
 | `get_messages` | None | `messages` |
 | `get_messages_page` | `cursor?`, `limit?` | `messages`, `nextCursor?`, `totalMessages` |
-| `get_entries` | `since?` | `entries`, `leafId` |
+| `get_entries` | `since?`, `before?`, `limit?` | `entries`, `leafId`, `hasMore?`, `truncated?` |
 | `get_tree` | None | `tree`, `leafId` |
 | `get_branch_messages` | None | `messages` |
 | `get_last_assistant_text` | None | `text` |

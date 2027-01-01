@@ -521,7 +521,12 @@ export const stateDefs = {
 		source: "SlashCommandSource",
 	},
 	SessionEntries: doc(
-		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },
+		{
+			entries: `${JSON_OBJECT}[]`,
+			leafId: "string | null",
+			"hasMore?": doc("boolean", "Older entries remain before this page; set only on paged reads."),
+			"truncated?": doc("boolean", "The page's only entry was too large for one response, so its content was cut."),
+		},
 		"OMP-native session entries in append order.",
 	),
 	SessionTree: doc({ tree: `${JSON_OBJECT}[]`, leafId: "string | null" }, "Raw session tree roots."),

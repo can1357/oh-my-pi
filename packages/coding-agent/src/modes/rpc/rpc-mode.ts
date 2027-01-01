@@ -94,7 +94,7 @@ import { isDictationAvailable } from "../../stt/stt-controller";
 import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
-import { selectRpcEntries } from "./rpc-compat";
+import { RpcEntriesCursorError, selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import {
 	formatPersistenceDurabilityFailure,
@@ -2989,18 +2989,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
+				const envelope = success(id, "get_entries", {
+					entries: [],
+					leafId: session.sessionManager.getLeafId(),
+					hasMore: false,
+					truncated: false,
+				});
 				try {
 					return success(
 						id,
 						"get_entries",
 						selectRpcEntries(
-							session.sessionManager.getEntries(),
-							session.sessionManager.getLeafId(),
-							command.since,
+							session.sessionManager,
+							command,
+							frameEncoder.maxIntactFrameBytes - encodedBytes(envelope),
 						),
 					);
 				} catch (err) {
-					return error(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
+					return error(
+						id,
+						"get_entries",
+						err instanceof Error ? err.message : String(err),
+						err instanceof RpcEntriesCursorError ? err.code : undefined,
+					);
 				}
 			}
 
