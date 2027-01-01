@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.2] - 2027-01-01
+
 ### Fixed
 
 - Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
