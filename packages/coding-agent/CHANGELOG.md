@@ -6,6 +6,7 @@
 
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Streaming SVG figures, ask previews, replaced embeds, closed forms and closed image views (reads, shell results, messages, gallery thumbnails and draft attachments) no longer leave their drawn pictures in memory, while open views keep theirs even under cache pressure ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.2] - 2027-01-01
 
@@ -43,7 +44,6 @@
 - `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).
 - In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
-- Streaming SVG figures, ask previews, replaced embeds, closed forms and closed image views (reads, shell results, messages, gallery thumbnails and draft attachments) no longer leave their drawn pictures in memory, while open views keep theirs even under cache pressure ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat))
 - In a focused subagent view, sending a message or file path that starts with `/` (such as `/src/widget.c:12-34`) now reaches the subagent instead of being blocked as a main-session-only command; registered slash commands and `!`/`$` commands stay gated to the main session ([#25259](https://github.com/can1357/oh-my-pi/pull/25259) by [@eggpeat](https://github.com/eggpeat)).
 - In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - In ACP, your own `/loop`, `/goal` and `/guided-goal` commands now run instead of being blocked by built-in commands that ACP does not support ([#25247](https://github.com/can1357/oh-my-pi/pull/25247)).
