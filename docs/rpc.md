@@ -32,7 +32,7 @@ Behavior notes:
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
 - Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
-- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
+- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained (a `/reload` still waiting for the turn to end is dropped, and a project move that holds the session gets 60 seconds to finish; after that, omp sends an error `notice` and exits with code `1`), the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
 ## Transport and Framing
@@ -154,10 +154,11 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_state" }`
 - `{ id?, type: "set_fast_mode", enabled: boolean }`
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
+- `{ id?, type: "set_paused", paused: boolean }`
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
-- `{ id?, type: "get_entries", since?: string }`
+- `{ id?, type: "get_entries", since?: string, before?: string, limit?: number }`
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
 - `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`
@@ -220,6 +221,24 @@ effective mode after applying the override:
 
 The TypeScript client exposes `setCacheWarming(mode): Promise<CacheWarmingMode>`.
 
+### Sleep prevention
+
+- `{ id?, type: "set_sleep_prevention", mode: "off" | "idle" | "display" | "system" }` → `data: { mode }`
+
+Sets `power.sleepPrevention` for this omp process without writing `config.yml`. The
+mode stays after `new_session` and `switch_session`, until omp exits. omp keeps the
+machine it runs on awake only while a turn runs. A change during a turn applies to
+the session before the reply; subagents running in a worker apply it when they
+receive it, which can be after the reply. Invalid modes return the usual
+`success: false` response.
+
+`sleepPrevention` in `get_state` reports the configured mode, so a client that
+switches it off can later restore the mode it had. It does not confirm that the
+operating system is being kept awake: no turn may be running, or the system may not
+support it, for example Linux without a system D-Bus.
+
+The TypeScript client exposes `setSleepPrevention(mode): Promise<SleepPreventionMode>`.
+
 ### Retry
 
 - `{ id?, type: "set_auto_retry", enabled: boolean }`
@@ -250,7 +269,10 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window, by the categories of the `/context` panel in display order. Category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when compaction is off; `compactionBoundaries` in `get_state` says whether a compaction would run. Counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
+- `{ id?, type: "get_forge_items", query?: string, state?: "open" | "all", limit?: number }` → `data: { forge: "github" | "gitlab", repo, items: { kind: "pr" | "mr" | "issue", number, title, state: "open" | "closed" | "merged", isDraft, author?, updatedAt, url }[] }`: issues and pull (or merge) requests of the session's repository, see [Forge items](#forge-items)
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
+- `{ id?, type: "get_local_files" }` → `data: { files: { name, url, size, mtimeMs }[] }`: the session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included; empty when there are none. Symlinks are left out.
+- `{ id?, type: "resolve_local_file", target: string }` → `data: { path: string }`: the real path of one `local://` file, to open it as `/local <name>` does. `target` is a `url` from `get_local_files`, a `local://` address, or a name as the user typed it. Call it when opening the file: the list can be out of date by then. Fails when the file is missing, is a folder, or is outside the session's `local://` folder, also through a symlink inside it. When that folder is itself a symlink, its target counts as the folder, as for every `local://` read. Never creates anything.
 - `{ id?, type: "export_html", outputPath?: string }`
 - `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
 - `{ id?, type: "branch", entryId: string }`
@@ -262,6 +284,26 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_last_assistant_text" }`
 - `{ id?, type: "set_session_name", name: string }`
 - `{ id?, type: "handoff", customInstructions?: string, local?: boolean }`
+
+#### Forge items
+
+`get_forge_items` lists live through `gh`, or through `glab` when no remote is on a GitHub host, and records nothing in the session. It returns `open` items by default, at most `limit` (1 to 1000, default 50) of each kind, newest update first. Without a `query`, when a kind has more than `limit`, GitHub keeps the newest created and GitLab the newest updated. `query` searches with the forge's own syntax; to find closed items with it, also pass `state: "all"`. A kind the repository has turned off is left out.
+
+`repo` is in the form omp's addresses take: `pr://<repo>/<number>` and `issue://<repo>/<number>` on GitHub, `mr://<repo>/<number>` on GitLab. GitLab issues have no such address, so use their `url`.
+
+When there is nothing to list from, the error has one of these codes, and its message says what to do:
+
+| `code`          | Meaning                                                           |
+| --------------- | ----------------------------------------------------------------- |
+| `no_repository` | No Git repository with a remote on a host that `gh` or `glab` knows |
+| `cli_missing`   | `gh` or `glab` is not installed, and the other cannot list the repository |
+| `signed_out`    | The CLI for the repository is not signed in                       |
+
+A signed-out `gh` gives `signed_out` only when a remote is on `github.com`. On another host, such as GitHub Enterprise, `gh` does not say whether the repository is on GitHub, so the code is `no_repository` or `cli_missing` and the message includes the sign-in advice.
+
+The command runs concurrently like `bash`, so the server keeps reading other commands while it waits for the forge.
+
+#### Session commands
 
 The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
 
@@ -517,6 +559,19 @@ Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
 switched, forked or reopened session starts outside it.
 
+Prompting `/plan-review` asks again for the approval of the newest plan of the
+session, with the same [approval select](#extension-ui-sub-protocol) as the
+agent's `propose`. Approving it leaves plan mode and starts a turn that carries
+out the plan; any other answer keeps plan mode on and starts nothing. If that
+turn cannot start, a `notice` with `source: "plan"` says why, and the next prompt
+carries the plan. The `/plan-review` prompt
+returns at once. A turn that starts before the answer, `abort`, `/plan off` or a
+session change closes the review without approving. A turn that starts after an
+approval keeps running, and the plan's turn follows it. `/plan-review` is refused,
+with the reason as `command_output`, while plan mode is off, without a plan,
+while the agent is working, while a review is already open, and for a `--no-ui`
+host.
+
 Prompting `/goal <objective>` creates a goal and runs the objective as the
 goal's first turn; `/goal set <objective>` replaces the active goal the same
 way. `/goal show`, `pause`, `resume`, `drop` and `budget <N|off>` manage the
@@ -550,7 +605,7 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
-`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
+`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `reviewing` is `true` while a review is queued or running, including the wait before a retry, and `false` once the advisor runs out of quota or stops after errors, even with reviews left; `status: "running"` alone only means the advisor can review. `advisor_reviewing_changed` reports each change. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
 
 `modelPresets` lists the saved model presets (`names`, sorted, project presets
 included) and the `active` one: `null` when the session is on none or has role
@@ -580,6 +635,7 @@ changes; re-read `get_state`.
 	"extendedContextEnabled": false,
 	"computerActive": false,
 	"dictationAvailable": false,
+	"sleepPrevention": "off|idle|display|system",
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
@@ -589,7 +645,7 @@ changes; re-read `get_state`.
 		"allowanceLeftPercent": 62
 	},
 	"advisorEnabled": true,
-	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." } }],
+	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." }, "reviewing": false }],
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
@@ -728,6 +784,28 @@ Prompting `/loop` runs loop mode as in the interactive TUI: after every yield th
 - An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
 - A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
 - Goal continuation waits while a loop is on.
+
+### Pause every agent
+
+`set_paused` does what `/pause` does in the interactive TUI: with `paused: true`, no agent in the process (main, subagents, advisors) starts another model call or tool until `paused: false`. It aborts nothing, and what already started, such as a streaming reply or a long shell command, runs to its end. The response is `{ paused }`.
+
+- `get_state.paused` reports the pause, and every change is also sent as `{ type: "paused_changed", paused }`. Both are about this pause only, not the short holds omp takes itself, for example while it moves a session to another project.
+- It holds agent turns only. Side requests outside them, such as `/btw` questions, still call the model while paused.
+- A held turn still counts as streaming. `abort` ends it and leaves the pause on.
+- A prompt sent while paused is accepted, but its message enters the transcript only once its turn starts.
+- The command overtakes queued commands, so the resume always gets through. The pause ends with the process.
+- When the client disconnects or an extension shuts omp down while paused, omp ends the held turn instead of resuming it, then exits as usual: a running `bash` still finishes and answers first.
+- `resume` is something else: it continues an interrupted turn.
+### `/tan` over RPC
+
+Prompting `/tan <work>` forks the session into a background agent, as in the interactive TUI. The clone works in the same working tree while the main agent goes on, and, like a `task` subagent, it runs without approval prompts; `tools.approval` policies still apply. The prompt returns at once with `agentInvoked: false`, also while a turn streams.
+
+- The run is reported as a subagent with `agent: "tan"` and `detached: true`: subscribe with `set_subagent_subscription`, read it with `get_subagent_messages`, steer it with `steer_subagent` and stop it with `cancel_subagent`.
+- The session gets a `custom` message with `customType: "background-tan-dispatch"` (`details`: `jobId`, `agentId`, `work`, `sessionFile`) and, when the job ends, one with `customType: "tan-result"` and `display: true` (`details`: `agentId`, `work`, `report`, `failed`, `durationMs`). Both are kept out of the model's context. How the run ended is the subagent's lifecycle `status`; `failed` reports only that the job itself failed.
+- A refusal (no model, disabled async jobs, unpersisted session, plan mode) arrives as a `notice` with `level: "error"` and `source: "tan"`.
+- Plan mode refuses `/tan`, also when it is turned on before the clone starts: the clone would not keep the working tree read-only.
+- SDK hosts that call `runRpcMode` without a `subagentEventBus` have no subagent commands, so `/tan` is neither listed nor run.
+- Naming the agent can take a moment. `abort`, `abort_and_restore_queue`, `abort_and_prompt` or a disconnect before the clone starts cancels the dispatch, and so do `clear_context` and a session change.
 
 ### `set_slow_mode` payload
 
@@ -982,6 +1060,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
+- `advisor_reviewing_changed` (`name`, `reviewing`: that advisor started or stopped reviewing; `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped)
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)
@@ -1164,6 +1243,26 @@ append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
 `{ tree, leafId }` straight from `SessionManager`, not a UI projection.
+
+A full `get_entries` read fails when the history exceeds the transport limit.
+Pass `before` or `limit` to read it in pages, newest page first:
+
+- A page holds the newest entries strictly before the `before` entry id, or the
+  end of the history without it, still in append order. `limit` is 1 through 256
+  (default 100), and pages also stop at 768 KiB. `since` can bound the read.
+- `hasMore` tells whether older entries remain. For the next page, pass the id of
+  the first entry received as `before`. An unknown id fails with
+  `code: "unknown_before"`.
+- Paging works while the session is streaming, and new entries never shift older
+  pages. `leafId` is the live leaf on every page, so keep the one from the first
+  page to rebuild the active branch: a later one can name an entry you have not
+  read.
+- To read newer entries afterwards, pass the id of the last entry of the first
+  page as `since`, not its `leafId`: the leaf can be an older entry, and `since`
+  would then return entries you already have.
+- An entry above 768 KiB comes alone in its page. If it does not fit in one
+  response either, its long strings, arrays and objects are cut and the page has
+  `truncated: true`; `type`, `id`, `parentId` and `timestamp` are always intact.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by
@@ -1356,6 +1455,7 @@ Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
 while its command handler is waiting. `bash` also bypasses the serial queue and
 is tracked as background command work; its response may arrive out of order.
+`set_paused` bypasses it too, so a resume never waits behind a queued command.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
 
