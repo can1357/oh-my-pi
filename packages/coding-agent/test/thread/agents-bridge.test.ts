@@ -109,6 +109,18 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
+
+		// An aside's steer goes through the same bridge, its admission reported back here.
+		let admitted = 0;
+		const steered = await remote.promptCustomMessage(
+			{ customType: "btw-inject", content: "Check the footer.", display: true, attribution: "user" },
+			{ streamingBehavior: "steer", throwOnDrop: true, onPromptAdmitted: () => void admitted++ },
+		);
+		expect(steered).toBe(true);
+		expect(admitted).toBe(1);
+		await waitFor(() =>
+			remote.messages.some(message => message.role === "custom" && message.content === "Check the footer."),
+		);
 	});
 
 	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {
