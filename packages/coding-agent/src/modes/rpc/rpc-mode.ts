@@ -1982,7 +1982,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * Releases what would hold the drain of accepted commands. A waiting
 	 * `/reload` is dropped, since only the dispose after the drain ends the turn it waits for. A project move holds
 	 * commands without a limit of their own, so it gets one here; one that never lets go leaves nothing that could
-	 * still finish, which is reported before the process ends.
+	 * still finish, which is reported before the process ends. Once no move holds the session, a paused run is
+	 * stopped without lifting the pause so prompts waiting on it settle instead of parking shutdown.
 	 */
 	const releaseForExit = async (): Promise<void> => {
 		exiting.abort();
@@ -1992,8 +1993,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await session.waitForProjectMove();
 		} catch (error) {
 			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
+			await promptResults.flush();
 			await outputWriter.close();
 			process.exit(1);
+		}
+		if (agentPauseGate.paused) {
+			goalController.stopForHostAbort();
+			loopController.dispose();
+			session.stopHeldRunForExit();
 		}
 	};
 	let exit: Promise<void> | undefined;
@@ -2352,6 +2359,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
+			await promptResults.flush();
 			await outputWriter.close();
 			try {
 				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
@@ -2362,6 +2370,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
+		await promptResults.flush();
 		await outputWriter.close();
 		process.exit(0);
 	};

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In RPC mode, closing stdin or shutting down while a prompt waits on a paused background wake now stops the held run without lifting the pause or starting replacement work, answers the prompt, and exits cleanly ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Added
