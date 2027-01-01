@@ -12,6 +12,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, Process, processOutputFiles } from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { isSameProcess, processStartTime } from "../../src/daemon/children";
 import {
 	DAEMON_DIR_ENV,
@@ -33,6 +34,9 @@ const PACKAGE_ROOT = path.resolve(import.meta.dir, "..", "..");
 const CLI_ENTRY = path.join(PACKAGE_ROOT, "src", "cli.ts");
 const START_TIMEOUT_MS = 20_000;
 const HELLO_TIMEOUT_MS = 5_000;
+const REQUEST_TIMEOUT_MS = 5_000;
+const EXIT_GRACE_MS = 5_000;
+const REAP_TIMEOUT_MS = 5_000;
 
 /** Poll `probe` until it returns a value other than undefined, or fail after `timeoutMs`. */
 export async function until<T>(
@@ -329,28 +333,44 @@ export class TestDaemon {
 		await Promise.all([...this.#conns].map(conn => conn.closed));
 	}
 
+	/**
+	 * Stop every unit and shut the daemon down, best effort: a daemon that stalls
+	 * or does not exit is killed. Rejects when the killed daemon is not reaped.
+	 */
 	async dispose(): Promise<void> {
 		await Promise.all([...this.#conns].map(conn => conn.close()));
-		if (this.running) {
+		try {
+			if (this.running) await this.#shutDown();
+		} finally {
+			await this.#retire();
+		}
+	}
+
+	async #shutDown(): Promise<void> {
+		try {
+			const conn = await this.connect();
 			try {
-				const conn = await this.connect();
-				const { units } = await conn.request({ op: "list" });
+				const { units } = await withTimeout(conn.request({ op: "list" }), REQUEST_TIMEOUT_MS, "list timed out");
 				for (const unit of units) {
 					if (unit.state === "exited" || unit.state === "failed") continue;
-					await conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
+					const stop = conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
+					await withTimeout(stop, REQUEST_TIMEOUT_MS, "stop timed out");
 				}
-				await conn.request({ op: "shutdown" }).catch(() => undefined);
+				await withTimeout(conn.request({ op: "shutdown" }), REQUEST_TIMEOUT_MS, "shutdown timed out");
+			} finally {
 				await conn.close();
-			} catch {
-				// Unreachable: killed below.
 			}
-			const proc = this.#proc!;
-			await Promise.race([proc.exited, Bun.sleep(5_000)]);
-			if (this.running) {
-				proc.kill("SIGKILL");
-				await proc.exited;
-			}
+		} catch {
+			// Unreachable or stalled: killed below.
 		}
+		const proc = this.#proc!;
+		await Promise.race([proc.exited, Bun.sleep(EXIT_GRACE_MS)]);
+		if (!this.running) return;
+		proc.kill("SIGKILL");
+		await withTimeout(proc.exited, REAP_TIMEOUT_MS, `Test daemon ${proc.pid} was not reaped after SIGKILL`);
+	}
+
+	async #retire(): Promise<void> {
 		for (const [pid, startedAt] of this.#pids) {
 			if (!isSameProcess(pid, startedAt)) continue;
 			try {
