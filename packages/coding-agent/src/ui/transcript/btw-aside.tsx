@@ -38,6 +38,7 @@ import {
 } from "../overlays/panels/btw-answer";
 import { type SideFigureOptions, SideFigures } from "../overlays/panels/btw-figures";
 import { BtwImages, btwQuestionText } from "../overlays/panels/btw-question";
+import { SideThinking, type SideThinkingDisplay, SideThinkingView } from "../overlays/panels/btw-thinking";
 import { providerDisplayText } from "./provider-text";
 import css from "./btw-aside.css" with { type: "text" };
 
@@ -46,8 +47,11 @@ installNativeStylesheet("omp-btw-aside", css);
 /** Where an auto-steered request stands: on its way, delivered, or not passed on. */
 export type BtwAsideDelivery = "sending" | "sent" | "failed";
 
-/** What became of a message the side answer did not settle: the agent got it as written, or the composer did. */
-export type BtwAsideHandBack = "agent" | "editor";
+/**
+ * What became of a message the side answer did not settle: the agent got it as written, it stays unsent, or the
+ * user took its queued steer back to the editor.
+ */
+export type BtwAsideHandBack = "agent" | "editor" | "unsent";
 
 /** Per-turn runtime state layered onto a {@link BtwHistoryRecord} (mid-turn auto-steer delivery, hand-back, staging). */
 export interface SideTurnMeta {
@@ -72,6 +76,8 @@ export interface BtwCardProps {
 	readonly showImages?: Accessor<boolean>;
 	/** How the answers' figures draw; absent: they stay Markdown. */
 	readonly figures?: SideFigureOptions;
+	/** How the turns' thinking shows; absent: in full. */
+	readonly thinking?: SideThinkingDisplay;
 	readonly folded: Accessor<boolean>;
 	/** Key hint for folding/expanding this card (shown on the newest card in plain terminals). */
 	readonly foldKey: Accessor<string>;
@@ -262,6 +268,7 @@ export function SideAnswerFolded(
 const HAND_BACK_NOTE: Readonly<Record<BtwAsideHandBack, string>> = {
 	agent: "Sent to the agent as you wrote it",
 	editor: "Back in the editor",
+	unsent: "Not sent",
 };
 
 const DELIVERY_NOTE: Readonly<Record<BtwAsideDelivery, TspSpan>> = {
@@ -297,9 +304,12 @@ const NOTE_ACTIONS: Readonly<Record<BtwNoteAction, true>> = {
 
 /**
  * A request a side answer passed to the agent (`BTW_INJECT_MESSAGE_TYPE`), as the transcript shows it: a
- * `btw → main` head over its text, behind the same rail as the side answer, never as a user bubble.
+ * `btw → main` head (or the subagent's name) over its text, behind the same rail as the side answer, never as a
+ * user bubble.
  */
-export function BtwToMain(props: {
+export function BtwToAgent(props: {
+	/** The subagent it went to; undefined for main. */
+	readonly agent?: string;
 	readonly content: string | readonly { readonly type: string; readonly text?: string }[];
 	readonly obfuscator?: SideAnswerSecrets;
 }): JSXNode {
@@ -307,7 +317,11 @@ export function BtwToMain(props: {
 	const text = typeof content === "string" ? content : content.map(part => part.text ?? "").join("");
 	return (
 		<col role="omp.btw.aside" tone="success" gap="sm">
-			<text key="head" role="omp.btw.aside.question" spans={[{ s: "accent", t: "btw → main" }]} />
+			<text
+				key="head"
+				role="omp.btw.aside.question"
+				spans={[{ s: "accent", t: `btw → ${props.agent ?? "main"}` }]}
+			/>
 			<md key="body" role="omp.btw.aside.answer" {...sideMarkdown(text, props.obfuscator)} />
 		</col>
 	);
@@ -482,6 +496,7 @@ function AskFirstTurnBody(props: {
 
 export function BtwCard(props: BtwCardProps): JSXNode {
 	const figures = props.figures && new SideFigures(props.figures);
+	const thinkingView = new SideThinkingView(props.thinking);
 	const run = (action: string): void => {
 		if (Object.hasOwn(NOTE_ACTIONS, action)) props.host.run(props.record(), action as BtwNoteAction);
 	};
@@ -516,6 +531,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 				const active = props.active?.() ?? false;
 				props.revision?.();
 				figures?.track();
+				thinkingView.track();
 				return untrack(() => {
 					const menu = props.host.menu(record, folded);
 					const turns = getBtwTurns(record);
@@ -590,11 +606,14 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 										const meta = metaMap?.get(index);
 										const inject = props.host.injectState(record, index);
 										const isAutoSteer = meta?.autoSteer ?? (props.name === "aside" && inject === undefined);
+										const thinking = thinkingView.text(turn.thinking);
+										const answered = turn.answer.trim() !== "";
 										// Nothing to show under the head yet: an empty column would still take a gap.
 										if (
 											index === first &&
 											turn.status === "running" &&
-											!turn.answer.trim() &&
+											!answered &&
+											!thinking &&
 											!turn.images?.length
 										) {
 											return null;
@@ -614,6 +633,16 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 													<text role="omp.btw.aside.question" wrap="word" spans={questionSpans} />
 												)}
 												<BtwImages images={turn.images} showImages={props.showImages} />
+												{thinking && (
+													<SideThinking
+														view={thinkingView}
+														text={thinking}
+														stream={turn.status === "running"}
+														answered={answered}
+														scope={`${index}`}
+														obfuscator={props.obfuscator}
+													/>
+												)}
 												{isAutoSteer ? (
 													<AutoSteerTurnBody
 														turn={turn}
