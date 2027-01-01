@@ -4,7 +4,7 @@
 
 ### Added
 
-- Play local videos inline in Tern when a reply includes a standalone `<video src="clip.mp4"></video>`. Other terminals show a link ([#25294](https://github.com/can1357/oh-my-pi/pull/25294) by [@wolfiesch](https://github.com/wolfiesch))
+- Play local videos inline in Tern when a reply includes a standalone `<video src="clip.mp4"></video>`. Other terminals show a link ([#25299](https://github.com/can1357/oh-my-pi/pull/25299) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
