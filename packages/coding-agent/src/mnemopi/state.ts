@@ -341,10 +341,20 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 	setSessionId(sessionId: string): void {
 		if (this.sessionId === sessionId) return;
-		this.#recallGeneration++;
+		const manager = this.session.sessionManager;
+		if (sessionId === manager.getSessionId() && manager.continuesSession(this.sessionId)) {
+			// Same transcript. Start any missing read under the old id; retention awaits it before writing.
+			if (!this.aliasOf && this.config.autoRetain && !this.#retentionCursor) {
+				void this.#restoreRetainedTurnCursor().catch(error => {
+					this.#logLifecycleFailure("restore cursor on move", [this.#local().retain.bank], error);
+				});
+			}
+		} else {
+			this.#recallGeneration++;
+			this.lastRetainedTurn = 0;
+			this.#retentionCursor = undefined;
+		}
 		this.sessionId = sessionId;
-		this.lastRetainedTurn = 0;
-		this.#retentionCursor = undefined;
 	}
 
 	resetConversationTracking(): void {
@@ -921,18 +931,32 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
+	async #readRetainedTurnCursor(): Promise<number> {
+		const sessionId = this.sessionId;
+		const rows = await this.memory.retentionCursorRows(sessionId);
+		// The first write can move the journal before the memory backend starts. Prefer the
+		// sibling's own progress once it has written anything. Never follow a deliberate fork.
+		if (rows.length === 0) {
+			const manager = this.session.sessionManager;
+			const previous = manager.getHeader?.()?.continuationOf;
+			if (previous && manager.getSessionId() === sessionId && manager.continuesSession(previous)) {
+				return deriveRetainedTurnCursor(await this.memory.retentionCursorRows(previous), previous);
+			}
+		}
+		return deriveRetainedTurnCursor(rows, sessionId);
+	}
+
 	/**
 	 * Raises {@link lastRetainedTurn} to what the retain bank already holds for this session,
 	 * once per conversation; a failed read is retried by the next caller.
 	 */
 	#restoreRetainedTurnCursor(): Promise<void> {
 		if (this.#retentionCursor) return this.#retentionCursor;
-		const sessionId = this.sessionId;
-		const load: Promise<void> = this.memory.retentionCursorRows(sessionId).then(
-			rows => {
+		const load: Promise<void> = this.#readRetainedTurnCursor().then(
+			cursor => {
 				// A session switch or reset while reading starts a fresh cursor; this one is stale.
 				if (this.#retentionCursor !== load) return;
-				this.lastRetainedTurn = Math.max(this.lastRetainedTurn, deriveRetainedTurnCursor(rows, sessionId));
+				this.lastRetainedTurn = Math.max(this.lastRetainedTurn, cursor);
 			},
 			(error: unknown) => {
 				if (this.#retentionCursor === load) this.#retentionCursor = undefined;

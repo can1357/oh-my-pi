@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- If an SDK host changes the session ID or metadata during a run, the next model request now uses the updated values ([#25230](https://github.com/can1357/oh-my-pi/pull/25230) by [@MinaseSuzune](https://github.com/MinaseSuzune)).
 ### Added
 
 - `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))

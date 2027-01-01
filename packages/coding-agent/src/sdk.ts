@@ -2545,6 +2545,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (path.resolve(agentDir) !== path.resolve(getAgentDir())) {
 		sessionManager.setRecapJournalPath(getHistoryDbPath(agentDir));
 	}
+	const forkCacheShapeChanged =
+		options.model !== undefined ||
+		options.modelPattern !== undefined ||
+		options.thinkingLevel !== undefined ||
+		options.systemPrompt !== undefined ||
+		options.systemPromptTemplate !== undefined ||
+		options.customSystemPrompt !== undefined ||
+		options.appendSystemPrompt !== undefined ||
+		options.promptFiles?.systemPromptFile !== undefined ||
+		options.promptFiles?.systemPromptTemplateFile !== undefined ||
+		options.promptFiles?.appendSystemPromptFile !== undefined ||
+		options.toolNames !== undefined ||
+		options.customTools !== undefined ||
+		options.mcpTools !== undefined ||
+		options.requireYieldTool === true;
+	// Even the directory update below can be the first write to a file another process owns.
+	if (
+		forkCacheShapeChanged &&
+		options.providerPromptCacheKey === undefined &&
+		sessionManager.getHeader()?.providerPromptCacheKey
+	) {
+		sessionManager.declineForkKeyOnMove();
+	}
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);
@@ -2579,21 +2602,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
-	const forkCacheShapeChanged =
-		options.model !== undefined ||
-		options.modelPattern !== undefined ||
-		options.thinkingLevel !== undefined ||
-		options.systemPrompt !== undefined ||
-		options.systemPromptTemplate !== undefined ||
-		options.customSystemPrompt !== undefined ||
-		options.appendSystemPrompt !== undefined ||
-		options.promptFiles?.systemPromptFile !== undefined ||
-		options.promptFiles?.systemPromptTemplateFile !== undefined ||
-		options.promptFiles?.appendSystemPromptFile !== undefined ||
-		options.toolNames !== undefined ||
-		options.customTools !== undefined ||
-		options.mcpTools !== undefined ||
-		options.requireYieldTool === true;
 	const inheritedPromptCacheKey =
 		forkCacheShapeChanged || taskPromptCacheKey !== undefined
 			? undefined

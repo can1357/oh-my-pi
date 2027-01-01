@@ -1129,6 +1129,7 @@ interface SessionManagerStateSnapshot {
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
+	declinedForkKey: boolean;
 	header: SessionHeader;
 	entries: SessionEntry[];
 }
@@ -1363,6 +1364,8 @@ export class SessionManager {
 	#verbatimEntryLines: VerbatimEntryLines | undefined;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
+	/** A startup override declined this file's inherited key. Do not restore it on a move. */
+	#declinedForkHeader?: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
@@ -1896,7 +1899,10 @@ export class SessionManager {
 			continuationOf: previousSessionId,
 			threadId: this.#threadId,
 			...carried,
-			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
+			providerPromptCacheKey:
+				this.#header === this.#declinedForkHeader && this.#header.taskPromptCacheKey === undefined
+					? previousSessionId
+					: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 		};
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
@@ -3049,6 +3055,7 @@ export class SessionManager {
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
+			declinedForkKey: this.#declinedForkHeader === this.#header,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
 			// (cwd, additionalDirectories), so a by-reference capture would let
@@ -3098,6 +3105,7 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		this.#declinedForkHeader = snapshot.declinedForkKey ? this.#header : undefined;
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 
@@ -5373,6 +5381,11 @@ export class SessionManager {
 
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {
 		return header?.taskPromptCacheKey !== undefined ? undefined : (header?.providerPromptCacheKey ?? header?.id);
+	}
+
+	/** Keep a startup opt-out local to this file, without claiming or rewriting the original journal. */
+	declineForkKeyOnMove(): void {
+		this.#declinedForkHeader = this.#header;
 	}
 
 	/** Seed automatic affinity without turning a legacy fork identity into an explicit override. */
