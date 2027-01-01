@@ -1095,7 +1095,7 @@ The segment stays hidden when there is nothing it can display. Local llama.cpp d
 
 When the account has saved resets, `usage` also shows a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. A usage-limit refusal with a retry-after can show how many stored accounts are blocked for the active model and when the first becomes available: `limited 1/2 (10h 42m)`.
 
-The `pi` segment tags the brand with the active named profile (`π-work`; see [Profiles](config-usage.md#profiles)). Set `statusLine.segmentOptions.pi.showProfile: false` to hide the tag and the profile label in Tern's composer bar.
+The `pi` segment tags the brand with the active named profile (`π-work`; see [Profiles](config-usage.md#profiles)). Set `statusLine.segmentOptions.pi.showProfile: false` to hide the tag and, in supported Tern versions, the profile label in the composer bar.
 
 The `model` segment shows the model's display name. Set `statusLine.segmentOptions.model.showProvider: true` to prefix the provider id (`anthropic/Opus 4.8`), which tells apart identically named models served through different providers or gateways. Set `statusLine.segmentOptions.model.display` to `id` for the exact model id, or `full` for the id followed by the display name in parentheses when they differ (default `name`). Like the default label, `full` drops a leading `Claude ` from the display name (`claude-opus-4-8 (Opus 4.8)`). Set `statusLine.segmentOptions.model.maxLength` to cut longer labels at that many columns, ending in `…`.
 
