@@ -3897,6 +3897,20 @@ pub struct ContextCategoryBreakdown {
 	pub threshold_tokens: Option<i64>,
 }
 
+/// A file in the session's `local://` folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalFile {
+	/// Path inside the session's `local://` folder, separated by `/`.
+	pub name: String,
+	/// Its `local://` address, encoded for `resolve_local_file`.
+	pub url: String,
+	/// Bytes.
+	pub size: i64,
+	/// Last change, in epoch milliseconds.
+	#[serde(rename = "mtimeMs")]
+	pub mtime_ms: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessagesPage {
 	pub messages: Vec<AgentMessage>,
@@ -6288,6 +6302,22 @@ pub struct GetSessionLeaseResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetLocalFilesResult {
+	pub files: Vec<LocalFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileParams {
+	/// A `local://` address, or a file name as the user typed it.
+	pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileResult {
+	pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportHtmlParams {
 	#[serde(rename = "outputPath", default, skip_serializing_if = "Option::is_none")]
 	pub output_path: Option<String>,
@@ -8000,6 +8030,37 @@ impl Command for GetSessionLeaseCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<GetSessionLeaseResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetLocalFilesCommand {}
+
+impl Command for GetLocalFilesCommand {
+	const NAME: &'static str = "get_local_files";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<LocalFile>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetLocalFilesResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.files)
+	}
+}
+
+/// The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileCommand {
+	/// A `local://` address, or a file name as the user typed it.
+	pub target: String,
+}
+
+impl Command for ResolveLocalFileCommand {
+	const NAME: &'static str = "resolve_local_file";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = String;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ResolveLocalFileResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.path)
 	}
 }
 

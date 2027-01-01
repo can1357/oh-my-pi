@@ -3801,6 +3801,36 @@ func (v *ContextCategoryBreakdown) decodeFrom(raw map[string]json.RawMessage) er
 	return nil
 }
 
+// A file in the session's `local://` folder.
+type LocalFile struct {
+	// Path inside the session's `local://` folder, separated by `/`.
+	Name string `json:"name"`
+	// Its `local://` address, encoded for `resolve_local_file`.
+	URL string `json:"url"`
+	// Bytes.
+	Size int64 `json:"size"`
+	// Last change, in epoch milliseconds.
+	MtimeMs float64 `json:"mtimeMs"`
+}
+
+func (v *LocalFile) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LocalFile", v.decodeFrom)
+}
+
+func (v *LocalFile) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LocalFile
+	d := fieldDecoder{raw: raw, owner: "LocalFile"}
+	d.required("name", &out.Name)
+	d.required("url", &out.URL)
+	d.required("size", &out.Size)
+	d.required("mtimeMs", &out.MtimeMs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type MessagesPage struct {
 	Messages      []AgentMessage `json:"messages"`
 	TotalMessages int64          `json:"totalMessages"`
@@ -8731,6 +8761,44 @@ func (v *GetSessionLeaseResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type GetLocalFilesResult struct {
+	Files []LocalFile `json:"files"`
+}
+
+func (v *GetLocalFilesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetLocalFilesResult", v.decodeFrom)
+}
+
+func (v *GetLocalFilesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetLocalFilesResult
+	d := fieldDecoder{raw: raw, owner: "GetLocalFilesResult"}
+	d.required("files", &out.Files)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ResolveLocalFileResult struct {
+	Path string `json:"path"`
+}
+
+func (v *ResolveLocalFileResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ResolveLocalFileResult", v.decodeFrom)
+}
+
+func (v *ResolveLocalFileResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ResolveLocalFileResult
+	d := fieldDecoder{raw: raw, owner: "ResolveLocalFileResult"}
+	d.required("path", &out.Path)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ExportHtmlResult struct {
 	Path string `json:"path"`
 }
@@ -9574,6 +9642,26 @@ func (c Commands) GetSessionLease(ctx context.Context, p GetSessionLeaseCommand)
 	var out GetSessionLeaseResult
 	err := c.call(ctx, "get_session_lease", p, 0, &out)
 	return out, err
+}
+
+// GetLocalFiles sends "get_local_files": The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.
+func (c Commands) GetLocalFiles(ctx context.Context) ([]LocalFile, error) {
+	var out GetLocalFilesResult
+	err := c.call(ctx, "get_local_files", nil, 0, &out)
+	return out.Files, err
+}
+
+// ResolveLocalFileCommand holds the parameters of "resolve_local_file".
+type ResolveLocalFileCommand struct {
+	// A `local://` address, or a file name as the user typed it.
+	Target string `json:"target"`
+}
+
+// ResolveLocalFile sends "resolve_local_file": The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.
+func (c Commands) ResolveLocalFile(ctx context.Context, p ResolveLocalFileCommand) (string, error) {
+	var out ResolveLocalFileResult
+	err := c.call(ctx, "resolve_local_file", p, 0, &out)
+	return out.Path, err
 }
 
 // ExportHTMLCommand holds the parameters of "export_html".

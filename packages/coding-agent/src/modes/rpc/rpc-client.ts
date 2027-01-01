@@ -48,6 +48,7 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 	RpcLiveFrame,
+	RpcLocalFile,
 	RpcLoopUpdatedFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
@@ -1274,6 +1275,21 @@ export class RpcClient {
 	async getSessionLease(sessionIds: string[]): Promise<SessionLeaseReport> {
 		const response = await this.#send({ type: "get_session_lease", sessionIds });
 		return this.#getData(response);
+	}
+
+	/** The session's `local://` files, newest first. Open one by passing its `url` to {@link resolveLocalFile}. */
+	async getLocalFiles(): Promise<RpcLocalFile[]> {
+		const response = await this.#send({ type: "get_local_files" });
+		return this.#getData<{ files: RpcLocalFile[] }>(response).files;
+	}
+
+	/**
+	 * The real path of a `local://` file, from its address or the name the user typed. Rejects when it is
+	 * missing, is not a regular file, or is outside the session's `local://` folder.
+	 */
+	async resolveLocalFile(target: string): Promise<string> {
+		const response = await this.#send({ type: "resolve_local_file", target });
+		return this.#getData<{ path: string }>(response).path;
 	}
 
 	/**

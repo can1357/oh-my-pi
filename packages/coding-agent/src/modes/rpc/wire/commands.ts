@@ -337,6 +337,19 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { held: "string[]", unknown: "string[]" },
 	},
 	{
+		name: "get_local_files",
+		doc: "The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.",
+		result: { files: "LocalFile[]" },
+		unwrap: "files",
+	},
+	{
+		name: "resolve_local_file",
+		doc: "The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.",
+		params: { target: doc("string", "A `local://` address, or a file name as the user typed it.") },
+		result: { path: "string" },
+		unwrap: "path",
+	},
+	{
 		name: "export_html",
 		doc: "Export the session as HTML; returns the written path.",
 		params: { "outputPath?": "string" },

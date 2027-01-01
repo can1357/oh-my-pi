@@ -23,6 +23,7 @@ import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import type { LocalFileEntry } from "../../internal-urls/local-protocol";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { CompactionBoundaries } from "../../session/context-usage";
@@ -52,6 +53,9 @@ import type { SavedBtwRecord } from "../../session/btw-history";
  * with the block a start event opens or an end event closes (see {@link RpcDeltaAssistantMessageEvent}).
  */
 export type RpcMessageUpdates = "full" | "delta";
+
+/** A `local://` file of the session. `url` is encoded, so it round-trips through `resolve_local_file`. */
+export type RpcLocalFile = Pick<LocalFileEntry, "name" | "url" | "size" | "mtimeMs">;
 
 export type RpcCommand =
 	// Protocol
@@ -159,6 +163,8 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_context_breakdown" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
+	| { id?: string; type: "get_local_files" }
+	| { id?: string; type: "resolve_local_file"; target: string }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| {
 			id?: string;
@@ -707,6 +713,8 @@ export type RpcResponse =
 			data: ContextCategoryBreakdown;
 	  }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
+	| { id?: string; type: "response"; command: "get_local_files"; success: true; data: { files: RpcLocalFile[] } }
+	| { id?: string; type: "response"; command: "resolve_local_file"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "branch"; success: true; data: { text: string; cancelled: boolean } }
