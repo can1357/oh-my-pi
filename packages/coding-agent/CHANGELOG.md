@@ -34,6 +34,10 @@
 - `/tan` is now refused in plan mode, where the background agent could have edited the working tree, and no longer starts after the session was cleared or switched while the agent was being named ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95)).
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 
+### Fixed
+
+- Fixed missing Claude limits in `/usage` and `omp usage` after a request authenticated with `ANTHROPIC_OAUTH_TOKEN` without a stored login ([#24341](https://github.com/can1357/oh-my-pi/pull/24341) by [@stoneproud](https://github.com/stoneproud)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

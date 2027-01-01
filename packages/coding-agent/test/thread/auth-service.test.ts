@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
@@ -11,6 +12,7 @@ import type { WorkerPeer } from "../../src/thread/services";
 import { authService } from "../../src/thread/services/auth";
 import type { AuthProbe, AuthTestGlobals } from "../fixtures/auth-service-worker";
 import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const PROVIDER = "unit-oauth-thread";
 const LANE = "cred:thread-test";
@@ -197,6 +199,20 @@ describe("auth thread service", () => {
 		expect(storage.sessions.pin(PROVIDER, "pinned", b)).toBe(true);
 		expect(await probe.key(PROVIDER, "pinned")).toBe("access-b");
 		expect(await probe.accountId(PROVIDER, "pinned")).toBe("acc-b");
+	});
+
+	it("shows Claude quota on main after a worker receives setup-token headers without a stored login", async () => {
+		const apiKey = "sk-ant-oat-worker";
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: apiKey, ANTHROPIC_API_KEY: undefined }, async () => {
+			storage.usage.setRefreshInterval(null);
+			await probe.recordClaudeHeaders(registry, {
+				status: 200,
+				headers: { "anthropic-ratelimit-unified-7d-utilization": "0.42" },
+				envUsageIdentity: usageCacheIdentity({ type: "api_key", apiKey }),
+			});
+			const reports = await storage.usage.reports({ provider: "anthropic" });
+			expect(reports?.[0]?.limits).toMatchObject([{ id: "anthropic:7d", amount: { usedFraction: 0.42 } }]);
+		});
 	});
 
 	it("mirrors the main ModelRegistry locally over the shared AuthStorage", async () => {

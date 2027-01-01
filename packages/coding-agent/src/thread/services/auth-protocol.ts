@@ -122,7 +122,7 @@ export type InheritTable = Record<string, readonly [boolean, boolean]>;
 export interface ProviderAuthAvailability {
 	readonly source?: AuthSource;
 	readonly keyless: boolean;
-	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
+	/** A stored OAuth account is available. Header ingestion can also use an envUsageIdentity without one. */
 	readonly oauth: boolean;
 }
 

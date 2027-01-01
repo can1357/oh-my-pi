@@ -57,6 +57,7 @@ import {
 	scopedUsageLimits,
 	usageReportMetadataValue,
 	usageReportScopeAccountId,
+	windowResetAt,
 } from "./usage-report";
 
 /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
@@ -140,6 +141,23 @@ export interface UsageServiceDeps {
 }
 
 type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
+
+function isEnvHeaderReport(report: UsageReport, request: UsageRequestDescriptor): boolean {
+	return request.credential.type === "api_key" && report.metadata?.source === "ratelimit-headers";
+}
+
+/** A partial header update advances fetchedAt for the report, not for every window. */
+function currentEnvHeaderReport(
+	report: UsageReport | null,
+	request: UsageRequestDescriptor,
+	now: number,
+): UsageReport | null {
+	if (!report || !isEnvHeaderReport(report, request)) return report;
+	if (!Array.isArray(report.limits)) return null;
+	const limits = report.limits.filter(limit => (windowResetAt(limit.window) ?? Infinity) > now);
+	if (limits.length === 0) return null;
+	return limits.length === report.limits.length ? report : { ...report, limits };
+}
 
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
@@ -566,9 +584,10 @@ export class UsageService implements UsageApi {
 		const providerImpl = this.providerFor(request.provider);
 		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
-		// A refresh asked while a 429 held the endpoint is still owed to reports fetched before it.
+		// A deferred refresh supersedes earlier endpoint results. Independent response
+		// headers remain a fallback if the probe fails after the hold.
 		const owedRefresh = (report: UsageReport | null | undefined): boolean =>
-			!!report && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
+			!!report && !isEnvHeaderReport(report, request) && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
 		if (
 			cached &&
 			cached.expiresAt > now &&
@@ -766,13 +785,26 @@ export class UsageService implements UsageApi {
 
 	/** Merge rate-limit headers into the latest account report. */
 	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
-		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
-		if (!parseHeaders) return false;
+		const providerImpl = this.providerFor(provider);
+		const parseHeaders = providerImpl?.parseRateLimitHeaders;
+		if (!providerImpl || !parseHeaders) return false;
 
-		const credential = this.#signingOAuth(provider, options);
-		if (!credential) return false;
-
-		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
+		const envIdentity = options?.credentialId === undefined && options?.envUsageIdentity;
+		const stored = envIdentity ? undefined : this.#signingOAuth(provider, options);
+		let request: UsageRequestDescriptor;
+		if (stored) {
+			request = oauthUsageRequest(provider, stored, options?.baseUrl);
+		} else {
+			// Never credit an in-flight response to a replacement token or a sticky login.
+			if (!envIdentity) return false;
+			const apiKey = getEnvApiKey(provider);
+			if (!apiKey) return false;
+			request = usageRequest(provider, { type: "api_key", apiKey }, options?.baseUrl);
+			if (usageCacheIdentity(request.credential) !== envIdentity || !this.supports(providerImpl, request))
+				return false;
+		}
+		const credential = request.credential;
+		const cacheKey = this.#deps.cache.reportKey(request);
 		const now = Date.now();
 		const parsedReport = parseHeaders(headers, now, { responseStatus: options?.responseStatus });
 		if (!parsedReport) return false;
@@ -792,17 +824,17 @@ export class UsageService implements UsageApi {
 		const report: UsageReport = { ...parsedReport, metadata };
 
 		// A login the store lends rather than holds keeps its reports in this cache.
-		if (this.#deps.store.coversUsage?.(provider, credential) ?? true) {
+		if (stored && (this.#deps.store.coversUsage?.(provider, stored) ?? true)) {
 			const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
 			if (storeIngest) {
-				const ingested = storeIngest(provider, credential, report);
+				const ingested = storeIngest(provider, stored, report);
 				if (ingested) this.#usageHeaderIngestAt.set(cacheKey, now);
 				return ingested;
 			}
 			if (this.#deps.store.fetchUsageReports) return false;
 		}
 		const priorEntry = this.#deps.cache.getStale<UsageReport | null>(cacheKey);
-		const prior = priorEntry?.value;
+		const prior = currentEnvHeaderReport(priorEntry?.value ?? null, request, now);
 		let merged = report;
 		if (prior && Array.isArray(prior.limits)) {
 			const headerLimitsById = new Map(report.limits.map(limit => [limit.id, limit]));
@@ -1190,7 +1222,13 @@ export class UsageService implements UsageApi {
 				);
 				return current;
 			}),
-		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
+		).then(reports => {
+			const now = Date.now();
+			return reports.map((report, index) => {
+				const request = requests[index];
+				return tagReportCredentialId(currentEnvHeaderReport(report, request, now), request);
+			});
+		});
 	}
 
 	/**
@@ -1378,7 +1416,8 @@ export class UsageService implements UsageApi {
 	}
 
 	/**
-	 * Discard cached usage reports before a user-requested refresh. The next
+	 * Discard endpoint reports before a user-requested refresh, preserving
+	 * header-only quota for environment tokens. The next
 	 * read probes upstream serially per provider unless a failure cooldown is
 	 * active. Failed probes never replay an invalidated last-good snapshot. An
 	 * endpoint a 429 is holding keeps its reports until the hold ends, since

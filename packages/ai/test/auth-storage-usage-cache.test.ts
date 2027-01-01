@@ -17,6 +17,7 @@ import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { withEnv } from "./helpers";
 
 const claude = claudeUsage.claudeUsageProvider;
 
@@ -490,6 +491,62 @@ describe("AuthStorage usage cache: on-demand allowance", () => {
 });
 
 describe("AuthStorage usage cache: explicit invalidation", () => {
+	it.each([
+		["prefix deletion", true],
+		["per-key deletion", false],
+	] as const)("keeps setup-token headers through manual refresh with polling off (%s)", async (_mode, sqlite) => {
+		const apiKey = "sk-ant-oat-refresh";
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: apiKey, ANTHROPIC_API_KEY: undefined }, async () => {
+			const store = sqlite ? new SqliteAuthCredentialStore(new Database(":memory:")) : makeStore([]);
+			const denied = vi.fn(async () => new Response(null, { status: 403 }));
+			const storage = await open(store, { usageFetch: Object.assign(denied, { preconnect: fetch.preconnect }) });
+			storage.usage.setRefreshInterval(null);
+			const reports = () => storage.usage.reports({ provider: "anthropic" });
+			const headers = { "anthropic-ratelimit-unified-5h-utilization": "0.21" };
+			const options = { envUsageIdentity: usageCacheIdentity({ type: "api_key", apiKey }) };
+			expect(storage.usage.ingestHeaders("anthropic", headers, options)).toBe(true);
+			const before = await reports();
+			expect(before?.[0]?.limits[0]?.amount.usedFraction).toBe(0.21);
+			expect(denied).not.toHaveBeenCalled();
+
+			await storage.usage.invalidate();
+			expect(await reports()).toEqual(before);
+			// A second refresh during the failed probe's cooldown still has the original snapshot.
+			await storage.usage.invalidate("anthropic");
+			expect(await reports()).toEqual(before);
+			expect(denied).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("keeps setup-token headers when a refresh deferred by a 429 later gets a 403", async () => {
+		const apiKey = "sk-ant-oat-held";
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: apiKey, ANTHROPIC_API_KEY: undefined }, async () => {
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			const probe = vi.fn(async () => new Response(null, { status: 403 }));
+			probe.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "120" } }));
+			const { storage } = await setup({ usageFetch: Object.assign(probe, { preconnect: fetch.preconnect }) }, []);
+			storage.usage.setRefreshInterval(null);
+			storage.usage.ingestHeaders(
+				"anthropic",
+				{ "anthropic-ratelimit-unified-7d-utilization": "0.4" },
+				{
+					envUsageIdentity: usageCacheIdentity({ type: "api_key", apiKey }),
+				},
+			);
+			const reports = () => storage.usage.reports({ provider: "anthropic" });
+			await storage.usage.invalidate();
+			const first = await reports();
+			expect(first?.[0]?.limits[0]?.amount.usedFraction).toBe(0.4);
+			await storage.usage.invalidate();
+			expect(await reports()).toEqual(first);
+			expect(probe).toHaveBeenCalledTimes(1);
+			now += 121_000;
+			expect(await reports()).toEqual(first);
+			expect(probe).toHaveBeenCalledTimes(2);
+		});
+	});
+
 	it("preserves failed-probe cooldown across repeated invalidation and storage recreation", async () => {
 		let calls = 0;
 		const recovered = makeReport("a@example.com");

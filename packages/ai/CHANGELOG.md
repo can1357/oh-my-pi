@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude quota windows are now available from message response headers when a setup-token in the environment cannot read the usage endpoint. Each window expires independently at its reported reset time ([#24341](https://github.com/can1357/oh-my-pi/pull/24341) by [@stoneproud](https://github.com/stoneproud)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
