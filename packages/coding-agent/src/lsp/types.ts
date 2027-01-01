@@ -460,7 +460,10 @@ export interface LspClient {
 	idleClosedFiles?: Map<string, number>;
 	pendingRequests: Map<number | string, PendingRequest>;
 	isReading: boolean;
-	/** rust-analyzer only: the crate manifests present at initialize ({@link listCargoManifests}). */
+	/**
+	 * rust-analyzer only: the crate manifests present when this client initialized
+	 * ({@link listCargoManifests}), not when a shared server it reuses started.
+	 */
 	cargoManifests?: Promise<string | undefined>;
 	/** Lifecycle state: "connecting" until initialize completes, then "ready"; "error" on init failure or reader death. */
 	status: "connecting" | "ready" | "error";
