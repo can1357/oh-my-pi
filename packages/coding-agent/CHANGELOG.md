@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can match `tool_call_final` to the ACP permission request for the same input using `approvalId` ([#25350](https://github.com/can1357/oh-my-pi/pull/25350) by [@geibos](https://github.com/geibos)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Added
