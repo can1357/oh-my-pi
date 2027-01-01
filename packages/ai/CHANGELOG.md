@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Expired OAuth logins for providers without token refresh (such as Fireworks Nexus and Devin) are now disabled automatically instead of staying active and failing on every request ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

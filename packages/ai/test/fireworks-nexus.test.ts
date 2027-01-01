@@ -1,7 +1,15 @@
-import { expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import {
+	type AuthCredentialStore,
+	AuthStorage,
+	type CredentialDisabledEvent,
+	SqliteAuthCredentialStore,
+} from "../src/auth-storage";
 import { convertMessages, streamOpenAICompletions } from "../src/providers/openai-completions";
+import * as oauthUtils from "../src/registry/oauth";
 import { defaultUsageProvider } from "../src/usage/registry";
 import { type CapturedRequest, captureFetch as captureSseFetch } from "./helpers/sse-capture";
 import { captureFetch, loginWith } from "./helpers/uai9";
@@ -246,5 +254,82 @@ it.each(["minimax-m4", "qwen4-max", "glm-5.4"] as const)(
 				}),
 			]),
 		});
+	},
+);
+
+function openNexusAuth(withLeases: boolean) {
+	const sqlite = new SqliteAuthCredentialStore(new Database(":memory:"));
+	const store: AuthCredentialStore = withLeases
+		? sqlite
+		: new Proxy(sqlite, {
+				get(target, property) {
+					if (property === "tryAcquireCredentialRefreshLease") return undefined;
+					const value: unknown = Reflect.get(target, property);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+	const auth = new AuthStorage(store, { usageProviderResolver: () => undefined });
+	const disabled: CredentialDisabledEvent[] = [];
+	auth.credentials.onDisabled(event => {
+		disabled.push(event);
+	});
+	return { auth, disabled, [Symbol.dispose]: () => auth.close() };
+}
+
+it.each([true, false])(
+	"disables expired non-refreshing OAuth credentials and keeps unexpired ones active (leases=%s)",
+	async withLeases => {
+		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken");
+		try {
+			using expired = openNexusAuth(withLeases);
+			await expired.auth.credentials.set("fireworks-nexus", [
+				{
+					type: "oauth",
+					access: "test-token",
+					refresh: "",
+					expires: Date.now() - 60_000,
+					accountId: "accounts/a/users/u",
+				},
+			]);
+			expect(await expired.auth.keys.getWithCredential("fireworks-nexus", "session-1")).toBeUndefined();
+			expect(expired.auth.credentials.has("fireworks-nexus")).toBe(false);
+			expect(expired.auth.keys.source("fireworks-nexus", { env: "none" })).toBeUndefined();
+			expect(expired.disabled).toEqual([expect.objectContaining({ provider: "fireworks-nexus" })]);
+
+			// Inside the default 60s refresh skew window, a non-refreshing key stays usable without refresh.
+			refreshSpy.mockClear();
+			using nearExpiry = openNexusAuth(withLeases);
+			await nearExpiry.auth.credentials.set("fireworks-nexus", [
+				{
+					type: "oauth",
+					access: "test-token",
+					refresh: "",
+					expires: Date.now() + 45_000,
+					accountId: "accounts/a/users/u",
+				},
+			]);
+			expect(await nearExpiry.auth.keys.getWithCredential("fireworks-nexus", "session-2")).toMatchObject({
+				apiKey: "test-token",
+			});
+			expect(refreshSpy).not.toHaveBeenCalled();
+
+			// Forced refresh (e.g. 401 recovery or oauth.refresh) must preserve real expiry instead of disabling.
+			expect(
+				await nearExpiry.auth.keys.getWithCredential("fireworks-nexus", "session-2", {
+					forceRefresh: true,
+					refreshReason: "auth-recovery",
+					rejectedAccessToken: "test-token",
+				}),
+			).toMatchObject({ apiKey: "test-token" });
+			const id = nearExpiry.auth.credentials.snapshot().credentials[0]!.id;
+			expect((await nearExpiry.auth.oauth.refresh(id)).credential).toMatchObject({
+				type: "oauth",
+				access: "test-token",
+			});
+			expect(nearExpiry.auth.credentials.has("fireworks-nexus")).toBe(true);
+			expect(nearExpiry.disabled).toEqual([]);
+		} finally {
+			refreshSpy.mockRestore();
+		}
 	},
 );
