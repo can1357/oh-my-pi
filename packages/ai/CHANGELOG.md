@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Image requests on a ChatGPT login now make the number of pictures asked for, one by default. Some returned two or three, which used up more of the plan, and `count` was ignored. ([#24621](https://github.com/can1357/oh-my-pi/pull/24621) by [@camjac251](https://github.com/camjac251))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
