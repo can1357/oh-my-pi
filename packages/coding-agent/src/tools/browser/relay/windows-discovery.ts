@@ -1,5 +1,6 @@
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 import { $which, isFsError, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { runHostProbe } from "../../../utils/host-probe";
 import { throwIfAborted, ToolError } from "../../tool-errors";
 import type { RelayKind } from "./kind";
 import { NATIVE_HOST } from "./protocol";
@@ -82,19 +83,12 @@ const POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.e
 
 /** PowerShell's path in WSL, where a service's process has no Windows folders on PATH. */
 function powershellPath(): string {
-	const onPath = $which("powershell.exe");
-	if (onPath) return onPath;
-	try {
+	return (
+		$which("powershell.exe") ??
 		// Knows where the distro mounts the Windows drives, and needs no WSL variables.
-		const { exitCode, stdout } = Bun.spawnSync(["/bin/wslpath", "-u", POWERSHELL], {
-			stderr: "ignore",
-			timeout: 500,
-		});
-		if (exitCode === 0) return stdout.toString().trim();
-	} catch {
-		// Not WSL: the launch below reports the missing executable.
-	}
-	return "powershell.exe";
+		runHostProbe(["/bin/wslpath", "-u", POWERSHELL]) ??
+		"powershell.exe"
+	);
 }
 
 function windowsProbeCommand(): string[] {
