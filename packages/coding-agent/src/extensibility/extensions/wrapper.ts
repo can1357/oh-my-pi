@@ -6,6 +6,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
@@ -34,6 +35,7 @@ import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { commandOrder, earlierCalls } from "../../tools/earlier-calls";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -548,7 +550,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// A command waits for the writes before it anyway. A final check must know how they ended.
+		let failedBefore: string[] = [];
 		try {
+			if (resolved.tier === "exec" && this.runner.hasHandlers("tool_call_final")) {
+				const follows = commandOrder(this.tool, privateParams);
+				const earlier: EarlierToolCall[] = [];
+				await earlierCalls(context, signal, call => follows(call) && earlier.push(call) > 0);
+				failedBefore = earlier.filter(call => call.failed).map(call => call.id);
+			}
 			checkApprovalContext();
 			if (approvalCheck.required) {
 				if (context?.approvalUnavailable) {
@@ -617,6 +627,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
 								),
 								masked: privateApproval,
+								...(failedBefore.length > 0 && { failedBefore }),
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
@@ -715,6 +726,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
 						),
 						masked: privateApproval,
+						...(failedBefore.length > 0 && { failedBefore }),
 					},
 					signal,
 					this.#agent,

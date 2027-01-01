@@ -1754,6 +1754,11 @@ export interface ToolApprovalRequestedEvent {
 	input?: unknown;
 	/** The call runs with named secrets that `input` shows as placeholders. Present with `input`. */
 	masked?: boolean;
+	/**
+	 * The ids of calls in the same message that this command waited for and that failed or were refused. The session may
+	 * not hold their results yet.
+	 */
+	failedBefore?: readonly string[];
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
@@ -1909,6 +1914,11 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;
+	/**
+	 * The ids of calls in the same message that this command waited for and that failed or were refused. The session may
+	 * not hold their results yet.
+	 */
+	failedBefore?: readonly string[];
 	/** Aborts when the call is cancelled, so that a check elsewhere can stop too. Absent when the call has no signal. */
 	signal?: AbortSignal;
 }

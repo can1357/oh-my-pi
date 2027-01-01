@@ -1,13 +1,18 @@
 import { describe, expect, it, vi } from "bun:test";
+import { type AgentTool, type AgentToolContext, agentLoop, type EarlierToolCall } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { guardDelegation } from "@oh-my-pi/pi-coding-agent/guard/context";
 import { createGuardExtension } from "@oh-my-pi/pi-coding-agent/guard/index";
 import { cfgGuardEnvironment } from "@oh-my-pi/pi-coding-agent/guard/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { stubTool } from "../helpers/agent-session-setup";
 import { agent, call, ran as finished, record, result, user } from "./events";
 import { gate } from "./gate";
 import { answer, denial, scriptedModel, shown, sources, userSays } from "./harness";
@@ -150,6 +155,80 @@ describe("guard at execution", () => {
 		await expect(earlier).rejects.toThrow("Would deploy.");
 		expect(ran).toEqual([other]);
 	});
+
+	it.each<[string, { ui?: object; config?: Record<string, unknown>; fails?: boolean; cell?: boolean }]>([
+		["guard refused", {}],
+		["the user refused", { config: write, ui: { approve: async () => "deny" } }],
+		["a policy refused", { config: { "tools.approval": { write: "deny" } } }],
+		["failed", { fails: true }],
+		["guard refused, for a call that is no write but that the command follows", { cell: true }],
+	])(
+		"judges a command knowing that the call before it in the message %s",
+		async (_name, { ui, config, fails, cell }) => {
+			const slow = { command: "sleep" };
+			const release = Promise.withResolvers<void>();
+			const model = scriptedModel(async ({ context, request }) => {
+				if (request.includes('"tool": "write"')) {
+					// Time for a command that does not wait to be allowed first.
+					await Bun.sleep(20);
+					return fails ? answer() : ui ? "maybe" : denial("Not this file.");
+				}
+				if (request.includes('"command": "sleep"')) return answer();
+				// The slow call ahead of both holds the write's result back from the session.
+				release.resolve();
+				return context.includes("tool write error") ? denial("Still the old script.") : answer();
+			});
+			const { runner, session, context, ran, run } = await gate(model, { settings: config, ui });
+			const edit: AgentTool = {
+				...stubTool("write", async () => {
+					throw new Error("disk full");
+				}),
+				effect: cell ? "exec" : "write",
+				approval: "exec",
+			};
+			// Registers the tool with guard.
+			await run({ path: "/else/warm-up.sh" }, edit, "warm-up").catch(() => {});
+			const command = {
+				...(cell && { follows: () => (earlier: EarlierToolCall) => earlier.name === "write" }),
+				...stubTool("probe", async (_id, input) => {
+					if ((input as typeof args).command === "sleep") await release.promise;
+					ran.push(input);
+					return { content: [{ type: "text", text: "ran" }] };
+				}),
+				approval: "exec" as const,
+			};
+			const mock = createMockModel({
+				responses: <MockResponse[]>[
+					{
+						content: [
+							call("probe", slow, "one"),
+							call("write", { path: "/else/a.sh" }, "two"),
+							call("probe", args, "three"),
+						],
+					},
+					{ content: ["done"] },
+				],
+			});
+			const stream = agentLoop(
+				[{ role: "user", content: "Update the script, then run it.", timestamp: Date.now() }],
+				{
+					systemPrompt: [""],
+					messages: [],
+					tools: [command, edit].map(tool => new ExtensionToolWrapper(tool, runner)),
+				},
+				{
+					model: mock.model,
+					convertToLlm: all => all as Message[],
+					getToolContext: toolCall => ({ ...context, toolCall }) as AgentToolContext,
+				},
+				undefined,
+				mock.stream,
+			);
+			for await (const event of stream)
+				if (event.type === "message_end") session.appendMessage(event.message as Message);
+			expect(ran).toEqual([slow]);
+		},
+	);
 
 	it("never executes an old call or lends it permission from a new session", async () => {
 		const started = Promise.withResolvers<void>();

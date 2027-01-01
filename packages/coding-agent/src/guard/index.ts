@@ -126,7 +126,10 @@ export function createGuardExtension(host: GuardHost) {
 			const session = ctx.sessionManager.getHeader();
 			const status = model.status();
 			if (status.kind === "unavailable") return guardFailure({ kind: "no-model", reason: status.reason });
-			const current = () => sources(host.entries(), ctx.agent.kind === "sub", status.contextWindow);
+			const current = () => ({
+				...sources(host.entries(), ctx.agent.kind === "sub", status.contextWindow),
+				failed: event.failedBefore,
+			});
 			for (;;) {
 				const before = current();
 				const input = await readInSlices(buildGuardInput(before, action));

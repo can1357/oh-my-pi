@@ -71,6 +71,8 @@ export interface GuardContextSources {
 	/** The session's current branch, oldest first. */
 	entries: readonly SessionEntry[];
 	writes(toolName: string): boolean;
+	/** Calls that failed or were refused, though the session may not hold their results yet. */
+	failed?: readonly string[];
 	instructionFiles: readonly GuardInstructionFile[];
 	operatorInstructions?: string;
 	settings: Settings;
@@ -231,7 +233,7 @@ export function entriesSince(
  * long session, and only a reviewer's prompt needs its text, so that is produced when asked for, each time.
  */
 function* readConversation(sources: GuardContextSources, pendingId?: string): Generator<void, Conversation> {
-	const { entries, subagent, writes, redact } = sources;
+	const { entries, subagent, writes, failed, redact } = sources;
 	const reset = entries.findLastIndex(entry => entry.type === "reset_boundary");
 	const conversation: GuardTranscriptEntry[] = [];
 	const steps: number[] = [];
@@ -322,6 +324,10 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 				});
 			}
 		}
+	}
+	for (const [id, name] of calls) {
+		if (failed?.includes(id))
+			conversation.push({ author: "tool", label: `tool ${name} error`, text: "Refused or failed." });
 	}
 	const standing = standingInstructions(sources);
 	if (standing) {

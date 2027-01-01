@@ -34,7 +34,7 @@ import type {
 } from "../dap";
 import debugDescription from "../prompts/tools/debug.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { earlierCalls, everyCall } from "./earlier-calls";
+import { earlierCalls, everyCall, type OrderedCommand } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import type { OutputMeta } from "./output-meta-format";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
@@ -548,8 +548,12 @@ function resolveDisassemblyReference(
 	);
 }
 
-export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDetails> {
+export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDetails>, OrderedCommand {
 	readonly name = "debug";
+	/** One debugger session drives a live program the batch's earlier calls may have rebuilt or changed. */
+	follows() {
+		return everyCall;
+	}
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawAction = (args as Partial<DebugParams>).action;
 		const action = typeof rawAction === "string" ? rawAction.toLowerCase() : "";
@@ -601,8 +605,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		_onUpdate?: AgentToolUpdateCallback<DebugExecutionDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<DebugExecutionDetails>> {
-		// One debugger session drives a live program the batch's earlier calls may have rebuilt or changed.
-		const earlier = earlierCalls(context, signal, everyCall);
+		const earlier = earlierCalls(context, signal, this.follows());
 		if (earlier) await earlier;
 		// Keep adapter config and transport off the startup graph while leaving
 		// the wrapper, schema, and approval available to the tool registry.

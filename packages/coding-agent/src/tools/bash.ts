@@ -55,7 +55,7 @@ import {
 	validateShellJobTimeout,
 } from "../exec/shell-job-controller";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, everyCall, OBSERVED_BY, type OrderedCommand } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -854,7 +854,7 @@ class ToolCommandRecorder {
  *
  * Executes bash commands with optional timeout and working directory.
  */
-export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+export class BashTool implements AgentTool<BashToolSchema, BashToolDetails>, OrderedCommand {
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
@@ -870,6 +870,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
+	/**
+	 * Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one shell
+	 * session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI, so it follows
+	 * every earlier call, an earlier `ask` or pty included.
+	 */
+	follows(args: unknown) {
+		return (args as Partial<BashToolInput>).pty === true ? everyCall : OBSERVED_BY.exec;
+	}
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
@@ -2025,10 +2033,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
-		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
-		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
-		// so it follows every earlier call, an earlier `ask` or pty included.
-		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		const earlier = earlierCalls(ctx, signal, this.follows({ pty }));
 		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working

@@ -1,9 +1,15 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	EarlierToolCall,
+} from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, OBSERVED_BY, type OrderedCommand } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -227,9 +233,16 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 	};
 }
 
-export class EvalTool implements AgentTool<typeof evalSchema> {
+export class EvalTool implements AgentTool<typeof evalSchema>, OrderedCommand {
 	readonly name = "eval";
 	readonly approval = "exec" as const;
+	/**
+	 * Like a shell command, a cell follows the batch's earlier writes. It also follows earlier cells, since one kernel
+	 * runs one foreground cell at a time in the order the model wrote them.
+	 */
+	follows() {
+		return (call: EarlierToolCall) => call.name === "eval" || OBSERVED_BY.exec(call);
+	}
 	readonly loadMode = "essential";
 	readonly label = "Eval";
 	readonly strict = true;
@@ -349,9 +362,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
-		// kernel runs one foreground cell at a time in the order the model wrote them.
-		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		const earlier = earlierCalls(ctx, signal, this.follows());
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
