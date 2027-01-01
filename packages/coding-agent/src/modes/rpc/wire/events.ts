@@ -160,6 +160,14 @@ export const eventDefs = {
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
+	AdvisorReviewingChangedEvent: doc(
+		{
+			type: "'advisor_reviewing_changed'",
+			name: doc("string", "The advisor's name, as listed in the session state's `advisors`."),
+			reviewing: "boolean",
+		},
+		"An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.",
+	),
 	AdvisorCatchupStartEvent: doc(
 		{
 			type: "'advisor_catchup_start'",
@@ -244,6 +252,7 @@ export const eventDefs = {
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",
+			"AdvisorReviewingChangedEvent",
 			"AdvisorCatchupStartEvent",
 			"AdvisorCatchupEndEvent",
 			"TtsrTriggeredEvent",

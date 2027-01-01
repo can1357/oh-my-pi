@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
 import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
-import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
+import { glabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const diffText = `diff --git a/src/one.ts b/src/one.ts
@@ -418,19 +418,19 @@ describe("mr:// list and single-MR views", () => {
 	it("formats OAuth invalid_grant failures using stderr URL, generic fallback, or raw non-auth errors", () => {
 		delete process.env.GITLAB_HOST;
 		expect(
-			formatGlabFailure(
+			glabFailure(
 				["repo", "view", "-F", "json"],
 				"",
 				'Post "https://gitlab.example.com/oauth/token": oauth2: "invalid_grant"',
-			),
+			).message,
 		).toBe(
 			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
 		);
 
-		expect(formatGlabFailure(["repo", "view", "-F", "json"], "", 'oauth2: "invalid_grant"')).toBe(
+		expect(glabFailure(["repo", "view", "-F", "json"], "", 'oauth2: "invalid_grant"').message).toBe(
 			"GitLab CLI is not authenticated. Run `glab auth login`.",
 		);
 
-		expect(formatGlabFailure(["api", "projects/1"], "", "404 Not Found")).toBe("404 Not Found");
+		expect(glabFailure(["api", "projects/1"], "", "404 Not Found").message).toBe("404 Not Found");
 	});
 });
