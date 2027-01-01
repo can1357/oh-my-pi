@@ -373,6 +373,14 @@
 - `grep` now tells you when an invalid regex was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
 - Printing a commit draft in eval now shows only its summary. `d.commit(subject, amend=True)` can reword HEAD with nothing selected; pass `allow_empty=True` if changes are awaiting review ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm), [#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 
+### Changed
+
+- In Tern, the `/live` call panel wraps what you are saying over a few lines instead of showing only the end of it on one ([#24080](https://github.com/can1357/oh-my-pi/pull/24080) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- The `/live` call panel no longer repeats what you said once it is in the conversation ([#24080](https://github.com/can1357/oh-my-pi/pull/24080) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

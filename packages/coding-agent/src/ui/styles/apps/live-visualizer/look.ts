@@ -2,10 +2,8 @@
  * `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, the voice
  * model on its top edge, status and hints on its bottom edge.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import type { LiveCardTerm } from "../../../apps/live-visualizer/live-visualizer";
 import { type LivePhase, PHASE_COLORS, PHASE_ICONS } from "../../../apps/live-visualizer/model";
 import { keyLabel } from "../../../keys/hints";
@@ -29,11 +27,6 @@ function spectrum(frame: number, energy: number, width: number): string[] {
 	return rows;
 }
 
-function transcriptOf(card: UiNode): string {
-	const text = card.children().find(child => child.kind === "text");
-	return ((text?.props() as TspTextProps | undefined)?.spans ?? []).map(span => span.t).join("");
-}
-
 defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const theme = cx.theme;
 	const facts = (node.props() as { term?: LiveCardTerm }).term;
@@ -44,7 +37,7 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const inner = round ? width - 4 : width - 2;
 	const border = (text: string) => theme.fg("border", text);
 	const color = phase === "muted" ? "dim" : phase === "error" ? "error" : "success";
-	const transcript = truncateStart(transcriptOf(node), inner);
+	const transcript = truncateStart(facts?.transcript ?? "", inner);
 	const body = [
 		...spectrum(frame, facts?.energy ?? 0, inner).map(row => theme.fg(color, row)),
 		`${theme.fg("accent", transcript)}${" ".repeat(Math.max(0, inner - visibleWidth(transcript)))}`,

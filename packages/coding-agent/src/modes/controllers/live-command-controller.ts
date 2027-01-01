@@ -191,8 +191,13 @@ export class LiveCommandController {
 					if (!transcript) {
 						visualizer.clearTranscript();
 					} else if (transcript.role === "user") {
-						visualizer.setTranscript(transcript.text);
-						if (transcript.final) this.#presentUserTranscript(transcript);
+						if (transcript.final) {
+							// The finished turn is its own row now; the caption is for speech still coming in.
+							this.#presentUserTranscript(transcript);
+							visualizer.clearTranscript();
+						} else {
+							visualizer.setTranscript(transcript.text);
+						}
 					} else {
 						this.#presentAssistantTranscript(transcript);
 					}
