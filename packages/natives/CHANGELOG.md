@@ -2,11 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopping a Unix `Shell` process now sends each program one `SIGTERM` and lets detached programs finish their cleanup ([#25030](https://github.com/can1357/oh-my-pi/pull/25030) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.2] - 2027-01-01
 
 ### Fixed
 
-- Stopping a Unix `Shell` process now sends each program one `SIGTERM` and lets detached programs finish their cleanup ([#25030](https://github.com/can1357/oh-my-pi/pull/25030) by [@eggpeat](https://github.com/eggpeat))
 - Embedded `tar -h` now archives circular directory symlinks as links instead of following them until the disk is full ([#25088](https://github.com/can1357/oh-my-pi/issues/25088), [#25257](https://github.com/can1357/oh-my-pi/pull/25257) by [@bengidev](https://github.com/bengidev)).
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 
