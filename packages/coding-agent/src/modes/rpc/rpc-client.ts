@@ -18,6 +18,7 @@ import type { AgentSessionEvent, SessionStats } from "../../session/agent-sessio
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { SleepPreventionMode } from "../../session/settings";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
@@ -1208,6 +1209,12 @@ export class RpcClient {
 	async setCacheWarming(mode: CacheWarmingMode): Promise<CacheWarmingMode> {
 		const response = await this.#send({ type: "set_cache_warming", mode });
 		return this.#getData<{ mode: CacheWarmingMode }>(response).mode;
+	}
+
+	/** Set the sleep prevention mode until omp exits, also for a turn in progress and after a session switch, and return the configured mode. */
+	async setSleepPrevention(mode: SleepPreventionMode): Promise<SleepPreventionMode> {
+		const response = await this.#send({ type: "set_sleep_prevention", mode });
+		return this.#getData<{ mode: SleepPreventionMode }>(response).mode;
 	}
 
 	/**

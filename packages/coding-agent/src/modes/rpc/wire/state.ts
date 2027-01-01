@@ -15,6 +15,10 @@ export const stateDefs = {
 	StreamingBehavior: "'steer' | 'followUp'",
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
+	SleepPreventionMode: doc(
+		"'off' | 'idle' | 'display' | 'system'",
+		"Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.",
+	),
 	MessageUpdates: doc(
 		"'full' | 'delta'",
 		"`set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.",
@@ -200,6 +204,10 @@ export const stateDefs = {
 				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
 			),
 			false,
+		),
+		"sleepPrevention?": doc(
+			"SleepPreventionMode",
+			"Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.",
 		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(

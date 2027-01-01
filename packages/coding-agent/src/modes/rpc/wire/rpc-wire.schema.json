@@ -573,6 +573,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_sleep_prevention",
+				"doc": "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
+				"params": "SetSleepPreventionParams",
+				"result": "SetSleepPreventionResult",
+				"nullable": false,
+				"unwrap": "mode",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "set_auto_retry",
 				"doc": "Enable or disable auto-retry.",
 				"params": "SetAutoRetryParams",
@@ -2416,6 +2427,16 @@
 			],
 			"type": "string"
 		},
+		"SleepPreventionMode": {
+			"enum": [
+				"off",
+				"idle",
+				"display",
+				"system"
+			],
+			"type": "string",
+			"description": "Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it."
+		},
 		"MessageUpdates": {
 			"enum": [
 				"full",
@@ -3040,6 +3061,10 @@
 					"type": "boolean",
 					"description": "`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
 					"default": false
+				},
+				"sleepPrevention": {
+					"$ref": "#/$defs/SleepPreventionMode",
+					"description": "Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it."
 				},
 				"slowModeSupported": {
 					"type": "boolean",
@@ -7880,6 +7905,28 @@
 			"properties": {
 				"mode": {
 					"$ref": "#/$defs/CacheWarmingMode"
+				}
+			},
+			"required": [
+				"mode"
+			]
+		},
+		"SetSleepPreventionParams": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"$ref": "#/$defs/SleepPreventionMode"
+				}
+			},
+			"required": [
+				"mode"
+			]
+		},
+		"SetSleepPreventionResult": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"$ref": "#/$defs/SleepPreventionMode"
 				}
 			},
 			"required": [

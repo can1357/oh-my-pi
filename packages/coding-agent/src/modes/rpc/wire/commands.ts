@@ -307,6 +307,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { mode: "CacheWarmingMode" },
 		unwrap: "mode",
 	},
+	{
+		name: "set_sleep_prevention",
+		doc: "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
+		params: { mode: "SleepPreventionMode" },
+		result: { mode: "SleepPreventionMode" },
+		unwrap: "mode",
+	},
 	{ name: "set_auto_retry", doc: "Enable or disable auto-retry.", params: { enabled: "boolean" } },
 	{ name: "abort_retry", doc: "Abort a pending auto-retry." },
 	{

@@ -27,6 +27,7 @@ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { CompactionBoundaries } from "../../session/context-usage";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { SleepPreventionMode } from "../../session/settings";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
@@ -143,6 +144,9 @@ export type RpcCommand =
 	// Cache warming
 	| { id?: string; type: "set_cache_warming"; mode: CacheWarmingMode }
 
+	// Sleep prevention
+	| { id?: string; type: "set_sleep_prevention"; mode: SleepPreventionMode }
+
 	// Retry
 	| { id?: string; type: "set_auto_retry"; enabled: boolean }
 	| { id?: string; type: "abort_retry" }
@@ -234,6 +238,8 @@ export interface RpcSessionState {
 	computerActive: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable: boolean;
+	/** Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -673,6 +679,15 @@ export type RpcResponse =
 
 	// Cache warming
 	| { id?: string; type: "response"; command: "set_cache_warming"; success: true; data: { mode: CacheWarmingMode } }
+
+	// Sleep prevention
+	| {
+			id?: string;
+			type: "response";
+			command: "set_sleep_prevention";
+			success: true;
+			data: { mode: SleepPreventionMode };
+	  }
 
 	// Retry
 	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }

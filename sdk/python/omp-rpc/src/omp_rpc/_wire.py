@@ -87,6 +87,12 @@ _CACHE_WARMING_MODE_VALUES: Final[frozenset[str]] = frozenset({"off", "streaming
 _decode_cache_warming_mode = cast("Decoder[CacheWarmingMode]", literal(_CACHE_WARMING_MODE_VALUES))
 
 
+SleepPreventionMode: TypeAlias = Literal["off", "idle", "display", "system"]
+"""Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it."""
+_SLEEP_PREVENTION_MODE_VALUES: Final[frozenset[str]] = frozenset({"off", "idle", "display", "system"})
+_decode_sleep_prevention_mode = cast("Decoder[SleepPreventionMode]", literal(_SLEEP_PREVENTION_MODE_VALUES))
+
+
 MessageUpdates: TypeAlias = Literal["full", "delta"]
 """`set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches."""
 _MESSAGE_UPDATES_VALUES: Final[frozenset[str]] = frozenset({"full", "delta"})
@@ -775,6 +781,8 @@ class SessionState:
     """Computer use is loaded in this session (`/computer`)."""
     dictation_available: bool = False
     """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
+    sleep_prevention: SleepPreventionMode | None = None
+    """Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -2495,6 +2503,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
         computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
         dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
+        sleep_prevention=optional(payload, "sleepPrevention", _decode_sleep_prevention_mode, path),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
@@ -4328,6 +4337,12 @@ class WireClient:
         params["mode"] = mode
         return required(expect_object(self._command("set_cache_warming", params), "set_cache_warming"), "mode", _decode_cache_warming_mode, "set_cache_warming")
 
+    def set_sleep_prevention(self, mode: SleepPreventionMode) -> SleepPreventionMode:
+        """Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply."""
+        params: dict[str, object] = {}
+        params["mode"] = mode
+        return required(expect_object(self._command("set_sleep_prevention", params), "set_sleep_prevention"), "mode", _decode_sleep_prevention_mode, "set_sleep_prevention")
+
     def set_auto_retry(self, enabled: bool) -> None:
         """Enable or disable auto-retry."""
         params: dict[str, object] = {}
@@ -4960,6 +4975,7 @@ __all__ = [
     "SlashCommandInput",
     "SlashCommandSource",
     "SlashSubcommand",
+    "SleepPreventionMode",
     "SlowModeScope",
     "StopReason",
     "StreamingBehavior",
