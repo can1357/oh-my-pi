@@ -111,6 +111,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
+import { TanCommandController } from "../controllers/tan-command-controller";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcLoopController } from "./rpc-loop";
 import { RpcPlanController } from "./rpc-plan";
@@ -1762,6 +1763,8 @@ export interface RpcModeOptions {
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	/** `--no-ui`: extensions run with `hasUI=false` and no UI frames; tool UI and host-issued login are unaffected. */
 	headless?: boolean;
+	/** The bus extensions listen on; a `/tan` agent reports its run there too, as task subagents do. */
+	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	input?: ReadableStream<Uint8Array>;
 	/** Builds `live_start` sessions; defaults to the real {@link LiveSessionController}. */
@@ -1979,6 +1982,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
+	/** Set as soon as stdin closes: accepted commands still drain, but no `/tan` may start. */
+	let clientDisconnected = false;
 
 	/**
 	 * Accepted commands wait for a project move without a limit of their own, so an exit waits here before it
@@ -2366,6 +2371,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		"plan-review": !options.headless,
 		loop: true,
 		goal: true,
+		// Without the bus no subagent command can reach the tan.
+		tan: subagentEventBus !== undefined,
 	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
@@ -2496,6 +2503,42 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}),
 							startGuidedGoal: initial =>
 								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
+							runTanCommand: hostFeatures.tan
+								? async work => {
+										const controller = new TanCommandController({
+											session,
+											sessionManager: session.sessionManager,
+											settings: session.settings,
+											mcpManager: options.mcpManager,
+											eventBus: options.eventBus,
+											subagentEventBus,
+											showStatus: status => output({ type: "command_output", text: status }),
+											showError: message =>
+												output({ type: "notice", level: "error", message, source: "tan" }),
+										});
+										await controller.start(work, images, {
+											signal: builtinAbort.signal,
+											pendingChange: () =>
+												clearingContext ??
+												(session.isSessionTransitioning ? session.waitForSessionTransition() : undefined),
+											refusal: () => {
+												// The clone has the parent's tools but not its plan mode, which keeps `write` off the working tree.
+												if (session.getPlanModeState()?.enabled)
+													return "/tan is not available in plan mode.";
+												const current =
+													inputGate.isCurrent(command) &&
+													!clientDisconnected &&
+													!shutdownState.requested &&
+													!builtinAbort.signal.aborted &&
+													session.sessionId === sessionId &&
+													session.sessionManager.getSessionId() === transcriptId;
+												return current
+													? undefined
+													: "/tan was not started: it was cancelled, or the session changed.";
+											},
+										});
+									}
+								: undefined,
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -3730,6 +3773,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	await inputRead;
+	clientDisconnected = true;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
