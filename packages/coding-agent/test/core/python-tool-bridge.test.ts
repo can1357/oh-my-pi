@@ -7,7 +7,7 @@ import {
 	registerPyToolBridge,
 } from "@oh-my-pi/pi-coding-agent/eval/py/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { runPrelude } from "../eval/py/run-prelude";
 
@@ -106,6 +106,76 @@ else:
 			expect(executions).toBe(3);
 		} finally {
 			unregister();
+		}
+	}, 15_000);
+
+	it("finishes local Python write() only when the bridge reports an inactive run", async () => {
+		const tmp = await TempDir.create("@py-write-race-");
+		const { session, unregister } = register([]);
+		unregister();
+		const inactiveError = `No active Python tool bridge session: ${session}:run`;
+		const uncodedServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => Response.json({ ok: false, error: inactiveError }, { status: 200 }),
+		});
+		const dropServer = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket) {
+					socket.end();
+				},
+			},
+		});
+		try {
+			const info = await ensurePyToolBridge();
+
+			const lateFile = tmp.join("late.txt");
+			await runPrelude(`write(${JSON.stringify(lateFile)}, "late")`, {
+				PI_TOOL_BRIDGE_URL: info.url,
+				PI_TOOL_BRIDGE_TOKEN: info.token,
+				PI_TOOL_BRIDGE_SESSION: session,
+			});
+			expect(await Bun.file(lateFile).text()).toBe("late");
+
+			const uncodedFile = tmp.join("uncoded.txt");
+			const uncodedOut = await runPrelude(
+				[
+					"try:",
+					`    write(${JSON.stringify(uncodedFile)}, "nope")`,
+					"except RuntimeError as exc:",
+					'    print("raised:", exc)',
+				].join("\n"),
+				{
+					PI_TOOL_BRIDGE_URL: uncodedServer.url.toString(),
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: session,
+				},
+			);
+			expect(uncodedOut).toBe(`raised: ${inactiveError}\n`);
+			expect(await Bun.file(uncodedFile).exists()).toBe(false);
+
+			const droppedFile = tmp.join("dropped.txt");
+			const droppedOut = await runPrelude(
+				[
+					"try:",
+					`    write(${JSON.stringify(droppedFile)}, "nope")`,
+					"except OSError as exc:",
+					'    print("transport:", type(exc).__name__)',
+				].join("\n"),
+				{
+					PI_TOOL_BRIDGE_URL: `http://127.0.0.1:${dropServer.port}`,
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: session,
+				},
+			);
+			expect(droppedOut).toStartWith("transport: ");
+			expect(await Bun.file(droppedFile).exists()).toBe(false);
+		} finally {
+			uncodedServer.stop(true);
+			dropServer.stop(true);
+			tmp.removeSync();
 		}
 	}, 15_000);
 
