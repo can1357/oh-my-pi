@@ -146,6 +146,17 @@ describe("AgentSession eval preludes", () => {
 		expect(requestText(fourth!).match(/<system-notice id="prelude-extension">/g)).toHaveLength(2);
 	});
 
+	it("ships the commit prelude guidance with its in-progress operation exception", async () => {
+		const settings = Settings.isolated({ ...QUIET, "commit.enabled": true });
+		const { session } = await start(settings);
+		await settle(session);
+		const prompt = systemPromptText(session);
+		expect(prompt).toContain(
+			"while a merge, rebase, cherry-pick, revert or `git am` is in progress: finish that with plain `git` commands",
+		);
+		expect(prompt).toContain("Unresolved conflicts in the index are resolved, then `commit()` retried");
+	});
+
 	it("lists computer as a first-call guide, keeps the full doc out of eval, and delivers the guide once", async () => {
 		const { session } = await start(Settings.isolated({ "browser.enabled": false, "computer.enabled": true }));
 		const definition = session.getEvalPreludes().find(prelude => prelude.name === "computer");
