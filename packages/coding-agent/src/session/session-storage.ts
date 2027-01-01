@@ -10,7 +10,14 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	type LeaseHandle,
+	localLeaseHeld,
+	probeSessionLeases,
+	SessionLeaseRefusal,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
@@ -548,7 +555,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
-			if (err instanceof SessionFileMissingError) throw err;
+			if (err instanceof SessionFileMissingError || err instanceof SessionLeaseRefusal) throw err;
 			throw this.#recordError(err);
 		}
 	}

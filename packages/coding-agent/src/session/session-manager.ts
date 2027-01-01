@@ -44,6 +44,7 @@ import { drainWork, WORK_SLICE_MS } from "../utils/sliced-work";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import { SessionLeaseRefusal } from "./lease-client";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -2562,6 +2563,8 @@ export class SessionManager {
 			return;
 		}
 		if (this.#diskFailure) {
+			// Keep the refused descriptor and its lease until enrollment can retry.
+			if (this.#diskFailure instanceof SessionLeaseRefusal && this.#sessionClaim?.release) return;
 			// The failed entry and any later entries remain in memory. A full
 			// replacement is the writability probe and restores all of them once
 			// transient storage pressure clears.
