@@ -14,7 +14,7 @@ import {
 	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole, isMediaJobRole } from "../config/model-roles";
-import { readMediaSelector } from "../config/media-roles";
+import { mediaMatchPreferences, readMediaSelector } from "../config/media-roles";
 
 import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -349,21 +349,26 @@ export function validateRetryFallbackChains(
 		// first; the full catalog (expensive to compose) only backs a failed check,
 		// so warnings are unchanged while the happy path stays cheap.
 		let kindRoleCatalog: Model[] | undefined;
-		const resolvesForKindRole = (selectorStr: string, pool: Model[] | undefined): boolean =>
+		// `video` is also a name for a chat role, so what is no video model still gets the chat checks below.
+		const isVideo = key === "video";
+		const catalogRole = isVideo ? getRoleInfo(key, settings) : kindRole;
+		const matchPreferences = isVideo ? mediaMatchPreferences(modelRegistry) : undefined;
+		const resolvesInCatalog = (selectorStr: string, pool: Model[] | undefined): boolean =>
 			pool !== undefined &&
-			kindRole !== undefined &&
-			resolveModelRoleValue(selectorStr, pool.filter(kindRole.accepts), { settings }).model !== undefined;
+			catalogRole !== undefined &&
+			resolveModelRoleValue(selectorStr, pool.filter(catalogRole.accepts), { settings, matchPreferences }).model !==
+				undefined;
 		for (const selectorStr of chain) {
 			if (typeof selectorStr !== "string") {
 				report(`Fallback chain for ${keyKind} '${key}' contains a non-string selector.`);
 				continue;
 			}
 			if (mediaRole && resolveConfiguredModelPatterns(selectorStr, settings).some(isMediaJob)) continue;
-			if (kindRole) {
+			if (catalogRole) {
 				const patterns = resolveConfiguredModelPatterns(selectorStr, settings);
-				if (resolvesForKindRole(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
+				if (resolvesInCatalog(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
 				kindRoleCatalog ??= modelRegistry.getAll("all");
-				if (resolvesForKindRole(selectorStr, kindRoleCatalog)) continue;
+				if (resolvesInCatalog(selectorStr, kindRoleCatalog)) continue;
 
 				const pending =
 					patterns.length > 0 &&
@@ -371,10 +376,11 @@ export function validateRetryFallbackChains(
 						const parsed = parseRetryFallbackSelector(pattern, modelRegistry);
 						return parsed ? isDiscoveryPending(parsed.provider) : false;
 					});
-				if (!pending) {
+				if (pending) continue;
+				if (kindRole) {
 					report(`Fallback chain for role '${key}' does not resolve to a compatible model: ${selectorStr}`);
+					continue;
 				}
-				continue;
 			}
 			if (isRetryFallbackWildcardKey(selectorStr)) {
 				const { provider } = parseRetryFallbackWildcard(selectorStr, candidate =>

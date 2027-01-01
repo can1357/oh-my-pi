@@ -358,7 +358,8 @@ describe("retry fallback kind-role validation", () => {
 	if (!chatModel) throw new Error("Expected bundled OpenAI test model");
 	const judgeModel: Model = { ...chatModel, id: "test-judge", name: "Test Judge", kind: "judge" };
 	const imageModel: Model = { ...chatModel, id: "test-image", name: "Test Image", kind: "image" };
-	const models = [chatModel, judgeModel, imageModel];
+	const videoModel: Model = { ...chatModel, id: "test-video", name: "Test Video", kind: "video" };
+	const models = [chatModel, judgeModel, imageModel, videoModel];
 	const unused = async () => {
 		throw new Error("validation must not run a job");
 	};
@@ -406,6 +407,13 @@ describe("retry fallback kind-role validation", () => {
 	it("accepts media job models, which are no catalog rows, for media roles only", () => {
 		expect(warningsFor({ music: ["studio/song", "studio/song:high", "fal/lyria2"] })).toEqual([]);
 		expect(warningsFor({ music: ["studio/gone"], judge: ["studio/song", "fal/lyria2"] })).toHaveLength(3);
+	});
+
+	it("accepts what the media router resolves to a catalog video model in a video chain", () => {
+		const roles = { clips: `${videoModel.provider}/${videoModel.id}`, later: "litellm/pending-video" };
+		expect(warningsFor({ video: ["@clips", "test-video", "@later"] }, roles, true)).toEqual([]);
+		// Catalog video models only generate, and a model of a known provider never names another's.
+		expect(warningsFor({ videoEdit: ["@clips"], video: ["@later", "studio/test-video"] }, roles)).toHaveLength(3);
 	});
 
 	it("warns that an imageEdit chain does nothing while imageEdit itself is unset", () => {
