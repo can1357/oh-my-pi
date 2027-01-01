@@ -224,7 +224,7 @@ describe("BTW follow-up lifecycle", () => {
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
 			const operation = await h.moveRefused();
-			expect(await h.controller.handleBranch()).toBe(false);
+			expect(await h.controller.handleBranch({ ...topic, answer: "Done", status: "complete" })).toBe(false);
 			expect(h.ctx.handleBtwBranch).not.toHaveBeenCalled();
 			await expect(h.controller.dispose()).rejects.toThrow("BTW history could not be saved");
 			const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);

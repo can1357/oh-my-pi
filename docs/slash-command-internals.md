@@ -473,8 +473,8 @@ record reopens as `Interrupted` and is never automatically resubmitted.
 History remains attached to the session artifacts and follows operations that
 copy or remove those artifacts; it does not move the conversation leaf.
 
-Branching (`b` under an inline answer or in history; in Tern, the branch button or
-menu entry on the card) forks the session at the message where the topic was asked
+Branching (`b` in the `/btw` history; in Tern, also the branch button or menu entry
+on the card) forks the session at the message where the topic was asked
 and adds the topic's answered turns to the new chat. The main session may have moved
 on since, and topics saved by earlier runs work too. The cut keeps the results of
 tool calls that were still running when the question was asked. The added answers

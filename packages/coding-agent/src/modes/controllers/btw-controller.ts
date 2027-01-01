@@ -430,16 +430,6 @@ export class BtwController {
 		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
 	}
 
-	canBranch(): boolean {
-		const record = this.#branchRecord;
-		return record !== undefined && this.#branchUnavailableReason(record) === undefined;
-	}
-
-	/** The topic plain `b` branches: the docked sheet's, or the latest one behind the open history. */
-	get #branchRecord(): BtwHistoryRecord | undefined {
-		return this.#docked || this.#historyOverlay ? this.#currentRequest?.record : undefined;
-	}
-
 	/** Whether a topic shows a branch action at all: an answered one of main, asked at a message. */
 	#offersBranch(record: BtwHistoryRecord): boolean {
 		return (
@@ -450,16 +440,6 @@ export class BtwController {
 		);
 	}
 
-	/** Whether plain `b` is currently reserved for a completed or pending branch action. */
-	handlesBranchKey(): boolean {
-		if (this.#branchInFlight) return true;
-		const request = this.#currentRequest;
-		const shown = this.#docked !== undefined || (this.ctx.shell.native() && this.#historyOverlay !== undefined);
-		if (!shown || !request || !isCopyableRecord(request.record)) return false;
-		// Branch promotion rewrites the main session; focused-subagent answers stay side-only.
-		return request.session === this.ctx.session && !this.ctx.focusedAgentId;
-	}
-
 	/** Why `record`'s topic cannot be branched now. Main may have moved on: the cut is where it was asked. */
 	#branchUnavailableReason(record: BtwHistoryRecord): string | undefined {
 		if (this.#branchInFlight) return "a branch is already in progress";
@@ -468,7 +448,7 @@ export class BtwController {
 		if (this.#transitionCount > 0) return "a session operation is in progress";
 		if (isRunning(record) || this.#conversation(record) === undefined) return "the answer is not ready";
 		if (this.ctx.focusedAgentId) return "only main-session answers can be branched";
-		if (record.leafId === null) return "it was asked before the chat's first message";
+		if (!record.leafId) return "it was asked before the chat's first message";
 		if (!this.ctx.sessionManager.getEntry(record.leafId)) return "this chat lacks the message it was asked at";
 		return undefined;
 	}
@@ -507,10 +487,9 @@ export class BtwController {
 	 * Forks the chat where `record`'s topic was asked, with the topic's turns as the new chat's tail. While main
 	 * works, waits for it to settle first; asked again meanwhile, calls that off.
 	 */
-	async handleBranch(record = this.#branchRecord): Promise<boolean> {
-		const unavailableReason = record ? this.#branchUnavailableReason(record) : "the answer is not ready";
+	async handleBranch(record: BtwHistoryRecord): Promise<boolean> {
+		const unavailableReason = this.#branchUnavailableReason(record);
 		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
-		if (!record?.leafId) return false;
 		if (this.#queuedBranch?.recordId === record.id) {
 			this.#queuedBranch = undefined;
 			return this.#hint("/btw branch cancelled");
@@ -518,20 +497,15 @@ export class BtwController {
 		if (this.ctx.session.isBusyForSnapshot) {
 			return (await this.#branchTurnSettled(record.id)) && (await this.handleBranch(record));
 		}
-		const request = this.#requestFor(record.id);
 		this.#branchInFlight = true;
-		request?.panel?.markBranching();
-		this.#bumpCard(record.id);
 		try {
 			await this.flush();
-			await this.ctx.handleBtwBranch(record.leafId, getBtwTurns(record));
+			await this.ctx.handleBtwBranch(record.leafId!, getBtwTurns(record));
 			return true;
 		} catch (error) {
 			return this.#error(`Cannot branch /btw: ${toError(error).message}`);
 		} finally {
 			this.#branchInFlight = false;
-			if (request && this.#isActiveRequest(request)) request.panel?.markComplete();
-			this.#bumpCard(record.id);
 		}
 	}
 
@@ -1954,7 +1928,11 @@ export class BtwController {
 				if (req) this.handleCancel(req);
 			},
 			canBranch: record => this.#offersBranch(record),
-			onBranch: record => void this.handleBranch(record),
+			onBranch: record => {
+				// The sheet can cover the whole terminal, and the status that says what happens with it.
+				this.#historyOverlay?.close();
+				void this.handleBranch(record);
+			},
 			canFollowUp: record => !this.#busy() && !isRunning(record) && !this.#answeringBtw(),
 			onFollowUp: (record, question, signal, images) =>
 				historySessionId === this.#sessionManager.getSessionId()
@@ -2059,12 +2037,10 @@ export class BtwController {
 				obfuscator: () => localObfuscator(request.session),
 				state: panel,
 				canFollowUp: () => this.canFollowUp(),
-				canBranch: () => this.canBranch(),
 				canInject: request.injectEnabled ? () => this.canInject() : undefined,
 				onCancel: () => this.handleCancel(request),
 				onClose: () => this.#dismissInline(),
 				onCopy: () => void this.handleCopy(),
-				onBranch: () => void this.handleBranch(),
 				onInject: () => this.handleInject(),
 				onFollowUp: () => this.handleFollowUp(),
 			}),

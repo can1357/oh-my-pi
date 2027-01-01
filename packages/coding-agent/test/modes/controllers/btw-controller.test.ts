@@ -20,7 +20,7 @@ import { actionKey } from "../../../src/ui/keys/hints";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { type BtwHistoryRecord, BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -226,6 +226,17 @@ async function drain(): Promise<void> {
 	await Promise.resolve();
 	await Promise.resolve();
 }
+
+/** An answered topic of main. */
+const TOPIC: BtwHistoryRecord = {
+	id: "topic",
+	leafId: "leaf-1",
+	question: "Question?",
+	answer: "Because.",
+	status: "complete",
+	createdAt: 1,
+	updatedAt: 1,
+};
 
 interface AskOptions {
 	turn?: Turn;
@@ -651,10 +662,20 @@ describe("BtwController", () => {
 		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
 	});
 
-	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {
+	it("branches the selected topic with b in the history, which makes way for it", async () => {
+		const { ctx, controller } = await ask({ images: [screenshot] });
+		await controller.start("");
+		historySheet(ctx.shell).press("b");
+		await vi.waitFor(() => expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1));
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [
+			expect.objectContaining({ question: "Question?", answer: "Answer", images: [screenshot] }),
+		]);
+		expect(ctx.shell.overlays.open()).toBe(false);
+	});
+
+	it("in Tern branches a completed answer from its note's menu and button", async () => {
 		const { ctx, controller } = await ask({ native: true });
 		const branch = vi.spyOn(controller, "handleBranch");
-		expect(controller.handlesBranchKey()).toBe(false);
 		const note = noteIn(ctx.shell);
 		expect(note.menu).toContain("btw-branch");
 		expect(note.clicks("btw-branch")).toEqual(["omp.btw.aside.tool"]);
@@ -708,9 +729,9 @@ describe("BtwController", () => {
 		const { ctx, controller } = await ask({ session });
 		Object.assign(ctx, { waitForSubmissionDispatches: async () => {}, hasPendingSubmission: () => false });
 
-		const calledOff = controller.handleBranch();
-		expect(await controller.handleBranch()).toBe(false);
-		const queued = controller.handleBranch();
+		const calledOff = controller.handleBranch(TOPIC);
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
+		const queued = controller.handleBranch(TOPIC);
 		await drain();
 		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
 
@@ -724,8 +745,7 @@ describe("BtwController", () => {
 	it("branches where the question was asked after the main session moved on", async () => {
 		const { ctx, controller } = await ask();
 		ctx.setTestLeafId("leaf-2");
-		expect(controller.canBranch()).toBe(true);
-		expect(await controller.handleBranch()).toBe(true);
+		expect(await controller.handleBranch(TOPIC)).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [expect.objectContaining({ question: "Question?" })]);
 	});
 
@@ -781,46 +801,23 @@ describe("BtwController", () => {
 		expect(ctx.showError).toHaveBeenCalled();
 	});
 
-	/** Answer states in which branch and copy are refused; each returns the asked fixture. */
+	it.each<[string, Partial<BtwHistoryRecord>]>([
+		["is still answering", { status: "running" }],
+		["has no answer", { answer: "   " }],
+		["was asked before the first message", { leafId: null }],
+		["was asked at a message this chat lacks", { leafId: "worker-leaf" }],
+	])("refuses to branch a topic that %s", async (_label, state) => {
+		const { ctx, controller } = await ask();
+		expect(await controller.handleBranch({ ...TOPIC, ...state })).toBe(false);
+		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+	});
+
+	/** Answer states in which copying is refused; each returns the asked fixture. */
 	const refused = {
 		running: () => ask({ turn: hanging() }),
 		empty: () => ask({ turn: answering("   ") }),
 		errored: () => ask({ turn: failing() }),
-		cancelled: async () => {
-			const fixture = await ask({ turn: hanging() });
-			expect(fixture.controller.handleEscape()).toBe(true);
-			return fixture;
-		},
-		"without an originating leaf": async () => {
-			const ctx = makeCtx(fakeSession(answering()));
-			ctx.setTestLeafId(null);
-			const controller = track(new BtwController(ctx));
-			await controller.start("Question?");
-			await drain();
-			return { ctx, controller };
-		},
-		"in a chat without the message it was asked at": async () => {
-			const fixture = await ask();
-			expect(fixture.controller.canBranch()).toBe(true);
-			vi.spyOn(fixture.ctx.sessionManager, "getEntry").mockReturnValue(undefined);
-			return fixture;
-		},
 	};
-
-	it.each<[keyof typeof refused, boolean | undefined]>([
-		["running", false],
-		["empty", false],
-		["errored", undefined],
-		["cancelled", undefined],
-		["without an originating leaf", true],
-		["in a chat without the message it was asked at", true],
-	])("refuses branch when %s", async (state, branchKey) => {
-		const { ctx, controller } = await refused[state]();
-		expect(controller.canBranch()).toBe(false);
-		if (branchKey !== undefined) expect(controller.handlesBranchKey()).toBe(branchKey);
-		expect(await controller.handleBranch()).toBe(false);
-		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
-	});
 
 	it.each(["running", "empty", "errored"] as const)("does not copy a %s answer", async state => {
 		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
@@ -841,9 +838,7 @@ describe("BtwController", () => {
 		expect(focusedTurn).toHaveBeenCalledTimes(1);
 		expect(mainTurn).not.toHaveBeenCalled();
 		expect(controller.canCopy()).toBe(true);
-		expect(controller.canBranch()).toBe(false);
-		expect(controller.handlesBranchKey()).toBe(false);
-		expect(await controller.handleBranch()).toBe(false);
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
 		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
 	});
 
@@ -906,7 +901,6 @@ describe("BtwController", () => {
 		expect(inlineText(ctx.shell, 120)).toContain("Streaming worker answer");
 		expect(controller.canCopy()).toBe(true);
 		expect(controller.canFollowUp()).toBe(false);
-		expect(controller.canBranch()).toBe(false);
 		ctx.focusedAgentId = "Worker";
 		expect(controller.canFollowUp()).toBe(true);
 	});
@@ -1073,7 +1067,7 @@ describe("BtwController", () => {
 		});
 	});
 
-	it("keeps a branch in flight visible, refusing to dismiss it or branch again", async () => {
+	it("refuses to branch again or dismiss the answer while a branch is in flight", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const { ctx, controller } = await ask();
@@ -1081,36 +1075,16 @@ describe("BtwController", () => {
 			started.resolve();
 			await release.promise;
 		});
-		const first = controller.handleBranch();
+		const first = controller.handleBranch(TOPIC);
 		await started.promise;
 
-		expect(controller.canBranch()).toBe(false);
-		expect(controller.handlesBranchKey()).toBe(true);
-		expect(await controller.handleBranch()).toBe(false);
-		expect(inlineText(ctx.shell, 120)).toContain("Branching to chat");
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
 		expect(controller.handleEscape()).toBe(true);
 		expect(ctx.shell.dock.slot("btw").occupied()).toBe(true);
 
 		release.resolve();
 		expect(await first).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
-	});
-
-	it("sends the question's images and branches the reply as shown", async () => {
-		const message = assistantMessage("raw repeated repeated repeated");
-		const turn: Turn = vi.fn(async () => ({
-			replyText: "sanitized",
-			assistantMessage: message,
-			messages: [message],
-		}));
-		const { ctx, controller } = await ask({ turn, images: [screenshot] });
-		expect(turn.mock.calls[0]?.[0].promptImages).toEqual([screenshot]);
-
-		expect(controller.canBranch()).toBe(true);
-		expect(await controller.handleBranch()).toBe(true);
-		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [
-			expect.objectContaining({ question: "Question?", answer: "sanitized", images: [screenshot] }),
-		]);
 	});
 
 	it("copies the sanitized visible reply text after a complete non-empty reply", async () => {
@@ -1141,18 +1115,6 @@ describe("BtwController", () => {
 		expect(await copying).toBe(true);
 		expect(copy).toHaveBeenCalledTimes(1);
 		expect(inlineText(ctx.shell, 100)).not.toContain("Copied");
-	});
-
-	it("clears stored branch state on escape and dispose", async () => {
-		for (const clear of [
-			(controller: BtwController) => expect(controller.handleEscape()).toBe(true),
-			(controller: BtwController) => void controller.dispose(),
-		]) {
-			const { controller } = await ask();
-			expect(controller.canBranch()).toBe(true);
-			clear(controller);
-			expect(controller.canBranch()).toBe(false);
-		}
 	});
 
 	it("keeps closed answers across resume without changing the main journal or model context", async () => {
@@ -2931,7 +2893,7 @@ describe("BtwController inject", () => {
 		const branch = Promise.withResolvers<void>();
 		const { ctx, controller, session } = await steer();
 		ctx.handleBtwBranch = vi.fn(() => branch.promise);
-		const branching = controller.handleBranch();
+		const branching = controller.handleBranch(TOPIC);
 		expect(controller.canInject()).toBe(false);
 		expect(controller.handleInject()).toBe(false);
 		branch.resolve();
@@ -3068,11 +3030,11 @@ describe("BtwController inject", () => {
 		const first = await injecting();
 		expect(session.prompt).not.toHaveBeenCalled();
 		// A branch now would race the pending send.
-		expect(first.canBranch()).toBe(false);
+		expect(await first.handleBranch(TOPIC)).toBe(false);
 		load.resolve();
 		await drain();
 		expect(session.prompt).toHaveBeenCalledTimes(1);
-		expect(first.canBranch()).toBe(true);
+		expect(await first.handleBranch(TOPIC)).toBe(true);
 
 		// `/new` or a session switch disposes the controller while the extensions still load.
 		const second = await injecting();
@@ -3080,7 +3042,7 @@ describe("BtwController inject", () => {
 		// The cancelled send no longer blocks branching in the session loaded next.
 		await second.start(question);
 		await drain();
-		expect(second.canBranch()).toBe(true);
+		expect(await second.handleBranch(TOPIC)).toBe(true);
 		load.resolve();
 		await drain();
 		expect(session.prompt).toHaveBeenCalledTimes(1);
