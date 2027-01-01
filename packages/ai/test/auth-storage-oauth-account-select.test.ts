@@ -260,6 +260,22 @@ describe("AuthStorage OAuth account selection", () => {
 		});
 	});
 
+	test("oauth.accessById passes over an API-key override only when asked to", async () => {
+		const storage = fixture.auth;
+		stubExchange();
+		await seed(storage, ["a", "b"]);
+		const target = storage.oauth.accounts(PROVIDER)[1];
+		if (!target) throw new Error("expected second OAuth account");
+		for (const override of ["setRuntime", "setConfig"] as const) {
+			storage.keys[override](PROVIDER, "override");
+			expect(await storage.oauth.accessById(PROVIDER, target.credentialId)).toBeUndefined();
+			expect(await storage.oauth.accessById(PROVIDER, target.credentialId, { ignoreOverrides: true })).toMatchObject(
+				{ ok: true, accessToken: "access-b" },
+			);
+			storage.keys.removeRuntime(PROVIDER);
+		}
+	});
+
 	test("resolving the selected account by ID fails without touching siblings", async () => {
 		const storage = fixture.auth;
 

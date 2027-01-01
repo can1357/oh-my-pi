@@ -31,7 +31,13 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { settings as globalSettings, type Settings } from "../../config/settings";
-import { MediaClient, type MediaJob, type MediaJobClient, POLL_FAILURES_MAX } from "../../stencil/media-client";
+import {
+	JobAccountGoneError,
+	MediaClient,
+	type MediaJob,
+	type MediaJobClient,
+	POLL_FAILURES_MAX,
+} from "../../stencil/media-client";
 import { generatedMediaExtension, MEDIA_SNIFF_BYTES, mediaInputMime } from "../../utils/media-mime";
 import { mediaDestination } from "../media-files";
 import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
@@ -977,7 +983,6 @@ async function streamToFile(body: ReadableStream<Uint8Array>, file: string): Pro
 
 /** Whether asking again cannot help. The login did start the job, so a refusal of it can pass. */
 function isPermanentPollError(error: unknown): boolean {
-	if (error instanceof MissingApiKeyError) return true;
 	if (!(error instanceof ProviderHttpError)) return false;
 	const { status } = error;
 	return status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429;
@@ -995,7 +1000,7 @@ async function waitForOpenRouterVideo(model: Model, initial: VideoJob, options: 
 			job = await pollVideo(model, job.id, options);
 			failures = 0;
 		} catch (error) {
-			if (options.signal?.aborted) throw error;
+			if (options.signal?.aborted || error instanceof MissingApiKeyError) throw error;
 			if (isPermanentPollError(error) || ++failures === POLL_FAILURES_MAX) {
 				throw new ToolError(
 					`Lost track of ${providerLabel(model.provider)} video job ${job.id}, which may still run and be billed: ${renderError(error)}`,
@@ -1035,7 +1040,12 @@ async function downloadOpenRouterVideoFile(
 				field: "video",
 			};
 		} catch (error) {
-			if (signal?.aborted || attempt >= DOWNLOAD_ATTEMPTS) throw error;
+			if (signal?.aborted || error instanceof MissingApiKeyError) throw error;
+			if (attempt >= DOWNLOAD_ATTEMPTS) {
+				throw new ToolError(
+					`Could not download ${providerLabel(model.provider)} video job ${job.id}, which finished and may be billed: ${renderError(error)}`,
+				);
+			}
 			await scheduler.wait(DOWNLOAD_RETRY_MS, { signal });
 		}
 	}
@@ -1056,7 +1066,7 @@ async function runOpenRouterGen(
 		...model,
 		resolveHeaders: (requestSignal?: AbortSignal) => ctx.modelRegistry.resolveModelHeaders(model, requestSignal),
 	};
-	const submitter = trackAccount(ctx.modelRegistry.resolver(model, sessionId));
+	const submitter = trackAccount(ctx.modelRegistry, model.provider, ctx.modelRegistry.resolver(model, sessionId));
 	const submitOptions: VideoOptions = {
 		apiKey: submitter.key,
 		fetch: ctx.fetch ?? fetch,
@@ -1069,8 +1079,15 @@ async function runOpenRouterGen(
 		...submitOptions,
 		apiKey: accountResolver(ctx.modelRegistry, model.provider, submitter.account!),
 	};
-	const job = await waitForOpenRouterVideo(modelForRequest, submitted, options);
-	const file = await downloadOpenRouterVideoFile(modelForRequest, job, options, outputPath, cwd, callId, signal);
+	let job: VideoJob;
+	let file: MediaFile;
+	try {
+		job = await waitForOpenRouterVideo(modelForRequest, submitted, options);
+		file = await downloadOpenRouterVideoFile(modelForRequest, job, options, outputPath, cwd, callId, signal);
+	} catch (error) {
+		if (!(error instanceof MissingApiKeyError)) throw error;
+		throw new JobAccountGoneError(providerLabel(model.provider), submitted.id, "account", "");
+	}
 
 	const facts = [file.contentType, formatBytes(file.size), file.field].filter(Boolean).join(", ");
 	const lines = [

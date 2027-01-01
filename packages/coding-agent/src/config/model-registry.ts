@@ -5763,6 +5763,17 @@ export class ModelRegistry {
 		return isCommandConfigValue(keyConfig);
 	}
 
+	/**
+	 * The provider's configured API key, even while a login or runtime key outranks it. `rerun` runs its command again
+	 * instead of using the cached result.
+	 */
+	async getConfiguredApiKey(provider: string, { rerun = false } = {}): Promise<string | undefined> {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
+		if (keyConfig === undefined) return undefined;
+		if (rerun) this.#invalidateProviderCommandConfigs(provider);
+		return resolveConfigValue(keyConfig);
+	}
+
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		return this.#discoverableProviders

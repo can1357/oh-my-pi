@@ -126,11 +126,15 @@ export class MediaRefusal extends ToolError {
 	}
 }
 
-/** The login of the provider account that started a job is gone, so nobody here can ask about it. */
+/** The account or key that started a job is gone, so nobody here can ask about it. */
 export class JobAccountGoneError extends ToolError {
-	constructor(provider: string, jobId: string) {
+	constructor(provider: string, jobId: string, gone: "account" | "key" = "account", followUp = jobFollowUp(jobId)) {
+		const [reason, advice] =
+			gone === "account"
+				? ["is no longer logged in", "Log in to that account again."]
+				: ["was replaced or removed, and the provider refuses it", "Set that key again."];
 		super(
-			`The ${provider} account that started job ${jobId} is no longer logged in. The job may still run and be billed. Log in to that account again. ${jobFollowUp(jobId)}`,
+			`The ${provider} ${gone} that started job ${jobId} ${reason}. The job may still run and be billed. ${advice} ${followUp}`.trimEnd(),
 		);
 		this.name = "JobAccountGoneError";
 	}

@@ -5,7 +5,11 @@ import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-a
 import type { ModelRegistry } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { Settings } from "../../src/config/settings";
+import { SessionManager } from "../../src/session/session-manager";
 import { authService } from "../../src/thread/services/auth";
+import { runMediaJobAction } from "../../src/tools/media/job";
+import { jobAccounts } from "../../src/tools/media/job-account";
 import { type FetchSeen, scriptedFetch } from "./model-registry-mirror-fetch";
 
 /** What a worker-side stream through a mirrored custom API delivered. */
@@ -52,6 +56,16 @@ export interface MirrorProbe {
 	hydrateCredentialScopedModelCaches(registry: ModelRegistry, providers?: readonly string[]): Promise<void>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
+	/**
+	 * Runs one `media.job` action in this thread, in a session limited to the logins `only` when given; `forget` drops
+	 * what the thread knows about its earlier jobs. Returns its details, or the message of its error.
+	 */
+	mediaJob(
+		registry: ModelRegistry,
+		action: string,
+		params: Record<string, unknown>,
+		options?: { only?: { provider: string; identityKeys: string[] }; forget?: boolean },
+	): Promise<Record<string, unknown> | string>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -160,6 +174,19 @@ const probe: MirrorProbe = {
 			"worker-local-extension",
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
+	},
+	mediaJob: async (modelRegistry, action, params, { only, forget } = {}) => {
+		const sessionManager = SessionManager.inMemory();
+		if (only) {
+			modelRegistry.authStorage.sessions.restrict(only.provider, sessionManager.getSessionId(), only.identityKeys);
+		}
+		if (forget) jobAccounts(modelRegistry.authStorage).clear();
+		const ctx = { sessionManager, modelRegistry, model: undefined, settings: Settings.isolated() };
+		try {
+			return (await runMediaJobAction(action, params, ctx)).details ?? {};
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
 	},
 };
 

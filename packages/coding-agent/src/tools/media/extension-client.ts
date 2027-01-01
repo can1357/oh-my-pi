@@ -1,9 +1,9 @@
 /** Runs the generation jobs of extension providers, in the shape `media.job` uses for Stencil Cloud's. */
-import { type ApiKey, type ApiKeyResolver, type FetchImpl, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { type ApiKey, type ApiKeyResolver, type FetchImpl, getEnvApiKey, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
-import { isAuthenticated, type ModelRegistry } from "../../config/model-registry";
+import { isAuthenticated, kNoAuth, type ModelRegistry } from "../../config/model-registry";
 import { settings as globalSettings, type Settings } from "../../config/settings";
 import {
 	followJob,
@@ -25,7 +25,7 @@ import {
 	type MediaHookOptions,
 	type MediaJobsDefinition,
 } from "./extension-definition";
-import { accountOf, accountResolver, type JobAccount, jobAccounts, trackAccount } from "./job-account";
+import { accountResolver, type JobAccount, jobAccounts, trackAccount } from "./job-account";
 import { SchemaCache } from "./schema-cache";
 
 /** Bound on one hook call; a `get` may download the finished files. */
@@ -61,6 +61,11 @@ interface HookCallOptions {
 /** Only a refused key is worth another try with the same account, or proves that a submit started nothing. */
 const isKeyRefusal = (error: unknown): boolean => hookErrorStatus(error) === 401;
 
+const isSameAccount = (one: JobAccount, other: JobAccount): boolean =>
+	"apiKey" in one
+		? "apiKey" in other && one.apiKey === other.apiKey
+		: "credentialId" in other && one.credentialId === other.credentialId;
+
 /** Call an extension's hook with the provider's key, refreshing or rotating it on an auth error; no `key`: without one. */
 export async function callMediaHook<T>(
 	ctx: MediaContext,
@@ -88,12 +93,13 @@ function unavailableReason(
 	settings: Settings,
 	registry: ModelRegistry,
 	sessionModel: Model | undefined,
+	hasCredential = jobs.keyless || registry.hasConcreteAuth(provider),
 ): string | undefined {
 	if (!registry.getMediaJobProviders().includes(provider)) return `Provider ${provider} is disabled.`;
 	if (cfgOffline.get(settings) && provider !== sessionModel?.provider) {
 		return `${provider} is not the active session provider in offline mode.`;
 	}
-	if (!jobs.keyless && !registry.hasConcreteAuth(provider)) {
+	if (!hasCredential) {
 		return `${provider} has no credential; log in to it or set its API key.`;
 	}
 	return undefined;
@@ -163,7 +169,7 @@ export class ExtensionMediaClient implements MediaJobClient {
 	readonly schemas: SchemaCache;
 	readonly #jobs: MediaJobsDefinition;
 	readonly #ctx: MediaContext;
-	readonly #key: ApiKeyResolver | undefined;
+	readonly #key: ApiKeyResolver;
 	/** Took the first upload, or else the submit: a file can be private to the account that sent it. */
 	#account: JobAccount | undefined;
 
@@ -174,10 +180,9 @@ export class ExtensionMediaClient implements MediaJobClient {
 		this.schemas = schemasOf(jobs);
 		this.#jobs = jobs;
 		this.#ctx = ctx;
-		// Only a keyless provider gets here without a credential.
 		this.#key = registry.hasConcreteAuth(provider)
 			? registry.resolver(provider, { sessionId: ctx.sessionManager.getSessionId() })
-			: undefined;
+			: async () => (jobs.keyless ? kNoAuth : undefined);
 	}
 
 	async modelDetail(model: string, signal?: AbortSignal): Promise<MediaModelDetail> {
@@ -293,48 +298,51 @@ export class ExtensionMediaClient implements MediaJobClient {
 
 	/** Runs a step towards a new job with the account of the steps before, or any account when it is the first. */
 	async #start<T>(attempt: HookAttempt<T>, options: HookCallOptions): Promise<T> {
-		const resolver = this.#key;
 		if (this.#account) return this.#as(this.#account, attempt, options.signal);
-		const tracked = resolver && trackAccount(resolver);
-		const result = await callMediaHook(this.#ctx, tracked?.key, attempt, options);
-		this.#account = tracked?.account;
+		const tracked = trackAccount(this.#ctx.modelRegistry, this.provider, this.#key);
+		const result = await callMediaHook(this.#ctx, tracked.key, attempt, options);
+		this.#account = tracked.account;
 		return result;
 	}
 
 	/**
-	 * Runs `attempt` with the account that started job `id`. When that is unknown, as after a restart, or its login is
-	 * gone, asks every account the session may use, without blocking one that does not know the job.
+	 * Runs `attempt` with the account that started job `id`. When that is unknown, as after a restart, or gone, asks
+	 * every account the session may use, without blocking one that does not know the job.
 	 */
 	#asOwner<T>(id: string, attempt: HookAttempt<T>, callerSignal: AbortSignal | undefined): Promise<T> {
-		const key = this.#key;
-		const jobId = `${this.provider}/${this.#ownId(id)}`;
-		const owner = this.#owners.get(jobId);
-		if (!key && !owner) return this.#call(attempt, callerSignal);
 		return this.#settle(callerSignal, async ({ signal }) => {
+			const jobId = `${this.provider}/${this.#ownId(id)}`;
+			const owner = this.#owners.get(jobId);
+			let gone: "account" | "key" | undefined;
 			if (owner) {
 				try {
 					return await this.#as(owner, attempt, signal);
 				} catch (error) {
-					if (!(error instanceof MissingApiKeyError)) throw error;
+					if (error instanceof MissingApiKeyError) gone = "account";
+					else if ("apiKey" in owner && !owner.command && isKeyRefusal(error)) gone = "key";
+					else throw error;
+					if (signal?.aborted) throw error;
 				}
 			}
+			const { accounts, problem } = await this.#accounts(signal);
+			let failure = problem;
 			let unknown: unknown;
-			let failure: unknown;
-			const current = key && accountOf(await key({ lastChance: false, error: undefined, signal }));
-			for (const account of this.#accounts(current)) {
+			for (const account of accounts) {
 				try {
 					const result = await this.#as(account, attempt, signal);
 					this.#owners.set(jobId, account);
 					return result;
 				} catch (error) {
 					if (signal?.aborted) throw error;
+					// A key that is still set is only refused for now.
+					if (gone === "key" && isSameAccount(account, owner!)) throw error;
 					const status = hookErrorStatus(error);
 					if (status === 401 || status === 403 || status === 404) unknown ??= error;
 					else failure ??= error;
 				}
 			}
 			if (failure !== undefined) throw failure;
-			if (owner) throw new JobAccountGoneError(this.provider, jobId);
+			if (gone) throw new JobAccountGoneError(this.provider, jobId, gone);
 			if (unknown === undefined) throw new MissingApiKeyError(this.provider);
 			throw new MediaRefusal(
 				`${this.provider}: ${renderError(unknown)} No account logged in here can reach job ${jobId}. If the account that started it was logged out, log in to it again.`,
@@ -344,15 +352,39 @@ export class ExtensionMediaClient implements MediaJobClient {
 		});
 	}
 
-	/** `current`, then the provider's other stored logins; a key that overrides those stands alone. */
-	#accounts(current: JobAccount | undefined): JobAccount[] {
-		if (current && "apiKey" in current) return [current];
-		const { credentials, sessions } = this.#ctx.modelRegistry.authStorage;
-		const sessionId = this.#ctx.sessionManager.getSessionId();
-		const others = credentials
-			.list(this.provider)
-			.filter(({ id }) => id !== current?.credentialId && sessions.permits(this.provider, sessionId, id));
-		return [...(current ? [current] : []), ...others.map(({ id }) => ({ credentialId: id }))];
+	/**
+	 * Everything that may have started a job of this provider, the credential of new requests first; `problem` says why
+	 * that one cannot be had.
+	 */
+	async #accounts(signal: AbortSignal | undefined): Promise<{ accounts: JobAccount[]; problem?: unknown }> {
+		const { modelRegistry: registry, sessionManager } = this.#ctx;
+		const { credentials, sessions } = registry.authStorage;
+		const sessionId = sessionManager.getSessionId();
+		const accounts: JobAccount[] = [];
+		const add = (account: JobAccount): void => {
+			if (!accounts.some(known => isSameAccount(known, account))) accounts.push(account);
+		};
+		let problem: unknown;
+		const current = trackAccount(registry, this.provider, this.#key);
+		try {
+			await current.key({ lastChance: false, error: undefined, signal });
+			if (current.account) add(current.account);
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			if (!(error instanceof MissingApiKeyError)) problem = error;
+		}
+		for (const { id } of credentials.list(this.provider)) {
+			if (sessions.permits(this.provider, sessionId, id)) add({ credentialId: id });
+		}
+		// A session limited to some logins permits no row that does not exist, and may use no other key.
+		if (sessions.permits(this.provider, sessionId, -1)) {
+			const configured = await registry.getConfiguredApiKey(this.provider);
+			if (configured) add({ apiKey: configured, command: registry.hasCommandBackedApiKey(this.provider) });
+			const env = getEnvApiKey(this.provider);
+			if (env) add({ apiKey: env });
+		}
+		if (this.#jobs.keyless) add({ apiKey: kNoAuth });
+		return { accounts, problem };
 	}
 
 	async #settle<T>(signal: AbortSignal | undefined, run: (options: HookCallOptions) => Promise<T>): Promise<T> {
@@ -417,15 +449,16 @@ export class ExtensionMediaClient implements MediaJobClient {
 export function extensionClient(target: ExtensionTarget, ctx: MediaContext, jobId?: string): ExtensionMediaClient {
 	const { provider, jobs } = target;
 	const registry = ctx.modelRegistry;
-	if (
-		jobId &&
-		!jobs.keyless &&
-		!registry.hasConcreteAuth(provider) &&
-		jobAccounts(registry.authStorage).has(jobId.trim())
-	) {
-		throw new JobAccountGoneError(provider, jobId);
-	}
-	const reason = unavailableReason(provider, jobs, ctx.settings ?? globalSettings, registry, ctx.model);
+	// The account that started a job can follow it, or say that it is gone, when nothing could start a new one.
+	const started = jobId !== undefined && jobAccounts(registry.authStorage).has(jobId.trim());
+	const reason = unavailableReason(
+		provider,
+		jobs,
+		ctx.settings ?? globalSettings,
+		registry,
+		ctx.model,
+		started || undefined,
+	);
 	if (reason) throw new ToolError(reason);
 	return new ExtensionMediaClient(target, ctx);
 }

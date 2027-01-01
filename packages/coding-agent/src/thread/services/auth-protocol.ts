@@ -55,6 +55,7 @@ import type {
 	OAuthLoginController,
 	OAuthLoginIdentity,
 	OAuthProviderId,
+	OAuthAccessByIdOptions,
 	OAuthRefreshByIdOptions,
 	OAuthSignOutOptions,
 	OAuthSignOutResult,
@@ -228,7 +229,7 @@ export type AuthStorageProtocol = {
 	>;
 	"oauth.accessAll": RpcMethod<[provider: string, options?: AuthApiKeyOptions], OAuthAccessResolution[]>;
 	"oauth.accessById": RpcMethod<
-		[provider: string, credentialId: number, options?: AuthApiKeyOptions],
+		[provider: string, credentialId: number, options?: OAuthAccessByIdOptions],
 		OAuthAccessResolution | undefined
 	>;
 	"oauth.accounts": RpcMethod<[provider: string, sessionId?: string], OAuthAccountSummary[]>;

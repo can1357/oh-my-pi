@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -526,6 +526,7 @@ interface CloudEnv {
 			fetch?: FetchImpl;
 			mediaJobs?: MediaJobsDefinition;
 			extensionKey?: string;
+			auth?: AuthStorage;
 		},
 	) => Promise<MediaActionOutcome & { details: MediaActionDetails }>;
 }
@@ -556,9 +557,10 @@ async function makeContext(
 		fetch?: FetchImpl;
 		mediaJobs?: MediaJobsDefinition;
 		extensionKey?: string;
+		auth?: AuthStorage;
 	} = {},
 ): Promise<MediaContext> {
-	const auth = createInMemoryAuthStorage();
+	const auth = options.auth ?? createInMemoryAuthStorage();
 	await auth.credentials.set("stencil", [{ type: "api_key" as const, key: TOKEN }]);
 	const models = options.models ?? [];
 	for (const model of models) {
@@ -1562,8 +1564,11 @@ describe("media.video", () => {
 		});
 
 		describe("with two logins", () => {
-			/** Shows a job only to the login that started it, after failing the first request of each listed step. */
-			async function generate(refusals: Partial<Record<"submit" | "poll" | "download", Response>>) {
+			/** Shows a job only to the login that started it. A response fails the first request of its step, a function all. */
+			async function generate(
+				refusals: Partial<Record<"submit" | "poll" | "download", Response | (() => Response | Promise<Response>)>>,
+				auth?: AuthStorage,
+			) {
 				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 				const calls: string[] = [];
 				let owner: string | undefined;
@@ -1573,6 +1578,7 @@ describe("media.video", () => {
 					const step = init?.method === "POST" ? "submit" : pathname.endsWith("/content") ? "download" : "poll";
 					calls.push(`${step} ${key}`);
 					const refusal = refusals[step];
+					if (typeof refusal === "function") return refusal();
 					delete refusals[step];
 					if (refusal) return refusal;
 					if (step === "submit") {
@@ -1593,6 +1599,7 @@ describe("media.video", () => {
 						credentials: { openrouter: ["sk-one", "sk-two"] },
 						settings: Settings.isolated({ modelRoles: { video: "openrouter/google/veo-3.1" } }),
 						fetch: fetchImpl,
+						...(auth && { auth }),
 					},
 				);
 				expect(await Bun.file(details.files![0]!.path).text()).toBe("video-bytes");
@@ -1614,6 +1621,24 @@ describe("media.video", () => {
 				const { calls, owner } = await generate({ submit: refusal });
 				expect(calls[0]).not.toBe(`submit ${owner}`);
 				expect(calls.slice(1)).toEqual(["submit", "poll", "download"].map(step => `${step} ${owner}`));
+			});
+
+			it.each(["poll", "download"] as const)("says that the login is gone at the %s, with the job", async step => {
+				const auth = createInMemoryAuthStorage();
+				const logOut = async () => {
+					await auth.credentials.remove("openrouter");
+					return new Response("busy", { status: 503 });
+				};
+				await expect(generate({ [step]: logOut }, auth)).rejects.toThrow(
+					"The OpenRouter account that started job vid_1 is no longer logged in. The job may still run and be billed.",
+				);
+			});
+
+			it("names the job when its video cannot be downloaded", async () => {
+				const refusal = () => Response.json({ error: { message: "no such video" } }, { status: 410 });
+				await expect(generate({ download: refusal })).rejects.toThrow(
+					/Could not download OpenRouter video job vid_1, which finished and may be billed: .*no such video/,
+				);
 			});
 
 			it("names the job when it cannot be followed any more", async () => {

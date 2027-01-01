@@ -1,13 +1,16 @@
 /** The provider account a media job belongs to: polling or cancelling with another one finds no job. */
-import { type ApiKeyResolution, type ApiKeyResolver, refreshReasonFor } from "@oh-my-pi/pi-ai";
+import { type ApiKeyResolver, refreshReasonFor } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ModelRegistry } from "../../config/model-registry";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../../config/resolve-config-value";
 import type { AuthStorage } from "../../session/auth-storage";
 import { ToolError } from "../tool-errors";
 
-/** A stored login by its row id, or a key of the configuration or environment, which has none. */
-export type JobAccount = { credentialId: number } | { apiKey: string };
+/**
+ * A stored login by its row id, which always names the same account, or a key that has no row: of `--api-key`, the
+ * configuration or the environment, or the placeholder for none. `command`: the configured command printed it.
+ */
+export type JobAccount = { credentialId: number } | { apiKey: string; command?: boolean };
 
 const JOBS_MAX = 256;
 const owners = new WeakMap<AuthStorage, LRUCache<string, JobAccount>>();
@@ -19,21 +22,26 @@ export function jobAccounts(storage: AuthStorage): LRUCache<string, JobAccount> 
 	return jobs;
 }
 
-/** The account behind a key that a resolver returned. */
-export function accountOf(resolved: ApiKeyResolution): JobAccount | undefined {
-	if (!resolved) return undefined;
-	if (typeof resolved === "string") return { apiKey: resolved };
-	const { credentialId, apiKey } = resolved;
-	return credentialId === undefined ? { apiKey } : { credentialId };
-}
-
 /** Wraps `resolver` to remember the account of its last key, which is the one that served a request that succeeded. */
-export function trackAccount(resolver: ApiKeyResolver): { key: ApiKeyResolver; account: JobAccount | undefined } {
+export function trackAccount(
+	registry: ModelRegistry,
+	provider: string,
+	resolver: ApiKeyResolver,
+): { key: ApiKeyResolver; account: JobAccount | undefined } {
 	const tracked: { key: ApiKeyResolver; account: JobAccount | undefined } = {
 		account: undefined,
 		key: async request => {
 			const resolved = await resolver(request);
-			tracked.account = accountOf(resolved);
+			const { apiKey, credentialId } = typeof resolved === "object" ? resolved : { apiKey: resolved };
+			if (credentialId !== undefined) tracked.account = { credentialId };
+			else if (apiKey === undefined) tracked.account = undefined;
+			else {
+				// Of the keys without a row only `--api-key` comes before a configured command.
+				const command =
+					registry.hasCommandBackedApiKey(provider) &&
+					registry.authStorage.keys.source(provider)?.kind !== "runtime";
+				tracked.account = { apiKey, command };
+			}
 			return resolved;
 		},
 	};
@@ -41,8 +49,8 @@ export function trackAccount(resolver: ApiKeyResolver): { key: ApiKeyResolver; a
 }
 
 /**
- * Resolves the key of `account` alone: refreshes its login after an error, and never ranks, blocks or switches
- * accounts. No key: the login is gone.
+ * Resolves the key of `account` alone, whatever other credentials the provider has by now: renews it after an error,
+ * and never ranks, blocks or switches accounts. No key at first: the login is gone.
  */
 export function accountResolver(registry: ModelRegistry, provider: string, account: JobAccount): ApiKeyResolver {
 	const { credentials, oauth } = registry.authStorage;
@@ -51,12 +59,8 @@ export function accountResolver(registry: ModelRegistry, provider: string, accou
 		if (lastChance) return undefined;
 		const forceRefresh = error !== undefined;
 		if ("apiKey" in account) {
-			if (forceRefresh) {
-				const renewed = await registry.getApiKeyWithCredentialForProvider(provider, undefined, {
-					forceRefresh,
-					signal,
-				});
-				if (renewed && renewed.credentialId === undefined) account.apiKey = renewed.apiKey;
+			if (forceRefresh && account.command) {
+				account.apiKey = (await registry.getConfiguredApiKey(provider, { rerun: true })) ?? account.apiKey;
 			}
 			return account.apiKey;
 		}
@@ -70,6 +74,7 @@ export function accountResolver(registry: ModelRegistry, provider: string, accou
 			credential &&
 			(await oauth.accessById(provider, credentialId, {
 				signal,
+				ignoreOverrides: true,
 				...(forceRefresh && {
 					forceRefresh,
 					refreshReason: refreshReasonFor(error),
