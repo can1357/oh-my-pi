@@ -1742,7 +1742,7 @@ export class TurnRecovery {
 				ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
 			});
 			const { replyText } = await runEphemeralTurn({
-				promptText: renderComposerPredictionPrompt(false),
+				promptText: renderComposerPredictionPrompt(false, { precise: true }),
 				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: predictionController.signal,
