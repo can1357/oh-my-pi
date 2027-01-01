@@ -111,11 +111,12 @@ async function watchCI(): Promise<boolean> {
 			continue;
 		}
 
-		// Check job-level status for in-progress runs (fail fast on first job failure)
+		// Check job-level status of unfinished runs (fail fast on first job failure). A run is "waiting", not
+		// "in_progress", while any of its jobs waits for an environment approval, even if others still run.
 		const failedJobs: Array<{ workflow: string; job: string; jobId: number; conclusion: string }> = [];
-		const inProgressRuns = runs.filter(r => r.status === "in_progress" || r.status === "queued");
+		const pending = runs.filter(r => r.status !== "completed");
 
-		for (const run of inProgressRuns) {
+		for (const run of pending) {
 			const jobsOutput = await $`gh run view ${run.databaseId} --json jobs`.quiet().nothrow().text();
 			try {
 				const { jobs } = JSON.parse(jobsOutput) as {
@@ -152,7 +153,6 @@ async function watchCI(): Promise<boolean> {
 		}
 
 		// Check workflow-level status
-		const pending = runs.filter(r => r.status !== "completed");
 		const failed = runs.filter(r => r.status === "completed" && r.conclusion !== "success");
 		const passed = runs.filter(r => r.status === "completed" && r.conclusion === "success");
 
