@@ -1,7 +1,8 @@
 import { useLocation, useNavigate } from '@solidjs/router';
 import { type CommandGroup, CommandMenu, type TocItem } from '@stencil-hq/ui';
-import { createMemo, createSignal } from 'solid-js';
+import { createEffect, createMemo, createSignal } from 'solid-js';
 import { PAGES, SECTIONS } from './pages';
+import { searchSections, type SearchSection } from './search';
 
 /** Props for {@link DocsSearch}. */
 export interface DocsSearchProps {
@@ -21,12 +22,43 @@ const HAYSTACKS = new Map(
 
 /**
  * The docs palette: every page of the manual by title, summary and section, and the
- * headings of the page being read. Every word of the query must be found.
+ * headings and body text across the manual. Every word of the query must be found.
  */
 export function DocsSearch(props: DocsSearchProps) {
    const navigate = useNavigate();
    const location = useLocation();
    const [query, setQuery] = createSignal('');
+
+   const [index, setIndex] = createSignal<SearchSection[]>();
+   const [failed, setFailed] = createSignal(false);
+   let loading = false;
+   createEffect(() => {
+      if (!props.open || index() || loading) return;
+      loading = true;
+      setFailed(false);
+      fetch('/docs-search.json')
+         .then(async response => {
+            if (!response.ok) throw new Error('Missing search index');
+            const rows = await response.json();
+            if (
+               !Array.isArray(rows) ||
+               !rows.every(
+                  row =>
+                     typeof row?.href === 'string' &&
+                     row.href.startsWith('/docs') &&
+                     typeof row.heading === 'string' &&
+                     typeof row.text === 'string' &&
+                     typeof row.title === 'string'
+               )
+            )
+               throw new Error('Invalid search index');
+            setIndex(rows);
+         })
+         .catch(() => setFailed(true))
+         .finally(() => {
+            loading = false;
+         });
+   });
 
    const groups = createMemo<CommandGroup[]>(() => {
       const words = query().toLowerCase().split(/\s+/).filter(Boolean);
@@ -55,7 +87,24 @@ export function DocsSearch(props: DocsSearchProps) {
                onSelect: () => navigate(page.href),
             })),
       }));
-      return [here, ...sections];
+      const existing = new Set(
+         here.items.map(item => `${location.pathname}#${item.id.slice('heading:'.length)}`)
+      );
+      for (const page of PAGES) if (found(HAYSTACKS.get(page) ?? '')) existing.add(page.href);
+      const matches: CommandGroup = {
+         label: 'In the manual',
+         items: searchSections(index() ?? [], words)
+            .filter(row => !existing.has(row.href))
+            .slice(0, 30)
+            .map(row => ({
+               id: `section:${row.href}`,
+               label: row.heading || row.title,
+               description: row.heading ? row.title : undefined,
+               icon: 'text',
+               onSelect: () => navigate(row.href),
+            })),
+      };
+      return [here, ...sections, matches];
    });
 
    const close = () => {
@@ -71,7 +120,13 @@ export function DocsSearch(props: DocsSearchProps) {
          onQueryChange={setQuery}
          groups={groups()}
          placeholder="Search the docs"
-         emptyText={`No page or heading matches. The index lists all ${PAGES.length} pages.`}
+         emptyText={
+            failed()
+               ? 'No page or local heading matches. Full-text search is unavailable.'
+               : index()
+                 ? 'No matches in the manual.'
+                 : 'Searching the manual…'
+         }
       />
    );
 }

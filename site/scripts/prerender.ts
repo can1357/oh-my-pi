@@ -2,6 +2,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { canonicalFor, prerenderPages } from '../dist-server/entry-server.js';
+import { indexPage } from './search-index';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const DIST = path.join(ROOT, 'dist');
@@ -12,6 +13,7 @@ if (!template.includes(SEO) || !template.includes(BODY)) {
    throw new Error('dist/index.html is missing the prerender markers');
 }
 
+const searchIndex = [];
 const urls: string[] = [];
 const headers = ['/llms.txt', '/llms-full.txt'].map(url => `${url}\n  X-Robots-Tag: noindex`);
 const llms = ['# omp docs', '', '> omp is a terminal coding agent. Every page below is also served as Markdown.'];
@@ -30,6 +32,7 @@ for await (const { url, html, head, manual, noindex, missing } of prerenderPages
    if (!manual) continue;
 
    const { page: doc, markdown } = manual;
+   searchIndex.push(...(await indexPage(html, doc.href, doc.title)));
    const markdownPath = `/docs/${doc.path || 'index'}.md`;
    await Bun.write(path.join(DIST, markdownPath), markdown);
    headers.push(`${markdownPath}\n  Link: <${canonicalFor(doc.href)}>; rel="canonical"`);
@@ -44,6 +47,7 @@ for await (const { url, html, head, manual, noindex, missing } of prerenderPages
 // Cloudflare Pages ignores rules after the first 100.
 if (headers.length > 100) throw new Error(`Cloudflare Pages accepts at most 100 _headers rules; generated ${headers.length}`);
 await Promise.all([
+   Bun.write(path.join(DIST, 'docs-search.json'), JSON.stringify(searchIndex)),
    Bun.write(path.join(DIST, '_headers'), `${headers.join('\n\n')}\n`),
    Bun.write(path.join(DIST, 'llms.txt'), `${llms.join('\n')}\n`),
    Bun.write(path.join(DIST, 'llms-full.txt'), llmsFull.join('\n---\n\n')),
