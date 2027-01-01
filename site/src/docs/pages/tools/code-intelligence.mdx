@@ -189,7 +189,7 @@ Put overrides in `.omp/dap.json` in the project, or in `~/.omp/agent/dap.json` f
 |---|---|---|
 | `lsp.enabled` | `true` | Turns language-server support on or off: lookups, diagnostics, and formatting. |
 | `lsp.lazy` | `true` | Starts a server on first use instead of at session start. |
-| `lsp.shared` | `true` | Lets omp instances in one project reuse warm servers. |
+| `lsp.shared` | `true` | Lets later omp sessions reuse matching servers in the daemon. Initialized shared servers stay warm for 5 minutes after their last client disconnects, even if omp exits. |
 | `lsp.diagnosticsOnWrite` | `true` | Returns diagnostics after omp writes a file. |
 | `lsp.diagnosticsOnEdit` | `false` | Also returns diagnostics after each targeted edit. |
 | `lsp.diagnosticsDeduplicate` | `true` | Hides diagnostics omp has already seen for a file. |
