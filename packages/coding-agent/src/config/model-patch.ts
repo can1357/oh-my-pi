@@ -136,11 +136,12 @@ export const AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS = new Set<string>(
 	),
 );
 
-function isAuthoritativeProjectCatalogModel(model: Model<Api>): boolean {
+/** Whether a row's effective endpoint makes its provider's roster authoritative. */
+export function isAuthoritativeProjectCatalogModel(model: Model<Api>, override?: ProviderOverride): boolean {
 	return (
 		model.provider === "google-vertex" &&
 		model.api === "openai-completions" &&
-		isVertexExpressOpenAIUrl(model.baseUrl)
+		isVertexExpressOpenAIUrl(resolveProviderBaseUrl(model, model.baseUrl, override))
 	);
 }
 

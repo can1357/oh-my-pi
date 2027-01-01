@@ -4,6 +4,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import * as catalogBuild from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModelSlice } from "@oh-my-pi/pi-catalog/models";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -58,7 +59,11 @@ describe("ModelRegistry lazy bundled composition", () => {
 	}
 
 	/** Masks env credentials so only runtime keys and stored logins count as available. */
-	async function startupJudgeFixture(options?: { nativeOverride?: boolean; unreadableCache?: boolean }) {
+	async function startupJudgeFixture(options?: {
+		nativeOverride?: boolean;
+		unreadableCache?: boolean;
+		cerebrasBaseUrl?: string;
+	}) {
 		const { dir, authDbPath, authStorage } = await fixtureDir("startup-judge");
 		const cacheDbPath = options?.unreadableCache ? dir : path.join(dir, "models.db");
 		const modelsPath = path.join(dir, "models.yml");
@@ -83,6 +88,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 							modelOverrides: { "fixture-chat": { api: "typesafe", kind: "judge" } },
 						}),
 					},
+					...(options?.cerebrasBaseUrl && { cerebras: { baseUrl: options.cerebrasBaseUrl } }),
 				},
 			}),
 		);
@@ -139,6 +145,26 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const ids = registry.getAll().map(model => model.id);
 		expect(ids).toEqual(expect.arrayContaining(["cached-only-cerebras", "cached-only-groq"]));
 	});
+
+	test.each([undefined, "https://example.invalid/v1"])(
+		"a cold offline refresh leaves unavailable bundled rows unbuilt (baseUrl override: %s)",
+		async cerebrasBaseUrl => {
+			const { registry, authStorage, provider } = await startupJudgeFixture({ cerebrasBaseUrl });
+			const seed = getBundledModelSlice("cerebras").find(model => modelKind(model) === "chat")!;
+			const build = track(spyOn(catalogBuild, "buildModel"));
+			const isSeed = (model: Model<Api>) => model.provider === "cerebras" && model.id === seed.id;
+
+			await registry.refresh("offline");
+			expect(registry.getAvailable().find(model => model.provider === provider)?.id).toBe("fixture-chat");
+			expect(build.mock.calls.some(([spec]) => spec.provider === "cerebras")).toBe(false);
+
+			const exact = registry.find("cerebras", seed.id);
+			expect(exact?.baseUrl).toBe(cerebrasBaseUrl ?? seed.baseUrl);
+			authStorage.keys.setRuntime("cerebras", "test-key");
+			expect(registry.getAvailable().find(isSeed)).toEqual(exact);
+			expect(registry.getAll().find(isSeed)).toEqual(exact);
+		},
+	);
 
 	test("rules out native judges unless an available provider has an uninspected compatible cache", async () => {
 		const { registry, authStorage, cacheDbPath, settings } = await startupJudgeFixture();
