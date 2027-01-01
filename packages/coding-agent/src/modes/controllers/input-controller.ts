@@ -41,7 +41,11 @@ import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/ski
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	type AgentViewSessionManager,
+	localObfuscator,
+} from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -325,6 +329,12 @@ function safeAbort(label: string, fn: () => void): void {
 const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
+/** A message held as a possible aside: `held` settles when it may go out, `pressed` on a second Enter. */
+interface AsideHold {
+	readonly held: Promise<unknown>;
+	readonly pressed: Promise<void>;
+}
+
 // How long Enter holds a message bound for an aside: a second Enter within it steers the agent instead.
 const DIRECT_DOUBLE_ENTER_MS = 400;
 
@@ -1850,19 +1860,10 @@ export class InputController {
 			// `steeringTarget: aside`: only a plain message can be an aside. Commands and audio (a side turn
 			// cannot hear it) are not, nor is one sent while an approval or a question waits: it answers that.
 			// Registered before any await, so a second Enter counts however long input hooks take.
-			const canBeAside = () =>
-				cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-				!this.ctx.approvalOwnsComposer &&
-				!this.ctx.isAskWaiting &&
-				!inputAudios?.length &&
-				!text.startsWith("/") &&
-				!isCommandDraft(text, richText);
-			let doubleEnter: { readonly held: Promise<unknown>; readonly pressed: Promise<void> } | undefined;
+			const canBeAside = () => !inputAudios?.length && this.#canBeAside(text, richText);
+			let doubleEnter: AsideHold | undefined;
 			if (canBeAside() && parseQueueShorthand(text) === undefined) {
-				const { promise, resolve } = Promise.withResolvers<void>();
-				this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
-				doubleEnter = { held: this.#asideHold, pressed: promise };
-				this.#asideEnter = { at: Date.now(), direct: resolve };
+				doubleEnter = this.#holdForAside();
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2095,41 +2096,17 @@ export class InputController {
 				// answers without interrupting and steers the agent only with what it must act on. It is held
 				// briefly first: a second Enter steers it, as does a message no side turn took.
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
-					const sessionId = this.ctx.sessionManager.getSessionId();
-					const spanMessage: BtwSpanMessage = {
+					const taken = await this.#offerAside(this.ctx.session, this.ctx.sessionManager, doubleEnter, {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
 						images,
 						draft: { text, richText, imageLinks: inputImageLinks },
-					};
-					// Optimistically show the aside card immediately (no dead air) while allowing a quick
-					// second Enter to cancel it without firing a side turn and steer straight to main.
-					const stage = this.ctx.stageBtwAside?.(spanMessage);
-					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
-						doubleEnter.pressed.then(() => "direct"),
-						doubleEnter.held.then(() => "aside"),
-					];
-					if (stage) racers.push(stage.runEnded);
-					const outcome = await Promise.race(racers);
-					// The hold is long enough for the session to change, the run to end or compaction to start.
-					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
-						stage?.cancel();
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-						return;
-					}
-					if (outcome === "stopped") {
-						stage?.cancel();
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-						return;
-					}
+					});
+					if (taken) return;
+					// The hold is long enough for compaction to start.
 					if (this.ctx.session.isCompacting) {
-						stage?.cancel();
 						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
 						return;
 					}
-					if (outcome === "aside" && this.ctx.session.isStreaming) {
-						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
-					}
-					stage?.cancel();
 				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
@@ -2367,6 +2344,62 @@ export class InputController {
 		}
 	}
 
+	/** Whether a message to a working agent may be answered as an aside: only a plain one, with no prompt waiting on it. */
+	#canBeAside(text: string, richText?: readonly RichTextPart[]): boolean {
+		return (
+			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+			!this.ctx.approvalOwnsComposer &&
+			!this.ctx.isAskWaiting &&
+			!text.startsWith("/") &&
+			!isCommandDraft(text, richText)
+		);
+	}
+
+	/** Arms the double-Enter window for a message that may become an aside. */
+	#holdForAside(): AsideHold {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
+		this.#asideEnter = { at: Date.now(), direct: resolve };
+		return { held: this.#asideHold, pressed: promise };
+	}
+
+	/**
+	 * Offers a message sent while `session` works to its run's side conversation once the double-Enter window
+	 * passed. True when the message is dealt with (taken, or left unsent); false: steer the agent with it.
+	 */
+	async #offerAside(
+		session: AgentViewSession,
+		manager: AgentViewSessionManager,
+		hold: AsideHold,
+		message: BtwSpanMessage,
+	): Promise<boolean> {
+		// The view changed since Enter: an aside would go to the agent now on screen, so steer the one it was sent to.
+		if (this.ctx.viewSession !== session) return false;
+		const sessionId = manager.getSessionId();
+		// Optimistically show the aside card immediately (no dead air) while allowing a quick
+		// second Enter to cancel it without firing a side turn and steer straight to the agent.
+		const stage = this.ctx.stageBtwAside?.(message);
+		const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+			hold.pressed.then(() => "direct"),
+			hold.held.then(() => "aside"),
+		];
+		if (stage) racers.push(stage.runEnded);
+		const outcome = await Promise.race(racers);
+		// The hold is long enough for the session to change or the run to end.
+		if (manager.getSessionId() !== sessionId) {
+			stage?.cancel();
+			this.ctx.showStatus("The session changed: your message not sent", feedback.hint);
+			return true;
+		}
+		// Its card says it was not sent; the composer is the user's alone.
+		if (outcome === "stopped") return true;
+		if (outcome === "aside" && session.isStreaming && !session.isCompacting) {
+			if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(message)) return true;
+		}
+		stage?.cancel();
+		return false;
+	}
+
 	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
 	async #submitToAgent(
 		id: string,
@@ -2378,6 +2411,15 @@ export class InputController {
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const draftText = this.ctx.composer.text();
+		// Registered before any await, so a second Enter counts.
+		const hold =
+			(text || richText?.length) &&
+			streamingBehavior === "steer" &&
+			target.isStreaming &&
+			!isContinueShortcut(this.ctx.settings, text, false) &&
+			this.#canBeAside(text, richText)
+				? this.#holdForAside()
+				: undefined;
 		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
 				const aborting = target.abort({
@@ -2426,6 +2468,14 @@ export class InputController {
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
 		this.#clearDraft(text, richText);
+		if (hold) {
+			const taken = await this.#offerAside(target, target.sessionManager, hold, {
+				question: richTextToLlmText(richText ?? text, { obfuscator: localObfuscator(target) }),
+				images,
+				draft: { text, richText, imageLinks },
+			});
+			if (taken) return;
+		}
 		try {
 			if (resume) {
 				await target.resume();
