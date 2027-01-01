@@ -12,6 +12,12 @@
 // completions, and Claude is served best by Messages.
 provider "stencil" {
 	default-model "deepseek/deepseek-v4.1-flash"
+	// Codex-only picker session ids the public GPT-Live API rejects before its
+	// data channel opens (#24023); documented API voices (including `vesper`)
+	// pass through.
+	unsupported-live-voice-ids "fathom" "vale" "juniper" "bubbie" "breeze" "orbit" \
+		"maple" "cove" "glimmer" "aube" "rivage" "miko" "sonna" "leher" "neer" \
+		"himari" "rindo" "hanul" "haetsal" "viola" "rio" "tonada" "faro" "tinta" "arrullo"
 	env "STENCIL_API_KEY"
 	base-url "https://cloud.stencil.so" {
 		env "STENCIL_CLOUD_URL"

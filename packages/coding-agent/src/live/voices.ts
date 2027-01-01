@@ -63,3 +63,32 @@ export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]):
 	);
 	throw new Error(`Live voice "${wanted}" is not available. Account picker voices: ${available.join(", ")}.`);
 }
+
+/**
+ * Codex-only picker session ids that Stencil's public GPT-Live API rejects
+ * before its data channel opens (#24023). The list lives in the catalog's
+ * Stencil provider policy (`providers/stencil.kdl`), like the Codex
+ * `voice-fallback-ids`; anything outside it passes through, so documented API
+ * voices the catalog does not enumerate (e.g. `vesper`) are not rejected.
+ */
+const UNSUPPORTED_LIVE_VOICE_AXIS = "unsupportedLiveVoiceIds";
+
+/** Reject voices Stencil's GPT-Live backend is known to refuse, before opening a live session. */
+export function validateStencilLiveVoice(requested: string | undefined): string | undefined {
+	const voice = requested?.trim();
+	if (!voice) return undefined;
+	const unsupported = resolveCatalogAxis(
+		{ provider: "stencil", api: "stencil-systemone", id: "gpt-live" },
+		UNSUPPORTED_LIVE_VOICE_AXIS,
+	);
+	if (Array.isArray(unsupported)) {
+		const rejected = unsupported.find(id => typeof id === "string" && id.toLowerCase() === voice.toLowerCase());
+		if (rejected !== undefined) {
+			throw new Error(
+				`Live voice "${voice}" is a Codex picker id, not a public GPT-Live API voice: the call would open but never carry audio. Use one of the documented API voices (https://developers.openai.com/api/docs/guides/live-conversations#voice-options).`,
+			);
+		}
+	}
+	// The API voices are lowercase; a case-insensitive match still signals the documented spelling.
+	return voice.toLowerCase();
+}

@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Setting `live.voice` to a Codex picker id on Stencil Cloud (such as `breeze`) is now rejected before the call opens instead of failing with `upstream_unavailable`, while documented GPT-Live API voices — including `vesper` — pass through with their canonical spelling ([#24023](https://github.com/can1357/oh-my-pi/issues/24023), [#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).
