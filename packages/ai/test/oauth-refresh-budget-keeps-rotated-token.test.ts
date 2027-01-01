@@ -108,6 +108,11 @@ describe("OAuth refresh budget", () => {
 
 		let exchangeSignal: AbortSignal | undefined;
 		const failures: unknown[] = [];
+		// The budget counts from the call, and under load the row reads and lease write before the
+		// exchange can spend all of it: the caller then rightly gives up without exchanging. Hold
+		// the clock still until the exchange starts.
+		const frozenAt = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(frozenAt);
 		const refresh = auth.oauth.refreshStored(PROVIDER, {
 			credentialId,
 			credentialFromRow: row => row,
@@ -115,6 +120,7 @@ describe("OAuth refresh budget", () => {
 			refreshTimeoutMs: 50,
 			onRefreshFailure: error => failures.push(error),
 			refresh: async (credential, signal) => {
+				clock.mockRestore();
 				exchangeSignal = signal;
 				const grant = await fetch(TOKEN_URL, {
 					method: "POST",
@@ -158,7 +164,14 @@ describe("OAuth refresh budget", () => {
 
 	test("a peer waiting on a held lease gives up at its budget", async () => {
 		const [credentialId] = await seed(oauth("r0"));
+		// The clock stands still except while the peer sleeps in the lease wait. The first caller's
+		// budget then cannot run out before its exchange holds the lease (that would free the lease),
+		// and the peer can spend its budget only waiting for that lease.
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		const hung = Promise.withResolvers<never>();
+		// The exchange may never start if the test fails early.
+		hung.promise.catch(() => {});
 		const first = auth.oauth.refreshStored(PROVIDER, {
 			credentialId,
 			credentialFromRow: row => row,
@@ -166,14 +179,29 @@ describe("OAuth refresh budget", () => {
 			refreshTimeoutMs: 50,
 			refresh: () => hung.promise,
 		});
-		await expect(first).rejects.toMatchObject(TIMED_OUT);
+		try {
+			await expect(first).rejects.toMatchObject(TIMED_OUT);
 
-		const started = Date.now();
-		const peer = budgetedRefresh(credentialId!, 50);
-		await expect(peer.promise).rejects.toMatchObject(TIMED_OUT);
-		expect(Date.now() - started).toBeLessThan(1_000);
-		expect(peer.state.exchanged).toBe(false);
-		hung.reject(new Error("done"));
+			const start = now;
+			const sleep = Bun.sleep;
+			vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+				await sleep(0);
+				const next = now + Number(ms);
+				// A wait that does not move the clock, or moves it past the budget, fails here rather
+				// than at the test timeout.
+				if (!(next > now && next - start <= 50)) {
+					throw new Error(`the peer waited ${ms} ms after ${now - start} ms of its 50 ms budget`);
+				}
+				now = next;
+			});
+			const peer = budgetedRefresh(credentialId!, 50);
+			await expect(peer.promise).rejects.toMatchObject(TIMED_OUT);
+			// It waited for the held lease until its budget was spent.
+			expect(now - start).toBe(50);
+			expect(peer.state.exchanged).toBe(false);
+		} finally {
+			hung.reject(new Error("done"));
+		}
 	});
 
 	test("closing auth storage mid-exchange still saves the rotated token and refuses new refreshes", async () => {
