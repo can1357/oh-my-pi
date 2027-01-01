@@ -47,6 +47,7 @@ import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { storeOriginalImage } from "../session/blob-store";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
@@ -579,6 +580,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const shellNotices: string[] = [];
 		let backgroundJobIds: Set<string> | undefined;
+		let mediaPaths: Set<string> | undefined;
 		const images: ImageContent[] = [];
 		const cellResult: EvalCellResult = {
 			index: 0,
@@ -615,6 +617,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				if (backgroundJobs) details.backgroundJobs = backgroundJobs;
 			}
 			if (live && images.length > 0) details.images = images;
+			if (mediaPaths) details.mediaPaths = [...mediaPaths];
 			if (notice) details.notice = notice;
 			return details;
 		};
@@ -676,6 +679,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					environment: cell.environment,
 					onChunk: chunk => outputSink.push(chunk),
 					onFileChange: change => changes.add(change),
+					onMedia: path => {
+						(mediaPaths ??= new Set()).add(path);
+						pushUpdate();
+					},
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
@@ -713,11 +720,17 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						continue;
 					}
 					const resized = await resizeImage(output, { excludeWebP });
+					const original =
+						output.original ??
+						(resized.data === output.data
+							? undefined
+							: await storeOriginalImage(Buffer.from(output.data, "base64")));
 					images.push({
 						type: "image",
 						data: resized.data,
 						mimeType: resized.mimeType,
 						...(output.detail === undefined ? {} : { detail: output.detail }),
+						...(original ? { original } : {}),
 						// Remote references are valid only while the bytes remain unchanged.
 						...(resized.data === output.data && resized.mimeType === output.mimeType
 							? { url: output.url, providerFile: output.providerFile }

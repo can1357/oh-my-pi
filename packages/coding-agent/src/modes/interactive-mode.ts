@@ -133,6 +133,7 @@ import {
 	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
@@ -259,7 +260,13 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import {
+	type BtwAsideStage,
+	BtwController,
+	type BtwSpanMessage,
+	runOutcome,
+	turnEndFacts,
+} from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -915,13 +922,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Session owning {@link todoPhases}; HUD visibility persists here, since `viewSession` flips before `reloadTodos`. */
 	#todoPhasesOwner?: AgentViewSession;
 	#todoHudHidden = false;
-	#hideThinkingBlock = false;
+	readonly #hideThinkingBlock = signal(false);
 	/** Ctrl+T: thinking hidden (blocks read {@link effectiveHideThinkingBlock}). */
 	get hideThinkingBlock(): boolean {
-		return this.#hideThinkingBlock;
+		return this.#hideThinkingBlock();
 	}
 	set hideThinkingBlock(hidden: boolean) {
-		this.#hideThinkingBlock = hidden;
+		this.#hideThinkingBlock.set(hidden);
 		this.#syncHideThinking();
 	}
 	#syncHideThinking(): void {
@@ -1458,7 +1465,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#recorderStarting = false;
 
 	/** Command output held while a turn streams (also previewed in the `deferredCommand` slot). */
-	#pendingCommandOutput: { factory: () => JSXNode; options?: BlockOptions & { readonly live?: boolean } }[] = [];
+	#pendingCommandOutput: {
+		factory: () => JSXNode;
+		options?: BlockOptions & { readonly live?: boolean };
+		/** Deferred `!` runs issued before it, which mount above it. */
+		runsBefore: number;
+	}[] = [];
 	#pendingCommandOutputSessionId: string | undefined;
 	/** Commands (not components) shown in the preview, for the deferral hint. */
 	#pendingCommandOutputCommands = 0;
@@ -2781,25 +2793,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
 				if (event.type === "turn_end" && event.message.role === "assistant") {
-					const hasToolCalls =
-						event.toolResults.length > 0 || event.message.content.some(part => part.type === "toolCall");
-					const hasText = event.message.content.some(part => part.type === "text" && part.text.trim().length > 0);
-					this.#btwController.noteMainTurnEnd({
-						hasToolCalls,
-						hasText,
-						aborted: event.message.stopReason === "aborted" || event.message.stopReason === "error",
-					});
+					this.#btwController.noteMainTurnEnd(turnEndFacts(event.message, event.toolResults.length));
 				}
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
 					// The run closed: its /btw side topic hands back what it has not judged.
-					if (!this.session.isRunActive)
-						// A stop or a provider failure gives its unjudged messages back, rather than sending them
-						// into the same failure.
-						this.#btwController.endWorkingSpan(
-							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
-						);
+					if (!this.session.isRunActive) this.#btwController.endWorkingSpan(runOutcome(last));
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -4250,9 +4250,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const working = this.#working.kind;
-		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		const view = this.viewSession;
+		// During a run every new branch leaf can invalidate the trim plan. Preview only once the view is idle.
+		const pendingCompaction = hasOpenRun(view) ? undefined : view.getPendingColdCompaction?.();
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
-		const probe = this.viewSession.spotlightAccessProbe?.();
+		const probe = view.spotlightAccessProbe?.();
 		if (probe && probe !== this.#watchedSpotlightProbe) {
 			this.#watchedSpotlightProbe = probe;
 			void probe.then(() => this.syncComposerState());
@@ -7300,13 +7302,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean }): void {
 		if (!this.session.isStreaming || this.shell.native()) {
+			// Deferred `!` runs were issued first. They belong to the main transcript, not a focused subagent's.
+			if (this.viewSession === this.session) this.flushPendingExecRuns();
 			this.present(factory, options);
 			return;
 		}
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#pendingCommandOutputSessionId !== sessionId) this.#resetPendingCommandOutput();
 		this.#pendingCommandOutputSessionId = sessionId;
-		this.#pendingCommandOutput.push(options ? { factory, options } : { factory });
+		this.#pendingCommandOutput.push({ factory, options, runsBefore: this.#presenter.pendingExecRunCount });
 		this.#pendingCommandOutputCommands += 1;
 		this.#syncDeferredCommandPreview();
 	}
@@ -7338,15 +7342,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	/** Mount every command panel queued for the current session while the agent was streaming. */
-	flushPendingCommandOutput(): void {
+	/**
+	 * Mount every command panel queued for the current session while the agent was streaming. `withRuns` also
+	 * mounts the deferred `!` runs issued before each, in order; {@link flushPendingExecRuns} mounts the rest.
+	 */
+	flushPendingCommandOutput(withRuns = false): void {
 		if (this.#pendingCommandOutput.length === 0) return;
 		const pending = this.#pendingCommandOutput;
 		const pendingSessionId = this.#pendingCommandOutputSessionId;
 		this.#resetPendingCommandOutput();
 		this.#syncDeferredCommandPreview();
 		if (pendingSessionId !== this.sessionManager.getSessionId()) return;
-		for (const item of pending) this.present(item.factory, item.options);
+		let mounted = 0;
+		for (const item of pending) {
+			if (withRuns) {
+				this.#presenter.flushPendingExecRuns(Math.max(0, item.runsBefore - mounted));
+				mounted = item.runsBefore;
+			}
+			this.present(item.factory, item.options);
+		}
 	}
 
 	/** The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have). */
@@ -8325,19 +8339,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.askWhileWorking(message);
 	}
 
-	canBranchBtw(): boolean {
-		return this.#btwController.canBranch();
-	}
-
-	/** Reserves plain `b` only after /btw has a completed branch action to handle. */
-	handlesBtwBranchKey(): boolean {
-		return this.#btwController.handlesBranchKey();
-	}
-
-	handleBtwBranchKey(): Promise<boolean> {
-		return this.#btwController.handleBranch();
-	}
-
 	canCopyBtw(): boolean {
 		return this.#btwController.canCopy();
 	}
@@ -8374,15 +8375,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#btwController.foldAnsweredAside();
 	}
 
-	async handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void> {
+	async handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			if (await this.#commandController.openBtwBranch(leafId, turns)) return;
+			const result = await this.session.branchFromBtw(leafId, turns);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();
 			await this.renderInitialMessages({ clearTerminalHistory: true });

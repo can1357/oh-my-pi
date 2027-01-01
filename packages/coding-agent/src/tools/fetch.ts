@@ -1,4 +1,9 @@
-import { repairCollapsedScheme, tryExtractEmbeddedUrlSelector } from "./details/fetch";
+import {
+	formatReadUrlHeader,
+	isFailedReadUrlMethod,
+	repairCollapsedScheme,
+	tryExtractEmbeddedUrlSelector,
+} from "./details/fetch";
 import type { ReadUrlToolDetails } from "./details/fetch";
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
@@ -29,6 +34,7 @@ import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
 import { isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
+import { MEDIA_EXTENSION_BY_MIME } from "../utils/media-mime";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -88,22 +94,6 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 ]);
 /** MIME types that say nothing about the body, so its extension decides. */
 const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
-const MEDIA_EXTENSION_BY_MIME = new Map([
-	["video/mp4", ".mp4"],
-	["video/webm", ".webm"],
-	["video/quicktime", ".mov"],
-	["video/x-matroska", ".mkv"],
-	["audio/mpeg", ".mp3"],
-	["audio/mp3", ".mp3"],
-	["audio/wav", ".wav"],
-	["audio/x-wav", ".wav"],
-	["audio/mp4", ".m4a"],
-	["audio/x-m4a", ".m4a"],
-	["audio/ogg", ".ogg"],
-	["audio/flac", ".flac"],
-	["audio/x-flac", ".flac"],
-	["audio/aac", ".aac"],
-]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
@@ -606,13 +596,12 @@ export async function fetchReadUrl(
 		const cutNote = `Response body exceeded ${formatBytes(MAX_BYTES)} and was cut mid-stream; content is incomplete`;
 		result = { ...result, notes: [...result.notes, cutNote] };
 	}
-	const notes = result.notes.length > 0 ? `Notes: ${result.notes.join("; ")}\n` : "";
 	// A raw read shows the body alone, unless there is none: a failed or empty response keeps its
 	// status header so the HTTP status and failure notes are not lost.
 	const output =
 		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
 			? result.content
-			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
+			: formatReadUrlHeader(result, result.notes) + result.content;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -755,11 +744,6 @@ export async function materializeSearchUrl(
 	const sourcePath = path.resolve(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
 	await Bun.write(sourcePath, content);
 	return { sourcePath, name };
-}
-
-/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
-export function isFailedReadUrlMethod(method: string): boolean {
-	return method === "failed" || method === "blocked";
 }
 
 /** Render a fetched URL entry as a whole-document read result; a program gets all of it, the model a preview. */
