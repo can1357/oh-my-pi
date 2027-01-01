@@ -571,39 +571,51 @@ export function resolveRetryFallbackChainKey(
 }
 
 /**
- * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (openrouter/x → google/x); an
- * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-vertex/x →
- * openrouter/google/x). Ids the target provider lacks are skipped by the
- * candidate loop's registry lookup.
+ * Expand a `provider/*` or `provider/prefix/*` wildcard chain entry against
+ * `sourceId` (swapping provider, or re-prefixing the bare model id).
  */
+export function expandRetryFallbackWildcard(
+	entry: string,
+	sourceId: string | undefined,
+	hasProvider: (provider: string) => boolean,
+	hasModel: (provider: string, id: string) => boolean,
+): { provider: string; id: string } | undefined {
+	if (!sourceId) return undefined;
+	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, hasProvider);
+	const bareId = sourceId.slice(sourceId.lastIndexOf("/") + 1);
+	let id: string;
+	if (idPrefix !== undefined) {
+		id = `${idPrefix}/${bareId}`;
+	} else if (bareId !== sourceId && !hasModel(provider, sourceId) && hasModel(provider, bareId)) {
+		// Aggregator → direct: the source id carries a vendor prefix the
+		// target provider does not use (openrouter/google/x → google-vertex/x).
+		id = bareId;
+	} else {
+		id = sourceId;
+	}
+	return { provider, id };
+}
+
+/** Parse one configured chain entry, expanding `provider/*` wildcards against `current`. */
 function parseRetryFallbackChainEntry(
 	context: RetryFallbackResolutionContext,
 	entry: string,
 	current: RetryFallbackSelector | undefined,
 ): RetryFallbackSelector | undefined {
 	if (!isRetryFallbackWildcardKey(entry)) return parseRetryFallbackSelector(entry, context.modelLookup);
-	if (!current) return undefined;
-	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, candidate =>
-		context.modelLookup.hasProvider(candidate),
+	const expanded = expandRetryFallbackWildcard(
+		entry,
+		current?.id,
+		candidate => context.modelLookup.hasProvider(candidate),
+		(provider, id) => context.modelLookup.find(provider, id) !== undefined,
 	);
-	const bareId = current.id.slice(current.id.lastIndexOf("/") + 1);
-	let id: string;
-	if (idPrefix !== undefined) {
-		id = `${idPrefix}/${bareId}`;
-	} else if (
-		bareId !== current.id &&
-		!context.modelLookup.find(provider, current.id) &&
-		context.modelLookup.find(provider, bareId)
-	) {
-		// Aggregator → direct: the failing id carries a vendor prefix the
-		// target provider does not use (openrouter/google/x → google-vertex/x).
-		id = bareId;
-	} else {
-		id = current.id;
-	}
-	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
+	if (!expanded) return undefined;
+	return {
+		raw: `${expanded.provider}/${expanded.id}`,
+		provider: expanded.provider,
+		id: expanded.id,
+		thinkingLevel: undefined,
+	};
 }
 
 /** Builds a fallback chain beginning with its effective primary selector. */

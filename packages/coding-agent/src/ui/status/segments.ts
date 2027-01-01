@@ -20,7 +20,7 @@ import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { ComposerDraftMode } from "../composer/composer";
-import type { StatusFacts } from "./facts";
+import type { StatusFacts, StatusModel } from "./facts";
 import {
 	billingSummary,
 	clampStart,
@@ -135,8 +135,10 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
  * `id` and `full` keep the model and provider IDs; name mode uses friendly names.
  * `showProvider` adds the prefix, and `maxLength` cuts the end with `…`.
  */
-function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
-	const model = facts.model;
+export function formatStatusModelLabel(
+	model: Pick<StatusModel, "id" | "name" | "provider"> | undefined,
+	options: StatusLineSegmentOptions["model"] = {},
+): string {
 	const id = model?.id || "no-model";
 	const raw = model?.name || id;
 	const name = raw.startsWith("Claude ") ? raw.slice(7) : raw;
@@ -224,7 +226,7 @@ function statusSeg(input: SegInput): SegView | null {
 
 function modelSeg(input: SegInput): SegView {
 	const { facts } = input;
-	const name = modelLabel(facts, input.options.model);
+	const name = formatStatusModelLabel(facts.model, input.options.model);
 	const native = nativeAccent(input, "statusLineModel");
 	const look = lookAccent(input, "statusLineModel");
 	const showLevel = input.options.model?.showThinkingLevel !== false;

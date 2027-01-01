@@ -452,6 +452,7 @@ import type {
 	HeadReload,
 	ReloadHost,
 	ReloadOutcome,
+	RoleModelChainCycleResult,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
@@ -3209,6 +3210,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -16727,6 +16729,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
 		return this.#models.cycleRoleModels(roleOrder, direction);
+	}
+
+	/** Steps through the models within the active role, wrapping around. */
+	cycleRoleChainModels(
+		roleOrder: readonly string[],
+		direction: "forward" | "backward" = "forward",
+	): Promise<RoleModelChainCycleResult | undefined> {
+		return this.#models.cycleRoleChainModels(roleOrder, direction);
 	}
 
 	/** Lists available models after applying the configured enabled-model filter; see {@link ModelControls.getAvailableModels}. */
