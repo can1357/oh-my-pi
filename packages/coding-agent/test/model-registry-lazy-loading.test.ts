@@ -140,6 +140,124 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(ids).toEqual(expect.arrayContaining(["cached-only-cerebras", "cached-only-groq"]));
 	});
 
+	test("a cold offline pass without cached lists leaves bundled rows of providers without a credential unbuilt", async () => {
+		const probe = `
+			import { spyOn } from "bun:test";
+			import * as path from "node:path";
+			import * as catalogBuild from "@oh-my-pi/pi-catalog/build";
+			import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+			import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+			import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+			import { TempDir } from "@oh-my-pi/pi-utils";
+
+			for (const name of Object.keys(process.env)) if (/KEY|TOKEN/.test(name)) delete process.env[name];
+			const tempDir = TempDir.createSync("model-registry-cold-bundled-");
+			const dir = tempDir.path();
+			const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+			const modelsPath = path.join(dir, "models.yml");
+			await Bun.write(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						"startup-bundled-probe": {
+							api: "openai-completions",
+							baseUrl: "http://127.0.0.1:8998/v1",
+							auth: "none",
+							models: [{ id: "fixture-chat", name: "Fixture Chat" }],
+						},
+					},
+				}),
+			);
+			authStorage.keys.setRuntime("groq", "test-key");
+			const registry = new ModelRegistry(authStorage, modelsPath, {
+				settings: Settings.isolated(),
+				cacheDbPath: path.join(dir, "models.db"),
+			});
+			const build = spyOn(catalogBuild, "buildModel");
+			try {
+				await registry.refresh("offline");
+				const builtProviders = new Set(build.mock.calls.map(([spec]) => spec.provider));
+				process.stdout.write(
+					JSON.stringify({
+						groqBuilt: builtProviders.has("groq"),
+						cerebrasBuilt: builtProviders.has("cerebras"),
+						allCount: registry.getAll().length,
+					}),
+				);
+			} finally {
+				build.mockRestore();
+				authStorage.close();
+				await tempDir.remove().catch(() => {});
+			}
+		`;
+		const proc = Bun.spawn([process.execPath, "-e", probe], {
+			cwd: path.join(import.meta.dir, "../../.."),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const parsed = JSON.parse(stdout) as { groqBuilt: boolean; cerebrasBuilt: boolean; allCount: number };
+		expect(parsed.groqBuilt).toBe(true);
+		expect(parsed.cerebrasBuilt).toBe(false);
+		expect(parsed.allCount).toBeGreaterThan(0);
+	});
+
+	test("a background pass without cached lists defers bundled rows with a baseUrl override until read", async () => {
+		const { dir, authStorage } = await fixtureDir("bundled-lazy-override");
+		const cacheDbPath = path.join(dir, "models.db");
+		const modelsPath = path.join(dir, "models.yml");
+		const baseUrlOverride = "http://127.0.0.1:8999/v1";
+		const source = authStorage.keys.source.bind(authStorage.keys);
+		track(
+			spyOn(authStorage.keys, "source").mockImplementation((provider, authOptions) => {
+				const auth = source(provider, authOptions);
+				return auth?.kind === "env" ? undefined : auth;
+			}),
+		);
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"startup-bundled-probe": {
+						api: "openai-completions",
+						baseUrl: "http://127.0.0.1:8998/v1",
+						auth: "none",
+						models: [{ id: "fixture-chat", name: "Fixture Chat" }],
+					},
+					groq: { baseUrl: "http://127.0.0.1:8997/v1" },
+					cerebras: { baseUrl: baseUrlOverride },
+				},
+			}),
+		);
+		authStorage.keys.setRuntime("groq", "test-key");
+
+		const registry = new ModelRegistry(authStorage, modelsPath, {
+			settings: Settings.isolated(),
+			cacheDbPath,
+		});
+		const build = track(spyOn(catalogBuild, "buildModel"));
+		const builtProviders = () => new Set(build.mock.calls.map(([spec]) => spec.provider));
+
+		await registry.refresh("offline");
+		expect(builtProviders().has("groq")).toBe(true);
+		expect(builtProviders().has("cerebras")).toBe(false);
+
+		authStorage.keys.setRuntime("cerebras", "test-key");
+		const cerebrasAvailable = registry.getAvailable().filter(model => model.provider === "cerebras");
+		expect(cerebrasAvailable.length).toBeGreaterThan(0);
+		for (const model of cerebrasAvailable) {
+			expect(model.baseUrl).toBe(baseUrlOverride);
+		}
+		const first = cerebrasAvailable[0];
+		expect(registry.find("cerebras", first.id)?.baseUrl).toBe(baseUrlOverride);
+		expect(registry.getAll().some(model => model.provider === "cerebras" && model.id === first.id)).toBe(true);
+	});
+
 	test("rules out native judges unless an available provider has an uninspected compatible cache", async () => {
 		const { registry, authStorage, cacheDbPath, settings } = await startupJudgeFixture();
 		// `local` and `web` are still available; a keyless runner is not a native judge.
