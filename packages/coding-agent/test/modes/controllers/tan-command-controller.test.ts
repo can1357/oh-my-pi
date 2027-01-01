@@ -287,6 +287,24 @@ describe("TanCommandController", () => {
 		expect(harness.ctx.showError).toHaveBeenCalledWith("/tan is not available in plan mode.");
 	});
 
+	it("still removes the clone and refuses when closing its transcript fails", async () => {
+		const naming = Promise.withResolvers<string | null>();
+		const harness = createContext({ generateTitle: () => naming.promise });
+		const cloneFile = Promise.withResolvers<string>();
+		harness.fork.mockImplementation(async (...args) => {
+			const file = args[4]!.sessionFile!;
+			await Bun.write(file, "{}\n");
+			cloneFile.resolve(file);
+			return harness.cloneManager;
+		});
+		vi.spyOn(harness.cloneManager, "close").mockRejectedValue(new Error("disk full"));
+		const started = new TanCommandController(harness.ctx).start("write the release note");
+		harness.session.transcriptEpoch++;
+		naming.resolve(null);
+		expect(await started).toBe(false);
+		expect(await Bun.file(await cloneFile.promise).exists()).toBe(false);
+	});
+
 	it.each(["cleared", "switched"])(
 		"does not start when the session was %s while the agent was being named",
 		async change => {

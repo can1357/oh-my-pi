@@ -554,7 +554,9 @@ export class TanCommandController {
 			card?.start(cloneId);
 		} catch (error) {
 			// Ends its append writer before the file goes.
-			await transcript?.close();
+			await transcript?.close().catch(closeError => {
+				logger.warn("tan: closing the abandoned clone transcript failed", { error: String(closeError) });
+			});
 			await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;

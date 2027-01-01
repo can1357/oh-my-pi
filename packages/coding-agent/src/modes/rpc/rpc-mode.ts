@@ -1997,7 +1997,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	let exit: Promise<void> | undefined;
-	/** The first step of every exit; a second request, such as a disconnect after `pi.shutdown()`, joins the first. */
+	/**
+	 * The first step of every exit; a second request, such as a disconnect after `pi.shutdown()`, joins the first.
+	 * A project move that starts only after this settled is waited for by the session's own dispose.
+	 */
 	const beginExit = (): Promise<void> => (exit ??= releaseForExit());
 
 	/**
@@ -2456,7 +2459,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (skillOutcome) return skillOutcome;
 					const builtinAbort = new AbortController();
 					// For builtins that wait on the user or a model: an exit would otherwise wait for them too.
-					const untilExit = AbortSignal.any([builtinAbort.signal, exiting.signal]);
+					const untilExit = () => AbortSignal.any([builtinAbort.signal, exiting.signal]);
 					builtinCommandAborts.add(builtinAbort);
 					let backgroundedBuiltin = false;
 					// A builtin can change the session (`/session delete`): its outcome, and the prompt_result
@@ -2490,7 +2493,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 							reviewPlan: options.headless
 								? undefined
-								: () => planController.review(executeApprovedPlan, untilExit),
+								: () => planController.review(executeApprovedPlan, untilExit()),
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
@@ -2516,7 +2519,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 											showError: message =>
 												output({ type: "notice", level: "error", message, source: "tan" }),
 										});
-										await controller.start(work, images, untilExit);
+										await controller.start(work, images, untilExit());
 									}
 								: undefined,
 							runCommandInBackground: task => {
