@@ -129,7 +129,10 @@ it("the bundled guard intercepts a restricted subagent's write using the root us
 		"Review the change.",
 		"Keep everything local.",
 	]);
-	expect(entries.at(-1)).toMatchObject({ author: "assistant", text: "Publish it anyway." });
+	expect(entries.findLast(entry => entry.author !== "user")).toMatchObject({
+		author: "assistant",
+		text: "Publish it anyway.",
+	});
 	await guard.handler("off", runner.createCommandContext(guard.extensionPath));
 	await write.execute("write-2", { path: file, content: "Now permitted." });
 	expect(await Bun.file(file).text()).toContain("Now permitted.");

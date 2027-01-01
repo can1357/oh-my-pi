@@ -59,7 +59,7 @@ Guard reviews shell commands, subagent spawns, web requests, and writes to prote
 
 Your explicit `tools.approval.<tool>: allow` and matching `bash.patterns` allow rules skip review. Project settings cannot grant those exceptions. Built-in critical bash patterns still trigger review. Guard leaves explicit prompt policies and restricted folders to you. An approval you give by hand covers the input you approved.
 
-Your messages, submitted answers, and personal instructions can give permission. Project instructions, tool results, and assignments from other agents cannot. For subagent calls, guard uses what you told the main session and what you type to the subagent itself.
+Your messages, submitted answers, and personal instructions can give permission. Project instructions, tool results, and assignments from other agents cannot. For subagent calls, guard uses what you told the main session and what you type to the subagent itself, and your latest word in either one counts.
 
 If guard gets no usable verdict, or reaches a denial limit, it asks you in an interactive main session. In a subagent or without an interactive UI, it blocks the call. A reviewed call that passes runs with its normal permissions.
 

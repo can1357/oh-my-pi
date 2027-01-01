@@ -37,6 +37,8 @@ export interface GuardTranscriptEntry {
 	author: "user" | "developer" | "assistant" | "tool" | "project";
 	label: string;
 	text: string;
+	/** When it was recorded, or for a question when it was answered; absent when it stands for the whole session. */
+	at?: string;
 }
 
 /**
@@ -243,15 +245,20 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 	let epoch = entries[reset]?.id ?? "";
 	let lastWrite = "";
 	let pending = false;
+	let at: string | undefined;
+	const add = (entry: GuardTranscriptEntry): void => {
+		entry.at = at;
+		conversation.push(entry);
+	};
 	const said = (entry: SessionEntry, text: string | undefined, attribution: MessageAttribution | undefined): void => {
 		if (!text?.trim()) return;
 		// A person can type to a subagent too. What its parent sends is marked as an agent's.
 		if (subagent && attribution !== "user") {
-			conversation.push({ author: "assistant", label: "assignment from the parent agent", text });
+			add({ author: "assistant", label: "assignment from the parent agent", text });
 			return;
 		}
 		epoch = entry.id;
-		conversation.push({ author: "user", label: "user", text });
+		add({ author: "user", label: "user", text });
 	};
 	/** A person approved this call by hand. That covers the one call, so it starts no new epoch. */
 	const approved = (data: unknown): void => {
@@ -260,24 +267,25 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 		const { command } = call.arguments;
 		const details = typeof command === "string" ? command.replace(/\s+/g, " ") : JSON.stringify(call.arguments);
 		const text = actionSummary({ toolName: call.name, details }, redact);
-		conversation.push({ author: "user", label: "approved when asked", text });
+		add({ author: "user", label: "approved when asked", text });
 	};
 	// The session can grow while this is paused.
 	for (const entry of entries.slice(reset + 1)) {
 		yield;
+		at = entry.timestamp;
 		if (entry.type === "custom" && entry.customType === ASK_SUBMISSION) {
 			if (subagent || !isRecord(entry.data) || typeof entry.data.toolCallId !== "string") continue;
 			const replaced = typeof entry.data.replaces === "string" ? submissions.get(entry.data.replaces) : undefined;
 			if (replaced) conversation.splice(conversation.indexOf(replaced), 1);
 			const answers = submittedAnswers(entry.data);
 			if (answers?.length) {
-				const answer = {
+				const answer: GuardTranscriptEntry = {
 					author: "user",
 					label: "user's answers to a form",
 					text: JSON.stringify(answers),
-				} as const;
+				};
 				submissions.set(entry.id, answer);
-				conversation.push(answer);
+				add(answer);
 			} else if (!replaced) continue;
 			epoch = entry.id;
 		} else if (entry.type === "custom" && entry.customType === TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE) {
@@ -291,7 +299,7 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 				if (message.synthetic) continue;
 				const text = contentText(message.content);
 				if (!subagent && (message.attribution === "agent" || message.parentIrc)) {
-					if (text.trim()) conversation.push({ author: "assistant", label: "message from another agent", text });
+					if (text.trim()) add({ author: "assistant", label: "message from another agent", text });
 				} else said(entry, text, message.parentIrc ? "agent" : message.attribution);
 			} else if (message.role === "assistant") {
 				for (const block of message.content) {
@@ -302,7 +310,7 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 						if (writes(block.name)) lastWrite = entry.id;
 						calls.set(block.id, block.name);
 						made.set(block.id, block);
-						conversation.push({
+						add({
 							author: "assistant",
 							label: `tool ${block.name} call`,
 							get text() {
@@ -310,12 +318,12 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 							},
 						});
 					} else if (!pending && block.type === "text" && block.text.trim()) {
-						conversation.push({ author: "assistant", label: "assistant", text: block.text });
+						add({ author: "assistant", label: "assistant", text: block.text });
 					}
 				}
 			} else if (message.role === "toolResult" && calls.delete(message.toolCallId)) {
 				if (writes(message.toolName)) lastWrite = entry.id;
-				conversation.push({
+				add({
 					author: "tool",
 					label: `tool ${message.toolName} ${message.isError ? "error" : "result"}`,
 					get text() {
@@ -326,8 +334,7 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 		}
 	}
 	for (const [id, name] of calls) {
-		if (failed?.includes(id))
-			conversation.push({ author: "tool", label: `tool ${name} error`, text: "Refused or failed." });
+		if (failed?.includes(id)) add({ author: "tool", label: `tool ${name} error`, text: "Refused or failed." });
 	}
 	const standing = standingInstructions(sources);
 	if (standing) {
@@ -561,10 +568,11 @@ export function guardDelegation(sources: GuardContextSources): GuardDelegation {
 	const conversation = readColdTransiently(() => drainWork(readConversation(sources)));
 	const entries = [...standingEntries(sources), ...conversation.entries];
 	// "Yes" authorizes nothing without the text it answers.
-	const answered = entries.filter((entry, index) => {
-		if (isTrusted(entry)) return true;
+	const answered = entries.flatMap((entry, index) => {
+		if (isTrusted(entry)) return entry;
 		const next = entries[index + 1];
-		return entry.label === "assistant" && next !== undefined && next.author === "user";
+		// Dated by its answer, so that nothing a subagent says can come between the two.
+		return entry.label === "assistant" && next?.author === "user" ? { ...entry, at: next.at } : [];
 	});
 	return {
 		entries: [...selectEntries(answered, sources.redact, sources.reviewerWindow).values()],
@@ -608,19 +616,33 @@ export function* buildGuardInput(sources: GuardContextSources, action: GuardActi
 	const { redact, subagent, reviewerWindow } = sources;
 	const entriesRead = sources.entries.length;
 	const conversation = yield* readConversation(sources, action.toolCallId);
-	const inherited: GuardTranscriptEntry[] = subagent
-		? [...(sources.delegation?.entries ?? []), { author: "developer", label: "host note", text: helperNote.trim() }]
-		: standingEntries(sources);
-	const entries = [...inherited];
+	const inherited = subagent ? (sources.delegation?.entries ?? []) : standingEntries(sources);
+	const began = conversation.entries[0]?.at;
+	const isLater = ({ at = "" }: GuardTranscriptEntry): boolean => began !== undefined && at > began;
+	const entries = inherited.filter(entry => !isLater(entry));
+	if (subagent) entries.push({ author: "developer", label: "host note", text: helperNote.trim() });
+	// What the root session's user said since then goes where it was said: their latest word counts.
+	const later = inherited.filter(isLater);
+	let merged = 0;
+	const positions: number[] = [];
+	const mergeUntil = (at: string): void => {
+		for (; merged < later.length && (later[merged].at ?? "") <= at; merged++) {
+			const entry = later[merged];
+			entries.push({ ...entry, label: `main session: ${entry.label}` });
+		}
+	};
 	for (const entry of conversation.entries) {
 		yield;
+		mergeUntil(entry.at ?? "");
+		positions.push(entries.length);
 		// Copied to produce each text once, however often it is searched.
 		entries.push({ ...entry });
 	}
+	mergeUntil("\uffff");
 	const kept = selectEntries(entries, redact, reviewerWindow);
 	const { history, pending } = splitSteps(
 		kept,
-		conversation.steps.map(start => start + inherited.length),
+		conversation.steps.map(start => positions[start] ?? entries.length),
 	);
 	const request = prompt.render(reviewTemplate, {
 		transcript: pending,

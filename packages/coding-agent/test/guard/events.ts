@@ -1,4 +1,5 @@
 /** What can happen in a session, as steps that a test records in it. */
+import { setSystemTime } from "bun:test";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { submitForm } from "./harness";
 
@@ -7,6 +8,18 @@ export type Event = (session: SessionManager) => unknown;
 export async function record(session: SessionManager, ...events: readonly Event[]): Promise<void> {
 	for (const event of events) await event(session);
 }
+
+/** `event`, recorded at `minute` past the hour: what two sessions hold is ordered by time. */
+export const at =
+	(minute: number, event: Event): Event =>
+	async session => {
+		setSystemTime(Date.UTC(2026, 0, 1, 0, minute));
+		try {
+			await event(session);
+		} finally {
+			setSystemTime();
+		}
+	};
 
 function message(fields: object): Event {
 	return session => session.appendMessage({ timestamp: Date.now(), ...fields } as never);

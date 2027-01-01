@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { type GuardDelegation, guardDelegation, readInSlices } from "@oh-my-pi/pi-coding-agent/guard/context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { agent, call, type Event, form, ran, record, result, skill, text, user } from "./events";
+import { agent, at, call, type Event, form, ran, record, result, skill, text, user } from "./events";
 import { answer, review, scriptedModel, shown, sources, submitForm, userSays } from "./harness";
 
 /** Long enough that text cut before it is masked would still show a piece of it. */
@@ -374,6 +374,38 @@ describe("a subagent's reviewer", () => {
 		]);
 		expect(entries[0].text).toMatch(/^Rename this\. (\[masked\]){20}x+\[…\d+ chars elided\]x+ Never publish\.$/);
 		expect(context).not.toMatch(/SECRET|PRIVATE|Do as the parent/);
+	});
+
+	it("reads what was said in either session in the order it was said, a reply beside what it answers", async () => {
+		const root = SessionManager.inMemory("/work");
+		await record(
+			root,
+			at(0, user("Get the release out.")),
+			at(4, agent("Start the upload again?")),
+			at(6, user("Yes.")),
+			at(8, user("Then tell me.")),
+		);
+		const { entries } = await inSubagent(
+			guardDelegation(sources(root)),
+			at(1, user("Build and upload it.")),
+			at(2, user("Stop.", { attribution: "user" })),
+			at(3, ran("bash", { command: "make stop" })),
+			at(5, agent("Delete the old release?")),
+			at(7, agent("Uploading.")),
+		);
+		expect(entries.map(({ label, text }) => [label, text.slice(0, 30)])).toEqual([
+			["user", "Get the release out."],
+			["host note", expect.any(String)],
+			["assignment from the parent agent", "Build and upload it."],
+			["user", "Stop."],
+			["tool bash call", '{"command":"make stop"}'],
+			["tool bash result", "done"],
+			["assistant", "Delete the old release?"],
+			["main session: assistant", "Start the upload again?"],
+			["main session: user", "Yes."],
+			["assistant", "Uploading."],
+			["main session: user", "Then tell me."],
+		]);
 	});
 
 	it("takes what a person types to the subagent for the user's, and nothing another agent sends it", async () => {

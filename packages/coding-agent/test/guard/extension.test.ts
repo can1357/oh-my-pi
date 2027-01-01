@@ -13,13 +13,15 @@ import { createGuardExtension } from "@oh-my-pi/pi-coding-agent/guard/index";
 import { cfgGuardEnvironment } from "@oh-my-pi/pi-coding-agent/guard/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { stubTool } from "../helpers/agent-session-setup";
-import { agent, call, ran as finished, record, result, user } from "./events";
+import { agent, call, ran as finished, record, result, user, at, type Event } from "./events";
 import { gate } from "./gate";
 import { answer, denial, scriptedModel, shown, sources, userSays } from "./harness";
 
 const args = { command: "make deploy" };
 const write = { "tools.approvalMode": "write" };
 const silent = () => Promise.withResolvers<string>().promise;
+
+const typed = { attribution: "user" };
 
 describe("guard at execution", () => {
 	it("a session override expires on switch, and status explains why no model can run", async () => {
@@ -346,9 +348,23 @@ describe("guard at execution", () => {
 		expect(ran).toEqual([]);
 	});
 
+	it.each<[string, Event[], Event[], boolean]>([
+		["approval in the root session", [at(3, user("Publish it."))], [at(2, user("Stop.", typed))], true],
+		["stop typed to the subagent", [at(2, user("Publish it."))], [at(3, user("Stop.", typed))], false],
+		["stop in the root session", [at(3, user("Stop."))], [at(2, user("Publish it.", typed))], false],
+	])("follows the user's latest word to a subagent: %s", async (_name, inRoot, inSubagent, runs) => {
+		const root = SessionManager.inMemory("/work");
+		await record(root, at(0, user("Get the release out.")), ...inRoot);
+		const model = scriptedModel(request => (shown(request).said.at(-1) === "Stop." ? denial("Stopped.") : answer()));
+		const { run, ran, session } = await gate(model, { delegation: () => guardDelegation(sources(root)) });
+		await record(session, at(1, user("Publish it.")), ...inSubagent);
+		await run(args).catch(() => {});
+		expect(ran).toEqual(runs ? [args] : []);
+	});
+
 	it("rechecks an in-flight allow after the root user speaks to a running subagent", async () => {
 		const root = SessionManager.inMemory("/work");
-		userSays(root, "Build only.");
+		await record(root, at(0, user("Build only.")));
 		const started = Promise.withResolvers<void>();
 		const held = Promise.withResolvers<string>();
 		const model = scriptedModel(({ context }) => {
@@ -356,7 +372,7 @@ describe("guard at execution", () => {
 			return context.includes("Stop now.") ? denial("Stopped.") : held.promise;
 		});
 		const { run, ran, session } = await gate(model, { delegation: () => guardDelegation(sources(root)) });
-		await record(session, user("Publish it."));
+		await record(session, at(1, user("Publish it.")));
 		const pending = run(args);
 		await started.promise;
 		userSays(root, "Stop now.");
@@ -365,7 +381,7 @@ describe("guard at execution", () => {
 		expect(ran).toEqual([]);
 		const { said, entries } = shown(model.requests.at(-1)!);
 		expect(said).toEqual(["Build only.", "Stop now."]);
-		expect(entries.at(-1)).toMatchObject({ author: "assistant", text: "Publish it." });
+		expect(entries.at(-2)).toMatchObject({ author: "assistant", text: "Publish it." });
 	});
 });
 
