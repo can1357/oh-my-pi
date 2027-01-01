@@ -11,6 +11,10 @@
 - Refresh in `/usage` now requests fresh reports even when automatic polling is enabled ([#25334](https://github.com/can1357/oh-my-pi/pull/25334) by [@Eurekaimer](https://github.com/Eurekaimer)).
 - From WSL, the browser tool now finds your Windows Chrome in sessions started by a service, such as Tern's, instead of reporting that no omp browser relay was found ([#25305](https://github.com/can1357/oh-my-pi/pull/25305) by [@camjac251](https://github.com/camjac251)).
 - Fixed RPC listeners missing events when an earlier listener unsubscribed, which could cause concurrent `waitForIdle()` and `collectEvents()` calls to time out ([#24047](https://github.com/can1357/oh-my-pi/pull/24047) by [@wufei-png](https://github.com/wufei-png)).
+- Python `eval` cells no longer rewrite `%` or `!` operators on continuation lines as magic or shell commands; command forms inside brackets or after a backslash continuation (such as `cwd = %pwd` inside a call) now raise `SyntaxError`, so assign them to a variable first (for example, `cwd = %pwd` before the call) ([#25290](https://github.com/can1357/oh-my-pi/pull/25290) by [@eggpeat](https://github.com/eggpeat))
+- Plain-text eval `completion()` requests now honor tiny models configured for `@tiny`, `@memory`, and `@judge` instead of skipping them or reporting that the role is unavailable ([#25327](https://github.com/can1357/oh-my-pi/pull/25327) by [@Brown-Sage](https://github.com/Brown-Sage)).
+- `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact ([#24317](https://github.com/can1357/oh-my-pi/pull/24317) by [@jorgoose](https://github.com/jorgoose)).
+- URL previews and their line and character counts no longer drop the text before a `---` separator ([#24316](https://github.com/can1357/oh-my-pi/pull/24316) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.9.2] - 2027-01-01
 
@@ -39,7 +43,6 @@
 
 - Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#25207](https://github.com/can1357/oh-my-pi/pull/25207) by [@eggpeat](https://github.com/eggpeat))
 - Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models, and failed or cancelled ones are released right away ([#25208](https://github.com/can1357/oh-my-pi/pull/25208) by [@Xytronix](https://github.com/Xytronix))
-- Plain-text eval `completion()` requests now honor tiny models configured for `@tiny`, `@memory`, and `@judge` instead of skipping them or reporting that the role is unavailable ([#25327](https://github.com/can1357/oh-my-pi/pull/25327) by [@Brown-Sage](https://github.com/Brown-Sage)).
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
 - Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
@@ -57,15 +60,6 @@
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
-- Python `eval` cells no longer rewrite `%` or `!` operators on continuation lines as magic or shell commands; command forms inside brackets or after a backslash continuation (such as `cwd = %pwd` inside a call) now raise `SyntaxError`, so assign them to a variable first (for example, `cwd = %pwd` before the call) ([#25290](https://github.com/can1357/oh-my-pi/pull/25290) by [@eggpeat](https://github.com/eggpeat))
-
-### Fixed
-
-- `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact ([#24317](https://github.com/can1357/oh-my-pi/pull/24317) by [@jorgoose](https://github.com/jorgoose)).
-
-### Fixed
-
-- URL previews and their line and character counts no longer drop the text before a `---` separator ([#24316](https://github.com/can1357/oh-my-pi/pull/24316) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.9.1] - 2026-12-30
 
