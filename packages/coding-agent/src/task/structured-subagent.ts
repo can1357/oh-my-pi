@@ -897,6 +897,7 @@ function buildExecutorOptions(
 		// capture outlives its parking, so a bound copy would keep this parent's
 		// whole session graph alive for as long as the child can be revived.
 		extensionRoots: session.effectiveExtensionRoots,
+		guardRoot: session.guardRoot,
 		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
 		preloadedPreparedExtensions: session.preparedExtensions,
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enable `guard.enabled` or use `/guard on` to have a second model review risky tool calls, including calls from subagents ([#23798](https://github.com/can1357/oh-my-pi/pull/23798) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
+
 ### Fixed
 
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).

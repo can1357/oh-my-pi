@@ -1744,16 +1744,21 @@ export interface ToolApprovalRequestedEvent {
 	approvalMode: ApprovalMode;
 	/**
 	 * What raised the prompt: the approval `mode`, a `tool` or `user` policy, or a `restriction`
-	 * (`tools.restrictedFolders`). Absent when only provider safety checks did, and when only the ACP client can answer.
+	 * (`tools.restrictedFolders`). Absent when only provider safety checks raised the prompt.
 	 */
 	source?: ResolvedApproval["source"];
 	/**
 	 * The input that will run, in the shape `tool_call_final` reports; an eval prelude's is any JSON value. A copy
-	 * shared by this event's handlers: changing it never changes the call. Absent when only the ACP client can answer.
+	 * shared by this event's handlers: changing it never changes the call.
 	 */
 	input?: unknown;
 	/** The call runs with named secrets that `input` shows as placeholders. Present with `input`. */
 	masked?: boolean;
+	/**
+	 * The ids of calls in the same message that this command waited for and that failed or were refused. The session may
+	 * not hold their results yet.
+	 */
+	failedBefore?: readonly string[];
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
@@ -1765,7 +1770,8 @@ export interface ToolApprovalRequestedEvent {
 	signal?: AbortSignal;
 	/**
 	 * Whether `ctx.resolveToolApproval` can answer this call. False when only the host can: a host without a
-	 * UI (the call fails closed), provider safety checks, or a prompt raised by `tools.restrictedFolders`.
+	 * UI (the call fails closed), an ACP client permission request, provider safety checks, or a prompt
+	 * raised by `tools.restrictedFolders`.
 	 */
 	answerable: boolean;
 }
@@ -1903,6 +1909,8 @@ export interface AgentViewChangedEvent {
 export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
 	toolName: string;
+	/** Eval prelude calls carry their JSON arguments as `input.parameters`. */
+	prelude?: true;
 	/**
 	 * The `approvalId` of the approval the tool wrapper requested for this call. Absent when it requested none: no
 	 * approval was needed, an earlier grant covered the call, or the ACP permission gate already approved it.
@@ -1911,6 +1919,13 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;
+	/**
+	 * The ids of calls in the same message that this command waited for and that failed or were refused. The session may
+	 * not hold their results yet.
+	 */
+	failedBefore?: readonly string[];
+	/** Aborts when the call is cancelled, so that a check elsewhere can stop too. Absent when the call has no signal. */
+	signal?: AbortSignal;
 }
 
 interface ToolCallEventBase extends ToolEventIdentity {
@@ -2212,6 +2227,11 @@ export interface TodoBackendDefinition {
 /** Handler function type for events */
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
 
+export interface ToolCallHandlerOptions {
+	/** Overrides `extensionHandlers.toolCallTimeoutMs` for this handler. A function is read before each call. */
+	timeoutMs: number | (() => number);
+}
+
 /** Service tiers accepted by each provider family. */
 export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family extends "anthropic" | "devin"
 	? "priority"
@@ -2338,8 +2358,16 @@ export interface ExtensionAPI {
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
-	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
-	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
+	on(
+		event: "tool_call",
+		handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>,
+		options?: ToolCallHandlerOptions,
+	): void;
+	on(
+		event: "tool_call_final",
+		handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>,
+		options?: ToolCallHandlerOptions,
+	): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;

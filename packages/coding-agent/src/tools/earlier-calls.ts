@@ -41,6 +41,18 @@ export interface FileTouchingTool {
 	touchedFiles(args: unknown): readonly string[] | undefined;
 }
 
+/** A command that follows more of its batch than the earlier writes. */
+export interface OrderedCommand {
+	/** Whether a call with `args` waits for an earlier call. */
+	follows(args: unknown): (call: EarlierToolCall) => boolean;
+}
+
+/** The earlier calls that command `tool` waits for when called with `args`. */
+export function commandOrder(tool: unknown, args: unknown): (call: EarlierToolCall) => boolean {
+	const { follows } = tool as Partial<OrderedCommand>;
+	return typeof follows === "function" ? follows.call(tool, args) : OBSERVED_BY.exec;
+}
+
 function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }

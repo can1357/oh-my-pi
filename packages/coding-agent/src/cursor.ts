@@ -503,6 +503,7 @@ async function refuseByWritePolicy(
 	options: CursorExecBridgeOptions,
 	toolName: string,
 	pathArg: string,
+	toolCallId: string,
 	signal?: AbortSignal,
 ): Promise<string | null> {
 	const context = options.getToolContext?.();
@@ -549,8 +550,17 @@ async function refuseByWritePolicy(
 			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy === "allow") return null;
-	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	if (context?.emitFinalToolCall) {
+		const args = { path: pathArg };
+		const input = context.toolSecrets?.sanitizeArguments(args, toolName) ?? args;
+		const veto = await context.emitFinalToolCall(
+			{ type: "tool_call_final", toolCallId, toolName, input, masked: input !== args },
+			signal,
+		);
+		if (veto?.block) return veto.reason || "Final tool check refused execution";
+	}
+	return null;
 }
 
 async function executeDelete(
@@ -570,7 +580,7 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const refusal = await refuseByWritePolicy(options, toolName, pathArg, toolCallId, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -1135,7 +1145,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
+			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, randomUUID(), frame?.signal);
 			if (refusal) throw new Error(refusal);
 		}
 		if (frame?.signal?.aborted) {

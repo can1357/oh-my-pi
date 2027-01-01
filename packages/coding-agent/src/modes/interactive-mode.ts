@@ -1299,7 +1299,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const text = `Your last run failed${why ? `: ${why}` : ""}. Run your assignment again from the start.`;
 		AgentLifecycleManager.global()
 			.ensureLive(id)
-			.then(handle => handle.prompt(text))
+			.then(handle => handle.prompt(text, { synthetic: true, userInitiated: true }))
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 

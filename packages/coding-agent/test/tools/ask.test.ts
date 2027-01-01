@@ -13,6 +13,8 @@ import type {
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AskSubmission } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
@@ -115,6 +117,22 @@ afterEach(() => {
 });
 
 describe("AskTool form dialog", () => {
+	it.each([
+		["records the user's answers, so that guard knows them whenever it is on", false, ["store", "ttl"]],
+		["records nothing under auto-approve, which no user answered", true, []],
+	])("%s", async (_name, autoApprove, recorded) => {
+		const sessionManager = SessionManager.inMemory();
+		const context = createContext({ formDialog: async () => ({ data: { store: "redis" } }) });
+		const tool = new AskTool(createSession({ sessionManager }));
+		await tool.execute("ask", { html: DB_FORM }, undefined, undefined, { ...context, autoApprove });
+		const names = sessionManager
+			.getBranchView()
+			.flatMap(entry =>
+				entry.type === "custom" ? (entry.data as AskSubmission).answers.map(({ name }) => name) : [],
+			);
+		expect(names).toEqual(recorded);
+	});
+
 	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
 		const data = { store: "redis", ttl: 7 };
 		const note = {

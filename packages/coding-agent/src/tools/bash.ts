@@ -55,7 +55,7 @@ import {
 	validateShellJobTimeout,
 } from "../exec/shell-job-controller";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, everyCall, OBSERVED_BY, type OrderedCommand } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -115,6 +115,7 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgToolsMaxTimeout } from "./settings";
+import { guardOperator } from "../guard/settings";
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -853,7 +854,7 @@ class ToolCommandRecorder {
  *
  * Executes bash commands with optional timeout and working directory.
  */
-export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+export class BashTool implements AgentTool<BashToolSchema, BashToolDetails>, OrderedCommand {
 	readonly name = "bash";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
@@ -869,6 +870,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
+	/**
+	 * Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one shell
+	 * session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI, so it follows
+	 * every earlier call, an earlier `ask` or pty included.
+	 */
+	follows(args: unknown) {
+		return (args as Partial<BashToolInput>).pty === true ? everyCall : OBSERVED_BY.exec;
+	}
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
@@ -898,7 +907,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0) {
 			return "exec";
 		}
-		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
+		const allowCompound = this.#allowCompoundCommands();
 		const shell = this.session.settings.getShellConfig().shell;
 		const dialect = bashApprovalDialect(shell);
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
@@ -968,7 +977,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 		}
-		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
+		if (
+			decision.kind === "allow" &&
+			(authorityDecision.kind === "allow" || !guardOperator.enabled.get(this.session.settings))
+		) {
+			return { tier: "write", policy: "allow" };
+		}
 		return "exec";
 	};
 	/**
@@ -1000,8 +1014,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
+	#allowCompoundCommands(): boolean {
+		const { settings } = this.session;
+		return (
+			cfgBashAllowCompoundCommands.get(settings) &&
+			(!guardOperator.enabled.get(settings) || cfgBashAllowCompoundCommands.get(settings.grantAuthority()))
+		);
+	}
+
 	#formatCompoundApprovalDetails(command: string): string[] | null {
-		if (!cfgBashAllowCompoundCommands.get(this.session.settings)) return null;
+		if (!this.#allowCompoundCommands()) return null;
 		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
 		if (!dialect) return null;
 		const analysis = analyzeBashApproval(command, dialect);
@@ -1062,7 +1084,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				!isCritical &&
 				!promptRule &&
 				authorityRule?.approval !== "deny" &&
-				segmentRule?.approval === "allow";
+				segmentRule?.approval === "allow" &&
+				(authorityRule?.approval === "allow" || !guardOperator.enabled.get(this.session.settings));
 			if (mutatesShellState) chainUntainted = false;
 			if (covered && segmentRule) {
 				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
@@ -1101,8 +1124,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			timedPromotion: this.session.timedPromotion !== false,
 			autoBackgroundSeconds: FOREGROUND_WINDOW_MS / 1000,
 			approvalPatternsActive,
-			allowCompoundCommands:
-				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
+			allowCompoundCommands: this.#allowCompoundCommands() && bashApprovalDialect(shellConfig.shell) !== null,
 			hasLaunch: this.#launchEnabled,
 			canManageServices: canManageServices(this.session),
 			hasMcpMount: this.#mcpEnabled,
@@ -2011,10 +2033,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
-		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
-		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
-		// so it follows every earlier call, an earlier `ask` or pty included.
-		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		const earlier = earlierCalls(ctx, signal, this.follows({ pty }));
 		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working

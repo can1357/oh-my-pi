@@ -59,6 +59,7 @@ import type {
 	ShortcutConflict,
 	SourceInfo,
 	TodoBackendDefinition,
+	ToolCallHandlerOptions,
 	ToolDefinition,
 	ToolInfo,
 	TranscriptPresenter,
@@ -299,9 +300,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		}
 	}
 
-	on<F extends HandlerFn>(event: string, handler: F): void {
+	on<F extends HandlerFn>(event: string, handler: F, options?: ToolCallHandlerOptions): void {
 		const list = this.extension.handlers.get(event) ?? [];
-		list.push(handler);
+		// The same function can be registered more than once with different deadlines.
+		list.push(options ? Object.assign(handler.bind(undefined), { toolCallTimeoutMs: options.timeoutMs }) : handler);
 		this.extension.handlers.set(event, list);
 	}
 

@@ -769,6 +769,8 @@ export interface EarlierToolCall {
 	readonly args: Readonly<Record<string, unknown>>;
 	/** What it does: its tool's {@link AgentTool.effect}, else its approval tier asked with its arguments, else `exec`. */
 	readonly effect: ToolEffect;
+	/** Whether it has ended in an error or a refusal. */
+	readonly failed: boolean;
 }
 
 /**
