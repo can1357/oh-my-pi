@@ -113,7 +113,7 @@ describe("discoverWindowsRelay", () => {
 
 	it.skipIf(process.platform === "win32").each([
 		["the PowerShell on PATH", true],
-		["PowerShell's default location when PATH has none", false],
+		["PowerShell where the distro mounts Windows when PATH has none", false],
 	] as const)("launches %s", async (_description, onPath) => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-powershell-"));
 		const installed = path.join(dir, "powershell.exe");
@@ -133,6 +133,11 @@ describe("discoverWindowsRelay", () => {
 				launched.push(command[0]!);
 				return realSpawn(helper(`${tuple}\n`), options);
 			}) as typeof Bun.spawn);
+			const mounted = "/win/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+			const wslpath = spyOn(Bun, "spawnSync").mockImplementation((() => ({
+				exitCode: 0,
+				stdout: Buffer.from(`${mounted}\n`),
+			})) as unknown as typeof Bun.spawnSync);
 			let pending: Promise<unknown>;
 			try {
 				process.env.PATH = dir;
@@ -142,11 +147,10 @@ describe("discoverWindowsRelay", () => {
 				if (realPath === undefined) delete process.env.PATH;
 				else process.env.PATH = realPath;
 				spawn.mockRestore();
+				wslpath.mockRestore();
 			}
 			await expect(pending).resolves.toMatchObject({ windowsInstance: instance });
-			expect(launched).toEqual([
-				onPath ? installed : "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
-			]);
+			expect(launched).toEqual([onPath ? installed : mounted]);
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}

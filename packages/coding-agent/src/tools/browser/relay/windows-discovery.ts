@@ -78,12 +78,28 @@ try {
 }
 `;
 
-/** Used when PATH lacks the Windows folders, as in a WSL process a service started. */
-const DEFAULT_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+const POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+/** PowerShell's path in WSL, where a service's process has no Windows folders on PATH. */
+function powershellPath(): string {
+	const onPath = $which("powershell.exe");
+	if (onPath) return onPath;
+	try {
+		// Knows where the distro mounts the Windows drives, and needs no WSL variables.
+		const { exitCode, stdout } = Bun.spawnSync(["/bin/wslpath", "-u", POWERSHELL], {
+			stderr: "ignore",
+			timeout: 500,
+		});
+		if (exitCode === 0) return stdout.toString().trim();
+	} catch {
+		// Not WSL: the launch below reports the missing executable.
+	}
+	return "powershell.exe";
+}
 
 function windowsProbeCommand(): string[] {
 	return [
-		$which("powershell.exe") ?? DEFAULT_POWERSHELL,
+		powershellPath(),
 		"-NoProfile",
 		"-NonInteractive",
 		"-EncodedCommand",
