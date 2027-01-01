@@ -58,13 +58,15 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
+import {
+	type AssistantMessage,
+	type CodexCompactionContext,
+	type Context,
+	anthropicForcesFastMode,
+	type Message,
+	type Model,
+	type ProviderSessionState,
+	type ServiceTier,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -3152,12 +3154,32 @@ export class SessionMaintenance {
 	 * Cost inputs for bridging a `promptTokens` prompt with compaction, or undefined when no bridge-capable
 	 * method can run now. The compacted context is sized from this session's latest compaction
 	 * (`tokensAfter`), else as the keep-recent budget plus the summary, never above the prompt.
+	 *
+	 * A handoff is shaped as one more turn over the live request and forwards its service tier, so it is
+	 * priced at the conversation's. A provider-native compaction builds its own stream options without one
+	 * (the remote method's side stream adds none), so it is billed at Standard — and on Anthropic after a turn
+	 * served at Fast (`servedTier: "priority"`) its Standard request cannot read the live Fast-speed cache
+	 * entry. A fast-mode SKU sends `speed: "fast"` on every request and reports no service tier on replies,
+	 * so its native bridge shares the conversation's factor and cache entry like any other turn on it.
 	 */
-	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
-		if (!this.#bridgeMethod()) return undefined;
+	bridgeCompactionEstimate(promptTokens: number, servedTier?: ServiceTier): CacheBridgeEstimate | undefined {
+		const method = this.#bridgeMethod();
+		if (!method) return undefined;
 		const latest = this.#host.sessionManager.getLatestCompaction();
 		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + TYPICAL_SUMMARY_TOKENS;
-		return { summaryTokens: TYPICAL_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
+		const model = this.#model;
+		if (method === "handoff" || model === undefined || anthropicForcesFastMode(model)) {
+			return { summaryTokens: TYPICAL_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
+		}
+		// Anthropic does not share cached prefixes across speeds: a Standard native bridge misses a Fast entry.
+		const readsPromptCache =
+			servedTier !== "priority" || model.api !== "anthropic-messages" || model.provider !== "anthropic";
+		return {
+			summaryTokens: TYPICAL_SUMMARY_TOKENS,
+			keptTokens: Math.min(keptTokens, promptTokens),
+			summaryTierCostMultiplier: 1,
+			...(readsPromptCache ? {} : { readsPromptCache: false }),
+		};
 	}
 
 	/**

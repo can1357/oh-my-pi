@@ -5824,7 +5824,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									cfgProvidersCacheWarmingCompactTokens.get(settings),
 								),
 							contextTokens: () => session.bridgeContextTokens(),
-							estimate: promptTokens => session.bridgeCompactionEstimate(promptTokens),
+							estimate: (promptTokens, servedTier) => session.bridgeCompactionEstimate(promptTokens, servedTier),
 							compact: () => session.startBridgeCompaction(),
 						},
 					});

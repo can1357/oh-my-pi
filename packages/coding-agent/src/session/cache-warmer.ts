@@ -42,6 +42,7 @@ import {
 	getServiceTierCostMultiplier,
 	type Model,
 	resolveCacheRetention,
+	type ServiceTier,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
@@ -229,6 +230,12 @@ function servedCostMultiplier(run: ActiveRun, message: AssistantMessage): number
 	return getServiceTierCostMultiplier(run.model, message.serviceTier);
 }
 
+/** Service tier `message` was served at; a reply from a fallback model says nothing about `run.model`'s. */
+function servedServiceTier(run: ActiveRun, message: AssistantMessage): ServiceTier | undefined {
+	if (message.model !== run.model.id) return run.servedTier;
+	return message.serviceTier;
+}
+
 /**
  * Whether replaying the request leaves its cache entry untouched. Anthropic
  * Messages and Converse budget-based reasoning derive a wire budget from
@@ -294,8 +301,9 @@ export interface CacheWarmingDecision {
 	/** Extra price of the next real request if the cache entry is lost: re-writing the prompt instead of reading it. */
 	missCost: number;
 	/**
-	 * Price of bridging with compaction instead: reading the prompt, generating the summary, and re-writing the
-	 * compacted context. Undefined when compaction is not an option at this decision.
+	 * Price of bridging with compaction instead: the bridge request's prompt (read from cache, or billed cold
+	 * when the bridge cannot read the live entry) and summary output, plus re-writing the compacted context.
+	 * Undefined when compaction is not an option at this decision.
 	 */
 	compactCost?: number;
 	/** Refresh spend since the last real request. */
@@ -351,6 +359,19 @@ export interface CacheBridgeEstimate {
 	summaryTokens: number;
 	/** Prompt tokens of the compacted context the next request re-writes. */
 	keptTokens: number;
+	/**
+	 * Cost factor the bridge's own request is billed at, when that is not the conversation's served factor:
+	 * provider-native compaction builds its own stream options and sends no service tier, so it bills at the
+	 * model's standard rate even after a Fast turn. Omitted when the request carries the conversation's tier
+	 * and factor (a handoff, or a fast-mode SKU that sends Fast and reports no service tier on every request).
+	 */
+	summaryTierCostMultiplier?: number;
+	/**
+	 * False when the bridge's own request cannot read the live prompt-cache entry: Anthropic does not share
+	 * cached prefixes between Fast (`speed: "fast"`) and Standard speed, so a Standard-speed bridge after a
+	 * Fast turn pays for its prompt as uncached input instead of a cache read. Omitted when it reads the entry.
+	 */
+	readsPromptCache?: boolean;
 }
 
 /**
@@ -368,8 +389,11 @@ export interface CacheBridgeCompactor {
 	thresholdTokens(model: Model<Api>): number;
 	/** Current context occupancy for the bridge pressure threshold; defaults to `getPromptTokens()` when omitted. */
 	contextTokens?(): number;
-	/** Cost inputs for compacting a `promptTokens` prompt, or undefined when no bridge-capable method can run now. */
-	estimate(promptTokens: number): CacheBridgeEstimate | undefined;
+	/**
+	 * Cost inputs for compacting a `promptTokens` prompt after a turn served at `servedTier`, or undefined when
+	 * no bridge-capable method can run now.
+	 */
+	estimate(promptTokens: number, servedTier?: ServiceTier): CacheBridgeEstimate | undefined;
 	/**
 	 * Starts compacting the history behind the pending tool call; resolves once that settles. The host owns it:
 	 * a new request does not cancel it, and its armed result replaces the history at the tool's turn end.
@@ -402,6 +426,8 @@ interface ActiveRun extends CacheWarmRequest {
 	replayable: boolean;
 	/** Cost factor of the tier the provider last served this run at; 1 until a reply reports one. */
 	tierCostMultiplier: number;
+	/** Service tier the provider last served this run at; undefined until a reply reports one. */
+	servedTier?: ServiceTier;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -752,7 +778,8 @@ export class CacheWarmer {
 		if (!answers(message, run.model)) return;
 		const tier = observed ?? run.tier;
 		const tierCostMultiplier = servedCostMultiplier(run, message);
-		if (tier === run.tier && tierCostMultiplier === run.tierCostMultiplier) return;
+		const servedTier = servedServiceTier(run, message);
+		if (tier === run.tier && tierCostMultiplier === run.tierCostMultiplier && servedTier === run.servedTier) return;
 		const delayMs = this.#delayFor(run.model, tier);
 		if (delayMs === undefined) {
 			this.#stop("cache lifetime too short to refresh");
@@ -762,6 +789,7 @@ export class CacheWarmer {
 		run.timer = undefined;
 		run.tier = tier;
 		run.tierCostMultiplier = tierCostMultiplier;
+		run.servedTier = servedTier;
 		run.delayMs = delayMs;
 		this.#schedule(run);
 	}
@@ -1049,6 +1077,7 @@ export class CacheWarmer {
 			// confirmed it, and restarts its lifetime.
 			this.#touch(run, sentAt, message.usage);
 			run.tierCostMultiplier = servedCostMultiplier(run, message);
+			run.servedTier = servedServiceTier(run, message);
 			if (this.#validateRun(run)) this.#schedule(run);
 		} finally {
 			this.onRefreshEnd?.({
@@ -1143,16 +1172,21 @@ export class CacheWarmer {
 		const pressureTokens = bridge.contextTokens?.() ?? promptTokens;
 		if (pressureTokens < bridge.thresholdTokens(run.model)) return undefined;
 		if (this.#compactDeadline(run) === undefined) return undefined;
-		const estimate = bridge.estimate(promptTokens);
+		const estimate = bridge.estimate(promptTokens, run.servedTier);
 		if (!estimate) return undefined;
 		const model = run.model;
 		const kept = Math.min(estimate.keptTokens, promptTokens);
-		return (
-			run.tierCostMultiplier *
-			(price(model, { cacheRead: promptTokens }) +
-				price(model, { output: estimate.summaryTokens }) +
-				Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept })))
-		);
+		// The bridge's own request bills at the tier it is sent at and reads the live cache only when its speed
+		// shares that cache; only the compacted prefix rewrite on the next live turn carries the served tier.
+		const requestMultiplier = estimate.summaryTierCostMultiplier ?? run.tierCostMultiplier;
+		const promptPrice =
+			estimate.readsPromptCache === false
+				? price(model, { input: promptTokens })
+				: price(model, { cacheRead: promptTokens });
+		const bridgeRequest = requestMultiplier * (promptPrice + price(model, { output: estimate.summaryTokens }));
+		const rewrite =
+			run.tierCostMultiplier * Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept }));
+		return bridgeRequest + rewrite;
 	}
 
 	#validateRun(run: ActiveRun): boolean {

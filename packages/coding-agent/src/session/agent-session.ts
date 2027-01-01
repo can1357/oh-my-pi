@@ -8781,8 +8781,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `promptTokens` prompt, or undefined when no bridge-capable compaction
 	 * method can run now (the cache warmer's buy-out pricing input).
 	 */
-	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
-		return this.#maintenance.bridgeCompactionEstimate(promptTokens);
+	bridgeCompactionEstimate(promptTokens: number, servedTier?: ServiceTier): CacheBridgeEstimate | undefined {
+		return this.#maintenance.bridgeCompactionEstimate(promptTokens, servedTier);
 	}
 
 	/**

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Cache warming prices a native bridge compaction at the Standard rate it is sent at and, after an Anthropic Fast turn, without assuming it can read the Fast-speed cache, instead of doubling its cost ([#25193](https://github.com/can1357/oh-my-pi/pull/25193) by [@eggpeat](https://github.com/eggpeat))
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
 
