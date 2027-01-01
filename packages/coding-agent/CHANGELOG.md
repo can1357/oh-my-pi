@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/prompt` shows the current effective prompt: system prompt blocks, pinned tools, a placeholder for the chat history, the next-input slot, and skills the prompt does not list ([#25256](https://github.com/can1357/oh-my-pi/pull/25256) by [@Zyrral](https://github.com/Zyrral)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

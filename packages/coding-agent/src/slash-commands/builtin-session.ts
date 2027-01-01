@@ -37,6 +37,7 @@ import {
 } from "../utils/changelog";
 import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
+import { buildSessionPromptView, type PromptViewStyle } from "./helpers/prompt-view";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import { shortenEmbeddedPaths } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
@@ -753,6 +754,32 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.output(await buildContextReportText(runtime));
 		},
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
+	},
+	{
+		name: "prompt",
+		inline: true,
+		icon: "prompt",
+		description: "Show the current effective prompt (system prompt, tools, history, next input)",
+		acpDescription: "Show the current effective prompt",
+		handle: async (_command, runtime) => {
+			// Text hosts get plain text (no ANSI escapes).
+			await runtime.output(await buildSessionPromptView(runtime.session));
+		},
+		handleTui: thenClear(async ctx => {
+			const session = ctx.commandSession();
+			if (!session) return;
+			// Only the framing this view adds is colored; the prompt text the model actually
+			// reads stays in the terminal's default foreground.
+			const theme = currentTheme();
+			const style: PromptViewStyle = {
+				// Bold label gold, not accent blue: the sheet's own title is already accent-colored.
+				heading: text => theme.style("strong customMessageLabel", text),
+				note: text => theme.fg("dim", text),
+				hidden: text => theme.fg("warning", text),
+			};
+			const text = await buildSessionPromptView(session, style);
+			ctx.showCommandReport({ title: "Prompt — current effective prompt", body: () => reportTextView(text) });
+		}),
 	},
 	{
 		name: "extensions",
