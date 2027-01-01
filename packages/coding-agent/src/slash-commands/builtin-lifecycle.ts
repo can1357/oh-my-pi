@@ -776,8 +776,26 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "tan",
 		icon: "rocket",
 		description: "Run a full background agent on tangential work",
+		acpDescription: "Run a full background agent on tangential work, without approval prompts",
 		inlineHint: "<work>",
 		allowArgs: true,
+		hostFeature: "runTanCommand",
+		handle: async (command, runtime) => {
+			const { runTanCommand } = runtime;
+			if (!runTanCommand) return usage("/tan is not available in this mode.", runtime);
+			const work = command.args.trim();
+			if (!work) return usage("Usage: /tan <work>", runtime);
+			const run = async () => {
+				try {
+					await runTanCommand(work);
+				} catch (error) {
+					await runtime.output(`/tan failed: ${errorMessage(error)}`);
+				}
+			};
+			// Naming the agent waits on a model; the host's input queue must not.
+			if (runtime.runCommandInBackground) runtime.runCommandInBackground(run);
+			else await run();
+		},
 		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
 	},
 	{
