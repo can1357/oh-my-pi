@@ -1571,7 +1571,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				};
 			}
 			[serverName, serverConfig] = [selected.name, selected.config];
-			const { client } = selected;
+			let { client } = selected;
 			unsupportedNotes = selected.skipped;
 			const targetFile = resolvedFile ? await workspaceDocumentPath(client.cwd, resolvedFile) : null;
 			const isRustAnalyzerServer = isRustAnalyzerClient(client) || serverName === "rust-analyzer";
@@ -1629,6 +1629,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			let emptyLookup = false;
 			// Cleared when a requested code action was not applied.
 			let success = true;
+			// Servers a code action query got no answer from, each with its reason.
+			let unanswered: string[] = [];
 
 			if (needsProjectIndex && !isRustAnalyzerServer) {
 				await waitForProjectLoaded(client, signal);
@@ -1808,74 +1810,120 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				case "code_actions": {
-					const openVersion = client.openFiles.get(uri)?.version;
-					const cachedDiagnostics = client.diagnostics.get(uri);
-					const hasStaleVersion = isStaleDiagnosticsVersion(cachedDiagnostics?.version, openVersion);
-					const missingDiagnostics =
-						cachedDiagnostics === undefined &&
-						(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
-					let diagnostics = hasStaleVersion ? [] : (cachedDiagnostics?.diagnostics ?? []);
-					// A reconcile, refresh (such as after apply=true), or reopen drops cached
-					// diagnostics and pushes a didChange (or reopens a document closed for
-					// idleness); the server re-publishes (or a pull answers) asynchronously,
-					// so reading the map now hands quick-fix providers an empty
-					// context.diagnostics. Wait when reconciled, when cached diagnostics are
-					// older than the open document version, or when missing on a pull server
-					// or a URI that has previously published diagnostics.
-					// Non-diagnostic actions (refactors, source actions) still return if the
-					// wait cannot complete, so leave part of the call deadline for codeAction.
-					if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
-						const remainingCallMs = callDeadline - Date.now();
-						const diagnosticsWaitMs = Math.min(
-							isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
-							remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
-							Math.floor(remainingCallMs / 2),
-						);
-						if (diagnosticsWaitMs > 0) {
-							try {
-								const reported = await waitForDiagnostics(client, uri, {
-									timeoutMs: diagnosticsWaitMs,
-									signal,
-									expectedDocumentVersion: client.openFiles.get(uri)?.version,
-								});
-								// No fresh report: the cached one belongs to an older document version.
-								diagnostics = reported ?? [];
-							} catch (err) {
-								if (err instanceof ToolAbortError || signal?.aborted) throw err;
-								const fallback = client.diagnostics.get(uri);
-								diagnostics = isStaleDiagnosticsVersion(fallback?.version, client.openFiles.get(uri)?.version)
-									? []
-									: (fallback?.diagnostics ?? []);
+					// Diagnostics come from every server of the file, a fix only from the server that reported it (Ruff
+					// beside ty, ESLint beside tsserver). So each one is asked, and applies what it offered.
+					const ask = async (
+						serverName: string,
+						serverConfig: ServerConfig,
+						client: LspClient,
+						uri: string,
+						reconciledFromDisk: boolean,
+						signal: AbortSignal,
+					) => {
+						const openVersion = client.openFiles.get(uri)?.version;
+						const cachedDiagnostics = client.diagnostics.get(uri);
+						const hasStaleVersion = isStaleDiagnosticsVersion(cachedDiagnostics?.version, openVersion);
+						const missingDiagnostics =
+							cachedDiagnostics === undefined &&
+							(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
+						let diagnostics = hasStaleVersion ? [] : (cachedDiagnostics?.diagnostics ?? []);
+						// A reconcile, refresh (such as after apply=true), or reopen drops cached
+						// diagnostics and pushes a didChange (or reopens a document closed for
+						// idleness); the server re-publishes (or a pull answers) asynchronously,
+						// so reading the map now hands quick-fix providers an empty
+						// context.diagnostics. Wait when reconciled, when cached diagnostics are
+						// older than the open document version, or when missing on a pull server
+						// or a URI that has previously published diagnostics.
+						// Non-diagnostic actions (refactors, source actions) still return if the
+						// wait cannot complete, so leave part of the call deadline for codeAction.
+						if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
+							const remainingCallMs = callDeadline - Date.now();
+							const diagnosticsWaitMs = Math.min(
+								isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+								remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
+								Math.floor(remainingCallMs / 2),
+							);
+							if (diagnosticsWaitMs > 0) {
+								try {
+									const reported = await waitForDiagnostics(client, uri, {
+										timeoutMs: diagnosticsWaitMs,
+										signal,
+										expectedDocumentVersion: client.openFiles.get(uri)?.version,
+									});
+									// No fresh report: the cached one belongs to an older document version.
+									diagnostics = reported ?? [];
+								} catch (err) {
+									if (err instanceof ToolAbortError || signal?.aborted) throw err;
+									const fallback = client.diagnostics.get(uri);
+									diagnostics = isStaleDiagnosticsVersion(
+										fallback?.version,
+										client.openFiles.get(uri)?.version,
+									)
+										? []
+										: (fallback?.diagnostics ?? []);
+								}
 							}
 						}
-					}
-					const contextDiagnostics = codeActionDiagnostics(
-						diagnostics,
-						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
-					);
-					const requestActions = async (only: string[] | undefined) => {
-						const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
-						return (await sendRequest(
-							client,
-							"textDocument/codeAction",
-							{
-								textDocument: { uri },
-								range: { start: position, end: position },
-								context,
-							},
-							signal,
-						)) as (CodeAction | Command)[] | null;
+						const contextDiagnostics = codeActionDiagnostics(
+							diagnostics,
+							line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
+						);
+						const requestActions = async (only: string[] | undefined) => {
+							const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
+							return (await sendRequest(
+								client,
+								"textDocument/codeAction",
+								{
+									textDocument: { uri },
+									range: { start: position, end: position },
+									context,
+								},
+								signal,
+							)) as (CodeAction | Command)[] | null;
+						};
+						// Servers like typescript-language-server return source actions (organize
+						// imports, fix all) only when `context.only` asks for them, as VS Code does.
+						// The unfiltered set backs both listing and apply (by title or index), so it
+						// also requests `source` kinds; a kind query narrows listing to that kind.
+						const actions =
+							!apply && query
+								? ((await requestActions([query])) ?? [])
+								: mergeCodeActions(
+										...(await Promise.all([requestActions(undefined), requestActions(["source"])])),
+									);
+						return { serverName, client, actions };
 					};
-					// Servers like typescript-language-server return source actions (organize
-					// imports, fix all) only when `context.only` asks for them, as VS Code does.
-					// The unfiltered set backs both listing and apply (by title or index), so it
-					// also requests `source` kinds; a kind query narrows listing to that kind.
-					const result =
-						!apply && query
-							? ((await requestActions([query])) ?? [])
-							: mergeCodeActions(
-									...(await Promise.all([requestActions(undefined), requestActions(["source"])])),
-								);
+					const others = candidates.slice(candidates.findIndex(([name]) => name === serverName) + 1);
+					const replies = await Promise.allSettled([
+						ask(serverName, serverConfig, client, uri, reconciledFromDisk, signal),
+						...others.map(async ([name, config]) => {
+							// Half of the time left: one that hangs must not cost the call the others' answers.
+							const wait = AbortSignal.timeout(Math.max(0, callDeadline - Date.now()) / 2);
+							const limit = AbortSignal.any([signal, wait]);
+							try {
+								const other = await getClientForFile(config, this.session.cwd, resolvedFile!, limit);
+								if (!clientServes(other, ACTION_PROVIDERS[action])) return undefined;
+								const document = await workspaceDocumentPath(other.cwd, resolvedFile!);
+								const reconciled = await reconcileFileFromDisk(other, document, limit);
+								await reconcileOpenFilesFromDisk(other, limit, undefined, apply === true ? "throw" : "close");
+								return await ask(name, config, other, fileToUri(document), reconciled, limit);
+							} catch (err) {
+								throw wait.aborted ? new Error("timed out") : err;
+							}
+						}),
+					]);
+					const answers = replies.flatMap(reply =>
+						reply.status === "fulfilled" && reply.value ? [reply.value] : [],
+					);
+					const lost = replies.find(reply => reply.status === "rejected");
+					if (lost && (signal.aborted || answers.length === 0)) throw lost.reason;
+					unanswered = replies.flatMap((reply, index) => {
+						if (reply.status === "fulfilled") return [];
+						const { reason } = reply;
+						const name = index === 0 ? serverName : others[index - 1]![0];
+						return [`${name}: ${reason instanceof Error ? reason.message : String(reason)}`];
+					});
+					const result = answers.flatMap(answer => answer.actions);
 
 					if (result.length === 0) {
 						output = "No code actions available";
@@ -1912,6 +1960,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							break;
 						}
 
+						({ serverName, client } = answers.find(({ actions }) => actions.includes(selectedAction))!);
 						const appliedAction = await applyCodeAction(selectedAction, {
 							resolveCodeAction: async actionItem =>
 								(await sendRequest(client, "codeAction/resolve", actionItem, signal)) as CodeAction,
@@ -2089,6 +2138,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					output += `\nnote: ${serverName} indexes ${client.cwd} only and cannot load the checkout ${checkout}; these results may describe ${client.cwd}'s copy of the code`;
 				}
 			}
+			if (unanswered.length > 0) output += `\nNo answer from:\n${unanswered.map(note => `  ${note}`).join("\n")}`;
 			return {
 				content: [{ type: "text", text: output }],
 				details: { serverName, action, success, request: params },
