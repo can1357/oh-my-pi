@@ -30,10 +30,10 @@ describe("/skills context helpers", () => {
 
 	it("formats the status line with the listed/total counts", () => {
 		expect(formatSkillsContextStatus(true, 0, 12)).toBe(
-			"Skills in context: off — 0 of 12 skills listed in the model's context; call a skill by name with /skill:<name>.",
+			"Skills in context: off — 0 of 12 skills listed in the current prompt; call a skill by name with /skill:<name>.",
 		);
 		expect(formatSkillsContextStatus(false, 12, 12)).toBe(
-			"Skills in context: on — 12 of 12 skills listed in the model's context.",
+			"Skills in context: on — 12 of 12 skills listed in the current prompt.",
 		);
 		expect(formatSkillsContextStatus(false, 1, 1)).toContain("1 of 1 skill listed");
 	});

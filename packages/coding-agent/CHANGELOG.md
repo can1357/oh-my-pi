@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/skills context [on|off|status]` turns skills in the model's context off (hidden, still callable with `/skill:<name>`) or on again, and persists the choice in `skills.manualSkills`.
+- `/skills context [on|off]` hides every skill from the system-prompt `<skills>` listing (skills stay callable with `/skill:<name>`) or lists them again, persisting the choice in `skills.manualSkills` ([#25255](https://github.com/can1357/oh-my-pi/pull/25255) by [@Zyrral](https://github.com/Zyrral)).
 
 ### Changed
 

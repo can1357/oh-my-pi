@@ -5,7 +5,6 @@ import {
 	listManagedSkills,
 	type ManagedSkillEntry,
 } from "../autolearn/managed-skills";
-import { cfgSkillsManualSkills } from "../extensibility/settings";
 import { subcommands } from "./helpers/spec-handlers";
 import type { InteractiveModeContext } from "../modes/types";
 import { SkillshareClient } from "../skillshare/client";
@@ -22,7 +21,7 @@ import {
 } from "../skillshare/installer";
 import { shortenPath } from "../utils/render-utils";
 import { clearSubmittedText } from "./helpers/draft";
-import { formatSkillsContextStatus, skillsContextHidden, withSkillsContextHidden } from "./helpers/skills-context";
+import { runSkillsContextCommand } from "./helpers/skills-context";
 import { parseSubcommand } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
@@ -34,7 +33,7 @@ const USAGE = [
 	"  /skills update [@scope/name…] [-g]            Update within the ranges in skills.json",
 	"",
 	"Model context:",
-	"  /skills context [on|off|status]               Hide skills from the model's context (off) or list them again (on)",
+	"  /skills context [on|off|status]               Hide skills from the system-prompt listing (off) or list them again (on)",
 	"",
 	"Learned (auto-learn managed) skills:",
 	"  /skills learned                               Review learned skills and their provenance",
@@ -42,45 +41,14 @@ const USAGE = [
 ].join("\n");
 
 /**
- * `/skills context [on|off|status]`: `off` hides every skill from the model's `<skills>` listing
- * (and so from its context) and persists the `*` entry of `skills.manualSkills`, so new sessions
- * start hidden too; `/skill:<name>` still loads a skill on demand. `on` removes that entry and
- * rediscovers, listing skills again.
+ * `/skills context [on|off|status]`: `off` hides every skill from the model's system-prompt
+ * `<skills>` listing (and so from its context); `/skill:<name>` still loads a skill on demand.
+ * `on` lists them again. See {@link runSkillsContextCommand} for persistence and layer rules.
  */
 async function handleSkillsContext(ctx: InteractiveModeContext, arg: string): Promise<void> {
-	const mode = arg.trim().toLowerCase();
-	const current = cfgSkillsManualSkills.get(ctx.settings);
-	const hidden = skillsContextHidden(current);
-	const report = (state: boolean): void => {
-		const sessionHidden = ctx.session.hiddenSkillNames;
-		const listed = ctx.session.skills.filter(skill => skill.hide !== true && !sessionHidden.has(skill.name)).length;
-		ctx.showStatus(formatSkillsContextStatus(state, listed, ctx.session.skills.length));
-	};
-	if (mode === "" || mode === "status") {
-		report(hidden);
-		return;
-	}
-	let next: boolean;
-	if (mode === "off" || mode === "hide" || mode === "disable") next = true;
-	else if (mode === "on" || mode === "show" || mode === "enable") next = false;
-	else {
-		ctx.showError(`Usage: /skills context [on|off|status]\n\n${USAGE}`);
-		return;
-	}
-	if (next === hidden) {
-		report(hidden);
-		return;
-	}
-	const nextPatterns = withSkillsContextHidden(current, next);
-	if (nextPatterns.length === 0) cfgSkillsManualSkills.unset(ctx.settings);
-	else cfgSkillsManualSkills.set(ctx.settings, nextPatterns);
-	// Re-discover so the skills list matches the persisted setting, then fold the head now:
-	// refreshSkills holds the system prompt refresh while the prompt cache is warm, and the
-	// listing lives in the system prompt, so without the fold neither the next request nor
-	// /prompt would see the change yet.
-	await ctx.refreshSkillState();
-	await ctx.session.forceHeadFold();
-	report(next);
+	const outcome = await runSkillsContextCommand({ session: ctx.session, settings: ctx.settings }, arg);
+	if (outcome.ok) ctx.showStatus(outcome.status);
+	else ctx.showError(outcome.error);
 }
 
 /** Render the `/skills learned` review listing: each managed skill with its provenance. */
@@ -156,7 +124,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
 			installed: "List installed registry skills",
 			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
-			context: ["Hide every skill from the model's context (off) or list them again (on)", "[on|off|status]"],
+			context: ["Hide every skill from the system-prompt listing (off) or list them again (on)", "[on|off|status]"],
 			learned: "Review learned (auto-learn) skills and their provenance",
 			forget: ["Delete a learned skill", "<name>"],
 		}),
