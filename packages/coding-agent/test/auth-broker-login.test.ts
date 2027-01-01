@@ -8,28 +8,19 @@ const env = "PI_ANTHROPIC_OAUTH_CALLBACK_PORT";
 const original = process.env[env];
 afterEach(() => restoreEnvValue(env, original));
 
-it.each([undefined, "54600"])("pins remote Anthropic login to the SSH forward (local override: %s)", override => {
+it.each([
+	["anthropic", undefined, "54545"],
+	["anthropic", "54600", "54600"],
+	["openai-codex", undefined, "1455"],
+])("forwards the browser port for %s to the remote socket (local override: %s)", (provider, override, port) => {
 	restoreEnvValue(env, override);
-	const port = override ?? "54545";
-	expect(remoteLoginSshArgs("anthropic", "user@broker")).toEqual([
-		"-L",
-		`${port}:127.0.0.1:${port}`,
-		"-o",
-		"ExitOnForwardFailure=yes",
-		"user@broker",
-		`env ${BROKER_CALLBACK_PORT_ENV}=${port} omp auth-broker login anthropic`,
-	]);
-});
-
-it("pins a fixed-port remote login to its SSH forward", () => {
-	expect(remoteLoginSshArgs("openai-codex", "user@broker")).toEqual([
-		"-L",
-		"1455:127.0.0.1:1455",
-		"-o",
-		"ExitOnForwardFailure=yes",
-		"user@broker",
-		`env ${BROKER_CALLBACK_PORT_ENV}=1455 omp auth-broker login openai-codex`,
-	]);
+	const [flag, forward, failureFlag, failure, host, command] = remoteLoginSshArgs(provider, "user@broker");
+	const [localPort, socketPath] = forward.split(":");
+	expect([flag, failureFlag, failure, host]).toEqual(["-L", "-o", "ExitOnForwardFailure=yes", "user@broker"]);
+	expect(localPort).toBe(port);
+	expect(socketPath).toMatch(/^\/tmp\/omp-oauth-[0-9a-f-]+\/callback\.sock$/);
+	expect(command).toContain(`${BROKER_CALLBACK_PORT_ENV}=${port} `);
+	expect(command).toContain(`OMP_AUTH_BROKER_CALLBACK_SOCKET=${socketPath} omp auth-broker login ${provider}`);
 });
 
 it("passes --no-extensions on to the remote login", async () => {

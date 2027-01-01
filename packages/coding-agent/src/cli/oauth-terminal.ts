@@ -150,7 +150,7 @@ export async function runTerminalOAuthLogin(
 	rl: readline.Interface,
 	storage: AuthStorage,
 	provider: OAuthProviderId,
-	options: { openBrowser?: boolean } = {},
+	options: { openBrowser?: boolean; callbackSocketPath?: string } = {},
 ): Promise<OAuthLoginIdentity | undefined> {
 	const ask = (msg: string, signal?: AbortSignal) => promptLine(rl, `${msg} `, signal);
 	// Only paste-code providers (fixed non-loopback redirect, e.g. GitLab Duo
@@ -162,6 +162,7 @@ export async function runTerminalOAuthLogin(
 	// for non-paste-code providers, so this is defense-in-depth on the same gate.
 	const usesManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
 	return storage.oauth.login(provider, {
+		callbackSocketPath: options.callbackSocketPath,
 		onAuth({ url, launchUrl, instructions }) {
 			process.stdout.write("\nOpen this URL in your browser:\n");
 			// Full URL first so the CLI works from any machine, including SSH

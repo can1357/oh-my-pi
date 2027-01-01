@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { once } from "node:events";
+import { createConnection } from "node:net";
 import * as vm from "node:vm";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { startCallbackFlow } from "./helpers/uai2";
 
@@ -67,6 +70,34 @@ describe("OAuthCallbackFlow /launch route", () => {
 			"You have successfully logged in.Please close this tab manually.",
 		);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"sends the success page and closes silent SSH-side connections",
+		async () => {
+			using dir = TempDir.createSync("oauth-");
+			const unix = dir.join("callback.sock");
+			const port = 1455;
+			const { state, redirectUri, login, stop } = await startCallbackFlow(
+				{ preferredPort: port },
+				{ callbackSocketPath: unix },
+			);
+			const idle = createConnection(unix);
+			idle.resume();
+			try {
+				await once(idle, "connect");
+				const closed = once(idle, "close");
+				expect(new URL(redirectUri).port).toBe(`${port}`);
+				const response = await fetch(`${redirectUri}?code=test-code&state=${encodeURIComponent(state)}`, { unix });
+				expect(response.status).toBe(200);
+				expect(await response.text()).toContain("Authentication successful");
+				expect((await login).access).toBe("access-test-code");
+				await closed;
+			} finally {
+				idle.destroy();
+				await stop();
+			}
+		},
+	);
 
 	it("suppresses launchUrl and routes /launch to the callback handler when callbackPath is /launch", async () => {
 		const { info, redirectUri, state, stop } = await launchFlow({ callbackPath: "/launch" });

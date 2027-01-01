@@ -28,8 +28,7 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 /**
- * Set on the remote command by `auth-broker login --via` to the one port its SSH tunnel forwards:
- * a configurable listener binds it, and no login moves to another port.
+ * Browser-facing port selected by `auth-broker login --via`; the remote flow keeps that exact redirect port.
  */
 export const BROKER_CALLBACK_PORT_ENV = "OMP_AUTH_BROKER_CALLBACK_PORT";
 
