@@ -6,6 +6,7 @@
 
 - Muse Code client attestation denials no longer rotate to other saved accounts or put valid logins into auth backoff ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
 - Streamed Responses errors now include the rejected `param` when provided, matching HTTP errors ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 

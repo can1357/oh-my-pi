@@ -43,10 +43,17 @@ describe("RpcClient session event filter", () => {
 			agent.emit({ type: "config_warnings_changed" });
 			agent.emit({ type: "advisor_cost_changed" });
 			agent.emit({ type: "advisor_yielded" });
+			agent.emit({ type: "advisor_reviewing_changed", name: "advisor", reviewing: true });
 			agent.emit({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
 			await drained.promise;
 
-			expect(types).toEqual(["config_warnings_changed", "advisor_cost_changed", "advisor_yielded", "queue_update"]);
+			expect(types).toEqual([
+				"config_warnings_changed",
+				"advisor_cost_changed",
+				"advisor_yielded",
+				"advisor_reviewing_changed",
+				"queue_update",
+			]);
 		} finally {
 			await client.stop();
 		}
