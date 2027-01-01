@@ -728,11 +728,13 @@ class AdvisorModel:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AdvisorInfo:
-    """One configured advisor: its name, runtime status, and resolved model."""
+    """One configured advisor: its name, runtime status, resolved model, and whether it is reviewing."""
     name: str
     status: AdvisorStatus
     model: AdvisorModel | None = None
     """The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."""
+    reviewing: bool = False
+    """A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1456,6 +1458,15 @@ class AdvisorYieldedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorReviewingChangedEvent:
+    """An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."""
+    type: Literal["advisor_reviewing_changed"] = "advisor_reviewing_changed"
+    name: str
+    """The advisor's name, as listed in the session state's `advisors`."""
+    reviewing: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AdvisorCatchupStartEvent:
     """The primary loop is parked at a turn boundary until its advisors catch up on review."""
     type: Literal["advisor_catchup_start"] = "advisor_catchup_start"
@@ -2070,7 +2081,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -2448,6 +2459,7 @@ def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
         name=required(payload, "name", decode_str, path),
         status=required(payload, "status", _decode_advisor_status, path),
         model=optional(payload, "model", parse_advisor_model, path),
+        reviewing=defaulted(payload, "reviewing", decode_bool, path, False),
     )
 
 
@@ -3202,6 +3214,15 @@ def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent"
     )
 
 
+def parse_advisor_reviewing_changed_event(value: object, path: str = "AdvisorReviewingChangedEvent") -> AdvisorReviewingChangedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_reviewing_changed"]]', literal(frozenset({"advisor_reviewing_changed"}))), path)
+    return AdvisorReviewingChangedEvent(
+        name=required(payload, "name", decode_str, path),
+        reviewing=required(payload, "reviewing", decode_bool, path),
+    )
+
+
 def parse_advisor_catchup_start_event(value: object, path: str = "AdvisorCatchupStartEvent") -> AdvisorCatchupStartEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["advisor_catchup_start"]]', literal(frozenset({"advisor_catchup_start"}))), path)
@@ -3915,6 +3936,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
+        "advisor_reviewing_changed": parse_advisor_reviewing_changed_event,
         "advisor_catchup_start": parse_advisor_catchup_start_event,
         "advisor_catchup_end": parse_advisor_catchup_end_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
@@ -3980,6 +4002,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
+        "advisor_reviewing_changed": parse_rpc_agent_event,
         "advisor_catchup_start": parse_rpc_agent_event,
         "advisor_catchup_end": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
@@ -4698,6 +4721,10 @@ class WireClient:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
 
+    def on_advisor_reviewing_changed(self, listener: Callable[[AdvisorReviewingChangedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_reviewing_changed`: An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."""
+        return self._listen("advisor_reviewing_changed", listener)
+
     def on_advisor_catchup_start(self, listener: Callable[[AdvisorCatchupStartEvent], None]) -> Callable[[], None]:
         """Subscribe to `advisor_catchup_start`: The primary loop is parked at a turn boundary until its advisors catch up on review."""
         return self._listen("advisor_catchup_start", listener)
@@ -4751,6 +4778,7 @@ __all__ = [
     "AdvisorCostChangedEvent",
     "AdvisorInfo",
     "AdvisorModel",
+    "AdvisorReviewingChangedEvent",
     "AdvisorStatus",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
@@ -4985,6 +5013,7 @@ __all__ = [
     "parse_advisor_cost_changed_event",
     "parse_advisor_info",
     "parse_advisor_model",
+    "parse_advisor_reviewing_changed_event",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",

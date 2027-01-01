@@ -147,8 +147,15 @@ export const stateDefs = {
 				"AdvisorModel",
 				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
 			),
+			reviewing: absentAs(
+				doc(
+					"boolean",
+					"A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.",
+				),
+				false,
+			),
 		},
-		"One configured advisor: its name, runtime status, and resolved model.",
+		"One configured advisor: its name, runtime status, resolved model, and whether it is reviewing.",
 	),
 	ModelPresetsState: doc(
 		{ names: "string[]", active: "string | null" },

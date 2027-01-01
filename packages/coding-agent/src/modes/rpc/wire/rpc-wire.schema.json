@@ -2910,13 +2910,18 @@
 				"model": {
 					"$ref": "#/$defs/AdvisorModel",
 					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				},
+				"reviewing": {
+					"type": "boolean",
+					"description": "A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.",
+					"default": false
 				}
 			},
 			"required": [
 				"name",
 				"status"
 			],
-			"description": "One configured advisor: its name, runtime status, and resolved model."
+			"description": "One configured advisor: its name, runtime status, resolved model, and whether it is reviewing."
 		},
 		"ModelPresetsState": {
 			"type": "object",
@@ -4998,6 +5003,27 @@
 				"type"
 			]
 		},
+		"AdvisorReviewingChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_reviewing_changed"
+				},
+				"name": {
+					"type": "string",
+					"description": "The advisor's name, as listed in the session state's `advisors`."
+				},
+				"reviewing": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"name",
+				"reviewing"
+			],
+			"description": "An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."
+		},
 		"AdvisorCatchupStartEvent": {
 			"type": "object",
 			"properties": {
@@ -5300,6 +5326,9 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorReviewingChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/AdvisorCatchupStartEvent"
