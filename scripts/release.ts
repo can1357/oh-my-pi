@@ -10,9 +10,14 @@
  *                                                        required (its default) fails the release when signing
  *                                                        fails, best-effort ships the file unsigned instead,
  *                                                        skip signs nothing; the update manifest is signed always
- *   bun scripts/release.ts watch                         Watch CI for current commit
+ *   bun scripts/release.ts watch [--announced <job ids>] Watch CI for current commit; on a release commit, then
+ *                                                        confirm that nix-release and npm serve the version.
+ *                                                        --announced: approvals not to report again
  *   bun scripts/release.ts deps                          Full third-party dependency refresh (bun.lock + Cargo.lock);
  *                                                        land it via PR/main CI before the next release
+ *
+ * Watching reports jobs that wait for the `release` environment's approval. Run by a model, it then exits with
+ * code 75 and instructions: a background job that ends wakes the model, a printed line does not.
  *
  * Example: bun scripts/release.ts minor
  */
@@ -20,6 +25,7 @@ import { parseArgs } from "node:util";
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
 import { STENCIL_RELEASE_KEYS, verifyBuildManifest } from "../packages/coding-agent/src/cli/build-manifest.ts";
+import { waitUntilServed } from "./ci-release-publish";
 import { runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
@@ -96,14 +102,42 @@ async function checkUpToDate(): Promise<void> {
 // Shared functions
 // =============================================================================
 
-async function watchCI(): Promise<boolean> {
+/** Exit code for "a person must approve", when a model runs this script (EX_TEMPFAIL). */
+const EXIT_APPROVAL_NEEDED = 75;
+/** Set by omp and Claude Code for the commands a model runs. */
+const runByModel = Boolean(Bun.env.OMPCODE || Bun.env.CLAUDECODE);
+
+/** Reports `jobs` of a run as waiting for approval. `gatedJobs`: every job now at the gate, in any run. */
+function reportApprovalGate(url: string, jobs: readonly string[], gatedJobs: ReadonlySet<number>): void {
+	const names = jobs.join(", ");
+	console.log(`\n>>> APPROVAL NEEDED: ${names}`);
+	console.log(`>>> Review deployments: ${url}\n`);
+	if (runByModel) {
+		console.log(`The release is NOT finished: it waits for a person's approval, and CI keeps running meanwhile.
+1. Tell the user now that the release waits for their approval, with the jobs and the link above.
+   NEVER approve it yourself unless the user told you to for this release.
+2. Resume watching right away, in the background; it ends again only for new approvals or the final result:
+   bun scripts/release.ts watch --announced ${[...gatedJobs].join(",")}`);
+		process.exit(EXIT_APPROVAL_NEEDED);
+	}
+	// OSC 9 is a desktop notification where the terminal supports it; the last BEL rings everywhere else.
+	if (process.stdout.isTTY) process.stdout.write(`\x1b]9;Release approval needed: ${names}\x07\x07`);
+}
+
+/** Watches CI of HEAD. `announced`: jobs already reported as waiting for approval. */
+async function watchCI(announced: ReadonlySet<number> = new Set()): Promise<boolean> {
 	const commitSha = (await git(["rev-parse", "HEAD"]).text()).trim();
 	console.log(`  Commit: ${commitSha.slice(0, 8)}`);
 
 	while (true) {
-		const runsOutput = await $`gh run list --commit ${commitSha} --json databaseId,status,conclusion,name`.text();
-		const runs: Array<{ databaseId: number; status: string; conclusion: string | null; name: string }> =
-			JSON.parse(runsOutput);
+		const runsOutput = await $`gh run list --commit ${commitSha} --json databaseId,status,conclusion,name,url`.text();
+		const runs: Array<{
+			databaseId: number;
+			status: string;
+			conclusion: string | null;
+			name: string;
+			url: string;
+		}> = JSON.parse(runsOutput);
 
 		if (runs.length === 0) {
 			console.log("  Waiting for CI to start...");
@@ -111,11 +145,14 @@ async function watchCI(): Promise<boolean> {
 			continue;
 		}
 
-		// Check job-level status for in-progress runs (fail fast on first job failure)
+		// Check job-level status of unfinished runs (fail fast on first job failure). A run is "waiting", not
+		// "in_progress", while any of its jobs waits for an environment approval, even if others still run.
 		const failedJobs: Array<{ workflow: string; job: string; jobId: number; conclusion: string }> = [];
-		const inProgressRuns = runs.filter(r => r.status === "in_progress" || r.status === "queued");
+		const pending = runs.filter(r => r.status !== "completed");
+		const gatedJobs = new Set<number>();
+		const newGates: Array<{ url: string; jobs: string[] }> = [];
 
-		for (const run of inProgressRuns) {
+		for (const run of pending) {
 			const jobsOutput = await $`gh run view ${run.databaseId} --json jobs`.quiet().nothrow().text();
 			try {
 				const { jobs } = JSON.parse(jobsOutput) as {
@@ -130,6 +167,11 @@ async function watchCI(): Promise<boolean> {
 							conclusion: job.conclusion ?? "unknown",
 						});
 					}
+				}
+				const gated = jobs.filter(job => job.status === "waiting");
+				for (const job of gated) gatedJobs.add(job.databaseId);
+				if (gated.some(job => !announced.has(job.databaseId))) {
+					newGates.push({ url: run.url, jobs: gated.map(job => job.name) });
 				}
 			} catch {
 				// Ignore parse errors
@@ -152,11 +194,11 @@ async function watchCI(): Promise<boolean> {
 		}
 
 		// Check workflow-level status
-		const pending = runs.filter(r => r.status !== "completed");
 		const failed = runs.filter(r => r.status === "completed" && r.conclusion !== "success");
 		const passed = runs.filter(r => r.status === "completed" && r.conclusion === "success");
 
-		console.log(`  ${passed.length} passed, ${pending.length} pending, ${failed.length} failed`);
+		const approvals = gatedJobs.size > 0 ? ` (${gatedJobs.size} job(s) waiting for approval)` : "";
+		console.log(`  ${passed.length} passed, ${pending.length} pending${approvals}, ${failed.length} failed`);
 
 		if (failed.length > 0) {
 			console.error("\nCI failed:");
@@ -190,8 +232,45 @@ async function watchCI(): Promise<boolean> {
 			return true;
 		}
 
+		for (const gate of newGates) reportApprovalGate(gate.url, gate.jobs, gatedJobs);
+		// A job leaves once approved, so a re-run of it is reported again.
+		announced = gatedJobs;
+
 		await Bun.sleep(5000);
 	}
+}
+
+/**
+ * Confirms that users can get `version` once its CI passed. CI is not proof: the Nix job pushes to another
+ * branch, whose tip no run checks, and npm can list a version, then serve its tarball, long after accepting it.
+ */
+async function confirmReleased(version: string): Promise<boolean> {
+	// Canaries never reach nix-release.
+	if (!version.includes("-")) {
+		console.log("Checking the nix-release branch...");
+		await git(["fetch", "origin", "nix-release"]).quiet();
+		const { tag } = JSON.parse(await git(["show", "FETCH_HEAD:nix/release.json"]).text()) as { tag: string };
+		if (compareVersions(tag.replace(/^v/, ""), version) < 0) {
+			console.error(`\nError: nix-release still serves ${tag}. Re-run CI's "Update prebuilt Nix flake" job.`);
+			return false;
+		}
+		console.log(`  nix-release serves ${tag}`);
+	}
+
+	console.log("Checking npm...");
+	const packages: Array<{ name: string; private?: boolean }> = await Promise.all(
+		(await Array.fromAsync(packageJsonGlob.scan("."))).map(path => Bun.file(path).json()),
+	);
+	const specs = packages.filter(pkg => !pkg.private).map(pkg => ({ name: pkg.name, version }));
+	try {
+		await waitUntilServed(specs, line => console.log(`  ${line}`));
+	} catch (error) {
+		console.error(`\nError: ${error instanceof Error ? error.message : error}. Check again with:`);
+		console.error("  bun scripts/release.ts watch");
+		return false;
+	}
+	console.log(`  npm serves all ${specs.length} packages\n`);
+	return true;
 }
 
 function hasUnreleasedContent(content: string): boolean {
@@ -235,10 +314,14 @@ async function updateChangelogsForRelease(version: string): Promise<void> {
 // Subcommands
 // =============================================================================
 
-async function cmdWatch(): Promise<void> {
+async function cmdWatch(announced: ReadonlySet<number>): Promise<void> {
 	console.log("\n=== Watching CI ===\n");
-	const success = await watchCI();
-	process.exit(success ? 0 : 1);
+	if (!(await watchCI(announced))) process.exit(1);
+	const subject = (await git(["log", "-1", "--format=%s"]).text()).trim();
+	const version = /^chore: bump version to (\S+)$/.exec(subject)?.[1];
+	if (!version) return;
+	if (!(await confirmReleased(version))) process.exit(1);
+	console.log(`=== Released v${version} ===`);
 }
 
 export function parseVersion(v: string): [number, number, number] {
@@ -536,6 +619,7 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	const success = await watchCI();
 
 	if (success) {
+		if (!(await confirmReleased(version))) process.exit(1);
 		console.log(`=== Released v${version} ===`);
 	} else {
 		// CI's `concurrency` block (.github/workflows/ci.yml) recognizes a
@@ -562,7 +646,7 @@ if (import.meta.main) {
 	const { values, positionals } = parseArgs({
 		args: process.argv.slice(2),
 		allowPositionals: true,
-		options: { signing: { type: "string" } },
+		options: { signing: { type: "string" }, announced: { type: "string" } },
 	});
 	const [arg] = positionals;
 	const signing = SIGNING_MODES.find(mode => mode === values.signing);
@@ -581,7 +665,7 @@ if (import.meta.main) {
 	}
 
 	if (arg === "watch") {
-		await cmdWatch();
+		await cmdWatch(new Set(values.announced?.split(",").map(Number)));
 	} else if (arg === "deps") {
 		await cmdDeps();
 	} else if (
