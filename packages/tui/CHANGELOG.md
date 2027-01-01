@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter.
+- Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter ([#25353](https://github.com/can1357/oh-my-pi/pull/25353) by [@Ilm-Alan](https://github.com/Ilm-Alan)).
 
 ## [19.9.1] - 2026-12-30
 
