@@ -25,7 +25,7 @@ import {
 	type MediaHookOptions,
 	type MediaJobsDefinition,
 } from "./extension-definition";
-import { accountOf, accountResolver, type JobAccount, jobAccounts } from "./job-account";
+import { accountOf, accountResolver, type JobAccount, jobAccounts, trackAccount } from "./job-account";
 import { SchemaCache } from "./schema-cache";
 
 /** Bound on one hook call; a `get` may download the finished files. */
@@ -295,16 +295,9 @@ export class ExtensionMediaClient implements MediaJobClient {
 	async #start<T>(attempt: HookAttempt<T>, options: HookCallOptions): Promise<T> {
 		const resolver = this.#key;
 		if (this.#account) return this.#as(this.#account, attempt, options.signal);
-		let account: JobAccount | undefined;
-		const key: ApiKeyResolver | undefined =
-			resolver &&
-			(async request => {
-				const resolved = await resolver(request);
-				account = accountOf(resolved);
-				return resolved;
-			});
-		const result = await callMediaHook(this.#ctx, key, attempt, options);
-		this.#account = account;
+		const tracked = resolver && trackAccount(resolver);
+		const result = await callMediaHook(this.#ctx, tracked?.key, attempt, options);
+		this.#account = tracked?.account;
 		return result;
 	}
 

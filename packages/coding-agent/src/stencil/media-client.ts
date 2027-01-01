@@ -25,7 +25,7 @@ const POLL_FIRST_MS = 1_000;
 const POLL_MAX_MS = 5_000;
 const POLL_GROWTH = 1.5;
 /** Polls in a row that may fail before the job is given up on. */
-const POLL_FAILURES_MAX = 10;
+export const POLL_FAILURES_MAX = 10;
 
 const mediaModelSchema = type({
 	id: "string > 0",

@@ -27,6 +27,19 @@ export function accountOf(resolved: ApiKeyResolution): JobAccount | undefined {
 	return credentialId === undefined ? { apiKey } : { credentialId };
 }
 
+/** Wraps `resolver` to remember the account of its last key, which is the one that served a request that succeeded. */
+export function trackAccount(resolver: ApiKeyResolver): { key: ApiKeyResolver; account: JobAccount | undefined } {
+	const tracked: { key: ApiKeyResolver; account: JobAccount | undefined } = {
+		account: undefined,
+		key: async request => {
+			const resolved = await resolver(request);
+			tracked.account = accountOf(resolved);
+			return resolved;
+		},
+	};
+	return tracked;
+}
+
 /**
  * Resolves the key of `account` alone: refreshes its login after an error, and never ranks, blocks or switches
  * accounts. No key: the login is gone.

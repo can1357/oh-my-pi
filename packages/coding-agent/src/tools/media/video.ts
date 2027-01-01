@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import {
 	downloadVideo,
@@ -30,11 +31,11 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { settings as globalSettings, type Settings } from "../../config/settings";
-import { MediaClient, type MediaJob, type MediaJobClient } from "../../stencil/media-client";
+import { MediaClient, type MediaJob, type MediaJobClient, POLL_FAILURES_MAX } from "../../stencil/media-client";
 import { generatedMediaExtension, MEDIA_SNIFF_BYTES, mediaInputMime } from "../../utils/media-mime";
 import { mediaDestination } from "../media-files";
 import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
-import { throwIfAborted, ToolError } from "../tool-errors";
+import { renderError, throwIfAborted, ToolError } from "../tool-errors";
 import {
 	clampNumber,
 	healValue,
@@ -53,6 +54,7 @@ import {
 	type RootSchema,
 	type SchemaNode,
 } from "./heal";
+import { accountResolver, trackAccount } from "./job-account";
 import { runBoundHostedJob } from "./job-runner";
 import { resolveMediaRoute } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
@@ -973,14 +975,33 @@ async function streamToFile(body: ReadableStream<Uint8Array>, file: string): Pro
 	}
 }
 
+/** Whether asking again cannot help. The login did start the job, so a refusal of it can pass. */
+function isPermanentPollError(error: unknown): boolean {
+	if (error instanceof MissingApiKeyError) return true;
+	if (!(error instanceof ProviderHttpError)) return false;
+	const { status } = error;
+	return status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429;
+}
+
 async function waitForOpenRouterVideo(model: Model, initial: VideoJob, options: VideoOptions): Promise<VideoJob> {
+	let failures = 0;
 	let job = initial;
 	let delay = OPENROUTER_POLL_START_MS;
 	while (!Object.hasOwn(TERMINAL_JOB_STATUSES, job.status)) {
 		throwIfAborted(options.signal);
 		await scheduler.wait(delay, { signal: options.signal });
-		job = await pollVideo(model, job.id, options);
 		delay = Math.min(OPENROUTER_POLL_MAX_MS, Math.round(delay * OPENROUTER_POLL_GROWTH));
+		try {
+			job = await pollVideo(model, job.id, options);
+			failures = 0;
+		} catch (error) {
+			if (options.signal?.aborted) throw error;
+			if (isPermanentPollError(error) || ++failures === POLL_FAILURES_MAX) {
+				throw new ToolError(
+					`Lost track of ${providerLabel(model.provider)} video job ${job.id}, which may still run and be billed: ${renderError(error)}`,
+				);
+			}
+		}
 	}
 	if (job.status !== "completed") {
 		const reason = job.error ?? (job.status === "cancelled" ? "it was cancelled" : "no reason given");
@@ -1035,13 +1056,19 @@ async function runOpenRouterGen(
 		...model,
 		resolveHeaders: (requestSignal?: AbortSignal) => ctx.modelRegistry.resolveModelHeaders(model, requestSignal),
 	};
-	const options: VideoOptions = {
-		apiKey: ctx.modelRegistry.resolver(model, sessionId),
+	const submitter = trackAccount(ctx.modelRegistry.resolver(model, sessionId));
+	const submitOptions: VideoOptions = {
+		apiKey: submitter.key,
 		fetch: ctx.fetch ?? fetch,
 		sessionId,
 		...(signal !== undefined && { signal }),
 	};
-	const submitted = await submitVideo(modelForRequest, request, options);
+	const submitted = await submitVideo(modelForRequest, request, submitOptions);
+	// Another login cannot see the job.
+	const options: VideoOptions = {
+		...submitOptions,
+		apiKey: accountResolver(ctx.modelRegistry, model.provider, submitter.account!),
+	};
 	const job = await waitForOpenRouterVideo(modelForRequest, submitted, options);
 	const file = await downloadOpenRouterVideoFile(modelForRequest, job, options, outputPath, cwd, callId, signal);
 

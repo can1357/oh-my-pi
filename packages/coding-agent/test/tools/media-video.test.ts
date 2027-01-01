@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
@@ -521,7 +522,7 @@ interface CloudEnv {
 			available?: MediaAvailability;
 			models?: Model<Api>[];
 			settings?: Settings;
-			credentials?: Record<string, string | undefined>;
+			credentials?: Record<string, string | string[] | undefined>;
 			fetch?: FetchImpl;
 			mediaJobs?: MediaJobsDefinition;
 			extensionKey?: string;
@@ -550,7 +551,8 @@ async function makeContext(
 	options: {
 		models?: Model<Api>[];
 		settings?: Settings;
-		credentials?: Record<string, string | undefined>;
+		/** A key that overrides the stored logins of a provider, or the keys of several stored logins. */
+		credentials?: Record<string, string | string[] | undefined>;
 		fetch?: FetchImpl;
 		mediaJobs?: MediaJobsDefinition;
 		extensionKey?: string;
@@ -562,7 +564,12 @@ async function makeContext(
 	for (const model of models) {
 		if (options.credentials && Object.hasOwn(options.credentials, model.provider)) {
 			const credential = options.credentials[model.provider];
-			if (credential !== undefined) auth.keys.setRuntime(model.provider, credential);
+			if (Array.isArray(credential)) {
+				await auth.credentials.set(
+					model.provider,
+					credential.map(key => ({ type: "api_key" as const, key })),
+				);
+			} else if (credential !== undefined) auth.keys.setRuntime(model.provider, credential);
 		} else {
 			auth.keys.setRuntime(model.provider, `key-${model.provider}`);
 		}
@@ -688,6 +695,7 @@ describe("media.video", () => {
 		if (savedOrigin === undefined) delete Bun.env.STENCIL_CLOUD_URL;
 		else Bun.env.STENCIL_CLOUD_URL = savedOrigin;
 		await server.stop(true);
+		vi.restoreAllMocks();
 		env.dir.removeSync();
 	});
 
@@ -1551,6 +1559,69 @@ describe("media.video", () => {
 					},
 				),
 			).rejects.toThrow(/vid_fail failed.*content policy/);
+		});
+
+		describe("with two logins", () => {
+			/** Shows a job only to the login that started it, after failing the first request of each listed step. */
+			async function generate(refusals: Partial<Record<"submit" | "poll" | "download", Response>>) {
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				const calls: string[] = [];
+				let owner: string | undefined;
+				const fetchImpl: FetchImpl = async (input, init) => {
+					const { pathname } = new URL(String(input));
+					const key = new Headers(init?.headers).get("authorization")!;
+					const step = init?.method === "POST" ? "submit" : pathname.endsWith("/content") ? "download" : "poll";
+					calls.push(`${step} ${key}`);
+					const refusal = refusals[step];
+					delete refusals[step];
+					if (refusal) return refusal;
+					if (step === "submit") {
+						owner = key;
+						return Response.json({ id: "vid_1", status: "processing" });
+					}
+					if (key !== owner) return Response.json({ error: { message: "job not found" } }, { status: 404 });
+					return step === "poll"
+						? Response.json({ id: "vid_1", status: "completed" })
+						: new Response("video-bytes", { headers: { "content-type": "video/mp4" } });
+				};
+				const { details } = await env.run(
+					"gen",
+					{ prompt: "waves" },
+					{
+						available: BOTH,
+						models: [veo],
+						credentials: { openrouter: ["sk-one", "sk-two"] },
+						settings: Settings.isolated({ modelRoles: { video: "openrouter/google/veo-3.1" } }),
+						fetch: fetchImpl,
+					},
+				);
+				expect(await Bun.file(details.files![0]!.path).text()).toBe("video-bytes");
+				return { calls, owner };
+			}
+
+			it.each([
+				[401, "invalid key"],
+				[403, "forbidden"],
+				[429, "You have exceeded your current quota"],
+			])("polls and downloads with the login that submitted after a %d", async (status, message) => {
+				const refusal = () => Response.json({ error: { message } }, { status });
+				const { calls, owner } = await generate({ poll: refusal(), download: refusal() });
+				expect(calls).toEqual(["submit", "poll", "poll", "download", "download"].map(step => `${step} ${owner}`));
+			});
+
+			it("follows the job with the second login when the first could not submit", async () => {
+				const refusal = Response.json({ error: { message: "forbidden" } }, { status: 403 });
+				const { calls, owner } = await generate({ submit: refusal });
+				expect(calls[0]).not.toBe(`submit ${owner}`);
+				expect(calls.slice(1)).toEqual(["submit", "poll", "download"].map(step => `${step} ${owner}`));
+			});
+
+			it("names the job when it cannot be followed any more", async () => {
+				const refusal = Response.json({ error: { message: "gone" } }, { status: 410 });
+				await expect(generate({ poll: refusal })).rejects.toThrow(
+					/Lost track of OpenRouter video job vid_1, which may still run and be billed: .*gone/,
+				);
+			});
 		});
 
 		it("reports unknown OpenRouter models with available ids", async () => {
