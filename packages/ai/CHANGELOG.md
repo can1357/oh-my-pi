@@ -4,8 +4,15 @@
 
 ### Fixed
 
-- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 - `--thinking off` now turns thinking off for Qwen4 models served by llama.cpp ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
+- Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
 
 ## [19.9.1] - 2026-12-30
 
