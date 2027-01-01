@@ -3,6 +3,11 @@ import * as path from "node:path";
 import * as utils from "@oh-my-pi/pi-utils";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
+	captureRestartLauncher,
+	OMP_RESTART_LAUNCHER_ENV,
+	resetRestartLauncherForTests,
+} from "../src/cli/restart-supervisor";
+import {
 	resolveCliEntryCmd,
 	resolveExecutablePath,
 	resolveRestartCmd,
@@ -12,9 +17,16 @@ import {
 describe("executable fallback on unlinked binary", () => {
 	const originalExecPathDesc = Object.getOwnPropertyDescriptor(process, "execPath");
 	const originalArgv0Desc = Object.getOwnPropertyDescriptor(process, "argv0");
+	const originalRestartLauncher = process.env[OMP_RESTART_LAUNCHER_ENV];
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		resetRestartLauncherForTests();
+		if (originalRestartLauncher === undefined) {
+			delete process.env[OMP_RESTART_LAUNCHER_ENV];
+		} else {
+			process.env[OMP_RESTART_LAUNCHER_ENV] = originalRestartLauncher;
+		}
 		if (originalExecPathDesc) {
 			Object.defineProperty(process, "execPath", originalExecPathDesc);
 		}
@@ -136,5 +148,32 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 	it.skipIf(process.platform !== "win32")("restarts a bare-named Windows launch as itself", () => {
 		stubLaunch("omp", [running, launcher], { omp: launcher });
 		expect(resolveRestartCmd()).toEqual([running]);
+	});
+
+	it("restarts a noncompiled wrapper install through OMP_RESTART_LAUNCHER while keeping workers pinned", () => {
+		const oldEntry = `${root}/data/omp/app/releases/1.0.1/omp_js_bundle/packages/coding-agent/src/cli.js`;
+		process.env[OMP_RESTART_LAUNCHER_ENV] = launcher;
+		stubLaunch("bun", [running, launcher], {}, false);
+		vi.spyOn(utils, "workerHostEntry").mockReturnValue(oldEntry);
+
+		captureRestartLauncher();
+		expect(process.env[OMP_RESTART_LAUNCHER_ENV]).toBeUndefined();
+		expect(resolveRestartCmd()).toEqual([launcher]);
+		expect(resolveCliEntryCmd()).toEqual([running, oldEntry]);
+		expect(resolveWorkerSpawnCmd("__omp_worker_test")).toEqual({
+			cmd: [running, oldEntry, "__omp_worker_test"],
+		});
+	});
+
+	it("ignores relative or non-executable OMP_RESTART_LAUNCHER values", () => {
+		const oldEntry = `${root}/data/omp/app/releases/1.0.1/omp_js_bundle/packages/coding-agent/src/cli.js`;
+		stubLaunch("bun", [running], {}, false);
+		vi.spyOn(utils, "workerHostEntry").mockReturnValue(oldEntry);
+
+		process.env[OMP_RESTART_LAUNCHER_ENV] = "./omp";
+		expect(resolveRestartCmd()).toEqual([running, oldEntry]);
+
+		process.env[OMP_RESTART_LAUNCHER_ENV] = launcher;
+		expect(resolveRestartCmd()).toEqual([running, oldEntry]);
 	});
 });

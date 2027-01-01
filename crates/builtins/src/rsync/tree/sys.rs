@@ -271,6 +271,9 @@ pub(crate) fn mknodat(
 pub(crate) fn mkfifoat(dir: Option<BorrowedFd<'_>>, name: &CStr, mode: u32) -> io::Result<()> {
 	check(retry(|| {
 		// SAFETY: valid C string and dirfd.
+		#[cfg(target_os = "android")]
+		unsafe { libc::mknodat(dirfd(dir), name.as_ptr(), libc::S_IFIFO | (mode as libc::mode_t), 0) }
+		#[cfg(not(target_os = "android"))]
 		unsafe { libc::mkfifoat(dirfd(dir), name.as_ptr(), mode as libc::mode_t) }
 	}))
 }

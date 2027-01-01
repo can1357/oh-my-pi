@@ -166,6 +166,12 @@ async function copyNatively(text: string): Promise<void> {
 		}
 	}
 	try {
+		if (process.env.TERMUX_VERSION) {
+			// Android has no in-process native clipboard API; keep one bounded
+			// Termux clipboard path rather than retrying via nativeCopyToClipboard.
+			await spawnCapture(["termux-clipboard-set"], { input: text, timeoutMs: 5000 });
+			return;
+		}
 		await nativeCopyToClipboard(text);
 	} catch {
 		// Copy is best effort; the terminal also gets OSC 52.

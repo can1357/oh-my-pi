@@ -52,7 +52,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytemuck.workspace = true
 image.workspace = true
-stencil-clipboard.workspace = true
 stencil-image.workspace = true
 grep-matcher.workspace = true
 # Already in the graph via omp-builtins; git-ignore rules for the shell's file change reports.
@@ -184,3 +183,6 @@ xkeysym = "=0.2.1"
 [build-dependencies]
 napi-build.workspace = true
 shlex.workspace = true
+
+[target.'cfg(all(not(target_family = "wasm"), not(target_os = "android")))'.dependencies]
+stencil-clipboard.workspace = true
