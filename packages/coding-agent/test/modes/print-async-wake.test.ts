@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -9,6 +10,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	cfgCompactionKeepRecentTokens,
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -170,7 +176,7 @@ describe("print mode async-result wake with a real session", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	async function realSession(printWake: boolean, holdsRun?: boolean, settleBeforeAnswer = false) {
+	async function realSession(printWake: boolean, holdsRun?: boolean, settleBeforeAnswer = false, answerTokens = 0) {
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
 		// The job finishes only once print mode waits for the run's end, so only that wait can deliver it.
@@ -201,7 +207,7 @@ describe("print mode async-result wake with a real session", () => {
 					firstRunIdle.resolve();
 					await manager.getJob("print-job")!.promise;
 				}
-				return { content: ["STARTED"] };
+				return { content: ["STARTED"], usage: { input: answerTokens, totalTokens: answerTokens } };
 			},
 		});
 		const agent = new Agent({
@@ -222,6 +228,7 @@ describe("print mode async-result wake with a real session", () => {
 			modelRegistry: new ModelRegistry(authStorage),
 			agentId: "Main",
 			asyncJobManager: manager,
+			printMode: true,
 		});
 		// Without the wake the job must still be running at dispose: keep its gate shut.
 		if (printWake && holdsRun !== false) {
@@ -233,6 +240,39 @@ describe("print mode async-result wake with a real session", () => {
 		}
 		return { session, mock, manager, finish: firstRunIdle.resolve };
 	}
+
+	test.each([
+		{ wake: true, holds: true, summaries: 1 },
+		{ wake: false, holds: true, summaries: 0 },
+		{ wake: true, holds: false, summaries: 0 },
+	])("speculates while a job will wake print (wake=$wake, holds=$holds)", async ({ wake, holds, summaries }) => {
+		const { lines } = captureOutput();
+		const { session, manager, finish } = await realSession(wake, holds, false, 49_000);
+		cfgCompactionThresholdTokens.override(session.settings, 50_000);
+		cfgCompactionKeepRecentTokens.override(session.settings, 1);
+		cfgCompactionMethodOrder.override(session.settings, ["soft"]);
+		const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "earlier work",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		let pending = false;
+		session.subscribeSpeculationState(() => {
+			if (session.compactionSpeculation === "running") {
+				pending = !session.agent.hasQueuedMessages() && session.wakeSources?.jobs.includes("print-job") === true;
+			}
+		});
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["earlier work ".repeat(500)] })).toBe(0);
+			expect(lines.join("")).toBe(wake && holds ? "JOB_DONE_42\n" : "STARTED\n");
+			expect(pending).toBe(wake && holds);
+			expect(compact).toHaveBeenCalledTimes(summaries);
+		} finally {
+			finish();
+			await manager.dispose();
+		}
+	});
 
 	test("a passive result racing the final answer cannot start another print turn", async () => {
 		const { lines } = captureOutput();

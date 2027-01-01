@@ -355,6 +355,124 @@ describe("one-shot side request state", () => {
 		expect(bodies[4].previous_response_id).toBe("resp_1");
 	});
 
+	it("keeps every side conversation chainable without retaining its transcript", async () => {
+		const { session, bodies, chains } = rig();
+		const ask = (topic: string) =>
+			session.runEphemeralTurn({ promptText: `Question ${topic}`, conversationKey: topic });
+		const oldest = await ask("a");
+		for (const topic of ["b", "c", "d"]) await ask(topic);
+		expect(chains()).toBe(4);
+		const retained = Bun.inspect(session.providerSessionState, { depth: 20 });
+		expect(retained).toContain("resp_1");
+		expect(retained).not.toContain("Main question");
+		expect(retained).not.toContain("Question a");
+
+		await session.runEphemeralTurn({
+			promptText: "Follow-up",
+			conversationKey: "a",
+			history: [{ ...userMessage("Question a"), attribution: "agent" }, oldest.assistantMessage],
+		});
+		expect(bodies[4]!.previous_response_id).toBe("resp_1");
+		expect(JSON.stringify(bodies[4]!.input)).not.toContain("Main question");
+	});
+
+	it.each(["transport error", "abort while streaming", "abort before sending"] as const)(
+		"releases a side conversation that ended in: %s",
+		async failure => {
+			const abort = new AbortController();
+			const { session, chains } = rig((n, init) => {
+				if (n !== 2 || failure === "abort before sending") return undefined;
+				if (failure === "transport error") {
+					return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+				}
+				const pending = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+				abort.abort();
+				return pending.promise;
+			});
+			await session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic" });
+			expect(chains()).toBe(1);
+			const failed = session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "topic",
+				signal: abort.signal,
+			});
+			if (failure === "abort before sending") abort.abort();
+			await expect(failed).rejects.toThrow(failure === "transport error" ? "Invalid side request" : /abort/i);
+			expect(chains()).toBe(0);
+		},
+	);
+
+	it("releases a side conversation whose session id was replaced while it ran", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, chains } = rig(async n => {
+			if (n > 1) return undefined;
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({ promptText: "Slow question", conversationKey: "slow" });
+		await entered.promise;
+		// Branching gives the session a new id but keeps its providers open.
+		await session.sessionManager.newSession();
+		await session.runEphemeralTurn({ promptText: "Question b", conversationKey: "b" });
+		finish.resolve();
+		await pending;
+		expect(chains()).toBe(1);
+	});
+
+	it("releases a side conversation cancelled after its reply arrived", async () => {
+		const { session, chains } = rig();
+		const abort = new AbortController();
+		const turn = await session.runEphemeralTurn({
+			promptText: "Question",
+			conversationKey: "topic",
+			signal: abort.signal,
+			onUsage: () => abort.abort(),
+		});
+		expect(turn.replyText).toBe("Answer");
+		expect(chains()).toBe(0);
+	});
+
+	it("releases a failed side conversation from a provider parked by a model switch", async () => {
+		const { session } = rig();
+		await session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic" });
+		const key = "openai-responses:openai";
+		const parked = session.providerSessionState.get(key) as ResponsesState;
+		expect(parked.chains.size).toBe(1);
+		await session.setModel(getBundledModel("anthropic", "claude-sonnet-4-5"));
+		expect(session.providerSessionState.has(key)).toBe(false);
+		await expect(
+			session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "topic",
+				signal: AbortSignal.abort(),
+			}),
+		).rejects.toThrow(/abort/i);
+		expect(parked.chains.size).toBe(0);
+	});
+
+	it("releases a failed side conversation only after its other turn finishes", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, chains } = rig(async n => {
+			if (n > 1) return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({ promptText: "Slow question", conversationKey: "topic" });
+		await entered.promise;
+		await expect(session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic" })).rejects.toThrow(
+			"Invalid side request",
+		);
+		expect(chains()).toBe(1);
+		finish.resolve();
+		expect((await pending).replyText).toBe("Answer");
+		expect(chains()).toBe(0);
+	});
+
 	it("keeps an overlapping one-shot request alive when another finishes", async () => {
 		const entered = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();

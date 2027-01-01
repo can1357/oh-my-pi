@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { InternalUrlRouter, type LocalFileEntry, LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	encodeLocalPath,
+	InternalUrlRouter,
+	type LocalFileEntry,
+	LocalProtocolHandler,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { buildLocalFileArgumentCompletions } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-completions";
 import {
 	openLocalFileInEditor,
@@ -29,7 +34,7 @@ afterEach(() => {
 });
 
 function entry(name: string, size: number): LocalFileEntry {
-	return { name, url: `local://${name}`, path: local(name), size, mtimeMs: Date.now() };
+	return { name, url: `local://${encodeLocalPath(name)}`, path: local(name), size, mtimeMs: Date.now() };
 }
 
 describe("resolveLocalEditorTarget", () => {
