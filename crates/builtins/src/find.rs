@@ -929,7 +929,7 @@ pub mod matchers {
 		// license that can be found in the LICENSE file or at
 		// https://opensource.org/licenses/MIT.
 
-		use std::{collections::BTreeSet, mem::take};
+		use std::{collections::BTreeSet, mem::take, sync::OnceLock};
 
 		use onig::{MatchParam, Regex, RegexOptions, SearchOptions, Syntax};
 
@@ -1079,8 +1079,11 @@ pub mod matchers {
 		/// An fnmatch()-style glob matcher.
 		pub struct Pattern {
 			regex: Option<Regex>,
-			/// The parts of `regex`, with `None` for each `*`.
-			parts: Vec<Option<Regex>>,
+			options: RegexOptions,
+			/// The source of each part of `regex`.
+			parts: Vec<String>,
+			/// `parts` compiled, with `None` for each `*`.  Few globs need them.
+			part_regexes: OnceLock<Vec<Option<Regex>>>,
 			/// For a case-sensitive glob of only literal characters and `*`:
 			/// its `*`-separated pieces, matched without the regex.
 			pieces: Option<Vec<String>>,
@@ -1133,23 +1136,25 @@ pub mod matchers {
 		/// The offsets at which a match of `part` from `start` can end. Without
 		/// regard to case, a bracket expression can match one to three
 		/// characters: `[ßs]` matches both `s` and `ss`.
-		fn part_ends(part: &Regex, string: &str, start: usize) -> Vec<usize> {
+		fn part_ends(part: &Regex, string: &str, start: usize) -> impl Iterator<Item = usize> {
 			// An error is no match, so that no pattern can end the walk.
-			let Ok(Some(len)) = part.match_with_param(
-				string,
-				start,
-				SearchOptions::SEARCH_OPTION_NONE,
-				None,
-				MatchParam::default(),
-			) else {
-				return Vec::new();
-			};
-			(start + 1..=string.len())
-				.filter(|&end| string.is_char_boundary(end))
-				.take(3)
-				.filter(|&end| part.is_match(&string[start..end]))
-				.chain([start + len])
-				.collect()
+			let len = part
+				.match_with_param(
+					string,
+					start,
+					SearchOptions::SEARCH_OPTION_NONE,
+					None,
+					MatchParam::default(),
+				)
+				.ok()
+				.flatten();
+			len.into_iter().flat_map(move |len| {
+				(start + 1..=string.len())
+					.filter(|&end| string.is_char_boundary(end))
+					.take(3)
+					.filter(move |&end| part.is_match(&string[start..end]))
+					.chain([start + len])
+			})
 		}
 
 		impl Pattern {
@@ -1164,15 +1169,26 @@ pub mod matchers {
 				// As long as glob_to_regex() is correct, this should never fail
 				let parts = glob_to_regex(pattern);
 				let regex = parts.as_ref().map(|p| parse_bre(&p.concat(), options).unwrap());
-				let parts = parts
-					.unwrap_or_default()
-					.iter()
-					.filter(|p| !p.is_empty())
-					.map(|p| (p != ANY_TEXT).then(|| parse_bre(p, options).unwrap()))
-					.collect();
 				let pieces = (!caseless && !pattern.contains(['?', '[', '\\']))
 					.then(|| pattern.split('*').map(str::to_owned).collect());
-				Self { regex, parts, pieces }
+				Self {
+					regex,
+					options,
+					parts: parts.unwrap_or_default(),
+					part_regexes: OnceLock::new(),
+					pieces,
+				}
+			}
+
+			fn part_regexes(&self) -> &[Option<Regex>] {
+				self.part_regexes.get_or_init(|| {
+					self
+						.parts
+						.iter()
+						.filter(|p| !p.is_empty())
+						.map(|p| (p != ANY_TEXT).then(|| parse_bre(p, self.options).unwrap()))
+						.collect()
+				})
 			}
 
 			/// Test if this pattern matches a string.
@@ -1191,7 +1207,7 @@ pub mod matchers {
 				let whole = SearchOptions::SEARCH_OPTION_WHOLE_STRING;
 				match regex.match_with_param(string, 0, whole, None, param) {
 					Ok(end) => end.is_some(),
-					Err(_) => matches_parts(&self.parts, string),
+					Err(_) => matches_parts(self.part_regexes(), string),
 				}
 			}
 		}
@@ -1229,7 +1245,7 @@ pub mod matchers {
 				] {
 					let pattern = Pattern::new(glob, true);
 					assert_eq!(pattern.matches(name), expected, "{glob:?} vs {name:?}");
-					assert_eq!(matches_parts(&pattern.parts, name), expected, "{glob:?} vs {name:?}");
+					assert_eq!(matches_parts(pattern.part_regexes(), name), expected, "{glob:?} vs {name:?}");
 				}
 			}
 		}
@@ -6335,12 +6351,15 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let [near_a, hit_a] = ["a".repeat(100), format!("{}B", "a".repeat(99))];
 		let [near_s, hit_s] = [format!("{}x", "s".repeat(60)), format!("{}B", "s".repeat(45))];
-		for name in [&near_a, &hit_a, &near_s, &hit_s] {
+		// The regex gives up on this name, so only the fallback can find it.
+		let hit_late = format!("aaaaB{}C", "a".repeat(40));
+		for name in [&near_a, &hit_a, &near_s, &hit_s, &hit_late] {
 			fs::write(dir.path().join(name), b"").unwrap();
 		}
 		for (test, glob, hit) in [
 			("-iname", "*a*a*a*a*b", &hit_a),
 			("-ipath", "./*a*a*a*a*b", &hit_a),
+			("-iname", "*a*a*a*a*b*c", &hit_late),
 			("-name", "*a?*a?*a?*a?*a?*a?*B", &hit_a),
 			("-path", "./*[ab]*[ab]*[ab]*[ab]*[ab]*[ab]*B", &hit_a),
 			("-iname", &format!("{}b", "[ßs]".repeat(30)), &hit_s),
