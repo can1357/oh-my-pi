@@ -20,6 +20,7 @@ export interface NumberedLine {
 export interface Subsection {
 	title: string;
 	lines: NumberedLine[];
+	headingLineNumber?: number;
 }
 
 export interface ReleaseSection {
@@ -40,7 +41,7 @@ export interface ParsedItem {
 	lines: string[];
 }
 
-interface FixCounters {
+export interface FixCounters {
 	promotedItems: number;
 	mergedDuplicateHeadings: number;
 	removedEmptyHeadings: number;
@@ -79,6 +80,7 @@ export interface ChangedChangelogSummary extends FixCounters {
 export interface RunChangelogFixerOptions {
 	repoRoot?: string;
 	since?: string;
+	branchBase?: string;
 	write?: boolean;
 	recover?: boolean;
 	/** Size ceiling override in bytes; defaults to {@link MAX_CHANGELOG_BYTES}. */
@@ -94,6 +96,7 @@ interface CliOptions {
 	mode: "write" | "dry-run" | "check";
 	repoRoot?: string;
 	since?: string;
+	branch?: string;
 	recover: boolean;
 	pin: boolean;
 	help: boolean;
@@ -123,6 +126,42 @@ function parseSubsectionTitle(heading: string): string {
 
 function isListItemLine(line: string): boolean {
 	return line.trimStart().startsWith("- ");
+}
+
+function leadingIndent(line: string): number {
+	let col = 0;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (ch === " ") {
+			col += 1;
+		} else if (ch === "\t") {
+			col += 4 - (col % 4);
+		} else {
+			break;
+		}
+	}
+	return col;
+}
+
+function itemContentColumn(line: string): number {
+	const indent = leadingIndent(line);
+	const afterDash = line.trimStart().slice(1);
+	let spacesAfterDash = 0;
+	let col = indent + 1;
+	for (let i = 0; i < afterDash.length; i++) {
+		const ch = afterDash[i];
+		if (ch === " ") {
+			spacesAfterDash += 1;
+			col += 1;
+		} else if (ch === "\t") {
+			const advance = 4 - (col % 4);
+			spacesAfterDash += advance;
+			col += advance;
+		} else {
+			break;
+		}
+	}
+	return spacesAfterDash > 4 ? indent + 2 : indent + 1 + spacesAfterDash;
 }
 
 function normalizeItemText(text: string): string {
@@ -195,7 +234,11 @@ function parseReleaseSection(heading: string, bodyLines: readonly NumberedLine[]
 			index++;
 		}
 
-		subsections.push({ title: parseSubsectionTitle(headingLine.text), lines });
+		subsections.push({
+			title: parseSubsectionTitle(headingLine.text),
+			lines,
+			headingLineNumber: headingLine.lineNumber,
+		});
 	}
 
 	return {
@@ -206,7 +249,7 @@ function parseReleaseSection(heading: string, bodyLines: readonly NumberedLine[]
 	};
 }
 
-function trimBlankLines(lines: readonly string[]): string[] {
+export function trimBlankLines(lines: readonly string[]): string[] {
 	let start = 0;
 	let end = lines.length;
 	while (start < end && lines[start]?.trim() === "") start++;
@@ -214,15 +257,19 @@ function trimBlankLines(lines: readonly string[]): string[] {
 	return lines.slice(start, end);
 }
 
-function numberedText(lines: readonly NumberedLine[]): string[] {
+export function numberedText(lines: readonly NumberedLine[]): string[] {
 	return lines.map(line => line.text);
 }
 
-function syntheticLines(lines: readonly string[]): NumberedLine[] {
+export function syntheticLines(lines: readonly string[]): NumberedLine[] {
 	return lines.map(text => ({ text, lineNumber: 0 }));
 }
 
-function appendSubsectionLines(target: Subsection, sourceLines: readonly string[]): void {
+export function reindexLines(lines: readonly NumberedLine[]): NumberedLine[] {
+	return lines.map((line, index) => ({ text: line.text, lineNumber: index + 1 }));
+}
+
+export function appendSubsectionLines(target: Subsection, sourceLines: readonly string[]): void {
 	const trimmedSource = trimBlankLines(sourceLines);
 	if (trimmedSource.length === 0) return;
 
@@ -249,13 +296,44 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 			continue;
 		}
 
+		const currentItemIndent = leadingIndent(line.text);
+		const currentContentCol = itemContentColumn(line.text);
 		const start = index;
 		index++;
-		while (index < lines.length && !isListItemLine(lines[index]?.text ?? "")) {
+		let sawBlankLine = false;
+		while (index < lines.length) {
+			const nextText = lines[index]?.text ?? "";
+			if (nextText.trim() === "") {
+				sawBlankLine = true;
+				index++;
+				continue;
+			}
+			const nextIndent = leadingIndent(nextText);
+			if (isListItemLine(nextText)) {
+				if (nextIndent < currentContentCol && nextIndent <= Math.max(3, currentItemIndent)) {
+					break;
+				}
+				sawBlankLine = false;
+				index++;
+				continue;
+			}
+			if (
+				nextIndent < currentContentCol &&
+				(sawBlankLine ||
+					(nextIndent <= Math.max(3, currentItemIndent) && /^(?:[*+] |1[.)] )/.test(nextText.trimStart())) ||
+					/^ {0,3}#{1,6}(?:[ \t]|$)/.test(nextText))
+			) {
+				break;
+			}
+			sawBlankLine = false;
 			index++;
 		}
 
-		const itemLines = lines.slice(start, index);
+		let end = index;
+		while (end > start && (lines[end - 1]?.text.trim() ?? "") === "") {
+			end--;
+		}
+		const itemLines = lines.slice(start, end);
 		const firstLine = itemLines[0];
 		const lastLine = itemLines[itemLines.length - 1];
 		if (firstLine && lastLine) {
@@ -280,7 +358,7 @@ export function lineRangeSet(items: readonly ParsedItem[]): Set<number> {
 	return lines;
 }
 
-function itemTextKey(itemLines: readonly string[]): string {
+export function itemTextKey(itemLines: readonly string[]): string {
 	return trimBlankLines(itemLines).join("\n");
 }
 
@@ -293,15 +371,22 @@ function subsectionHasItem(subsection: Subsection, itemLines: readonly string[])
 	return false;
 }
 
-function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
+function collectSectionItemKeys(section: ReleaseSection): Set<string> {
+	const keys = new Set<string>();
+	for (const subsection of section.subsections) {
+		for (const item of parseItems(subsection.lines)) {
+			keys.add(itemTextKey(item.lines));
+		}
+	}
+	return keys;
+}
+
+export function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 	const keys = new Set<string>();
 	for (const section of document.sections) {
 		if (section.title === "Unreleased") continue;
-		for (const subsection of section.subsections) {
-			for (const item of parseItems(subsection.lines)) {
-				const key = itemTextKey(item.lines);
-				if (key) keys.add(key);
-			}
+		for (const key of collectSectionItemKeys(section)) {
+			keys.add(key);
 		}
 	}
 	return keys;
@@ -335,7 +420,7 @@ function dropUnreleasedDuplicatesOfReleased(
 	return dropped;
 }
 
-function getOrCreateUnreleasedSection(document: ChangelogDocument): ReleaseSection {
+export function getOrCreateUnreleasedSection(document: ChangelogDocument): ReleaseSection {
 	const existing = document.sections.find(section => section.title === "Unreleased");
 	if (existing) return existing;
 
@@ -349,7 +434,7 @@ function getOrCreateUnreleasedSection(document: ChangelogDocument): ReleaseSecti
 	return section;
 }
 
-function getOrCreateSubsection(section: ReleaseSection, title: string): Subsection {
+export function getOrCreateSubsection(section: ReleaseSection, title: string): Subsection {
 	const existing = section.subsections.findLast(subsection => subsection.title === title);
 	if (existing) return existing;
 
@@ -383,7 +468,7 @@ function compactAdjacentListSpacing(lines: readonly string[]): string[] {
 	return flattenedItems;
 }
 
-function normalizeSection(section: ReleaseSection): FixCounters {
+export function normalizeSection(section: ReleaseSection): FixCounters {
 	const counters: FixCounters = {
 		promotedItems: 0,
 		mergedDuplicateHeadings: 0,
@@ -394,7 +479,7 @@ function normalizeSection(section: ReleaseSection): FixCounters {
 	const normalizedSubsections: Subsection[] = [];
 
 	for (const subsection of section.subsections) {
-		const trimmedLines = compactAdjacentListSpacing(trimBlankLines(numberedText(subsection.lines)));
+		const trimmedLines = compactAdjacentListSpacing(numberedText(subsection.lines));
 
 		if (trimmedLines.length === 0) {
 			counters.removedEmptyHeadings++;
@@ -417,6 +502,9 @@ function normalizeSection(section: ReleaseSection): FixCounters {
 	}
 
 	if (section.title === "Unreleased") {
+		for (const subsection of normalizedSubsections) {
+			subsection.lines = syntheticLines(dedupeSubsectionItems(subsection.lines));
+		}
 		normalizedSubsections.sort((a, b) => titleOrder(a.title) - titleOrder(b.title));
 	}
 
@@ -545,7 +633,7 @@ function archiveLinkLine(changelogPath: string, commit: string): string {
  * returned body keeps its trailing newline; `archiveLink` is the bare footer
  * line when present.
  */
-function splitArchiveFooter(content: string): { body: string; archiveLink: string | undefined } {
+export function splitArchiveFooter(content: string): { body: string; archiveLink: string | undefined } {
 	const lines = splitContentLines(content);
 	let end = lines.length;
 	while (end > 0 && (lines[end - 1] ?? "").trim() === "") end--;
@@ -558,6 +646,130 @@ function splitArchiveFooter(content: string): { body: string; archiveLink: strin
 
 function appendArchiveFooter(body: string, archiveLink: string): string {
 	return `${body}\n${archiveLink}\n`;
+}
+
+function dedupeSubsectionItems(lines: readonly NumberedLine[]): string[] {
+	const indexed = reindexLines(lines);
+	const items = parseItems(indexed);
+	if (items.length <= 1) return trimBlankLines(numberedText(lines));
+
+	const seen = new Set<string>();
+	const duplicateItems: ParsedItem[] = [];
+	for (const item of items) {
+		const key = itemTextKey(item.lines);
+		if (seen.has(key)) {
+			duplicateItems.push(item);
+		} else {
+			seen.add(key);
+		}
+	}
+	if (duplicateItems.length === 0) return trimBlankLines(numberedText(lines));
+
+	const duplicateLines = lineRangeSet(duplicateItems);
+	const kept = indexed.filter(line => !duplicateLines.has(line.lineNumber)).map(line => line.text);
+	return compactAdjacentListSpacing(kept);
+}
+
+/**
+ * Splice an updated `[Unreleased]` section into `rawContent` while preserving
+ * untouched released section lines verbatim (line endings and final trailing
+ * newline are normalized). `releasedLinesToDelete` uses 1-based line numbers
+ * from `rawContent`, `## [Unreleased]` is assumed to precede released sections,
+ * and `prefixLinesOverride` replaces the pre-`[Unreleased]` prefix lines when
+ * provided.
+ */
+export function spliceUnreleasedSection(
+	rawContent: string,
+	unreleased: ReleaseSection,
+	releasedLinesToDelete?: ReadonlySet<number>,
+	prefixLinesOverride?: readonly string[],
+): string {
+	const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
+	const { body, archiveLink } = splitArchiveFooter(rawContent);
+	const bodyLines = body === "" ? [] : splitContentLines(body);
+
+	const unreleasedStart = bodyLines.findIndex(line => line.startsWith("## [Unreleased]"));
+	let releasedStart = bodyLines.length;
+	if (unreleasedStart !== -1) {
+		for (let i = unreleasedStart + 1; i < bodyLines.length; i++) {
+			if (isReleaseHeading(bodyLines[i] ?? "")) {
+				releasedStart = i;
+				break;
+			}
+		}
+	} else {
+		const firstRelease = bodyLines.findIndex(line => isReleaseHeading(line));
+		if (firstRelease !== -1) {
+			releasedStart = firstRelease;
+		}
+	}
+
+	const output: string[] = [];
+	if (prefixLinesOverride !== undefined) {
+		if (trimBlankLines(prefixLinesOverride).length > 0) {
+			output.push(...prefixLinesOverride);
+			if ((prefixLinesOverride[prefixLinesOverride.length - 1] ?? "").trim() !== "") {
+				output.push("");
+			}
+		}
+	} else if (unreleasedStart !== -1) {
+		output.push(...bodyLines.slice(0, unreleasedStart));
+	} else if (releasedStart < bodyLines.length) {
+		output.push(...bodyLines.slice(0, releasedStart));
+	} else {
+		const trimmedPrefix = trimBlankLines(bodyLines);
+		if (trimmedPrefix.length > 0) {
+			output.push(...trimmedPrefix, "");
+		}
+	}
+
+	output.push(unreleased.heading || "## [Unreleased]");
+	const leading = trimBlankLines(numberedText(unreleased.leadingLines));
+	if (leading.length > 0) {
+		output.push("", ...leading);
+	}
+	for (const subsection of unreleased.subsections) {
+		const lines = trimBlankLines(numberedText(subsection.lines));
+		if (lines.length === 0) continue;
+		output.push("", `### ${subsection.title}`, "", ...lines);
+	}
+
+	const tailRaw = bodyLines.slice(releasedStart);
+	const tailKept: string[] = [];
+	let sawDeleted = false;
+	for (let offset = 0; offset < tailRaw.length; offset++) {
+		const lineNumber = releasedStart + offset + 1;
+		const text = tailRaw[offset] ?? "";
+		if (releasedLinesToDelete?.has(lineNumber)) {
+			sawDeleted = true;
+			continue;
+		}
+		if (
+			text.trim() === "" &&
+			tailKept.length > 0 &&
+			(tailKept[tailKept.length - 1] ?? "").trim() === "" &&
+			sawDeleted
+		) {
+			continue;
+		}
+		tailKept.push(text);
+		if (text.trim() !== "") {
+			sawDeleted = false;
+		}
+	}
+	while (tailKept.length > 0 && (tailKept[tailKept.length - 1] ?? "").trim() === "") {
+		tailKept.pop();
+	}
+	if (tailKept.length > 0) {
+		output.push("", ...tailKept);
+	}
+
+	while (output.length > 0 && (output[output.length - 1] ?? "").trim() === "") {
+		output.pop();
+	}
+	const renderedBody = `${output.join("\n")}\n`;
+	const finalNormalized = archiveLink ? appendArchiveFooter(renderedBody, archiveLink) : renderedBody;
+	return eol === "\r\n" ? finalNormalized.replace(/\n/g, "\r\n") : finalNormalized;
 }
 
 /**
@@ -676,7 +888,7 @@ function itemKey(pathName: string, text: string): string {
 	return `${pathName}\0${normalizeItemText(text)}`;
 }
 
-function collectPromotableAddedItemLines(diffText: string): Map<string, Set<number>> {
+function collectPromotableAddedItemLines(diffText: string, strictMixedHunks = false): Map<string, Set<number>> {
 	const candidates: AddedItemCandidate[] = [];
 	const removals: RemovedItemOccurrence[] = [];
 	const addedReleaseHeadingHunks = new Set<string>();
@@ -773,9 +985,11 @@ function collectPromotableAddedItemLines(diffText: string): Map<string, Set<numb
 	for (const candidate of candidates) {
 		const key = hunkKey(candidate.hunk);
 		if (candidate.pairedWithRemoval || addedReleaseHeadingHunks.has(key)) continue;
-		const unpairedRemovalCount = unpairedRemovalCountByHunk.get(key) ?? 0;
-		if (unpairedRemovalCount > 0) {
-			unpairedRemovalCountByHunk.set(key, unpairedRemovalCount - 1);
+		const unpairedRemovals = unpairedRemovalCountByHunk.get(key) ?? 0;
+		if (unpairedRemovals > 0) {
+			if (!strictMixedHunks) {
+				unpairedRemovalCountByHunk.set(key, unpairedRemovals - 1);
+			}
 			continue;
 		}
 
@@ -916,13 +1130,114 @@ export async function changelogPaths(repoRoot: string): Promise<string[]> {
 
 async function changelogDiff(repoRoot: string, since: string, paths: readonly string[]): Promise<string> {
 	if (paths.length === 0) return "";
-	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
+	return git(
+		[
+			"diff",
+			"--unified=0",
+			"--no-color",
+			"--no-ext-diff",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+			since,
+			"--",
+			...paths,
+		],
+		repoRoot,
+	);
 }
 
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
+	if (options.branchBase && (options.recover || options.since)) {
+		throw new Error("--branch cannot be combined with --recover or --since");
+	}
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
-	const since = await resolveSince(repoRoot, options.since);
 	const paths = await changelogPaths(repoRoot);
+
+	if (options.branchBase) {
+		const mergeBase = (await gitMaybe(["merge-base", options.branchBase, "HEAD"], repoRoot))?.trim();
+		if (!mergeBase) {
+			throw new Error(`Unable to resolve merge-base between '${options.branchBase}' and HEAD`);
+		}
+		const addedItemLines = collectPromotableAddedItemLines(await changelogDiff(repoRoot, mergeBase, paths), true);
+		const changedFiles: ChangedChangelogSummary[] = [];
+
+		for (const changelogPath of paths) {
+			const absolutePath = path.join(repoRoot, changelogPath);
+			const rawContent = await Bun.file(absolutePath).text();
+			const { body: currentContent } = splitArchiveFooter(rawContent);
+			const document = parseChangelog(currentContent);
+			const promotableLines = addedItemLines.get(changelogPath) ?? new Set<number>();
+
+			const releasedLinesToDelete = new Set<number>();
+			const promotedCandidates: Array<{ category: string; lines: string[] }> = [];
+
+			for (const section of document.sections) {
+				if (section.title === "Unreleased") continue;
+				for (const subsection of section.subsections) {
+					const items = parseItems(subsection.lines).filter(item => promotableLines.has(item.startLine));
+					if (items.length === 0) continue;
+
+					const linesToRemove = lineRangeSet(items);
+					for (const lineNumber of linesToRemove) {
+						releasedLinesToDelete.add(lineNumber);
+					}
+					subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
+					if (
+						trimBlankLines(numberedText(subsection.lines)).length === 0 &&
+						subsection.headingLineNumber !== undefined
+					) {
+						releasedLinesToDelete.add(subsection.headingLineNumber);
+					}
+					for (const item of items) {
+						promotedCandidates.push({ category: subsection.title, lines: item.lines });
+					}
+				}
+			}
+
+			const droppedReleasedDuplicates = dropUnreleasedDuplicatesOfReleased(document);
+			const existingUnreleased = document.sections.find(section => section.title === "Unreleased");
+			if (!existingUnreleased && promotedCandidates.length === 0) {
+				continue;
+			}
+
+			const nonDeletedReleasedKeys = collectReleasedItemKeys(document);
+			const unreleased = existingUnreleased ?? getOrCreateUnreleasedSection(document);
+			let promotedItems = 0;
+			if (promotedCandidates.length > 0) {
+				for (const candidate of promotedCandidates) {
+					const key = itemTextKey(candidate.lines);
+					if (!nonDeletedReleasedKeys.has(key)) {
+						const targetSubsection = getOrCreateSubsection(unreleased, candidate.category);
+						if (!subsectionHasItem(targetSubsection, candidate.lines)) {
+							appendSubsectionLines(targetSubsection, candidate.lines);
+						}
+					}
+					promotedItems++;
+				}
+			}
+
+			const counters = normalizeSection(unreleased);
+			const finalContent = spliceUnreleasedSection(rawContent, unreleased, releasedLinesToDelete);
+			if (finalContent === rawContent) continue;
+
+			changedFiles.push({
+				path: changelogPath,
+				promotedItems,
+				mergedDuplicateHeadings: counters.mergedDuplicateHeadings,
+				droppedReleasedDuplicates,
+				removedEmptyHeadings: counters.removedEmptyHeadings,
+				collapsedReleases: 0,
+			});
+
+			if (options.write !== false) {
+				await Bun.write(absolutePath, finalContent);
+			}
+		}
+
+		return { since: mergeBase, changedFiles };
+	}
+
+	const since = await resolveSince(repoRoot, options.since);
 	const addedItemLines = options.recover
 		? new Map<string, Set<number>>()
 		: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, paths));
@@ -1020,6 +1335,13 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				index++;
 				break;
 			}
+			case "--branch": {
+				const value = args[index + 1];
+				if (!value || value.startsWith("-")) throw new Error("--branch requires a base branch or ref");
+				options.branch = value;
+				index++;
+				break;
+			}
 			case "--repo-root": {
 				const value = args[index + 1];
 				if (!value) throw new Error("--repo-root requires a path");
@@ -1035,12 +1357,15 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				throw new Error(`Unknown argument: ${arg}`);
 		}
 	}
+	if (options.branch && (options.recover || options.pin || options.since)) {
+		throw new Error("--branch cannot be combined with --recover, --pin, or --since");
+	}
 	return options;
 }
 
 function usage(): string {
 	return [
-		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin]",
+		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>|--branch <base>|--recover|--pin]",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -1066,6 +1391,7 @@ function usage(): string {
 		"  --dry-run          Print what would change without writing files.",
 		"  --check            Exit 1 if any changelog would change.",
 		"  --since <tag>      Compare changelog additions against this tag/commit instead of the baseline.",
+		"  --branch <base>    PR-branch repair: promote additions since merge-base(<base>, HEAD) without altering historical releases.",
 		"  --recover          Rebuild against historically released bullets from the baseline forward.",
 		`  --pin              Move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD, then exit.`,
 		"  --repo-root <dir>  Run against an explicit repository root.",
@@ -1121,6 +1447,7 @@ async function main(): Promise<void> {
 		const result = await runChangelogFixer({
 			repoRoot: cliOptions.repoRoot,
 			since: cliOptions.since,
+			branchBase: cliOptions.branch,
 			write: cliOptions.mode === "write",
 			recover: cliOptions.recover,
 		});
