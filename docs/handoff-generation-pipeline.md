@@ -34,6 +34,8 @@ Does not cover:
 
 `/handoff [focus]` aliases `/compact handoff [focus]`. Both dispatch through the same compaction command handlers. The SDK selects the mode with `session.compact(focus, { mode: "handoff" })`.
 
+In the interactive TUI, use `/handoff --fork [focus]` or `/compact handoff --fork [focus]` to keep the original session resumable. This requires an idle, saved main session. The command forks first, displays the original session's `/resume` command, then starts the normal handoff in the child. If the fork is vetoed, no summary is requested. If generation fails or you cancel it, the uncompressed child remains active. The two sessions share the working directory. This option does not create a Git worktree. It cannot be combined with `--local` or used over ACP.
+
 `/handoff --local` is the no-inference alternative. It saves the active branch's task requests, counts of observed tool outcomes, and paths named by file tools to a local artifact; it does not compact, switch models, or execute anything. Review the file, start `/new` in the same workspace, and attach it. Reattach any needed images and verify the working tree: a named write path is not proof that the write succeeded. After `/clear`, pre-clear tasks are not exported.
 
 ## End-to-end lifecycle

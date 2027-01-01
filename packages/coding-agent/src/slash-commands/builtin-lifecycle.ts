@@ -2,7 +2,11 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	CompactionCancelledError,
+	ManualCompactionNoOpError,
+	prepareCompaction,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
@@ -16,8 +20,10 @@ import {
 	formatShakeSummary,
 	type ParsedCompactArgs,
 	parseCompactArgs,
+	resolveMethodSettings,
 	type ShakeMode,
 } from "../session/compaction";
+import { resolveModelCompactionSettings } from "../session/model-compaction-threshold";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
@@ -50,10 +56,64 @@ import type {
 	TuiSlashCommandRuntime,
 } from "./types";
 
-function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs | { error: string } {
-	return command.name === "handoff"
-		? { mode: "handoff", instructions: command.args || undefined }
-		: parseCompactArgs(command.args);
+function parseCompactionCommand(
+	command: ParsedSlashCommand,
+): (ParsedCompactArgs & { fork?: boolean }) | { error: string } {
+	const parsed: ParsedCompactArgs | { error: string } =
+		command.name === "handoff"
+			? { mode: "handoff", instructions: command.args || undefined }
+			: parseCompactArgs(command.args);
+	if ("error" in parsed || parsed.mode !== "handoff") return parsed;
+	const focus = parsed.instructions?.trim() ?? "";
+	if (/^--(?:fork\s+--local|local\s+--fork|fork\s+--fork)(?:\s|$)/.test(focus)) {
+		return { error: "Use /handoff --fork [focus] or /handoff --local separately." };
+	}
+	if (!/^--fork(?:\s|$)/.test(focus)) return parsed;
+	return { mode: "handoff", fork: true, instructions: focus.slice("--fork".length).trim() || undefined };
+}
+
+/** A failed summary leaves the intact fork active. Never fall back to compacting the source. */
+async function handoffInFork(ctx: InteractiveModeContext, instructions?: string): Promise<void> {
+	const { session } = ctx;
+	if (ctx.viewSession !== session || session.isBusyForSnapshot || session.isSessionTransitioning) {
+		ctx.showWarning("Use /handoff --fork in the idle main session.");
+		return;
+	}
+	if (!session.sessionFile || !session.model) {
+		ctx.showWarning("Select a model and save this session before /handoff --fork.");
+		return;
+	}
+	// A short transcript can contain multiple messages but fit inside the retained tail.
+	// Use the same cut as handoff before creating a new session on disk.
+	const settings = resolveMethodSettings(resolveModelCompactionSettings(session.settings, session.model), "handoff");
+	const entries = session.sessionManager.getModelBranch();
+	if (
+		entries.filter(entry => entry.type === "message").length < 2 ||
+		!prepareCompaction(entries, settings, session.model, session.agent.tokenizer)
+	) {
+		ctx.showWarning("Nothing to hand off yet. No fork created.");
+		return;
+	}
+	const parent = session.sessionId;
+	try {
+		if (!(await ctx.forkForHandoff())) return;
+	} catch (error) {
+		ctx.showError(`Handoff skipped: ${errorMessage(error)}`);
+		return;
+	}
+	// A switch hook may have moved the view or started another turn.
+	if (
+		ctx.session !== session ||
+		ctx.viewSession !== session ||
+		session.isBusyForSnapshot ||
+		session.sessionId === parent ||
+		session.sessionManager.getHeader()?.parentSession !== parent
+	) {
+		ctx.showWarning(`Session changed during the fork. Handoff skipped. Original: /resume ${parent}`);
+		return;
+	}
+	// As with plain /handoff, keep the submission slot free during generation.
+	void ctx.handleCompactCommand(instructions, "handoff");
 }
 
 async function localHandoffNotice(
@@ -80,6 +140,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	}
 	const parsed = parseCompactionCommand(command);
 	if ("error" in parsed) return usage(parsed.error, runtime);
+	if (parsed.fork) return usage("/handoff --fork requires the interactive TUI.", runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
 		const before = runtime.session.getContextUsage?.()?.tokens;
@@ -155,6 +216,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.showStatus(await localHandoffNotice(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
+	if (parsed.fork) return handoffInFork(ctx, parsed.instructions);
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
@@ -697,7 +759,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "handoff",
 		icon: "handoff",
 		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
-		inlineHint: "[--local | focus instructions]",
+		inlineHint: "[--local | --fork [focus] | focus instructions]",
+		acpInputHint: "[--local | focus instructions]",
 		allowArgs: true,
 		handle: handleCompact,
 		handleTui: handleCompactTui,

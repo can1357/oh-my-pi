@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `/handoff --fork` in an idle TUI session to continue from a summary and keep the original session available in `/resume` ([#24387](https://github.com/can1357/oh-my-pi/pull/24387) by [@shaojunying](https://github.com/shaojunying)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

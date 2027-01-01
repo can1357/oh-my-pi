@@ -61,6 +61,7 @@ describe("buildAvailableSlashCommands", () => {
 			usage: "[provider/credential-id|provider/active][:credit-id]",
 		});
 		expect(byName["reset-usage"]).toBeUndefined();
+		expect(byName.handoff.input?.hint).toBe("[--local | focus instructions]");
 		expect(byName["extended-context"].description).toBe("Toggle extended context");
 		expect(byName["skill:reviewer"].description).toBe("Review code");
 		expect(byName["git-sync"].input).toEqual({ hint: "[base]" });
