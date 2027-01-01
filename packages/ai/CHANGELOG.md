@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Repeated tool-call summaries no longer end in half an emoji or exceed their character limit ([#24410](https://github.com/can1357/oh-my-pi/pull/24410) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

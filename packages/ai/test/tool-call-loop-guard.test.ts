@@ -62,6 +62,16 @@ describe("ToolCallLoopGuard", () => {
 		});
 	});
 
+	test("bounds the result summary without splitting an emoji at the limit", () => {
+		const guard = guardOf(2);
+		const result = `${"r".repeat(199)}😀tail`;
+		expect(guard.recordTurn(turn([bash("echo ok", result)]))).toBeNull();
+		const summary = guard.recordTurn(turn([bash("echo ok", result)]))?.resultSummary ?? "";
+		expect(summary).toBe(`${"r".repeat(199)}…`);
+		expect(summary.length).toBeLessThanOrEqual(200);
+		expect(summary.isWellFormed()).toBe(true);
+	});
+
 	test("detects incrementing echo suffixes when assistant text repeats", () => {
 		const guard = guardOf(5);
 		const detections = Array.from({ length: 5 }, (_, i) =>

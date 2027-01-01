@@ -1,3 +1,4 @@
+import { truncate } from "@oh-my-pi/pi-utils/format";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "../types";
 
@@ -103,11 +104,7 @@ function normalizeAssistantText(message: AssistantMessage): string {
 }
 
 function summarizeText(text: string, limit: number): string {
-	let summary = text.replace(/\s+/g, " ").trim();
-	if (summary.length > limit) {
-		summary = `${summary.slice(0, limit)}…`;
-	}
-	return summary;
+	return truncate(text.replace(/\s+/g, " ").trim(), limit);
 }
 
 function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCallId: string): string {

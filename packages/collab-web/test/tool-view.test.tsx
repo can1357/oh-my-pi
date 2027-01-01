@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolView, type ToolViewProps } from "../src/tool-render/ToolView";
+import { truncate } from "../src/tool-render/util";
 
 function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
 	return renderToStaticMarkup(<ToolView name={name} defaultOpen {...props} />);
@@ -20,6 +21,13 @@ it("shows only the intent label whether it comes from args or completed executio
 		expect(html).toContain('class="tv-intent">Checking http.py:42</div>');
 		expect(html).not.toContain("Retry-After");
 	}
+});
+
+it("truncates labels at the default limit without splitting an emoji", () => {
+	const text = truncate(`${"x".repeat(99)}😀tail`);
+	expect(text).toBe(`${"x".repeat(99)}…`);
+	expect(text.length).toBeLessThanOrEqual(100);
+	expect(text.isWellFormed()).toBe(true);
 });
 
 it("counts sloppy edit operations and files without mistaking raw body rows for headers", () => {

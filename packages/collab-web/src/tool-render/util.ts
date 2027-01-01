@@ -2,6 +2,7 @@
  * Pure helpers shared by tool renderers. Host-agnostic; no DOM beyond
  * `globalThis` feature probes, no host package imports.
  */
+import { truncate as truncateText } from "@oh-my-pi/pi-utils/format";
 import { parseJsonStringArray } from "@oh-my-pi/pi-utils/json";
 import type { ToolResultImage, ToolResultLike } from "./types";
 
@@ -56,7 +57,7 @@ export function scopePaths(args: Record<string, unknown>): string[] {
 }
 
 export function truncate(s: string, maxLen = 100): string {
-	return s.length <= maxLen ? s : `${s.slice(0, maxLen)}…`;
+	return truncateText(s, maxLen);
 }
 
 /** Collapse all whitespace runs to single spaces (for one-line summaries). */
