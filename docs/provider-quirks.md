@@ -2018,9 +2018,9 @@ Venice is a privacy-focused AI platform delivering uncensored and open-source mo
 
 ### End-to-end encryption
 
-Selecting a `venice/e2ee-*` model does not enable end-to-end encryption in the built-in provider. HTTPS protects the connection to Venice’s API, but the API can still read the messages.
+Selecting a `venice/e2ee-*` model does not enable end-to-end encryption in the built-in provider. HTTPS protects the connection to Venice’s API, but the API can still read the messages. [Venice’s E2EE protocol](https://docs.venice.ai/guides/features/tee-e2ee-models#e2ee-models) requires the client to encrypt messages before sending them.
 
-The experimental third-party [omp-venice-e2ee plugin](https://github.com/cdrn/omp-venice-e2ee) encrypts message content and tool calls for the model’s enclave. It relies on Venice for part of attestation and cannot authenticate replies against an active relay. Review its [security limitations](https://github.com/cdrn/omp-venice-e2ee#what-it-protects-and-what-it-does-not) before use.
+The experimental third-party plugin [omp-venice-e2ee](https://github.com/cdrn/omp-venice-e2ee#what-it-protects-and-what-it-does-not) encrypts messages and tool calls for the model’s enclave. It relies on Venice for part of the attestation check and cannot verify that replies came from the enclave.
 
 ### Special casings
 
