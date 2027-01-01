@@ -334,8 +334,9 @@ export interface ServerConfig {
 	isLinter?: boolean;
 	/**
 	 * Advertise `workspace/didChangeWatchedFiles` dynamic registration, so the
-	 * server hands file watching to omp instead of running its own watcher.
-	 * On unless `false`.
+	 * server can hand file watching to omp instead of running its own watcher.
+	 * On unless `false`, which also leaves omp's watcher off. A reused shared
+	 * server keeps the setting it was started with.
 	 */
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */

@@ -537,11 +537,12 @@ const CLIENT_CAPABILITIES = {
 };
 
 /**
- * Capabilities for servers that hand file watching to the client (every server
- * unless configured with `watchFiles: false`): the client watches the files
- * they register (see watched-files.ts) instead of their own watcher, which can
- * fail in ways the client cannot contain (tsgo re-arms in a tight loop on SMB
- * drives, and does not watch at all on Linux).
+ * Capabilities sent in `initialize` to offer a server file watching by the
+ * client (unless the server is configured with `watchFiles: false`): the client
+ * watches the files the server registers (see watched-files.ts), so the server
+ * need not run its own watcher, which can fail in ways the client cannot
+ * contain (tsgo re-arms in a tight loop on SMB drives, and does not watch at
+ * all on Linux).
  */
 const WATCHING_CLIENT_CAPABILITIES = {
 	...CLIENT_CAPABILITIES,
