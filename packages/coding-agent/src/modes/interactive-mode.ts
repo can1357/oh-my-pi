@@ -8258,8 +8258,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#inputController.waitForSubmissionDispatches();
 	}
 
-	handleImagePaste(): Promise<boolean> {
-		return this.#inputController.handleImagePaste();
+	handleImagePaste(accepts?: () => boolean): Promise<boolean> {
+		return this.#inputController.handleImagePaste(accepts);
 	}
 
 	handleImagePathPaste(path: string): Promise<void> {

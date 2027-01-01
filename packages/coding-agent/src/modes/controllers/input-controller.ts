@@ -3980,10 +3980,12 @@ export class InputController {
 
 	/**
 	 * Paste the clipboard's image (or its text) into the focused destination; later input waits
-	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
+	 * for it to be in the draft (an image's chip, loading). Settles once it is attached. A text
+	 * field passes `accepts`: text then wins over an image, and is left unpasted once the paste is
+	 * cancelled or `accepts` says no.
 	 */
-	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
+	handleImagePaste(accepts?: () => boolean): Promise<boolean> {
+		return this.#trackImagePaste(hold => this.#pasteClipboard(hold, this.clipboard, accepts));
 	}
 
 	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
@@ -4001,7 +4003,11 @@ export class InputController {
 		};
 	}
 
-	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
+	async #pasteClipboard(
+		hold: PasteHold,
+		clipboard: ClipboardReads = this.clipboard,
+		accepts?: () => boolean,
+	): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -4053,7 +4059,8 @@ export class InputController {
 					return true;
 				}
 			}
-			const image = await clipboard.readImage();
+			// A paste guarded by `accepts` fills a text field: given text, the image beside it stays unread.
+			const image = accepts && (await textPromise) ? null : await clipboard.readImage();
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -4087,6 +4094,7 @@ export class InputController {
 			}
 			// Keep the initiating prompt as the only possible modal destination.
 			if (modalFocus && this.ctx.shell.focused() !== modalFocus) return false;
+			if (accepts && (hold.signal.aborted || !accepts())) return false;
 			if (textOnlyFocus) return this.ctx.shell.paste(text);
 			sink.pasteText(text);
 			return true;

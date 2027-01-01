@@ -3,8 +3,13 @@ import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { cfgHindsightApiToken } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { flush } from "../../helpers/fake-clock";
+import { findKind } from "../../helpers/overlay-terminal";
 import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
+import { createInputContext, fakeNode } from "../../helpers/tcodingagen16";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
@@ -28,6 +33,52 @@ function banner(term: TestTerminal): string {
 			.split("\n")
 			.find(line => /\d+ match/.test(line)) ?? ""
 	);
+}
+
+/** A Tern-native event on the token row: a click arrives as `select`, opening the row as `activate`. The host holds neither during a clipboard read. */
+function tokenRowEvent(term: TestTerminal, type: "select" | "activate"): void {
+	const layers = term.surface.layer();
+	bubbleEvent(pathTo(layers, findKind(layers[0]!, "prefs")!), { type, key: "prefs", item: cfgHindsightApiToken.id });
+}
+
+/**
+ * The window with its token field open and its paste key served by the real input controller, which holds
+ * later keys until the clipboard read ends. The clipboard offers text, beside `image` when given.
+ */
+function openTokenField(image?: { data: Uint8Array; mimeType: string }) {
+	cfgMemoryBackend.set(settings, "hindsight");
+	const host = createInputContext();
+	const read = Promise.withResolvers<string>();
+	const controller = new InputController(host.ctx, {
+		readImage: async () => image ?? null,
+		readText: () => read.promise,
+	});
+	controller.setupKeyHandlers();
+	const term = mountSettingsWindow({
+		callbacks: { onPasteClipboard: accepts => void controller.handleImagePaste(accepts) },
+	});
+	host.setFocused(
+		fakeNode("col", key => {
+			term.press(key.id, { kind: key.kind });
+			return true;
+		}),
+	);
+	host.fn.shell.paste.mockImplementation(text => {
+		term.paste(text);
+		return true;
+	});
+	term.type("hindsight api token");
+	term.press("enter");
+	return {
+		term,
+		/** Press a key as the terminal delivers it: past the controller's hold, then into the window. */
+		press: host.press,
+		/** End the pending clipboard read with `text`; the controller then replays the keys it held. */
+		async deliver(text: string): Promise<void> {
+			read.resolve(text);
+			await flush();
+		},
+	};
 }
 
 describe("settings memory page and search", () => {
@@ -81,6 +132,68 @@ describe("settings memory page and search", () => {
 		expect(cfgHindsightApiToken.get(settings)).toBe("test-token-123");
 		expect(loadHindsightConfig(settings).hindsightApiToken).toBe("test-token-123");
 		expect(settingsScreen(comp)).not.toContain("test-token-123");
+	});
+
+	it("saves a Hindsight API token pasted with the clipboard paste key, even with an image copied beside it", async () => {
+		const field = openTokenField({ data: new Uint8Array([0x89, 0x50]), mimeType: "image/png" });
+
+		field.press("ctrl+v");
+		await field.deliver("pasted-token-456");
+		field.press("enter");
+
+		expect(cfgHindsightApiToken.get(settings)).toBe("pasted-token-456");
+	});
+
+	it("keeps the saved token when Escape cancels a pending clipboard read", async () => {
+		cfgHindsightApiToken.set(settings, "saved-secret-token");
+		const field = openTokenField();
+
+		field.press("ctrl+v");
+		field.press("escape");
+		await field.deliver("late-secret-789");
+		field.press("enter");
+
+		expect(cfgHindsightApiToken.get(settings)).toBe("saved-secret-token");
+	});
+
+	it("drops a clipboard paste that lands after a Tern click closed its field", async () => {
+		cfgHindsightApiToken.set(settings, "saved-secret-token");
+		const field = openTokenField();
+
+		field.press("ctrl+v");
+		tokenRowEvent(field.term, "select");
+		await field.deliver("late-secret-789");
+		expect(settingsScreen(field.term)).not.toContain("late-secret-789");
+
+		// Enter would save the late text had the click left the field open.
+		field.press("enter");
+		expect(cfgHindsightApiToken.get(settings)).toBe("saved-secret-token");
+	});
+
+	it("drops a clipboard paste that lands after its field was closed and opened again", async () => {
+		cfgHindsightApiToken.set(settings, "saved-secret-token");
+		const field = openTokenField();
+
+		field.press("ctrl+v");
+		tokenRowEvent(field.term, "select");
+		tokenRowEvent(field.term, "activate");
+		// Held until the read ends, then typed into the reopened field.
+		field.press("x");
+		await field.deliver("late-secret-789");
+		field.press("enter");
+
+		expect(cfgHindsightApiToken.get(settings)).toBe("saved-secret-tokenx");
+	});
+
+	it("pastes once while the clipboard paste key is held down", async () => {
+		const field = openTokenField();
+
+		field.press("ctrl+v");
+		field.press("ctrl+v", { kind: "repeat" });
+		await field.deliver("token-1");
+		field.press("enter");
+
+		expect(cfgHindsightApiToken.get(settings)).toBe("token-1");
 	});
 
 	it("clears the global settings search on Escape before closing the selector", () => {
