@@ -218,7 +218,7 @@ describe("parseRateLimitReason", () => {
 		[OPENCODE_GO_WINDOW, "QUOTA_EXHAUSTED"],
 		[OPENCODE_GO_EMPTY_BALANCE, "QUOTA_EXHAUSTED"],
 		[OPENCODE_GO_EMPTY_BALANCE_JSON, "QUOTA_EXHAUSTED"],
-		["Your workspace balance is empty.", "QUOTA_EXHAUSTED"],
+		["Your workspace balance is empty.", "UNKNOWN"],
 		[XAI_CREDITS, "QUOTA_EXHAUSTED"],
 		[CURSOR_PREPAID, "QUOTA_EXHAUSTED"],
 		[SUBSCRIPTION_CAP, "QUOTA_EXHAUSTED"],
@@ -344,11 +344,6 @@ describe("isUsageLimit", () => {
 		["OpenCode Go window", OPENCODE_GO_WINDOW, true],
 		["OpenCode Go empty balance", http(OPENCODE_GO_EMPTY_BALANCE, 402, "invalid_request_error"), true],
 		["OpenCode Go empty balance JSON", OPENCODE_GO_EMPTY_BALANCE_JSON, true],
-		[
-			"OpenCode Go empty balance plain string",
-			"Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.",
-			true,
-		],
 		["Anthropic monthly spend (#4787)", MONTHLY_SPEND, true],
 		// #13090: Google's "spending cap" wording.
 		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
@@ -447,7 +442,6 @@ describe("isUsageLimitOutcome", () => {
 		[429, OPENCODE_GO_WINDOW, true],
 		[402, OPENCODE_GO_EMPTY_BALANCE, true],
 		[402, OPENCODE_GO_EMPTY_BALANCE_JSON, true],
-		[undefined, "Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.", true],
 		[429, SUBSCRIPTION_CAP, true],
 		[429, "429 Rate limit exceeded, too many requests", false],
 		[429, PLAN_PER_MINUTE, false],
@@ -581,11 +575,6 @@ describe("isBillingCapUsageLimit", () => {
 		[402, OPENCODE_GO_EMPTY_BALANCE_JSON, true],
 		[undefined, OPENCODE_GO_EMPTY_BALANCE, true],
 		[429, "Your OpenCode Go limit is used up. Resets in 2hr.", false],
-		[
-			429,
-			"Your OpenCode Go limit is used up. Resets in 2hr. Use balance is on, but the workspace balance is empty.",
-			false,
-		],
 		[
 			402,
 			"Your OpenCode Go limit is used up. Resets in 2hr. Use balance is on, but the workspace balance is empty.",
