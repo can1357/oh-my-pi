@@ -2924,7 +2924,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.restrictToolNames = config.restrictToolNames === true;
-		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
+		// An unrestricted parent can authorize its later restricted descendants.
+		this.allowRestrictedExtensionTools = config.allowRestrictedExtensionTools === true;
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;

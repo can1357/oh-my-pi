@@ -361,7 +361,7 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
-	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
+	/** Host permission for bound extension tools in this session when restricted, and in restricted descendants. */
 	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;

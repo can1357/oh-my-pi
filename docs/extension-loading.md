@@ -144,6 +144,20 @@ authorize sibling hooks, tools, commands, skills, rules, prompts, or MCP config.
 This is still an in-process module allowlist, not a sandbox or a switch disabling
 other discovery subsystems.
 
+### Extension tools in restricted descendants
+
+`--allow-restricted-extension-tools` lets restricted descendants use tools
+registered by extensions already bound to their parent, including same-name
+built-in replacements. The flag does not restrict the parent or change its
+modes and integration settings. Use `--trusted-extension` for an exact module
+allowlist; this flag does not select extension sources.
+
+Restricted worktree children rebind authorized parent factories against their
+own runtime and working directory rather than enabling ambient discovery.
+Worker-thread descendants require file-backed extension sources. Admission alone
+does not activate unnamed tools; existing activation and plan-mode guards still
+apply. The flag is not a sandbox and does not make extension failures fatal.
+
 ### Disable specific extension modules
 
 For ambient extension modules, installed-plugin entries, and entries expanded

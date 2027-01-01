@@ -1761,6 +1761,12 @@ export async function buildSessionOptions(
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
+
+	// Authorize restricted descendants without restricting the parent.
+	if (parsed.allowRestrictedExtensionTools) {
+		options.allowRestrictedExtensionTools = true;
+	}
+
 	if (outputSchema !== undefined) {
 		options.outputSchema = outputSchema;
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";

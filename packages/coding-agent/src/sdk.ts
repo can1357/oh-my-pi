@@ -1095,8 +1095,9 @@ export interface CreateAgentSessionOptions {
 	 * built-ins. Extension sources stay restricted (no discovery, inline
 	 * `extensions`, or extension paths). An admitted tool starts active only
 	 * when named in {@link toolNames}; the extension may enable it later via
-	 * `pi.setActiveTools`. Restricted subagents spawned from this session
-	 * (task tool, revival) inherit the opt-in. Default: false.
+	 * `pi.setActiveTools`. Retained on unrestricted parents without restricting
+	 * them; restricted descendants (task tool, revival) inherit the opt-in.
+	 * Default: false.
 	 */
 	allowRestrictedExtensionTools?: boolean;
 
@@ -2926,8 +2927,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
-	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
-	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
+	// Host permission for restricted descendants; independent of parent's restriction state
+	const allowRestrictedExtensionTools = options.allowRestrictedExtensionTools === true;
+	// Current session admits extension tools if unrestricted, or explicitly opted in
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request

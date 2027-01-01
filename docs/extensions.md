@@ -910,6 +910,11 @@ host sets `allowRestrictedExtensionTools: true`; admitted tools (and same-name
 overrides) start active only when the host's `toolNames` names them. Host-RPC
 and SDK custom tools retain precedence over conflicting extension tools.
 
+CLI users can grant the same permission with
+`--allow-restricted-extension-tools` without restricting the parent. Only
+already-bound extensions are eligible; restricted children do not discover new
+extensions. See [extension loading](./extension-loading.md#extension-tools-in-restricted-descendants).
+
 Current `execute` signature:
 
 ```ts

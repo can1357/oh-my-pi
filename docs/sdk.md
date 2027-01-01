@@ -323,9 +323,14 @@ Only after work capable of appending session entries has settled does disposal c
   sandboxed `bash`). An admitted tool starts active only when its name appears
   in `toolNames`; the extension can enable or hide tools afterwards with
   `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
-  inline `extensions`, or extension paths). Restricted task subagents of the
-  session, including revived ones, inherit the opt-in. Isolated (worktree)
-  subagents bind no parent extensions, so nothing is admitted there.
+  inline `extensions`, or extension paths). The permission is retained on an
+  unrestricted parent without restricting its tools or disabling integrations.
+  Restricted task descendants, including revived ones, inherit it. Authorized
+  restricted worktree children rebind the parent's prepared factories in their
+  own working directory; ordinary isolated children retain workspace discovery.
+  Worker-thread children require file-backed extension sources, not inline
+  closures. CLI users can grant the same permission with
+  `--allow-restricted-extension-tools`.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.
