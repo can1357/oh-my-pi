@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
@@ -81,6 +82,14 @@ describe("streamDevin trailer evidence", () => {
 		expect(result.errorMessage).toContain("Devin stream error invalid_argument: boom");
 		expect(result.errorMessage).toContain("[details: grpc-status-details-bin]");
 	});
+	it("marks an unavailable trailer transient for retry", async () => {
+		const result = await runTrailer({ code: "unavailable", message: "Error" });
+
+		expect(result.stopReason).toBe("error");
+		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(result.errorId)).toBe(true);
+	});
+
 	it("marks only a per-model rate limit model-scoped", async () => {
 		const perModel = await runTrailer({
 			code: "resource_exhausted",
