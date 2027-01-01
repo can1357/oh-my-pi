@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed repeated screen switches and transcript redraws when resizing Warp on Windows or WSL ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed repeated screen switches and transcript redraws when resizing Warp on Windows or WSL ([#25303](https://github.com/can1357/oh-my-pi/pull/25303) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 
