@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An agent no longer gets stuck, using more and more memory, when a stream rule checks an edit whose broken TypeScript or TSX the parser cannot finish: the rule is skipped after 10 seconds and the log says so ([#25356](https://github.com/can1357/oh-my-pi/pull/25356) by [@jaredlyon](https://github.com/jaredlyon)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Added

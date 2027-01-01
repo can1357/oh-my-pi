@@ -21,7 +21,9 @@ use ast_grep_core::tree_sitter::LanguageExt;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use omp_ast::{
-	SupportLang, debug, ops,
+	SupportLang, debug,
+	language::NOT_PARSED,
+	ops,
 	outline::{self, SymbolType},
 	search::{
 		self, Candidate, Captures, Change, Discover, Error as SearchError, MatchStrictness, Mode,
@@ -978,6 +980,14 @@ impl Input {
 	}
 }
 
+/// Names the sources a search or rewrite skipped because they have no tree.
+/// Files that merely contain syntax errors stay silent, as in ast-grep.
+fn warn_not_parsed(host: &mut Host, warnings: &[String]) {
+	for warning in warnings.iter().filter(|warning| warning.ends_with(NOT_PARSED)) {
+		let _ = writeln!(host.stderr, "Warning: {warning}");
+	}
+}
+
 impl Run {
 	fn context(&self) -> Context {
 		if self.context > 0 {
@@ -1075,6 +1085,7 @@ impl Run {
 			}
 			let _ = host.flush_output().await;
 		}
+		warn_not_parsed(host, &finder.report().warnings);
 		Ok(any)
 	}
 
@@ -1084,7 +1095,10 @@ impl Run {
 		let vfs = host.vfs();
 		let rules = [(pattern.to_owned(), self.rewrite.clone().unwrap_or_default())];
 		match search::rewrite(&vfs, candidates, &self.rewrite_spec(&rules, Mode::Write)).await {
-			Ok(edited) => Ok(edited.files.iter().map(|file| file.changes.len()).sum()),
+			Ok(edited) => {
+				warn_not_parsed(host, &edited.report.warnings);
+				Ok(edited.files.iter().map(|file| file.changes.len()).sum())
+			},
 			Err(SearchError::Stopped) => Err(1),
 			Err(error) => Err(parse_pattern_error(host, error.to_string())),
 		}
@@ -1113,6 +1127,7 @@ impl Run {
 			Err(SearchError::Stopped) => return Err(1),
 			Err(error) => return Err(parse_pattern_error(host, error.to_string())),
 		};
+		warn_not_parsed(host, &found.warnings);
 		if found.matches.is_empty() {
 			return Ok(false);
 		}

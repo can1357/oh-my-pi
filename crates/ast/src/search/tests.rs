@@ -7,6 +7,7 @@ use ast_grep_core::tree_sitter::LanguageExt;
 use omp_vfs::testing::MemFs;
 
 use super::*;
+use crate::language::NOT_PARSED;
 
 struct TempTree {
 	root: PathBuf,
@@ -194,6 +195,43 @@ fn error_node_warning_bounds_and_escapes_untrusted_pattern() {
 	let combining = error_node_warning(&"\u{0301}".repeat(100), &compiled, language)
 		.expect("ERROR-rooted pattern warns");
 	assert!(combining.starts_with(&format!("{}…: ", "\u{0301}".repeat(48))));
+}
+
+/// Source that tree-sitter never finishes parsing is skipped with a warning,
+/// and the files after it are still searched and rewritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_parse_skips_the_file_with_a_warning() {
+	const ENDLESS: &str = "<S{[>y:0s\",\n";
+	let warning = format!("a.tsx: {NOT_PARSED}");
+	let tree = temp_tree(&[("a.tsx", ENDLESS), ("b.tsx", "foo(1);\n")]);
+	let fs = Fs::native();
+	let patterns = ["foo($A)".to_string()];
+	let query = Query {
+		patterns:   &patterns,
+		lang:       None,
+		selector:   None,
+		strictness: MatchStrictness::Smart,
+		captures:   false,
+	};
+
+	let mut finder = find(&fs, candidates(&fs, &tree.root, None, None).await, &query);
+	let mut found = Vec::new();
+	while let Some(file) = finder.next().await {
+		found.push(file.expect("search succeeds").display);
+	}
+	assert_eq!(found, ["b.tsx"]);
+	assert_eq!(finder.report().warnings, [warning.clone()]);
+
+	let rules = rules(&[("foo($A)", "bar($A)")]);
+	let spec = rewrite_spec(&rules, None, Mode::Write);
+	let strict = Rewrite { fail_on_parse_error: true, ..spec.clone() };
+	assert!(rewrite_tree(&tree, &strict, None).await.is_err());
+	let edited = rewrite_tree(&tree, &spec, None)
+		.await
+		.expect("bad file is skipped");
+	assert_eq!(edited.report.warnings, [warning]);
+	assert_eq!(fs::read_to_string(tree.root.join("a.tsx")).unwrap(), ENDLESS);
+	assert_eq!(fs::read_to_string(tree.root.join("b.tsx")).unwrap(), "bar(1);\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

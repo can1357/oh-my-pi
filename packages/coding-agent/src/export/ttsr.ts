@@ -964,6 +964,11 @@ export class TtsrManager {
 				strictness: AstMatchStrictness.Smart,
 				limit: 1,
 			});
+			// Edit payloads are fragments, so syntax errors are normal; anything else means the rule did not run.
+			const problems = result.parseErrors?.filter(problem => !problem.startsWith("parse error"));
+			if (problems?.length) {
+				logger.warn("TTSR ast match incomplete", { patterns, lang, problems });
+			}
 			return result.totalMatches > 0;
 		} catch (error) {
 			logger.warn("TTSR ast match failed, treating as no match", {

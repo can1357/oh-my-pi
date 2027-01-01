@@ -227,12 +227,12 @@ fn test_stand_in(language: &str) -> Option<Language> {
 }
 
 /// Longest one parse may run. tree-sitter's error recovery can loop forever on
-/// broken source, allocating as it goes; 1 MB of valid source takes ~0.2 s.
-const PARSE_LIMIT: Duration = Duration::from_secs(10);
+/// broken source, allocating as it goes; 905 KB of TypeScript takes ~50 ms.
+const PARSE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// Parses `source` as `language`, on this thread's wasm-capable parser when
 /// `language` is a wasm grammar. `None` when the parse ran past
-/// [`PARSE_LIMIT`].
+/// [`PARSE_LIMIT`] or a wasm grammar crashed.
 ///
 /// `old_tree`, when given, must already carry a [`Tree::edit`] describing the
 /// change from its source to `source`; tree-sitter then reuses its unchanged

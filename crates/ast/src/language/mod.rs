@@ -31,13 +31,17 @@ macro_rules! grammar {
 	};
 }
 
+/// Why a source has no tree at all, unlike one whose tree contains errors.
+/// Ends the warning of every search and rewrite that skips such a source.
+pub const NOT_PARSED: &str = "not parsed: the parser hit its time limit or its grammar crashed";
+
 /// Parses `src` into a [`StrDoc`]. ast-grep's own `StrDoc::try_new` uses a
 /// bare parser, which cannot run wasm grammars.
 fn parse_doc<L: LanguageExt + LanguageGrammar>(src: &str, lang: L) -> Result<StrDoc<L>, String> {
 	let language = lang.grammar().load().map_err(|err| err.to_string())?;
 	let tree = grammar::parse(&language, src, None)
 		.map_err(|err| err.to_string())?
-		.ok_or("parsing took too long")?;
+		.ok_or(NOT_PARSED)?;
 	Ok(StrDoc { src: src.to_owned(), lang, tree })
 }
 
