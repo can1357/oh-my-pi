@@ -2639,16 +2639,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void (coldPass ? coldPass.then(() => this.whenWorkPoolYieldSettled()) : this.whenWorkPoolYieldSettled())
 			.then(async () => {
-				if (this.#heldRunStoppedForExit) return;
 				if (coldPass) {
 					if (this.isSessionTransitioning) await this.waitForSessionTransition();
 					// The transcript these records were sent to was replaced: drop them with it.
 					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
 					if (this.#promptGeneration !== generation) {
-						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						// Interrupted during the pass (an exit stop bumps the generation too): the
+						// stranded-aside path wakes for them or folds them.
 						this.#irc.queueAside(records);
 						return;
 					}
+				}
+				// An exit stop that landed while this wake waited for the yield contract has no cold pass
+				// to see its generation change: keep the records as asides rather than start a turn.
+				if (this.#heldRunStoppedForExit) {
+					this.#irc.queueAside(records);
+					return;
 				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
@@ -3500,7 +3506,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const coldPass = this.#runWakeColdPass();
 					if (coldPass) {
 						await coldPass;
-						if (this.#heldRunStoppedForExit) return;
 						// Never wait for a transition here: its abort waits for this very flush. Disconnected
 						// (`/compact` is rewriting history), a fold would be neither saved nor drawn. Rejecting
 						// makes the job manager deliver again.
@@ -12154,7 +12159,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
-		if (this.#promptGeneration !== preflightGeneration || this.#heldRunStoppedForExit) {
+		if (this.#promptGeneration !== preflightGeneration) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -12171,7 +12176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
 		if (!options?.streamingBehavior) {
 			await this.#waitOutAgentStartedRuns();
-			if (this.#promptGeneration !== preflightGeneration || this.#heldRunStoppedForExit) {
+			if (this.#promptGeneration !== preflightGeneration) {
 				outcome.sessionClaimed = false;
 				this.#reportDroppedPrompt(typedText, options, followUps);
 				if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -12269,7 +12274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own
 		// generation-race checks further down.
-		if (this.#promptGeneration !== preflightGeneration || this.#heldRunStoppedForExit) {
+		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -12545,10 +12550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
 		// Same drop as #dispatchPrompt: abort() during normalization must not publish
 		// the skill or start a turn afterwards.
-		if (
-			hasSkillImages &&
-			(this.#promptGeneration !== preparationGeneration || this.#isDisposed || this.#heldRunStoppedForExit)
-		) {
+		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -14317,7 +14319,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const coldPass = this.#runWakeColdPass();
 			if (coldPass) {
 				await coldPass;
-				if (this.#isDisposed || this.#heldRunStoppedForExit) return false;
+				if (this.#isDisposed) return false;
+				// An exit stop during the pass bumps the generation, so it keeps the message here too.
 				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
 					this.#requeueInterruptedWake(message, sessionGeneration);
 					return false;

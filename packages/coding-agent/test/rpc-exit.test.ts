@@ -187,4 +187,64 @@ describe("RPC exit", () => {
 			rpc.child.kill("SIGKILL");
 		}
 	}, 30_000);
+
+	/** The prompt `p` was answered, and then reported aborted exactly once. */
+	function expectAnsweredAsAborted(frames: Record<string, unknown>[]) {
+		const answered = frames.findIndex(f => f.id === "p" && f.type === "response");
+		expect(frames[answered]).toMatchObject({ success: true });
+		const results = frames.filter(f => f.type === "prompt_result" && f.id === "p");
+		expect(results).toHaveLength(1);
+		expect(results[0]).toMatchObject({ status: "aborted" });
+		expect(frames.indexOf(results[0])).toBeGreaterThan(answered);
+	}
+
+	test("stops a job wake held by the pause when the client disconnects, and answers the prompt waiting on it", async () => {
+		const rpc = await start("idle");
+		try {
+			rpc.send(
+				{ type: "prompt", message: "/goaltest-hold-job" },
+				{ type: "set_paused", paused: true },
+				{ type: "prompt", message: "/goaltest-release-job" },
+			);
+			await rpc.frame("the wake turn", f => f.type === "agent_start");
+			rpc.send({ id: "p", type: "prompt", message: "hello" });
+			rpc.child.stdin.end();
+
+			expect(await rpc.exit()).toBe(0);
+			expectAnsweredAsAborted(rpc.frames);
+			// The held run was stopped, not resumed.
+			expect(rpc.frames.filter(f => f.type === "paused_changed" && f.paused === false)).toHaveLength(0);
+		} finally {
+			rpc.child.kill("SIGKILL");
+		}
+	}, 30_000);
+
+	test("stops a wake held by a pause that engages after an extension asked omp to exit", async () => {
+		const rpc = await start();
+		try {
+			rpc.send({ type: "prompt", message: "/goaltest-wake" });
+			rpc.send({ id: "stalled", type: "prompt", message: "/goaltest-await-stall" });
+			await rpc.frame("the stalled model call", f => f.id === "stalled" && f.type === "response");
+			rpc.send({ id: "reload", type: "prompt", message: "/reload" });
+			await rpc.frame("the queued reload", f => String(f.text).startsWith("Reload queued"));
+			// `p` waits for the wake turn to end before it is answered, so it is still owed a response.
+			rpc.send(
+				{ type: "prompt", message: "/goaltest-shutdown later" },
+				{ id: "p", type: "prompt", message: "hello" },
+			);
+			// The exit drops the waiting reload: that report is the first frame the exit produced.
+			await rpc.frame("the dropped reload", f => String(f.text).startsWith("Reload failed"));
+			// Only now does the pause engage, while accepted commands still drain.
+			rpc.send({ type: "set_paused", paused: true });
+			await rpc.frame("the pause", f => f.type === "paused_changed" && f.paused === true);
+			// The stalled call answers with a tool call, which the pause holds.
+			rpc.send({ type: "prompt", message: "/goaltest-release" });
+
+			expect(await rpc.exit()).toBe(0);
+			expectAnsweredAsAborted(rpc.frames);
+			expect(rpc.frames.filter(f => f.type === "paused_changed" && f.paused === false)).toHaveLength(0);
+		} finally {
+			rpc.child.kill("SIGKILL");
+		}
+	}, 30_000);
 });
