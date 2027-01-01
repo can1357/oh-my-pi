@@ -1904,8 +1904,9 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
 	toolName: string;
 	/**
-	 * The `approvalId` of the approval the tool wrapper requested for this call. Absent when it requested none: no
-	 * approval was needed, an earlier grant covered the call, or the ACP permission gate already approved it.
+	 * The wrapper's approval request ID, or the ACP request ID if the wrapper accepted that approval
+	 * for the final input. Absent when no request was needed, including calls covered by an earlier grant.
+	 * If the input changed after ACP approval or is masked, the ID is absent unless the wrapper asked again.
 	 */
 	approvalId?: string;
 	input: Record<string, unknown>;
