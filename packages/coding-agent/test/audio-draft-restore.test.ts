@@ -2,6 +2,7 @@
 import { expect, test, vi } from "bun:test";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { Settings } from "../src/config/settings";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
@@ -142,6 +143,27 @@ test("a message a viewed agent refuses gives its recording back, by Enter and as
 		{ streamingBehavior: "steer", audios: [sent] },
 		{ streamingBehavior: "followUp", audios: [sent] },
 	]);
+});
+
+test("a recording for a viewed agent steers it, not the text-only aside", async () => {
+	const prompt = vi.fn(async (..._args: unknown[]) => true);
+	const askBtwWhileWorking = vi.fn(async () => true);
+	const viewSession = {
+		isStreaming: true,
+		isCompacting: false,
+		prompt,
+		sessionManager: { getSessionId: () => "worker" },
+	};
+	await submitWithRecording("Transcribe ", {
+		ctx: {
+			viewSession,
+			focusedAgentId: "Worker",
+			settings: Settings.isolated({ steeringTarget: "aside" }),
+			askBtwWhileWorking,
+		},
+	});
+	expect(askBtwWhileWorking).not.toHaveBeenCalled();
+	expect(prompt.mock.calls[0]?.[1]).toMatchObject({ streamingBehavior: "steer", audios: [sent] });
 });
 
 test("stopping a viewed agent returns its queued message with the recording", async () => {
