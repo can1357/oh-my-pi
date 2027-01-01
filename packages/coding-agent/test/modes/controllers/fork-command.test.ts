@@ -483,8 +483,11 @@ describe("a /btw branch", () => {
 		expect(showError).toHaveBeenCalledWith(expect.stringMatching(/no such block.*\/resume branch-id/));
 	});
 
-	it("leaves branching in place to other terminals", async () => {
-		const { controller, session, runTern } = createContext();
+	it.each<[string, ContextOptions]>([
+		["outside Tern", {}],
+		["rather than expose a startup API key", { environment: () => ternPane, argv: ["--api-key", "secret"] }],
+	])("leaves branching in place %s", async (_label, options) => {
+		const { controller, session, runTern } = createContext(options);
 		expect(await controller.openBtwBranch("asked-at", turns)).toBe(false);
 		expect(session.writeBtwBranch).not.toHaveBeenCalled();
 		expect(runTern).not.toHaveBeenCalled();

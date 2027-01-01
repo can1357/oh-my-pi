@@ -19387,17 +19387,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async writeBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<{ file: string; id: string }> {
 		const tail = await this.#btwBranchTail(leafId, turns);
 		this.#assertIdleForSnapshot("branch /btw");
-		await this.sessionManager.ensureOnDisk();
-		await this.flushToDisk();
 		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
-			// A second manager on this file: opening claims nothing, and its first write goes to the branch.
-			const branch = await SessionManager.open(
-				this.sessionManager.getSessionFile()!,
-				this.sessionManager.getSessionDir(),
-				undefined,
-				{ suppressBreadcrumb: true, throwIfMissing: true },
-			);
+			const branch = this.sessionManager.cloneCurrentSession();
 			const file = branch.createBranchedSession(this.#resolveCutLeaf(leafId), {
 				trigger: "btw",
 				copyArtifacts: true,
@@ -19426,13 +19418,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A /btw topic's answered turns as the messages its branch ends with; throws when it cannot be branched. */
 	async #btwBranchTail(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<Message[]> {
 		if (!this.sessionManager.getSessionFile()) {
-			throw new Error("Cannot branch /btw: session is not persisted");
+			throw new Error("session is not persisted");
 		}
 		if (!this.sessionManager.getEntry(leafId)) {
-			throw new Error("Cannot branch /btw: this session lacks the message it was asked at");
+			throw new Error("this session lacks the message it was asked at");
 		}
 		const model = this.model;
-		if (!model) throw new Error("Cannot branch /btw: no model is selected");
+		if (!model) throw new Error("no model is selected");
 
 		const tail: Message[] = [];
 		for (const turn of turns) {

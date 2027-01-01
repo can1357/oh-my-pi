@@ -495,7 +495,8 @@ export class BtwController {
 			return this.#hint("/btw branch cancelled");
 		}
 		if (this.ctx.session.isBusyForSnapshot) {
-			return (await this.#branchTurnSettled(record.id)) && (await this.handleBranch(record));
+			const settled = await this.#branchOnceSettled(record);
+			return settled !== undefined && (await this.handleBranch(settled));
 		}
 		this.#branchInFlight = true;
 		try {
@@ -509,20 +510,26 @@ export class BtwController {
 		}
 	}
 
-	/** Queues a branch until main settles; false when it was called off or the session moved on meanwhile. */
-	async #branchTurnSettled(recordId: string): Promise<boolean> {
-		const queued = { recordId };
+	/**
+	 * Queues a branch until main settles, and resolves with the topic to branch: a follow-up asked meanwhile
+	 * belongs to it, so its answer is waited for too. Undefined when it was called off or the session moved on.
+	 */
+	async #branchOnceSettled(record: BtwHistoryRecord): Promise<BtwHistoryRecord | undefined> {
+		const latest = () => this.#requestFor(record.id)?.record ?? record;
+		// An earlier card of the topic branches it as of that card.
+		const current = isBehind(record, latest()) ? () => record : latest;
+		const queued = { recordId: record.id };
 		this.#queuedBranch = queued;
 		this.ctx.showStatus("/btw will branch when this turn ends · branch again to cancel", feedback.hint);
 		const { session } = this.ctx;
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		while (!(await sessionWentQuiet(this.ctx, session)) || session.isBusyForSnapshot) {
-			if (this.#queuedBranch !== queued) return false;
+		while (!(await sessionWentQuiet(this.ctx, session)) || session.isBusyForSnapshot || isRunning(current())) {
+			if (this.#queuedBranch !== queued) return undefined;
 			await Bun.sleep(50);
 		}
-		if (this.#queuedBranch !== queued) return false;
+		if (this.#queuedBranch !== queued) return undefined;
 		this.#queuedBranch = undefined;
-		return this.ctx.sessionManager.getSessionId() === sessionId;
+		return this.ctx.sessionManager.getSessionId() === sessionId ? current() : undefined;
 	}
 
 	handleEscape(): boolean {

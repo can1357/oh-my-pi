@@ -742,6 +742,49 @@ describe("BtwController", () => {
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
 	});
 
+	it("includes a follow-up asked while the branch waits, once it is answered", async () => {
+		await withManager(async manager => {
+			const state = { busy: true };
+			const followUp = Promise.withResolvers<TurnResult>();
+			const turn = answering();
+			const waitForIdle = vi.fn(async () => {});
+			const session = fakeSession(turn, {
+				waitForIdle,
+				waitForAdmittedSubmissions: async () => {},
+				waitForRunEnd: async () => {},
+				queuedMessageCount: 0,
+			});
+			Object.defineProperty(session, "isBusyForSnapshot", { get: () => state.busy });
+			const ctx = Object.assign(makeCtx(session), {
+				waitForSubmissionDispatches: async () => {},
+				hasPendingSubmission: () => false,
+			});
+			ctx.sessionManager = manager;
+			const leafId = manager.appendMessage({ role: "user", content: "Main task", timestamp: 1 });
+			await manager.ensureOnDisk();
+			const controller = track(new BtwController(ctx));
+			await controller.start("Question?");
+			await drain();
+			await controller.flush();
+			const [topic] = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
+
+			const branching = controller.handleBranch(topic!);
+			turn.mockImplementation(() => followUp.promise);
+			expect(await controller.startFollowUp(topic!.id, "And then?")).toBe(true);
+			state.busy = false;
+			const checks = waitForIdle.mock.calls.length;
+			await vi.waitFor(() => expect(waitForIdle.mock.calls.length).toBeGreaterThan(checks + 1));
+			expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+
+			followUp.resolve(reply("Later answer"));
+			expect(await branching).toBe(true);
+			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, [
+				expect.objectContaining({ question: "Question?" }),
+				expect.objectContaining({ question: "And then?", answer: "Later answer" }),
+			]);
+		});
+	});
+
 	it("branches where the question was asked after the main session moved on", async () => {
 		const { ctx, controller } = await ask();
 		ctx.setTestLeafId("leaf-2");

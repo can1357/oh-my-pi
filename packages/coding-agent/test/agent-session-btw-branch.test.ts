@@ -292,7 +292,7 @@ it("leaves out work that lands while a branch hook is pending", async () => {
 
 it.each([
 	["the loaded session lacks the message it was asked at", {}, "another-session's-entry", "lacks the message"],
-	["the session is in-memory", { inMemory: true }, undefined, "Cannot branch /btw: session is not persisted"],
+	["the session is in-memory", { inMemory: true }, undefined, "session is not persisted"],
 ] as const)("refuses when %s", async (_label, options, leafId, error) => {
 	const { session, originalFile } = await btwSession(options);
 	await expect(branch(session, undefined, leafId)).rejects.toThrow(error);

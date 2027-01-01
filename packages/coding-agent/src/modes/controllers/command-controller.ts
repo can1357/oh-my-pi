@@ -21,7 +21,7 @@ import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, ptree, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
@@ -194,15 +194,8 @@ interface ForkTerminalDependencies {
 /** Runs the `tern` CLI; resolves with why it failed, undefined once it succeeded. */
 async function runTern(command: string[]): Promise<string | undefined> {
 	try {
-		const child = Bun.spawn(command, {
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "pipe",
-			timeout: TERN_FORK_TIMEOUT_MS,
-			windowsHide: true,
-		});
-		const [stderr, exitCode] = await Promise.all([child.stderr.text(), child.exited]);
-		return exitCode === 0 ? undefined : stderr.trim() || "no answer";
+		const result = await ptree.exec(command, { timeout: TERN_FORK_TIMEOUT_MS, allowNonZero: true });
+		return result.ok ? undefined : result.stderr.trim() || `tern exited with status ${result.exitCode}`;
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
 	}
@@ -1840,14 +1833,14 @@ export class CommandController {
 	/**
 	 * Opens a /btw branch in a Tern block beside this one, as bare `/fork` does, leaving this session where it
 	 * is. Tern's own `fork` request copies the session as it stands, so this writes the branch and has Tern run
-	 * it. False outside Tern.
+	 * it. False outside Tern, or when that command would expose an API key given at startup.
 	 */
 	async openBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<boolean> {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
 		const tern = resolveTernPane(environment);
-		const ternExe = environment.TERN_EXE;
-		if (!tern || !ternExe) return false;
+		const ternExe = environment.TERN_EXE?.trim();
+		if (!tern || !ternExe || hasForkApiKeyOverride(dependencies.argv())) return false;
 		const branch = await this.ctx.session.writeBtwBranch(leafId, turns);
 		const cwd = this.ctx.sessionManager.getCwd();
 		const launch = buildResumeArgv(branch.file, cwd, { launchArgs: dependencies.argv(), report: true });
