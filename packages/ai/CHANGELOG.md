@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops plan, vibe, prewalk or continuation instructions that were never saved ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
 
 ## [19.9.1] - 2026-12-30
