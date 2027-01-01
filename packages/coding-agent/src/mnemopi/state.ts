@@ -1091,31 +1091,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 	}
 
-	/**
-	 * Release the per-session resources. Defaults to running a lighter
-	 * {@link consolidate} pass before closing handles: it retains the current
-	 * transcript only when auto-retention is enabled and flushes in-flight
-	 * extractions, but skips the bank sleep so normal session
-	 * shutdown returns promptly. Full age-gated
-	 * promotion of eligible working memory is still requested by the explicit
-	 * `/memory enqueue` and backend enqueue paths. Callers that are about to
-	 * delete the DB files — e.g. `mnemopiBackend.clear` — pass
-	 * `{ consolidate: false }` to skip the retain/flush pass, since spending
-	 * tokens on memories that will be wiped on the next line is wasted work
-	 * (PR #2327 review). Cwd rebinding passes `{ retain: false }` to drain
-	 * existing extractions without capturing a transcript after its cwd changed.
-	 *
-	 * `timeoutMs` caps both SQLite lock waits on the store worker during final
-	 * retention and the consolidation drain (the user-visible `/quit`,
-	 * `/exit`, and print paths pass this so disposal stays within their shutdown
-	 * budget). When the cap is hit, dispose returns immediately and detaches the
-	 * still-in-flight consolidate; the SQLite handles are closed in the
-	 * background once the consolidate settles so writes never race a closed handle,
-	 * and any pending embeddings are SIGKILL'd along with the embed worker
-	 * (a tolerable loss — working memory rows are durable; only the
-	 * episodic promotion / embedding for the LAST few turns is skipped,
-	 * and `maybeRetainOnAgentEnd` has already retained earlier turns).
-	 */
 	async #boundOwnedBusyTimeout(timeoutMs: number): Promise<void> {
 		// A SQLite lock wait holds the store worker for its full duration, delaying every
 		// later bank call there, the final close included. consolidate() flushes every owned
@@ -1130,6 +1105,29 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 	}
 
+	/**
+	 * Release the per-session resources. Defaults to running a lighter
+	 * {@link consolidate} pass before closing handles: it retains the current
+	 * transcript only when auto-retention is enabled and flushes in-flight
+	 * extractions, but skips the bank sleep so normal session
+	 * shutdown returns promptly. Full age-gated
+	 * promotion of eligible working memory is still requested by the explicit
+	 * `/memory enqueue` and backend enqueue paths. Callers that are about to
+	 * delete the DB files — e.g. `mnemopiBackend.clear` — pass
+	 * `{ consolidate: false }` to skip the retain/flush pass, since spending
+	 * tokens on memories that will be wiped on the next line is wasted work
+	 * (PR #2327 review). Cwd rebinding passes `{ retain: false }` to drain
+	 * existing extractions without capturing a transcript after its cwd changed.
+	 *
+	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs` as a
+	 * best-effort shutdown budget. `dispose` tries to set each owned bank's
+	 * SQLite busy timeout to `timeoutMs`. It uses the time left to wait for
+	 * consolidation. If `dispose` stops waiting early, it returns and tries to
+	 * close the banks once consolidation settles. If the process exits
+	 * during consolidation, it can lose the final transcript write and any
+	 * fact extraction still running. The timeout itself leaves intact the
+	 * turns `maybeRetainOnAgentEnd` already saved.
+	 */
 	async dispose(options: { consolidate?: boolean; timeoutMs?: number; retain?: boolean } = {}): Promise<void> {
 		this.#recallGeneration++;
 		this.unsubscribe?.();
@@ -1171,10 +1169,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					timeoutMs,
 				});
 				// Defer close until the in-flight consolidate settles so SQLite
-				// writes don't race a closed handle. The process is on the way
-				// to `postmortem.quit(0)`; if it exits first, the OS reclaims
-				// the handles (and a still-pending embed() goes down with the
-				// embed worker the caller is about to SIGKILL).
+				// writes don't race a closed handle.
 				void consolidatePromise.finally(closeOwned);
 				return;
 			}
