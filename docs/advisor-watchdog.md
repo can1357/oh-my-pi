@@ -106,7 +106,7 @@ Slash commands:
 | `/advisor status`    | Show each advisor's runtime state, model, context usage, token usage, and cost.                                                       |
 | `/advisor dump`      | In the TUI, copy the compact transcript (all active advisors when a roster is present) to the clipboard; other hosts return the text. |
 | `/advisor dump raw`  | Copy/return the full dump, including system prompt, tools, thinking, and calls.                                                       |
-| `/advisor configure` | Open the interactive TUI editor for project- or user-level `WATCHDOG.yml`. Non-TUI command hosts report that the editor is TUI-only.  |
+| `/advisor configure` | Open the editor for project- or user-level `WATCHDOG.yml`. Its Advisors switch is the same session switch as `/advisor on` and `/advisor off`; each advisor's own Enabled switch is saved in the file. Non-TUI hosts report that the editor is TUI-only. |
 
 To pick up changes made outside the editor, run `/advisor off` then `/advisor on`. Enabling reloads the `WATCHDOG.yml` roster and its imported instruction files from disk.
 

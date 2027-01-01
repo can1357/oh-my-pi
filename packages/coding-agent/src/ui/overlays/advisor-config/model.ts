@@ -65,6 +65,13 @@ export interface AdvisorConfigDeps {
 	readonly syncBacklog?: AdvisorSyncBacklog;
 	/** The advisor-role model a seeded or unset advisor uses (`provider/id`). */
 	readonly defaultModelLabel?: string;
+	/**
+	 * The session switch `/advisor on` and `/advisor off` flip. Absent in hosts
+	 * that only edit `WATCHDOG.yml`.
+	 */
+	readonly sessionEnabled?: Accessor<boolean>;
+	/** Flip that switch for this session. `false` means no advisor model resolved. */
+	setSessionEnabled?(enabled: boolean): boolean;
 }
 
 /** Characters of an instructions preview line. */

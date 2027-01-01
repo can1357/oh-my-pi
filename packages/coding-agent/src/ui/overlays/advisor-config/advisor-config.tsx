@@ -107,6 +107,8 @@ const MODEL_COLUMNS = [
 
 const ADVISOR_LEAD = "An advisor watches the session and leaves notes; set its model, tools and instructions here.";
 const SHARED_LEAD = "Instructions every advisor gets before its own.";
+const SESSION_HINT =
+	"The /advisor on and /advisor off switch for this session. It starts every advisor whose own switch is on, and stops all of them when off. It is not saved in WATCHDOG.yml.";
 
 /** What the overlay shows; every screen but the roster edits advisor `index` (-1: the shared instructions). */
 type Screen =
@@ -259,12 +261,25 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 
 	// ─── Lists ──────────────────────────────────────────────────────────────
 
+	const sessionKnown = deps.sessionEnabled !== undefined && deps.setSessionEnabled !== undefined;
+
 	const rosterItems = (): Item[] => {
-		const items: Item[] = advisors().map((advisor, index) => ({
-			value: `advisor:${index}`,
-			label: `${advisor.enabled === false ? "○" : "●"} ${advisor.name || "(unnamed)"}`,
-			description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · review ${advisor.reviewMode ?? "turn"}/${advisor.reviewInterval ?? 1}`,
-		}));
+		const items: Item[] = [];
+		if (sessionKnown) {
+			const on = deps.sessionEnabled?.() === true;
+			items.push({
+				value: "session",
+				label: `${on ? "●" : "○"} Advisors`,
+				description: on ? "on for this session" : "off for this session",
+			});
+		}
+		items.push(
+			...advisors().map((advisor, index) => ({
+				value: `advisor:${index}`,
+				label: `${advisor.enabled === false ? "○" : "●"} ${advisor.name || "(unnamed)"}`,
+				description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · review ${advisor.reviewMode ?? "turn"}/${advisor.reviewInterval ?? 1}`,
+			})),
+		);
 		items.push(
 			{ value: "add", label: "+ Add advisor" },
 			{ value: "shared", label: "Shared instructions", description: previewLineOrNone(doc().instructions) },
@@ -278,7 +293,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const detailItems = (advisor: AdvisorConfig): Item[] => {
 		const items: Item[] = [
 			{ value: "name", label: "Name", description: advisor.name },
-			{ value: "toggleEnabled", label: "Enabled", description: advisor.enabled === false ? "○ off" : "● on" },
+			{
+				value: "toggleEnabled",
+				label: "Enabled",
+				description: advisor.enabled === false ? "○ off (saved)" : "● on (saved)",
+			},
 			{ value: "model", label: "Model", description: modelLabel(advisor) },
 			{ value: "reviewMode", label: "Review mode", description: advisor.reviewMode ?? "turn" },
 			{ value: "reviewInterval", label: "Review interval", description: String(advisor.reviewInterval ?? 1) },
@@ -461,6 +480,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "shared":
 				showInstructionsEditor(-1);
 				return;
+			case "session": {
+				const enable = deps.sessionEnabled?.() !== true;
+				const active = deps.setSessionEnabled?.(enable) ?? false;
+				if (enable && !active) {
+					cb.notify("Advisors are on for this session, but no model is assigned to the 'advisor' role.");
+				}
+				showList();
+				return;
+			}
 			case "scope": {
 				if (untrack(dirty)) {
 					cb.notify('Unsaved changes — "Save & apply" or Close before switching scope.');
@@ -887,7 +915,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					else cb.close();
 					return;
 				}
-				if (event.act === "save" || event.act === "add" || event.act === "scope") {
+				if (event.act === "save" || event.act === "add" || event.act === "scope" || event.act === "session") {
 					runListSelect(event.act);
 					return;
 				}
@@ -896,9 +924,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return;
 			}
 			case "change": {
+				const value = event.value;
+				if (event.item === "session" && typeof value === "boolean") {
+					if (value !== (deps.sessionEnabled?.() === true)) runListSelect("session");
+					return;
+				}
 				const advisor = index < 0 ? undefined : untrack(advisors)[index];
 				if (!advisor || !("item" in event)) return;
-				const value = event.value;
 				if (event.item === "toggleEnabled" && typeof value === "boolean") {
 					if (value !== (advisor.enabled !== false)) detailSelect(index, "toggleEnabled");
 					return;
@@ -1025,6 +1057,20 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const index = pageIndex();
 		const advisor = index < 0 ? undefined : advisors()[index];
 		const out: TspPrefsProps["sections"][number][] = [];
+		if (sessionKnown) {
+			out.push({
+				id: "session",
+				title: "This session",
+				rows: [
+					{
+						id: "session",
+						label: "Advisors",
+						hint: SESSION_HINT,
+						control: { k: "switch", on: deps.sessionEnabled?.() === true },
+					},
+				],
+			});
+		}
 		if (current.warnings?.length) {
 			out.push({
 				id: "warnings",
@@ -1043,7 +1089,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				{
 					id: "toggleEnabled",
 					label: "Enabled",
-					hint: "Run this advisor alongside the session.",
+					hint: "Saved in WATCHDOG.yml. This advisor runs only while Advisors is on for this session.",
 					control: { k: "switch", on: advisor.enabled !== false },
 				},
 				{ id: "name", label: "Name", control: { k: "text", value: advisor.name } },
@@ -1197,15 +1243,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			return lines;
 		}
 		const help =
-			value === "add"
-				? "Create a new advisor entry, then edit its model, tools, and instructions."
-				: value === "scope"
-					? `Switch between the project and user WATCHDOG.yml. Currently editing the ${scope()}-level file.`
-					: value === "save"
-						? "Write this scope's WATCHDOG.yml and reload the live advisors without a restart."
-						: value === "close"
-							? "Close the editor. Unsaved changes are discarded."
-							: "";
+			value === "session"
+				? SESSION_HINT
+				: value === "add"
+					? "Create a new advisor entry, then edit its model, tools, and instructions."
+					: value === "scope"
+						? `Switch between the project and user WATCHDOG.yml. Currently editing the ${scope()}-level file.`
+						: value === "save"
+							? "Write this scope's WATCHDOG.yml and reload the live advisors without a restart."
+							: value === "close"
+								? "Close the editor. Unsaved changes are discarded."
+								: "";
 		lines.push({ text: help, style: "muted", wrap: true });
 		return lines;
 	};
@@ -1292,7 +1340,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const esc = bindingGlyph("tui.select.cancel", "escape");
 		switch (current.k) {
 			case "list":
-				return `${selectNavGlyphs()} move · ${ok} / click select · scroll preview on the right · ${esc} close`;
+				return `${selectNavGlyphs()} move · ${ok} / click select · Advisors toggles this session · ${esc} close`;
 			case "detail":
 				return `Editing "${advisors()[current.index]?.name ?? ""}" · ${ok} / click edit field · ${esc} back`;
 			case "name":

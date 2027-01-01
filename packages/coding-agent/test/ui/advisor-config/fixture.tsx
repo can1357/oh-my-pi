@@ -130,6 +130,7 @@ export function buildAdvisorConfig(
 	caseName: string,
 	theme: string,
 	effects?: Partial<AdvisorConfigCallbacks>,
+	depsOverride?: Partial<AdvisorConfigDeps>,
 ): AdvisorFixture {
 	const options = CASES[caseName];
 	if (!options) throw new Error(`unknown case ${caseName}`);
@@ -164,6 +165,7 @@ export function buildAdvisorConfig(
 		syncBacklog: "3",
 		defaultModelLabel: "anthropic/claude-haiku",
 		...options.deps,
+		...depsOverride,
 	};
 	const callbacks: AdvisorConfigCallbacks = {
 		loadDoc: async () => userDoc(),

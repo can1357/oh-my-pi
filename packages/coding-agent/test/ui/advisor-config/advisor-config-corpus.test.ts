@@ -15,6 +15,47 @@ import { buildAdvisorConfig } from "./fixture";
 
 const HEIGHT = 40;
 
+test("the session switch starts and stops advisors without changing a saved advisor", async () => {
+	await using ui = await nativeShell();
+	let enabled = true;
+	const calls: boolean[] = [];
+	const { root } = buildAdvisorConfig(
+		"native-prefs",
+		"dark",
+		{},
+		{
+			sessionEnabled: () => enabled,
+			setSessionEnabled: next => {
+				enabled = next;
+				calls.push(next);
+				return next;
+			},
+		},
+	);
+	ui.shell.overlays.show(() => fullscreenMenuView("advisor-config", root));
+	const id = ui.node("prefs").id;
+	const row = (item: string) => {
+		const sections = ui.tree(id).p.sections as {
+			rows: { id: string; control: { k: string; on?: boolean } }[];
+		}[];
+		return sections.flatMap(section => section.rows).find(entry => entry.id === item);
+	};
+	expect(row("session")?.control).toEqual({ k: "switch", on: true });
+	ui.send({ ev: "change", sf: ui.sf, id, item: "session", value: false });
+	expect(calls).toEqual([false]);
+	expect(row("session")?.control).toEqual({ k: "switch", on: false });
+	ui.send({ ev: "change", sf: ui.sf, id, item: "session", value: false });
+	expect(calls).toEqual([false]);
+	expect(row("toggleEnabled")?.control).toEqual({ k: "switch", on: true });
+	ui.send({ ev: "change", sf: ui.sf, id, item: "toggleEnabled", value: false });
+	expect(row("toggleEnabled")?.control).toEqual({ k: "switch", on: false });
+	expect(calls).toEqual([false]);
+	ui.send({ ev: "change", sf: ui.sf, id, item: "session", value: true });
+	expect(calls).toEqual([false, true]);
+	expect(row("session")?.control).toEqual({ k: "switch", on: true });
+	expect(row("toggleEnabled")?.control).toEqual({ k: "switch", on: false });
+});
+
 test("prefs actions under the advisor sheet open, edit and save shared instructions", async () => {
 	await using ui = await nativeShell();
 	let saved: string | undefined;
