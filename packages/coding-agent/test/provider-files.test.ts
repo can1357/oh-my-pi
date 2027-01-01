@@ -22,6 +22,10 @@ import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-b
 import { createOpenAIFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-openai";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
+import { withEnv } from "./helpers/Ucodingagen4";
+
+withOfficialAnthropicEndpoint();
 
 interface RecordedRequest {
 	readonly url: string;
@@ -258,6 +262,26 @@ describe("provider-native file clients", () => {
 			url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
 			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" } },
 		});
+	});
+
+	test.each(["https://api.anthropic.com/v1", "https://api.anthropic.com:443", "https://api.anthropic.com:443/v1"])(
+		"uploads for Anthropic models configured with %s",
+		async baseUrl => {
+			const wire = scriptedFetch([
+				Response.json({ id: "file_1", mime_type: "image/png", size_bytes: 4, expires_at: null }),
+			]);
+			const client = createAnthropicFileClient({ ...anthropicModel, baseUrl }, "secret", wire.fetch);
+			const handle = await client?.upload({ bytes: new Uint8Array([1, 2, 3, 4]), mimeType: "image/png" });
+			expect(handle?.id).toBe("file_1");
+			expect(wire.requests.map(request => request.url)).toEqual(["https://api.anthropic.com/v1/files"]);
+		},
+	);
+
+	test.each([
+		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://anthropic-proxy.example.test" }],
+		["Foundry", { CLAUDE_CODE_USE_FOUNDRY: "1", FOUNDRY_BASE_URL: "https://foundry.example.test/anthropic" }],
+	])("keeps images off Anthropic's Files API when %s sends requests to a gateway", async (_label, env) => {
+		await withEnv(env, () => expect(createAnthropicFileClient(anthropicModel, "secret")).toBeNull());
 	});
 
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {

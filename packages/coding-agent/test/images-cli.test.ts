@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/images-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 let root: string;
 let requests: Array<{ pathname: string; body: unknown }>;
@@ -309,6 +310,38 @@ describe("images purge", () => {
 		expect(JSON.parse(output())).toEqual(result);
 		expect(output()).not.toContain(credential);
 		expect(stderr).toEqual([]);
+	});
+
+	test("--apply deletes Anthropic files while a gateway serves Messages requests", async () => {
+		const credential = "sk-ant-api03-purge";
+		const cache = new ProviderFileCache(providerFileCachePath(), { saveDebounceMs: 60_000 });
+		cache.set("anthropic", credential, "b".repeat(64), {
+			provider: "anthropic",
+			id: "file_1",
+			mimeType: "image/png",
+			bytes: 321,
+			delete: { method: "DELETE", url: "https://api.anthropic.com/v1/files/file_1" },
+		});
+		cache.save();
+		routes.set("/purge", () => purgeResponse());
+		const deleted: string[] = [];
+		const providerFetch: FetchImpl = async (input, init) => {
+			deleted.push(`${init?.method} ${String(input)}`);
+			return Response.json({ id: "file_1", type: "file_deleted" });
+		};
+		const openAuthStorage = async () => {
+			const storage = await AuthStorage.create(":memory:");
+			storage.keys.setRuntime("anthropic", credential);
+			return storage;
+		};
+
+		const result = await withEnv({ ANTHROPIC_BASE_URL: "https://anthropic-proxy.example.test" }, () =>
+			run("purge", { apply: true, all: true }, dependencies({ openAuthStorage, fetch: providerFetch })),
+		);
+
+		expect(result).toMatchObject({ providerFiles: { selected: 1, deleted: 1, skippedAuth: 0 } });
+		expect(deleted).toEqual(["DELETE https://api.anthropic.com/v1/files/file_1"]);
+		expect(providerFileEntries()).toBe(0);
 	});
 
 	test("keeps provider-file metadata and fails safely when the matching credential is unavailable", async () => {

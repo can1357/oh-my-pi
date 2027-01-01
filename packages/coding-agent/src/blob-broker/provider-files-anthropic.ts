@@ -1,10 +1,12 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { resolveDirectAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
-const ANTHROPIC_FILES_URL = "https://api.anthropic.com/v1/files";
+const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
+const ANTHROPIC_FILES_URL = `${ANTHROPIC_API_ORIGIN}/v1/files`;
 const ANTHROPIC_FILES_BETA = "files-api-2025-04-14";
 
 interface AnthropicFileMetadata {
@@ -12,24 +14,6 @@ interface AnthropicFileMetadata {
 	mime_type: string;
 	size_bytes: number;
 	expires_at?: string | null;
-}
-
-function isOfficialAnthropicBaseUrl(baseUrl: string): boolean {
-	try {
-		const url = new URL(baseUrl);
-		return (
-			url.protocol === "https:" &&
-			url.hostname === "api.anthropic.com" &&
-			url.port === "" &&
-			(url.pathname === "" || url.pathname === "/") &&
-			url.search === "" &&
-			url.hash === "" &&
-			url.username === "" &&
-			url.password === ""
-		);
-	} catch {
-		return false;
-	}
 }
 
 function authHeaders(credential: string): Readonly<Record<string, string>> {
@@ -87,8 +71,8 @@ function uploadedFile(request: ProviderFileUploadRequest): File {
 }
 
 /**
- * Create a native Anthropic Files API client for an official Anthropic Messages model.
- * Unsupported providers, APIs, and non-Anthropic endpoints return `null` without making a request.
+ * Create a native Anthropic Files API client for a model whose Messages requests reach the official API, the only
+ * endpoint that can read the uploaded files. Other providers, APIs, and gateways return `null` without a request.
  */
 export function createAnthropicFileClient(
 	model: Model,
@@ -98,10 +82,18 @@ export function createAnthropicFileClient(
 	if (
 		model.provider !== "anthropic" ||
 		model.api !== "anthropic-messages" ||
-		!isOfficialAnthropicBaseUrl(model.baseUrl)
+		URL.parse(resolveDirectAnthropicBaseUrl(model))?.origin !== ANTHROPIC_API_ORIGIN
 	) {
 		return null;
 	}
+	return anthropicFilesClient(credential, fetchImpl);
+}
+
+/**
+ * Files API client for `credential`. It always talks to the official API, so files uploaded earlier can be deleted
+ * whatever route Messages requests take now.
+ */
+export function anthropicFilesClient(credential: string, fetchImpl: FetchImpl = globalThis.fetch): ProviderFileClient {
 	if (credential.length === 0) throw new Error("Anthropic Files API credential is required");
 
 	return {

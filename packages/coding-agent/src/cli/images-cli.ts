@@ -20,7 +20,7 @@ import {
 	type ProviderFileClient,
 	type ProviderFileProvider,
 } from "../blob-broker/provider-file-types";
-import { createAnthropicFileClient } from "../blob-broker/provider-files-anthropic";
+import { anthropicFilesClient } from "../blob-broker/provider-files-anthropic";
 import { createGeminiProviderFileClient } from "../blob-broker/provider-files-gemini";
 import { createOpenAIFileClient } from "../blob-broker/provider-files-openai";
 import {
@@ -226,12 +226,8 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 		return storage;
 	},
 	createProviderFileClient: (provider, credential, fetchImpl) => {
-		const create =
-			provider === "openai"
-				? createOpenAIFileClient
-				: provider === "anthropic"
-					? createAnthropicFileClient
-					: createGeminiProviderFileClient;
+		if (provider === "anthropic") return anthropicFilesClient(credential, fetchImpl);
+		const create = provider === "openai" ? createOpenAIFileClient : createGeminiProviderFileClient;
 		for (const model of getBundledModels(provider)) {
 			const client = create(model, credential, fetchImpl);
 			if (client) return client;
