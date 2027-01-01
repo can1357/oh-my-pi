@@ -9,8 +9,8 @@ import * as path from "node:path";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_DEFAULT_IDLE_MS } from "@oh-my-pi/pi-coding-agent/mcp/client";
-import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { buildServerSpec, MCP_DEFAULT_IDLE_MS } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { MCP_MODULE_KIND, MCP_RESOLVE_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -154,6 +154,24 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		for (const unit of units) harness.track(...unit.pids);
 		return units;
 	}
+
+	it(
+		"rejects malformed stdio identityEnv values at the daemon boundary",
+		async () => {
+			const client = await daemonClient();
+			harness.track(client.welcome.daemon.pid);
+			const spec = buildServerSpec(CONFIGS[LEGACY], harness.dir);
+			for (const identityEnv of ["MCP_FILTER", [1], ["MCP_FILTER=value"]]) {
+				await expect(client.call(MCP_MODULE_KIND, MCP_RESOLVE_METHOD, { ...spec, identityEnv })).rejects.toThrow(
+					/invalid mcp server spec:.*identityEnv/s,
+				);
+			}
+			await expect(
+				client.call(MCP_MODULE_KIND, MCP_RESOLVE_METHOD, { ...spec, identityEnv: ["MCP_FILTER"] }),
+			).resolves.toEqual({ era: "legacy" });
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
 
 	it(
 		"lists a manager's servers as leased mcp units carrying the server pids",

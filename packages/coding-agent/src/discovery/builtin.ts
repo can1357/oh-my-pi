@@ -45,6 +45,7 @@ import {
 	isUserConfigRoot,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpIdentityEnv,
 	parseMcpPlatforms,
 	parseRequestIdFormat,
 	SOURCE_PATHS,
@@ -212,6 +213,11 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				);
 			}
 
+			const identityEnv = parseMcpIdentityEnv(serverConfig.identityEnv);
+			if (identityEnv === undefined && serverConfig.identityEnv != null) {
+				logger.warn(`MCP server "${serverName}": invalid identityEnv, ignoring`);
+			}
+
 			result.push({
 				name: serverName,
 				enabled,
@@ -219,6 +225,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				requestIdFormat,
 				instructions,
 				platforms,
+				...(identityEnv !== undefined && { identityEnv }),
 				command: serverConfig.command as string | undefined,
 				args: serverConfig.args as string[] | undefined,
 				env: serverConfig.env as Record<string, string> | undefined,

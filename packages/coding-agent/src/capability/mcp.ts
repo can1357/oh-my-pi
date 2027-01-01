@@ -5,6 +5,7 @@
  * All providers translate their native format to this shape.
  */
 
+import { mcpIdentityEnvNames } from "../mcp/identity-env";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
@@ -31,6 +32,8 @@ export interface MCPServer {
 	args?: string[];
 	/** Environment variables */
 	env?: Record<string, string>;
+	/** Inherited variable names whose values distinguish stdio processes and cached catalogs. */
+	identityEnv?: string[];
 	/**
 	 * `literal`: env values are opaque plugin package data (Agent Plugins
 	 * §§4.1/9.2) — exempt from env-name lookup and `!command` resolution.
@@ -99,6 +102,7 @@ export function isSameMCPConnection(left: MCPServer, right: MCPServer): boolean 
 			left.command === right.command &&
 			Bun.deepEquals(left.args, right.args) &&
 			Bun.deepEquals(left.env, right.env) &&
+			Bun.deepEquals(mcpIdentityEnvNames(left.identityEnv), mcpIdentityEnvNames(right.identityEnv)) &&
 			Bun.deepEquals(literalKeysOf(left), literalKeysOf(right)) &&
 			left.cwd === right.cwd
 		);

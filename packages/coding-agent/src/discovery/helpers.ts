@@ -11,6 +11,7 @@ import {
 	getProjectDir,
 	isEnoent,
 	isProjectTrusted,
+	isValidEnvName,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -95,6 +96,17 @@ export function parseBoolean(value: unknown): boolean | undefined {
 export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undefined {
 	if (value === "string" || value === "number") return value;
 	return undefined;
+}
+
+/** Parse names only; the effective values are read when the stdio spec is built. */
+export function parseMcpIdentityEnv(value: unknown): string[] | undefined {
+	if (
+		!Array.isArray(value) ||
+		!value.every((name): name is string => typeof name === "string" && isValidEnvName(name))
+	) {
+		return undefined;
+	}
+	return [...new Set(value)].sort();
 }
 
 /** `process.platform` values an MCP server's `platforms` list may name. */
