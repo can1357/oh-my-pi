@@ -672,6 +672,7 @@ export class SelectorController {
 			},
 			refresh: async () => {
 				const refreshed = await requestUsageReports(this.ctx.session);
+				if (refreshed) this.ctx.statusLine.updateUsageReports(refreshed);
 				return refreshed && dashboardData(refreshed);
 			},
 			terminalRows: () => size().rows,

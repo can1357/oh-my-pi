@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { cfgUsageRefreshInterval } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
@@ -8,8 +9,10 @@ import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-coding-agent/modes/v
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { AgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isUiNode } from "@oh-my-pi/pi-tui";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { composerFacts } from "../src/ui/status/composer-facts";
 import {
 	disposeStatusLines,
 	flushStatus,
@@ -61,7 +64,7 @@ function limit(provider: string, windowId: string, percent: number, resetsAt: nu
 		label: windowId,
 		scope: { provider, windowId, ...scope },
 		window: { id: windowId, label: windowId, resetsAt },
-		amount: { unit: "percent", usedFraction: percent / 100 },
+		amount: { unit: "percent" as const, usedFraction: percent / 100 },
 	};
 }
 
@@ -238,6 +241,33 @@ describe("status line usage refresh", () => {
 		},
 	);
 
+	it("applies an Ultra post-turn probe that starts after the dashboard report arrives", async () => {
+		const provider = "google-ai-ultra";
+		const report = (percent: number): UsageReport => ({
+			provider,
+			fetchedAt: Date.now(),
+			limits: [limit(provider, "monthly", percent, Date.now() + HOUR)],
+		});
+		let emit!: (event: { type: string }) => void;
+		const target = session(async (_signal, background) => (background ? [] : [report(80)]), provider, {
+			subscribe(listener: typeof emit) {
+				emit = listener;
+				return () => {};
+			},
+		});
+		const line = statusLine(target, USAGE_ONLY);
+		await refresh(line);
+		emit({ type: "turn_end" });
+		await flushStatus();
+		line.facts();
+		vi.advanceTimersByTime(500);
+		line.updateUsageReports([report(40)]);
+		expect(lineText(line)).toContain("40%");
+		vi.advanceTimersByTime(FETCH_DELAY_MS - 500);
+		await flushStatus();
+		expect(lineText(line)).toContain("80%");
+	});
+
 	it("backs off after the startup timeout when usage fetching hangs", async () => {
 		let calls = 0;
 		const line = statusLine(
@@ -262,6 +292,83 @@ describe("status line usage refresh", () => {
 		late.resolve([claudeReport(42)]);
 		await flushStatus();
 		expect(lineText(line, 120)).toContain("5h 42%");
+	});
+
+	it("keeps a manual quota through later incomplete background reads and accepts a new allowance", async () => {
+		const report = (percent: number): UsageReport => ({
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits: [limit("anthropic", "5h", percent, Date.now() + HOUR)],
+		});
+		let reports: unknown = null;
+		const line = statusLine(
+			session(async () => reports),
+			USAGE_ONLY,
+		);
+		line.facts();
+		line.updateUsageReports([report(42)]);
+		await refresh(line);
+		expect(lineText(line)).toContain("42%");
+		reports = [];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("42%");
+		reports = [{ ...report(90), provider: "other" }];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("42%");
+		reports = [report(60)];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("60%");
+		reports = [];
+		line.setSession(session(async () => reports, "openai-codex"));
+		await refresh(line);
+		expect(lineText(line)).not.toContain("60%");
+	});
+
+	it("shows a manually fetched quota in the native composer before background usage resolves", async () => {
+		const pending = Promise.withResolvers<unknown>();
+		const target = session(() => pending.promise);
+		const line = statusLine(target);
+		const report: UsageReport = {
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits: [
+				{
+					id: "anthropic:5h",
+					label: "5h",
+					scope: { provider: "anthropic", windowId: "5h" },
+					amount: { unit: "percent", usedFraction: 0.42 },
+				},
+			],
+		};
+		await refresh(line);
+		const mounted = createRoot(dispose => {
+			const { extras } = composerFacts({
+				settings: () => ({ preset: "default" }),
+				facts: line.facts,
+				items: () => ["usage"],
+			});
+			if (!isUiNode(extras)) throw new Error("Expected composer status facts");
+			const env = corpusEnvironment("dark");
+			return {
+				dispose,
+				text: () => JSON.stringify(describeTree(extras, env)),
+			};
+		});
+		try {
+			expect(mounted.text()).not.toContain("42%");
+			line.updateUsageReports([report]);
+			expect(mounted.text()).toContain("42%");
+			// An earlier empty background response must not hide the confirmed allowance.
+			pending.resolve([]);
+			await flushStatus();
+			expect(mounted.text()).toContain("42%");
+			line.updateUsageReports([
+				{ ...report, limits: [{ ...report.limits[0]!, amount: { unit: "percent", usedFraction: 0.6 } }] },
+			]);
+			expect(mounted.text()).toContain("60%");
+		} finally {
+			mounted.dispose();
+		}
 	});
 
 	it("shows Claude's banked count, current availability, and expiry in the usage segment", async () => {
