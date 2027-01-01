@@ -116,6 +116,108 @@ async function runCodexWebSocketEvent(event: Json) {
 	return runCodex(createCodexTestModel(), createCodexTestContext(), options);
 }
 
+describe("openai-codex idle websocket retention", () => {
+	/** Settles `turn` under fake timers. */
+	const run = async <T>(turn: Promise<T>): Promise<T> => {
+		let settled = false;
+		void turn.finally(() => {
+			settled = true;
+		});
+		for (let step = 0; step < 1000 && !settled; step++) {
+			vi.advanceTimersByTime(1);
+			const tick = Promise.withResolvers<void>();
+			setImmediate(tick.resolve);
+			await tick.promise;
+		}
+		return turn;
+	};
+
+	it("lets a side request outlive the idle limit, then closes its socket", async () => {
+		vi.useFakeTimers();
+		try {
+			const sent = Promise.withResolvers<void>();
+			const ws = installScriptedWebSocket(() => sent.resolve());
+			using options = wsSession("slow-session", {
+				cursorRole: "fork",
+				parentSessionId: "main-session",
+				streamFirstEventTimeoutMs: 3_600_000,
+				streamIdleTimeoutMs: 3_600_000,
+			});
+			const turn = runCodex(createCodexTestModel(), createCodexTestContext(), options);
+			await run(sent.promise);
+			vi.advanceTimersByTime(600_000);
+			expect(ws.sockets[0]!.readyState).toBe(MockWebSocket.OPEN);
+			replyWithAnswer(ws.sockets[0]!, {}, 0);
+			expect((await run(turn)).stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(1);
+			vi.advanceTimersByTime(600_000);
+			expect(ws.sockets[0]!.readyState).toBe(MockWebSocket.CLOSED);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		["side", { cursorRole: "fork", parentSessionId: "main-session" }, MockWebSocket.CLOSED],
+		["main", { cursorRole: "main" }, MockWebSocket.OPEN],
+	] as const)(
+		"keeps no transcript for an idle %s conversation and bounds side sockets",
+		async (_kind, role, state) => {
+			vi.useFakeTimers();
+			try {
+				const ws = installScriptedWebSocket(replyWithAnswer);
+				using options = wsSession("idle-session", role);
+				const model = createCodexTestModel();
+				const first = createCodexTestContext("Unmistakable question");
+				const reply = await run(runCodex(model, first, options));
+				const question = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+				const messages = [...first.messages, reply, question("More")];
+				const second = await run(runCodex(model, { ...first, messages }, options));
+				expect(ws.sockets).toHaveLength(1);
+				expect(ws.requests[1]?.previous_response_id).toBe(reply.responseId!);
+				expect(Bun.inspect(options.providerSessionState, { depth: 20 })).not.toContain("Unmistakable question");
+
+				vi.advanceTimersByTime(600_000);
+				expect(ws.sockets[0]!.readyState).toBe(state);
+				if (state !== MockWebSocket.CLOSED) return;
+				// The next turn reconnects and replays in full: the anchor died with the socket.
+				await run(runCodex(model, { ...first, messages: [...messages, second, question("Again")] }, options));
+				expect(ws.sockets).toHaveLength(2);
+				expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+});
+
+it("replays in full after a Codex response cut off by the output limit", async () => {
+	const ws = installScriptedWebSocket((socket, request, index) => {
+		if (index > 0) return replyWithAnswer(socket, request, index);
+		const item = message("msg_cut", "completed", [{ type: "output_text", text: "Cut off", annotations: [] }]);
+		socket.sendJson(itemAdded({ ...item, status: "in_progress", content: [] }, 0));
+		socket.sendJson(itemDone(item, 0));
+		socket.sendJson({
+			type: "response.incomplete",
+			response: {
+				id: "resp_cut",
+				status: "incomplete",
+				incomplete_details: { reason: "max_output_tokens" },
+				usage: DEFAULT_USAGE,
+			},
+		});
+	});
+	using options = wsSession("incomplete-session");
+	const model = createCodexTestModel();
+	const context = createCodexTestContext();
+	const cut = await runCodex(model, context, options);
+	expect(cut.stopReason).toBe("length");
+	const messages = [...context.messages, cut, { role: "user" as const, content: "Go on", timestamp: 1 }];
+	await runCodex(model, { ...context, messages }, options);
+	expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+	expect(JSON.stringify(ws.requests[1]?.input)).toContain("Cut off");
+});
+
 /** `onConnect` hook: the handshake errors and closes before opening. */
 function failOnConnect(socket: MockWebSocket): false {
 	setTimeout(() => {

@@ -11,13 +11,21 @@
  * `/usage reset`, `/jobs kill`, `/session delete`) still require returning to main.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as shareExport from "@oh-my-pi/pi-coding-agent/export/share";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { printRows } from "../src/ui/print-rows";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 import { createInputContext } from "./helpers/tcodingagen16";
@@ -372,6 +380,254 @@ describe("focused subagent view slash commands", () => {
 	it("keeps /session delete gated to the main session, draft intact", async () => {
 		const t = await submitFocused("/session delete");
 		expect(t.editor.text()).toBe("/session delete");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["/src/widget.c:12-34", "/src/widget.c:12-34"],
+		[" /var/tmp/sample.log", "/var/tmp/sample.log"],
+	])("forwards non-command slash-prefixed draft %p to the focused agent", async (draft, expected) => {
+		const t = await submitFocused(draft);
+		expect(t.view.prompt).toHaveBeenCalledWith(expected, expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("forwards non-command slash-prefixed follow-ups to the focused agent", async () => {
+		const t = createFocused();
+		t.editor.setText("/src/widget.c:12-34");
+		await t.controller.handleFollowUp();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.view.prompt).toHaveBeenCalledWith(
+			"/src/widget.c:12-34",
+			expect.objectContaining({ streamingBehavior: "followUp" }),
+		);
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("delivers non-command slash-prefixed text to a subagent session without running subagent commands", async () => {
+		const tempDir = TempDir.createSync("omp-focused-slash-draft-");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-token");
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings,
+			cacheDbPath: tempDir.join("models.db"),
+		});
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-token",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry,
+			agentKind: "sub",
+		});
+		const shareSpy = spyOn(shareExport, "shareSession").mockResolvedValue({
+			url: "https://share.example.invalid/s#test",
+			method: "server",
+			truncated: false,
+			sealedBytes: 0,
+		});
+		try {
+			session.subscribe(() => {});
+			const t = createInputContext({
+				ctx: { viewSession: session, focusedAgentId: "Worker", commandSession: () => session },
+			});
+			const controller = new InputController(t.ctx);
+			controller.setupEditorSubmitHandler();
+
+			const shareDraft = "/share is mounted read-only";
+			const toolsDraft = "/tools contains the scripts listed tools";
+			t.editor.setText(shareDraft);
+			t.editor.submit();
+			await controller.waitForSubmissionDispatches();
+			await session.waitForIdle();
+
+			t.editor.setText(toolsDraft);
+			await controller.handleFollowUp();
+			await session.waitForIdle();
+
+			expect(shareSpy).not.toHaveBeenCalled();
+			expect(t.ctx.showStatus).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe("");
+			const deliveredUserTexts = mock.calls.map(call => {
+				const users = call.context.messages.filter(message => message.role === "user");
+				const content = users.at(-1)?.content;
+				if (content === undefined) return undefined;
+				return typeof content === "string"
+					? content
+					: content
+							.filter(part => part.type === "text")
+							.map(part => part.text)
+							.join("");
+			});
+			expect(deliveredUserTexts).toEqual([shareDraft, toolsDraft]);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+			tempDir.removeSync();
+		}
+	});
+
+	it.each([
+		[
+			"/deploy staging",
+			{ fileSlashCommands: new Set(["deploy"]) },
+			{ slashCommands: [{ name: "deploy", description: "", content: "Deploy", source: "via OMP User" }] },
+		],
+		["/skill:review src/a.ts", { skillCommands: new Map([["skill:review", { name: "review" }]]) }, {}],
+		["/ext run", {}, { extensionRunner: { getCommand: (name: string) => (name === "ext" ? {} : undefined) } }],
+		["/custom arg", {}, { customCommands: [{ command: { name: "custom" } }] }],
+		["/tpl arg", {}, { promptTemplates: [{ name: "tpl" }] }],
+		["!ls", {}, {}],
+		["$ 1 + 1", {}, {}],
+	] as const)("keeps %p gated to the main session, draft intact", async (text, ctx, session) => {
+		const t = createFocused({}, ctx, session);
+		await t.submit(text);
+		expect(t.editor.text()).toBe(text);
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["plain extension command", {}, {}],
+		[
+			"extension command overriding a side file command",
+			{ fileSlashCommands: new Set(["ext"]) },
+			{
+				slashCommands: [{ name: "ext", description: "", content: "Side", side: true, source: "via OMP User" }],
+			},
+		],
+	] as const)(
+		"waits for deferred extensions before classifying a focused /ext draft (%s)",
+		async (_label, ctx, extraSession) => {
+			let pending = true;
+			let registered = false;
+			const loadDeferredExtensions = vi.fn(async () => {
+				await Promise.resolve();
+				registered = true;
+				pending = false;
+			});
+			const t = createFocused({}, ctx, {
+				...extraSession,
+				get hasPendingDeferredExtensions() {
+					return pending;
+				},
+				loadDeferredExtensions,
+				extensionRunner: { getCommand: (name: string) => (registered && name === "ext" ? {} : undefined) },
+			});
+			await t.submit("/ext run");
+			expect(loadDeferredExtensions).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("/ext run");
+			expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+			expect(t.mocks.handleBtwCommand).not.toHaveBeenCalled();
+			expect(t.view.prompt).not.toHaveBeenCalled();
+		},
+	);
+
+	describe("while startup-deferred extensions load", () => {
+		function createLoading(ctx: object = {}, session: object = {}) {
+			const gate = Promise.withResolvers<void>();
+			let waiting = Promise.withResolvers<void>();
+			let pending = true;
+			const t = createFocused({}, ctx, {
+				...session,
+				get hasPendingDeferredExtensions() {
+					return pending;
+				},
+				loadDeferredExtensions: () => {
+					waiting.resolve();
+					return gate.promise;
+				},
+			});
+			/** Resolves once a submission waits for the extensions. */
+			const submissionWaits = async () => {
+				await waiting.promise;
+				waiting = Promise.withResolvers<void>();
+			};
+			const finishLoading = () => {
+				pending = false;
+				gate.resolve();
+			};
+			return { ...t, finishLoading, submissionWaits };
+		}
+
+		it("keeps a draft typed after Enter", async () => {
+			const t = createLoading();
+			const sent = t.submit("/src/widget.c:12");
+			await t.submissionWaits();
+			t.editor.setText("next draft");
+			t.finishLoading();
+			await sent;
+			expect(t.view.prompt).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("next draft");
+		});
+
+		it("sends a follow-up once when its key is pressed twice", async () => {
+			const t = createLoading();
+			t.editor.setText("/src/widget.c:12");
+			const first = t.controller.handleFollowUp();
+			await t.submissionWaits();
+			const second = t.controller.handleFollowUp();
+			t.finishLoading();
+			await Promise.all([first, second]);
+			expect(t.view.prompt).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("");
+		});
+
+		it("delivers messages in the order they were sent", async () => {
+			const t = createLoading();
+			const first = t.submit("/src/widget.c:12");
+			await t.submissionWaits();
+			const second = t.submit("look at that file");
+			await t.submissionWaits();
+			t.finishLoading();
+			await Promise.all([first, second]);
+			expect((t.view.prompt.mock.calls as unknown[][]).map(([text]) => text)).toEqual([
+				"/src/widget.c:12",
+				"look at that file",
+			]);
+		});
+
+		it.each([
+			["extension", {}, { extensionRunner: { getCommand: (name: string) => (name === "cmd" ? {} : undefined) } }],
+			[
+				"side file",
+				{ fileSlashCommands: new Set(["cmd"]) },
+				{
+					slashCommands: [{ name: "cmd", description: "", content: "Side", side: true, source: "via OMP User" }],
+				},
+			],
+		] as const)(
+			"leaves the new view's draft alone when a refused command (%s) comes back after a switch",
+			async (_kind, ctx, session) => {
+				const t = createLoading(ctx, session);
+				const sent = t.submit("/cmd run");
+				await t.submissionWaits();
+				Object.assign(t.ctx, { viewSession: { ...t.view }, focusedAgentId: undefined });
+				t.editor.setText("main draft");
+				t.finishLoading();
+				await sent;
+				expect(t.editor.text()).toBe("main draft");
+				expect(t.mocks.handleBtwCommand).not.toHaveBeenCalled();
+				expect(t.view.prompt).not.toHaveBeenCalled();
+				expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/cmd run");
+			},
+		);
+	});
+
+	it("gives a refused follow-up back once", async () => {
+		const t = createFocused();
+		t.editor.setText("!ls");
+		await t.controller.handleFollowUp();
+		expect(t.editor.text()).toBe("!ls");
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 

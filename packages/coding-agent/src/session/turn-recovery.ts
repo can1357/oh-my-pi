@@ -147,6 +147,7 @@ import {
 	cfgFeaturesYieldToAsk,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryMaxDelayMs,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
@@ -3945,11 +3946,15 @@ export class TurnRecovery {
 						recordedUsageLimitOutcome?.retryAfterMs ?? parsedRetryAfterMs ?? Infinity,
 						siblingAvailabilityWaitMs,
 					));
+		// A disabled cap permits any wait, but must not prefer a multi-hour one over a
+		// usable fallback model: the preference keeps the default cap as its bound.
+		const siblingPreferenceMaxMs =
+			retrySettings.maxDelayMs > 0 ? retrySettings.maxDelayMs : cfgRetryMaxDelayMs.default;
 		const waitForSiblingCredential =
 			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			effectiveUsageLimitWaitMs <= siblingPreferenceMaxMs;
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&
