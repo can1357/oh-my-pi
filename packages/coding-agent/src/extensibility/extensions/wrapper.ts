@@ -325,6 +325,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context: AgentToolContext | undefined,
 		onCardOpened?: (finish: (status: "completed" | "failed") => void) => void,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
+		// The ACP gate supplied a per-call context. Consume its ID before bash can copy it to a nested tool.
+		const acpApprovalId = context?.acpApprovalId;
+		if (context && acpApprovalId !== undefined) context.acpApprovalId = undefined;
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
 		// scheduling and `tool_execution_start`. Consume the marker
@@ -705,12 +708,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		if (this.runner.hasHandlers("tool_call_final")) {
 			try {
+				const finalApprovalId = approvalId ?? (acpBypass ? acpApprovalId : undefined);
 				const veto = await this.runner.emitFinalToolCall(
 					{
 						type: "tool_call_final",
 						toolName,
 						toolCallId,
-						...(approvalId !== undefined && { approvalId }),
+						...(finalApprovalId !== undefined && { approvalId: finalApprovalId }),
 						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
 							this.tool,

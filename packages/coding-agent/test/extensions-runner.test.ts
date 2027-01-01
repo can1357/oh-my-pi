@@ -2301,7 +2301,7 @@ describe("ExtensionRunner", () => {
 					);
 					return "Deny";
 				});
-				const { seen, executed, run } = await setup({ select });
+				const { seen, executed, run, runner } = await setup({ select });
 				seen.inHandler = "once";
 				const toolCall = {
 					batchId: "safety-batch",
@@ -2322,6 +2322,12 @@ describe("ExtensionRunner", () => {
 				expect(resolvedDuringDialog).toBe(false);
 				expect(select).toHaveBeenCalledTimes(1);
 				expect(executed).not.toHaveBeenCalled();
+
+				// A provider safety prompt supersedes an ACP approval even for identical arguments.
+				select.mockResolvedValueOnce("Approve");
+				const ctx = toolContext("always-ask", { toolCall, acpApprovedArgs: {}, acpApprovalId: "acp" });
+				await exec(approvalTool, runner, {}, ctx);
+				expect(seen.final[0]?.approvalId).toBe(approvalIdOf(seen, "call"));
 			});
 
 			it("calls a restricted folder raised are answered only at the host", async () => {
@@ -2640,6 +2646,21 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		it("does not pass a bash approval ID to a nested tool with identical input", async () => {
+			const { runner } = await setup({
+				"observe.ts": ext(`pi.on("tool_call_final", event => { globalThis.__rec.push(event); });`),
+			});
+			const child = wrap(promptTool(), runner);
+			const parent = textTool("bash", (id, args, signal, _update, ctx) =>
+				child.execute("nested", args, signal, undefined, { ...ctx!, parentToolCallId: id }),
+			);
+			const input = { command: "lint" };
+			await exec(parent, runner, input, toolContext("yolo", { acpApprovedArgs: input, acpApprovalId: "outer" }));
+			expect(rec[0]).toMatchObject({ toolName: "bash", approvalId: "outer" });
+			expect(rec[1]).toMatchObject({ toolCallId: "nested" });
+			expect(rec[1]).not.toHaveProperty("approvalId");
+		});
+
 		it("isolates final handlers from one another and preserves the approved input", async () => {
 			const { runner } = await setup({
 				"a.ts": ext(`pi.on("tool_call_final", event => {
@@ -2704,9 +2725,16 @@ describe("ExtensionRunner", () => {
 		});
 
 		it("executes the last handler's revised input once it passes the tool's policy", async () => {
-			const { runner } = await setup({ "a.ts": revise("echo first"), "b.ts": revise("echo second") });
+			const { runner } = await setup({
+				"a.ts": revise("echo first"),
+				"b.ts": revise("echo second"),
+				"observe.ts": ext(`pi.on("tool_call_final", event => { globalThis.__rec.push(event); });`),
+			});
 			const executed: unknown[] = [];
-			const result = await exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
+			const original = { command: "echo original" };
+			const context = toolContext("yolo", { acpApprovedArgs: { ...original }, acpApprovalId: "original" });
+			const result = await exec(argGatedTool(executed), runner, original, context);
+			expect(rec[0]).not.toHaveProperty("approvalId");
 			expect(result.content).toEqual([{ type: "text", text: "ran" }]);
 			expect(executed).toEqual([{ command: "echo second" }]);
 		});
@@ -2724,11 +2752,15 @@ describe("ExtensionRunner", () => {
 				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
-			const context = toolContext("yolo", { toolSecrets });
+			const context = toolContext("yolo", {
+				toolSecrets,
+				acpApprovedArgs: { command: token },
+				acpApprovalId: "masked",
+			});
 			const { runner } = await setup({
 				"observe.ts": ext(`
 					pi.on("tool_call", event => { globalThis.__rec.push(event.input.command); });
-					pi.on("tool_call_final", event => { globalThis.__rec.push([event.input.command, event.masked]); });
+					pi.on("tool_call_final", event => { globalThis.__rec.push([event.input.command, event.masked, event.approvalId]); });
 					pi.on("tool_result", event => {
 						globalThis.__rec.push({ input: event.input.command, text: event.content[0].text });
 					});
@@ -2759,7 +2791,7 @@ describe("ExtensionRunner", () => {
 			expect(checked).not.toContainEqual({ command: token });
 			expect(checked).toContainEqual({ command: secret });
 			expect(executed).toEqual([secret]);
-			expect(rec).toEqual([token, [token, true], { input: token, text: token }]);
+			expect(rec).toEqual([token, [token, true, undefined], { input: token, text: token }]);
 			expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: token }] });
 			const details = result.details;
 			const headers = details && typeof details === "object" && "headers" in details ? details.headers : undefined;

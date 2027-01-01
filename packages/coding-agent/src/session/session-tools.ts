@@ -1635,7 +1635,7 @@ export class SessionTools {
 					}
 					// Preserve the exact arguments authorized by a selected or
 					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
+					const acpApprovedArgs = ctx && structuredCloneJSON(args);
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
 							? stringProperty(args, "command")
@@ -1682,7 +1682,9 @@ export class SessionTools {
 							);
 						}
 					}
-					if (persisted === "allow_always") {
+					const approvalId = persisted === "allow_always" ? undefined : crypto.randomUUID();
+					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs, acpApprovalId: approvalId } : ctx) as never;
+					if (approvalId === undefined) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
 					if (ctx?.approvalUnavailable) {
@@ -1715,6 +1717,7 @@ export class SessionTools {
 								}),
 							async () => {
 								settleApproval = await this.#announceAcpApproval(
+									approvalId,
 									toolCallId,
 									target.name,
 									mode,
@@ -1789,6 +1792,7 @@ export class SessionTools {
 	 * and its prompt is the client's title.
 	 */
 	async #announceAcpApproval(
+		approvalId: string,
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
@@ -1829,7 +1833,6 @@ export class SessionTools {
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
 			return recordResolved;
 		}
-		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
