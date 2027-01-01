@@ -22,6 +22,13 @@ export interface StreamRecord {
 	fetched: FetchSeen[];
 }
 
+export interface MediaJobProbeOptions {
+	/** Limits the session to these logins. */
+	only?: { provider: string; identityKeys: string[] };
+	/** Drops what the thread knows about its earlier jobs. */
+	forget?: boolean;
+}
+
 /** Worker-side reads and calls on a decoded registry mirror; each crosses to main as an async function. */
 export interface MirrorProbe {
 	/** JSON of the mirror's models of `provider` (functions dropped), in `getAll("all")` order. */
@@ -57,14 +64,13 @@ export interface MirrorProbe {
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
 	/**
-	 * Runs one `media.job` action in this thread, in a session limited to the logins `only` when given; `forget` drops
-	 * what the thread knows about its earlier jobs. Returns its details, or the message of its error.
+	 * Runs one `media.job` action in this thread. Returns its details, or the message of its error.
 	 */
 	mediaJob(
 		registry: ModelRegistry,
 		action: string,
 		params: Record<string, unknown>,
-		options?: { only?: { provider: string; identityKeys: string[] }; forget?: boolean },
+		options?: MediaJobProbeOptions,
 	): Promise<Record<string, unknown> | string>;
 }
 

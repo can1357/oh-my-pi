@@ -11,7 +11,7 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
-import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
+import type { MediaJobProbeOptions, MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import type { MediaHookOptions } from "../../src/tools/media/extension-definition";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
@@ -495,8 +495,7 @@ describe("worker model registry mirror", () => {
 		);
 		const id = `${PROVIDER}/1`;
 		const submitted = { model: `${PROVIDER}/clip`, input: {} };
-		const get = (options?: Parameters<MirrorProbe["mediaJob"]>[3]) =>
-			probe.mediaJob(registry, "get", { id, wait: false }, options);
+		const get = (options?: MediaJobProbeOptions) => probe.mediaJob(registry, "get", { id, wait: false }, options);
 
 		// A configured command, which a login and --api-key outrank later.
 		fs.writeFileSync(tokenFile, "one:1");
