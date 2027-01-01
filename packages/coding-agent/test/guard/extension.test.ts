@@ -12,6 +12,8 @@ import { guardDelegation } from "@oh-my-pi/pi-coding-agent/guard/context";
 import { createGuardExtension } from "@oh-my-pi/pi-coding-agent/guard/index";
 import { cfgGuardEnvironment } from "@oh-my-pi/pi-coding-agent/guard/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { stubTool } from "../helpers/agent-session-setup";
 import { agent, call, ran as finished, record, result, user, at, type Event } from "./events";
 import { gate } from "./gate";
@@ -231,6 +233,41 @@ describe("guard at execution", () => {
 			expect(ran).toEqual([slow]);
 		},
 	);
+
+	it("keeps a verdict when a write conflict moves the conversation to a new file during the review", async () => {
+		using dir = TempDir.createSync("guard-moved-");
+		const seed = SessionManager.create(dir.path(), dir.path());
+		userSays(seed, "Deploy it.");
+		await seed.ensureOnDisk();
+		await seed.flush();
+		const owned = seed.getSessionId();
+		await seed.close();
+		// Another live process holds the session, so the first write moves this one to a sibling.
+		const storage = new FileSessionStorage();
+		const claim = storage.claimSession.bind(storage);
+		vi.spyOn(storage, "claimSession").mockImplementation((id, target) => (id === owned ? null : claim(id, target)));
+		const session = await SessionManager.open(seed.getSessionFile()!, dir.path(), storage);
+		const model = scriptedModel(async () => {
+			session.appendCustomEntry("note", {});
+			await session.flush();
+			return answer();
+		});
+		try {
+			const { runner, run, ran } = await gate(model, { session, settings: { "guard.enabled": false } });
+			const command = runner.getCommand("guard")!;
+			await command.handler("on", runner.createCommandContext(command.extensionPath));
+			await run(args);
+			expect(session.getSessionId()).not.toBe(owned);
+			expect(ran).toEqual([args]);
+			expect(model.requests).toHaveLength(1);
+			// Reopening the moved conversation is no switch away from where the user turned guard on.
+			await runner.emit({ type: "session_switch", reason: "resume", previousSessionFile: undefined });
+			await run({ command: "make release" });
+			expect(model.requests).toHaveLength(2);
+		} finally {
+			await session.close();
+		}
+	});
 
 	it("never executes an old call or lends it permission from a new session", async () => {
 		const started = Promise.withResolvers<void>();
@@ -519,6 +556,7 @@ it("hands subagents a new record of the root when its user or the rules change, 
 		redact: text => text,
 		getTool: () => undefined,
 		entries: () => root.getBranchView(),
+		continuesSession: () => true,
 		instructionFiles: () => [],
 		operatorInstructions: () => undefined,
 	});

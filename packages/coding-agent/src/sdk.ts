@@ -3655,6 +3655,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			getTool: name => (session.hasBuiltInTool(name) ? nativeToolsByName.get(name) : undefined),
 			entries: () => sessionManager.getBranchView(),
+			continuesSession: id => sessionManager.continuesSession(id),
 			instructionFiles: () => toolSession.contextFiles ?? [],
 			operatorInstructions: () => operatorInstructions,
 			redact: text => secrets.obfuscator?.obfuscate(text) ?? text,

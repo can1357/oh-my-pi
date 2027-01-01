@@ -36,6 +36,8 @@ export interface GuardHost {
 	redact(text: string): string;
 	/** The live branch, oldest first. */
 	entries(): readonly SessionEntry[];
+	/** Whether this is still the session that had `id`, which a write conflict replaces. */
+	continuesSession(id: string): boolean;
 	delegation?: () => GuardDelegation | undefined;
 }
 
@@ -123,7 +125,7 @@ export function createGuardExtension(host: GuardHost) {
 			const timeoutMs = guardOperator.timeoutMs.get(settings);
 			const timeout = AbortSignal.timeout(timeoutMs);
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-			const session = ctx.sessionManager.getHeader();
+			const session = ctx.sessionManager.getSessionId();
 			const status = model.status();
 			if (status.kind === "unavailable") return guardFailure({ kind: "no-model", reason: status.reason });
 			const current = () => ({
@@ -165,7 +167,7 @@ export function createGuardExtension(host: GuardHost) {
 					return guardFailure({ kind: "model-error", reason: guardRationale(host.redact(String(error))) });
 				}
 				signal?.throwIfAborted();
-				if (session !== ctx.sessionManager.getHeader()) return guardFailure({ kind: "changed" });
+				if (!host.continuesSession(session)) return guardFailure({ kind: "changed" });
 				if (!cached) judgment = { ...judgment, rationale: guardRationale(host.redact(judgment.rationale)) };
 				const movedOn = await hasMovedOn(input, before, current, event.toolCallId);
 				signal?.throwIfAborted();
@@ -281,7 +283,7 @@ export function createGuardExtension(host: GuardHost) {
 		});
 		api.on("session_switch", (_event, ctx) => {
 			reset();
-			if (commandSession && commandSession !== ctx.sessionManager.getSessionId()) {
+			if (commandSession && !host.continuesSession(commandSession)) {
 				if (previousOverride === undefined) cfgGuardEnabled.clearOverride(settings);
 				else cfgGuardEnabled.override(settings, previousOverride);
 				commandSession = undefined;

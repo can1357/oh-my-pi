@@ -25,6 +25,7 @@ interface Options {
 	delegation?: () => GuardDelegation | undefined;
 	cwd?: string;
 	redact?: (text: string) => string;
+	session?: SessionManager;
 }
 
 export async function gate(model: ScriptedModel, options: Options = {}) {
@@ -33,7 +34,7 @@ export async function gate(model: ScriptedModel, options: Options = {}) {
 		config instanceof Settings
 			? config
 			: Settings.isolated({ "guard.enabled": true, "tools.approvalMode": "yolo", ...config });
-	const session = SessionManager.inMemory(cwd);
+	const { session = SessionManager.inMemory(cwd) } = options;
 	const runtime = new ExtensionRuntime();
 	const ran: unknown[] = [];
 	const probe: AgentTool = {
@@ -55,6 +56,7 @@ export async function gate(model: ScriptedModel, options: Options = {}) {
 		redact,
 		getTool: name => tools.get(name),
 		entries: () => session.getBranchView(),
+		continuesSession: id => session.continuesSession(id),
 		instructionFiles: () => [],
 		operatorInstructions: () => undefined,
 	});
