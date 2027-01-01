@@ -18,7 +18,9 @@ const DISPLAY_NAME = "AGENTS.md";
  * (see {@link loadStandaloneContextFiles}).
  */
 export async function loadAgentsMd(ctx: LoadContext): Promise<LoadResult<ContextFile>> {
-	return loadStandaloneContextFiles(ctx, PROVIDER_ID, "AGENTS.md");
+	return loadStandaloneContextFiles(ctx, PROVIDER_ID, "AGENTS.md", {
+		overrideFileName: "AGENTS.override.md",
+	});
 }
 
 registerProvider(contextFileCapability.id, {

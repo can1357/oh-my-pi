@@ -202,6 +202,12 @@ fn probe_agents_md_at_walk_limit(
 	if !(AGENTS_MD_MIN_DEPTH..=AGENTS_MD_MAX_DEPTH).contains(&directory_depth) {
 		return;
 	}
+	// The override replaces the base file's pointer, like standalone discovery.
+	let override_candidate = directory.join(AGENTS_OVERRIDE_MD_FILENAME);
+	if std::fs::metadata(&override_candidate).is_ok_and(|metadata| metadata.is_file()) {
+		results.insert_agents_md(format!("{relative_directory}/{AGENTS_OVERRIDE_MD_FILENAME}"));
+		return;
+	}
 	let candidate = directory.join(AGENTS_MD_FILENAME);
 	if std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file()) {
 		results.insert_agents_md(format!("{relative_directory}/{AGENTS_MD_FILENAME}"));

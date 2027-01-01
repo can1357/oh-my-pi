@@ -51,6 +51,7 @@
 
 ### Added
 
+- Standalone AGENTS.md discovery now prefers a nonempty `AGENTS.override.md` in the same directory: while the override is enabled it takes that directory's slot, disabling it restores the base `AGENTS.md`, and task subagents still exclude both ([#24214](https://github.com/can1357/oh-my-pi/issues/24214), [#24253](https://github.com/can1357/oh-my-pi/pull/24253) by [@koeria](https://github.com/koeria)).
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))

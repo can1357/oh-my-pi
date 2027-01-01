@@ -29,6 +29,7 @@ export const cfgWorkspaceAdditionalDirectories = register({
 /** Built-in context filenames. Listing them in `contextFiles.extra` would load a second copy or bypass one-per-depth shadowing. */
 const BUILTIN_CONTEXT_FILE_NAMES: Record<string, true> = {
 	"agents.md": true,
+	"agents.override.md": true,
 	"claude.md": true,
 };
 
