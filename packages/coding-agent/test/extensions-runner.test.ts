@@ -2215,6 +2215,7 @@ describe("ExtensionRunner", () => {
 					answerable: boolean;
 				}>;
 				resolved: Array<{ approved: boolean; by: string; reason?: string }>;
+				final: Array<{ approvalId?: string }>;
 				ctx?: {
 					resolveToolApproval(id: string, answer: unknown): boolean;
 					getPendingToolApprovals(): Array<{ toolCallId: string }>;
@@ -2252,7 +2253,7 @@ describe("ExtensionRunner", () => {
 			});
 
 			const setup = async (options: { ui?: boolean; select?: ExtensionUIContext["select"] } = {}) => {
-				const seen: Seen = { requested: [], resolved: [] };
+				const seen: Seen = { requested: [], resolved: [], final: [] };
 				globalState.__extApproval = seen;
 				fs.writeFileSync(
 					path.join(extensionsDir, "ext-approval.ts"),
@@ -2278,6 +2279,7 @@ describe("ExtensionRunner", () => {
 							globalThis.__extApproval.onResolved?.();
 							if (globalThis.__extApproval.resolvedHold) await globalThis.__extApproval.resolvedHold;
 						});
+						pi.on("tool_call_final", event => { globalThis.__extApproval.final.push(event); });
 					}`,
 				);
 				const result = await loadTestExtensions();
@@ -2424,6 +2426,8 @@ describe("ExtensionRunner", () => {
 				await run("call-ext-session-2");
 				expect(select).not.toHaveBeenCalled();
 				expect(seen.requested).toHaveLength(1);
+				expect(seen.final[0]?.approvalId).toBe(approvalIdOf(seen, "call-ext-session-1"));
+				expect(seen.final[1]).not.toHaveProperty("approvalId");
 				expect(executed).toHaveBeenCalledTimes(2);
 			});
 
@@ -2555,6 +2559,7 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toHaveLength(1);
 				expect(seen.ctx!.resolveToolApproval(b!.approvalId, "once")).toBe(true);
 				await second;
+				expect(seen.final.map(event => event.approvalId)).toEqual([b!.approvalId]);
 				expect(executed).toHaveBeenCalledTimes(1);
 			});
 
