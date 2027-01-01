@@ -23,8 +23,8 @@ import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
 
 /**
- * Usage reports for opening `/usage`. With
- * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
+ * Opening `/usage` and ACP `_omp/usage` drop cached reports only when polling is off.
+ * The dashboard's Refresh action always invalidates the cache before fetching.
  */
 export async function requestUsageReports(session: {
 	settings: Settings;
