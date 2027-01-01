@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- ACP clients now receive the full plan for approval, including steps after line 12 ([#25291](https://github.com/can1357/oh-my-pi/pull/25291) by [@yzen9](https://github.com/yzen9)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).

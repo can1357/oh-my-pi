@@ -1715,6 +1715,23 @@ describe("ACP agent", () => {
 		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
 	});
 
+	it("includes the full Markdown plan in the approval request", async () => {
+		const messages: string[] = [];
+		const { session, resolveLocal } = await openPlanSession({
+			elicitationHandler: async request => {
+				messages.push(request.message);
+				return { action: "cancel" };
+			},
+		});
+		const plan = `${PLAN_TEXT}\n${"- Step\n".repeat(12)}## Rollback\nRestore the backup.`;
+		await Bun.write(resolveLocal("words-counter-plan.md"), plan);
+		await session.planProposalHandler!("words-counter");
+
+		expect(messages).toHaveLength(1);
+		expect(messages[0]).toContain(plan);
+		expect(session.planModeState?.enabled).toBe(true);
+	});
+
 	it("plan-proposal without elicitation form does not exit plan mode", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		// Explicit empty capabilities: the client advertises no elicitation.form, but the
