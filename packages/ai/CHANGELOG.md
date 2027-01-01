@@ -20,6 +20,7 @@
 - Provider retries no longer treat a non-400 client error as Aliyun's flaky multimodal gateway error because its message matches that error's text ([#24977](https://github.com/can1357/oh-my-pi/pull/24977) by [@sjawhar](https://github.com/sjawhar))
 - The auth broker no longer retries background refreshes for logins without a refresh token or warns that an access-only MCP login has expired based on a guessed lifetime ([#24999](https://github.com/can1357/oh-my-pi/issues/24999)).
 - Mistral requests no longer emit orphaned or duplicate assistant bridge messages when empty user or developer messages follow tool results ([#25009](https://github.com/can1357/oh-my-pi/pull/25009) by [@eggpeat](https://github.com/eggpeat))
+- Error classification now recognizes Bedrock `content_filtered` message stops, Anthropic's "Output blocked by content filtering policy", Gemini's "blocked by content filters" wording, and gateway `Output blocked by content_filtering policy` blocks as non-retryable content blocks, while a transient filter-service outage stays retryable ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.9.0] - 2026-12-29
 
