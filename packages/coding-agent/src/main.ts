@@ -215,7 +215,6 @@ import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModel
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
-import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
 type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
@@ -1549,8 +1548,9 @@ export async function buildSessionOptions(
 	/** The `--output-schema` declaration, read by the caller before session resolution. */
 	outputSchema?: unknown,
 ): Promise<CreateAgentSessionOptions> {
+	const cwd = parsed.cwd ?? getProjectDir();
 	const options: CreateAgentSessionOptions = {
-		cwd: parsed.cwd ?? getProjectDir(),
+		cwd,
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
 		modelPreset: parsed.preset,
@@ -1559,10 +1559,9 @@ export async function buildSessionOptions(
 	if (parsed.serviceTier !== undefined) {
 		options.openAIServiceTier = serviceTierSettingToTier(parsed.serviceTier) ?? null;
 	}
-	const cliDirs = parsed.addDir ?? [];
-	const settingsDirs = cfgWorkspaceAdditionalDirectories.get(activeSettings);
-	if (cliDirs.length > 0 || settingsDirs.length > 0) {
-		options.additionalDirectories = [...new Set([...cliDirs, ...settingsDirs])];
+	if (parsed.addDir?.length) {
+		options.additionalDirectories = parsed.addDir;
+		options.includeConfiguredWorkspaceDirectories = true;
 	}
 	if (parsed.maxTime !== undefined) {
 		options.deadline = Date.now() + parsed.maxTime * 1000;

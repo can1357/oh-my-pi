@@ -2,6 +2,10 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { parseInternalUrl } from "../internal-urls/parse";
+import { resolveSshPath } from "../internal-urls/ssh-protocol";
+import { statRemotePath } from "../ssh/file-transfer";
+import { isSshUrl, normalizeSshDirectory } from "../ssh/url-path";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
@@ -283,15 +287,23 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 				runtime,
 			);
 		}
-		const resolved = resolveToCwd(shellPathArg(command.args), runtime.cwd);
-		if (add) {
-			const missing = await requireDirectory(resolved, runtime);
-			if (missing) return missing;
-		} else if (resolved === path.resolve(runtime.cwd)) {
-			return usage("Cannot remove the working directory; use /move to change it.", runtime);
-		}
+		const directory = shellPathArg(command.args);
+		const remote = isSshUrl(directory);
+		let resolved: string;
 		let changed: string | null;
 		try {
+			resolved = remote ? normalizeSshDirectory(directory) : resolveToCwd(directory, runtime.cwd);
+			if (add && remote && !sessionManager.getAdditionalDirectories().includes(resolved)) {
+				const { target, remotePath } = await resolveSshPath(parseInternalUrl(resolved), runtime);
+				const kind = await statRemotePath(target, remotePath, { signal: runtime.signal });
+				if (kind === "missing") return usage(`Remote directory does not exist: ${resolved}`, runtime);
+				if (kind !== "directory") return usage(`Not a directory: ${resolved}`, runtime);
+			} else if (add && !remote) {
+				const missing = await requireDirectory(resolved, runtime);
+				if (missing) return missing;
+			} else if (!add && resolved === path.resolve(runtime.cwd)) {
+				return usage("Cannot remove the working directory; use /move to change it.", runtime);
+			}
 			changed = add
 				? await sessionManager.addWorkspaceDirectory(resolved)
 				: await sessionManager.removeWorkspaceDirectory(resolved);
@@ -968,7 +980,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "add-dir",
 		icon: "folderPlus",
-		description: "Add a workspace directory to this session (multi-root)",
+		description: "Add a local or SSH workspace directory to this session",
 		acpDescription: "Add a workspace directory to this session",
 		inlineHint: "<path>",
 		allowArgs: true,

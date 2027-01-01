@@ -237,6 +237,8 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** Workspace roots added solely by startup settings, excluding explicit and restored roots. */
+	settingsWorkspaceDirectories?: ReadonlySet<string>;
 	/**
 	 * Live extension-root policy inherited from the owning session. Subagents use
 	 * this provider so explicit roots, discovery mode, configured roots, and

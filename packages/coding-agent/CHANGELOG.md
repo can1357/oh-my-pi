@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add SSH directories with `/add-dir ssh://host/path` to work across local and remote projects in one session ([#24727](https://github.com/can1357/oh-my-pi/pull/24727) by [@1519628316](https://github.com/1519628316)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

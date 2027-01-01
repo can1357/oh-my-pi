@@ -827,6 +827,7 @@ import {
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
+	configuredWorkspaceDirectories,
 } from "./context-settings";
 import {
 	cfgTitleGenerator,
@@ -1496,8 +1497,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
-	/** Last observed `workspace.additionalDirectories`, diffed on change to add/remove only settings-seeded roots. */
-	#settingsWorkspaceDirectories: readonly string[] = [];
+	/** Normalized roots owned by `workspace.additionalDirectories` after reconciliation. */
+	#settingsWorkspaceDirectories = new Set<string>();
 	/** Last observed auto-QA gate; the system prompt advertises `report_issue` only while it holds. */
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
@@ -2908,6 +2909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#settingsWorkspaceDirectories = new Set(config.settingsWorkspaceDirectories);
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -4353,7 +4355,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Keeps workspace roots, the auto-QA prompt note, and the held power assertion in step with live settings. */
 	#watchWorkspaceAndPowerSettings(): void {
-		this.#settingsWorkspaceDirectories = cfgWorkspaceAdditionalDirectories.get(this.settings);
 		this.#autoQaEnabled = isAutoQaEnabled(this.settings);
 		cfgPowerSleepPrevention.listen(this, () => {
 			// Swap the held assertion for the new mode mid-prompt; idle sessions
@@ -4363,13 +4364,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePowerAssertion();
 			this.#acquirePowerAssertion();
 		});
-		cfgWorkspacePromptInputs.listen(this, async () => {
-			const rootsChanged = await this.#syncSettingsWorkspaceDirectories();
-			const autoQaEnabled = isAutoQaEnabled(this.settings);
-			const autoQaChanged = autoQaEnabled !== this.#autoQaEnabled;
-			this.#autoQaEnabled = autoQaEnabled;
-			if ((rootsChanged || autoQaChanged) && !this.#isDisposed) await this.proposeHeadRefresh();
-		});
+		cfgWorkspacePromptInputs.listen(this, () =>
+			this.#tools.runToolRegistryMutation(async () => {
+				if (this.#isDisposed) return;
+				const rootsChanged = await this.#syncSettingsWorkspaceDirectories();
+				const autoQaEnabled = isAutoQaEnabled(this.settings);
+				const autoQaChanged = autoQaEnabled !== this.#autoQaEnabled;
+				this.#autoQaEnabled = autoQaEnabled;
+				if ((rootsChanged || autoQaChanged) && !this.#isDisposed) await this.proposeHeadRefresh();
+			}),
+		);
 	}
 
 	/**
@@ -4380,21 +4384,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #syncSettingsWorkspaceDirectories(): Promise<boolean> {
 		const previous = this.#settingsWorkspaceDirectories;
-		const next = cfgWorkspaceAdditionalDirectories.get(this.settings);
-		this.#settingsWorkspaceDirectories = next;
-		let changed = false;
-		for (const directory of previous) {
-			if (next.includes(directory)) continue;
-			if ((await this.sessionManager.removeWorkspaceDirectory(directory)) !== null) changed = true;
-		}
-		for (const directory of next) {
-			if (previous.includes(directory)) continue;
-			try {
-				if ((await this.sessionManager.addWorkspaceDirectory(directory)) !== null) changed = true;
-			} catch (error) {
-				logger.warn("Skipping workspace.additionalDirectories entry", { directory, error: String(error) });
+		const configured = configuredWorkspaceDirectories(this, this.sessionManager.getCwd());
+		const current = this.sessionManager.getAdditionalDirectories();
+		const roots = new Set(current.filter(directory => !previous.has(directory) || configured.has(directory)));
+		const applied = new Set<string>();
+		for (const directory of configured) {
+			if (previous.has(directory)) {
+				applied.add(directory);
+			} else if (!roots.has(directory)) {
+				roots.add(directory);
+				applied.add(directory);
 			}
 		}
+		const next = [...roots];
+		const changed = next.length !== current.length || next.some((directory, i) => directory !== current[i]);
+		if (changed) await this.sessionManager.setAdditionalDirectories(next);
+		this.#settingsWorkspaceDirectories = applied;
 		return changed;
 	}
 
@@ -16026,10 +16031,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				const configured = configuredWorkspaceDirectories(this, this.sessionManager.getCwd());
+				await this.sessionManager.newSession({ ...options, additionalDirectories: [...configured] });
+				this.#settingsWorkspaceDirectories = configured;
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
@@ -16467,7 +16471,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	adoptProjectReferences(paths: readonly ProjectPathMove[]): void {
 		const map = (value: string): string => remapMovePath(value, paths);
-		this.#settingsWorkspaceDirectories = this.#settingsWorkspaceDirectories.map(map);
+		this.#settingsWorkspaceDirectories = new Set(Array.from(this.#settingsWorkspaceDirectories, map));
 		this.#planReferencePath = map(this.#planReferencePath);
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
@@ -18833,6 +18837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			if (switchingToDifferentSession) this.#settingsWorkspaceDirectories.clear();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

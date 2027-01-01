@@ -1,14 +1,16 @@
+import { logger } from "@oh-my-pi/pi-utils";
+import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 import {
 	type AgentCompactionThresholdOverride,
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, register, type ScopeLike, type SettingValueOf } from "../config/registry";
 import {
 	COMPACTION_METHOD_CHOICES,
 	DEFAULT_COMPACTION_METHOD_ORDER,
 	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
 } from "./compaction/registry";
-import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
+import { normalizeAdditionalWorkspaceDirectory } from "./session-workspace";
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_MODEL_COMPACTION_THRESHOLDS: Record<string, AgentCompactionThresholdOverride> = {};
@@ -22,9 +24,23 @@ export const cfgWorkspaceAdditionalDirectories = register({
 		group: "General",
 		label: "Additional Workspace Dirs",
 		description:
-			"Extra workspace directories added to every session as additional roots (multi-root workspace). Managed live via /add-dir and /remove-dir. Paths resolve relative to cwd; absolute paths recommended. The agent is told these roots exist and can read/grep/glob them.",
+			"Add local paths and ssh:// directory URLs to every session. Relative paths resolve from the working directory. Manage individual sessions with /add-dir and /remove-dir.",
 	},
 });
+
+/** Read valid, distinct workspace roots from settings without contacting SSH hosts. */
+export function configuredWorkspaceDirectories(scope: ScopeLike, cwd: string): Set<string> {
+	const roots = new Set<string>();
+	for (const directory of cfgWorkspaceAdditionalDirectories.get(scope)) {
+		try {
+			const resolved = normalizeAdditionalWorkspaceDirectory(directory, cwd);
+			if (resolved !== cwd) roots.add(resolved);
+		} catch (error) {
+			logger.warn("Skipping workspace.additionalDirectories entry", { error: String(error) });
+		}
+	}
+	return roots;
+}
 
 /** Built-in context filenames. Listing them in `contextFiles.extra` would load a second copy or bypass one-per-depth shadowing. */
 const BUILTIN_CONTEXT_FILE_NAMES: Record<string, true> = {
