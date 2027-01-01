@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- An auth rule's plan cap can now grant a smaller default through `max-in-flight-default`, so a plan's extra concurrent lanes stay opt-in via `providers.maxInFlightRequests` ([#24442](https://github.com/can1357/oh-my-pi/pull/24442) by [@koeria](https://github.com/koeria))
 ## [19.9.1] - 2026-12-30
 
 ### Added

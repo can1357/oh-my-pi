@@ -443,56 +443,91 @@ describe("provider in-flight request limits", () => {
 		expect(released).toEqual(scopes);
 	});
 
-	test("dispatches under the local lane when no broker is configured", async () => {
+	test("queues the second request by default under the one-lane plan", async () => {
+		registerMockApi();
+		configureProviderSlotBroker(undefined);
+		const { mock, started, release } = gatedMock("coralbricks-subscription");
+
+		const first = streamSimple(mock.model, context(), { apiKey: "test" }).result();
+		await started;
+		const secondQueued = nextLimiterWait("coralbricks-subscription");
+		const second = streamSimple(mock.model, context(), { apiKey: "test" }).result();
+		await secondQueued;
+		expect(mock.calls).toHaveLength(1);
+
+		release();
+		await Promise.all([first, second]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	test("dispatches the add-on lane once the two-lane setting claims it", async () => {
 		registerMockApi();
 		configureProviderSlotBroker(undefined);
 		const entered = Promise.withResolvers<void>();
 		const bothEntered = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		let active = 0;
+		let calls = 0;
 		const mock = createMockModel({
 			provider: "coralbricks-subscription",
 			handler: async () => {
+				calls++;
 				active++;
-				if (active === 1) entered.resolve();
-				if (active === 2) bothEntered.resolve();
+				if (calls === 1) entered.resolve();
+				if (calls === 2) bothEntered.resolve();
 				await gate.promise;
 				return { content: ["reply"] };
 			},
 		});
-
-		const first = streamSimple(mock.model, context(), { apiKey: "cb-one" }).result();
-		await entered.promise;
-		const queuedWait = nextLimiterWait("coralbricks-subscription");
-		const queued = streamSimple(mock.model, context(), { apiKey: "cb-one" }).result();
-		await queuedWait;
-		const other = streamSimple(mock.model, context(), { apiKey: "cb-two" }).result();
-		await bothEntered.promise;
-		expect(active).toBe(2);
-		gate.resolve();
-		await Promise.all([first, queued, other]);
-		expect(mock.calls).toHaveLength(3);
-	});
-
-	test("caps a settings override at the plan's limit", async () => {
-		registerMockApi();
-		const { mock, started, release, maxActive } = gatedMock("coralbricks-subscription");
-		const options = {
-			apiKey: "cb-test",
-			maxInFlightRequests: { "coralbricks-subscription": 4 },
-		};
+		const options = { apiKey: "test", maxInFlightRequests: { "coralbricks-subscription": 2 } };
 
 		const first = streamSimple(mock.model, context(), options).result();
-		await started;
-		const secondQueued = nextLimiterWait("coralbricks-subscription");
+		await entered.promise;
 		const second = streamSimple(mock.model, context(), options).result();
-		await secondQueued;
-		expect(mock.calls).toHaveLength(1);
+		await bothEntered.promise;
+		const thirdQueued = nextLimiterWait("coralbricks-subscription");
+		const third = streamSimple(mock.model, context(), options).result();
+		await thirdQueued;
+		expect(active).toBe(2);
+		gate.resolve();
+		await Promise.all([first, second, third]);
+		expect(calls).toBe(3);
+	});
 
-		release();
-		await Promise.all([first, second]);
-		expect(maxActive()).toBe(1);
-		expect(mock.calls).toHaveLength(2);
+	test("caps a settings override at the plan's two-lane limit", async () => {
+		registerMockApi();
+		configureProviderSlotBroker(undefined);
+		const entered = Promise.withResolvers<void>();
+		const bothEntered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let active = 0;
+		let maxActive = 0;
+		let calls = 0;
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: async () => {
+				calls++;
+				maxActive = Math.max(maxActive, ++active);
+				if (calls === 1) entered.resolve();
+				if (calls === 2) bothEntered.resolve();
+				await gate.promise;
+				return { content: ["reply"] };
+			},
+		});
+		const options = { apiKey: "test", maxInFlightRequests: { "coralbricks-subscription": 4 } };
+
+		const first = streamSimple(mock.model, context(), options).result();
+		await entered.promise;
+		const second = streamSimple(mock.model, context(), options).result();
+		await bothEntered.promise;
+		const thirdQueued = nextLimiterWait("coralbricks-subscription");
+		const third = streamSimple(mock.model, context(), options).result();
+		await thirdQueued;
+		expect(active).toBe(2);
+		expect(maxActive).toBe(2);
+		gate.resolve();
+		await Promise.all([first, second, third]);
+		expect(calls).toBe(3);
 	});
 
 	test("does not take the client broker lane for a pi-native request under an auth plan cap", async () => {

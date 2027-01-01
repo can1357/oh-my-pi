@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- CoralBricks Subscription queues a second concurrent request by default again: the base plan carries one lane and the two-lane ceiling is opt-in through a `providers.maxInFlightRequests` entry for accounts with the add-on ([#24442](https://github.com/can1357/oh-my-pi/pull/24442) by [@koeria](https://github.com/koeria))
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
