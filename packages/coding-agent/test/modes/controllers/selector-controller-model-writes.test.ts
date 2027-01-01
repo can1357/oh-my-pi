@@ -23,6 +23,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import * as terminalHost from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as modelHubModule from "../../../src/ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../../src/ui/overlays/pickers/model-hub-state";
@@ -80,7 +82,8 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
+		native = false,
+	) {
 		const live = createSession(settings, initial, scope);
 		session = live;
 		const showError = vi.fn();
@@ -91,7 +94,7 @@ describe("SelectorController model selector writes", () => {
 			focusedAgentId: undefined,
 			settings,
 			shell: {
-				native: () => false,
+				native: () => native,
 				focus: (node: UiNode | null) => focused.set(node),
 				size: () => ({ columns: 120, rows: 40 }),
 				overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
@@ -105,7 +108,7 @@ describe("SelectorController model selector writes", () => {
 			showError,
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		return { controller, showError };
+		return { controller, showError, shell: ctx.shell, focused };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubProps["callbacks"] {
@@ -137,6 +140,48 @@ describe("SelectorController model selector writes", () => {
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
 	}
+
+	it.each([
+		["Doriterm inline", true, false, "inline", false],
+		["direct terminal inline", false, false, "inline", true],
+		["Doriterm fullscreen", true, false, "fullscreen", true],
+	] as const)("keeps model navigation in the intended screen on %s", async (_name, herdr, native, screen, full) => {
+		vi.spyOn(terminalHost, "isHerdrDesktopTerminal").mockReturnValue(herdr);
+		const settings = Settings.isolated({ tui: { screen } });
+		const { controller, shell, focused } = start(settings, model("claude-sonnet-4-5"), undefined, native);
+		const term = createTestTerminal(() => ({}), {
+			columns: 120,
+			rows: 40,
+			screen: () => screen,
+			surface: {
+				main: () => [],
+				dock: () => [],
+				layer: shell.overlays.nodes,
+				focused,
+				focus: node => focused.set(node),
+				dispose: () => shell.overlays.closeAll(),
+			},
+		});
+		try {
+			controller.showModelSelector();
+			term.render();
+			const headerRow = () => term.screen().findIndex(row => row.includes("Models"));
+			expect(headerRow()).toBeGreaterThanOrEqual(0);
+			expect(term.fullscreen() !== undefined).toBe(full);
+			const top = headerRow();
+			for (const key of ["down", "up", "right", "down", "up", "left"]) {
+				term.press(key);
+				expect(headerRow()).toBe(top);
+				expect(term.fullscreen() !== undefined).toBe(full);
+			}
+			if (!full) expect(term.screen().filter(row => row.trim() !== "").length).toBeLessThanOrEqual(20);
+			term.press("escape");
+			expect(shell.overlays.open()).toBe(false);
+			expect(term.fullscreen() !== undefined).toBe(screen === "fullscreen");
+		} finally {
+			term.dispose();
+		}
+	});
 
 	const modelChanges = () => session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
 

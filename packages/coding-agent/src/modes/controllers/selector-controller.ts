@@ -4,6 +4,7 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { isHerdrDesktopTerminal } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -188,7 +189,7 @@ import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
-import { cfgTreeFilterMode } from "../settings";
+import { cfgTreeFilterMode, cfgTuiScreen } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -369,21 +370,32 @@ export class SelectorController {
 		kind: MenuKind,
 		menu: OpenMenu,
 		view: () => JSXNode,
-		options: { focus?: (screen: UiNode) => UiNode; onKey?: (key: KeyEvent) => boolean; onClose?: () => void } = {},
+		options: {
+			focus?: (screen: UiNode) => UiNode;
+			onKey?: (key: KeyEvent) => boolean;
+			onClose?: () => void;
+			bottomSheet?: boolean;
+		} = {},
 	): OverlayHandle {
 		// Tern docks a prefs sheet beside the session when it is a direct layer child.
 		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
-		const handle = this.#showScreen(sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey), {
-			focus: root => {
-				const screen = sheet ? root : layerContent(root);
-				menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
-				return menu.focus;
+		const handle = this.#showScreen(
+			sheet
+				? view
+				: () =>
+						options.bottomSheet ? bottomSheetView(kind, view()) : fullscreenMenuView(kind, view(), options.onKey),
+			{
+				focus: root => {
+					const screen = sheet ? root : layerContent(root);
+					menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
+					return menu.focus;
+				},
+				onClose: () => {
+					this.#releaseMenu(kind, menu);
+					options.onClose?.();
+				},
 			},
-			onClose: () => {
-				this.#releaseMenu(kind, menu);
-				options.onClose?.();
-			},
-		});
+		);
 		menu.handle = handle;
 		return handle;
 	}
@@ -1501,6 +1513,12 @@ export class SelectorController {
 			onCancel: () => done(),
 		};
 		const size = this.ctx.shell.size;
+		// Keep the inline session's buffer on Herdr/Doriterm: switching to a full-screen hub can
+		// move the visible viewport on entry and on each selection change in the desktop client.
+		const bottomSheet =
+			isHerdrDesktopTerminal(process.env) &&
+			!this.ctx.shell.native() &&
+			cfgTuiScreen.get(this.ctx.settings) === "inline";
 		this.#showFullscreenMenu(
 			"model-hub",
 			menu,
@@ -1517,13 +1535,13 @@ export class SelectorController {
 							return model ? `${model.provider}/${model.id}` : undefined;
 						},
 					},
-					terminalRows: () => size().rows,
+					terminalRows: () => (bottomSheet ? Math.min(20, size().rows) : size().rows),
 					terminalColumns: () => size().columns,
 					onState: state => {
 						hub = state;
 					},
 				}),
-			{ onClose: () => (closed = true) },
+			{ bottomSheet, onClose: () => (closed = true) },
 		);
 	}
 
