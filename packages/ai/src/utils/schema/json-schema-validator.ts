@@ -125,6 +125,24 @@ function typeOfJsonValue(value: unknown): string {
 	return typeof value;
 }
 
+const MAX_ALLOWED_VALUES_CHARS = 400;
+
+/**
+ * Comma-separated JSON of the values an enum or const accepts, cut at {@link MAX_ALLOWED_VALUES_CHARS} so a large
+ * enum cannot flood the model's context. Undefined when not even the first value fits.
+ */
+function formatAllowedValues(values: readonly unknown[]): string | undefined {
+	let text = "";
+	for (const [index, value] of values.entries()) {
+		const next = `${index === 0 ? "" : ", "}${JSON.stringify(value)}`;
+		if (text.length + next.length > MAX_ALLOWED_VALUES_CHARS) {
+			return index === 0 ? undefined : `${text}, and ${values.length - index} more`;
+		}
+		text += next;
+	}
+	return text || undefined;
+}
+
 /** Push a validation issue with a copied path so later mutations to `path` do not corrupt earlier issues. */
 
 /** Whether `value` satisfies any of a JSON-Schema `type` list; `integer` is a refinement of `number`. Shared by validation and LLM-argument coercion. */
@@ -403,12 +421,16 @@ function validateSchemaNode(
 	}
 
 	if ("const" in schema && !areJsonValuesEqual(value, schema.const)) {
-		pushIssue(issues, path, "must equal const value", { keyword: "const" });
+		const required = formatAllowedValues([schema.const]);
+		pushIssue(issues, path, required ? `must equal ${required}` : "must equal const value", { keyword: "const" });
 		valid = false;
 	}
 
 	if (Array.isArray(schema.enum) && !schema.enum.some(entry => areJsonValuesEqual(entry, value))) {
-		pushIssue(issues, path, "must be one of the allowed enum values", { keyword: "enum" });
+		const allowed = formatAllowedValues(schema.enum);
+		pushIssue(issues, path, allowed ? `must be one of: ${allowed}` : "must be one of the allowed enum values", {
+			keyword: "enum",
+		});
 		valid = false;
 	}
 

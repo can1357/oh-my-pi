@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool call refused over an enum or const argument now tells the model which values are allowed, so it can correct the call instead of guessing
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
