@@ -12,31 +12,10 @@
 
 ### Fixed
 
+- Stdio MCP servers can declare `identityEnv` names to refresh their cached tool catalogs when inherited filter variables change ([#24602](https://github.com/can1357/oh-my-pi/issues/24602), [#24647](https://github.com/can1357/oh-my-pi/pull/24647) by [@1519628316](https://github.com/1519628316)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
-
-## [19.9.1] - 2026-12-30
-
-### Removed
-
-- Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
-
-### Changed
-
-- `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
-- In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
-- Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
-- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
-- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
-- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
-- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
-- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
-- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
-
-### Fixed
-
-- Stdio MCP servers can declare `identityEnv` names to refresh their cached tool catalogs when inherited filter variables change ([#24602](https://github.com/can1357/oh-my-pi/issues/24602), [#24647](https://github.com/can1357/oh-my-pi/pull/24647) by [@1519628316](https://github.com/1519628316)).
 
 ## [19.9.1] - 2026-12-30
 
