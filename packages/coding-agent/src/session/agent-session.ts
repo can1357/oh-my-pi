@@ -4041,7 +4041,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
-				this.#planReferenceSent = false;
+				this.resetPlanReferenceSent();
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
@@ -11133,6 +11133,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	markPlanReferenceSent(): void {
 		this.#planReferenceSent = true;
+	}
+
+	/** Makes the approved plan due again: the next prompt carries it. */
+	resetPlanReferenceSent(): void {
+		this.#planReferenceSent = false;
 	}
 
 	/** Marks a reviewed plan as approved so later prompts may reference it. */

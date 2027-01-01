@@ -413,6 +413,27 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Re-open the plan review for the latest plan (plan mode only)",
 		getTuiAutocompleteDescription: runtime =>
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
+		hostFeature: "plan-review",
+		handle: async (_command, runtime) => {
+			const { preparePlanReview } = runtime;
+			if (!preparePlanReview) return usage("Plan review is not available in this mode.", runtime);
+			let review: () => Promise<void>;
+			try {
+				review = await preparePlanReview();
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			const run = async () => {
+				try {
+					await review();
+				} catch (error) {
+					await runtime.output(`Plan review failed: ${errorMessage(error)}`);
+				}
+			};
+			// The review waits for the user; the host's input queue must not.
+			if (runtime.runCommandInBackground) runtime.runCommandInBackground(run);
+			else await run();
+		},
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
 	{

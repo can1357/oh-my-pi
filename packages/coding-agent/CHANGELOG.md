@@ -10,6 +10,7 @@
 - RPC clients can list the session's `local://` files (`get_local_files`) and get the path of one to open it (`resolve_local_file`), as `/local` does in the terminal. ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened ([#25233](https://github.com/can1357/oh-my-pi/pull/25233) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again. ([#25253](https://github.com/can1357/oh-my-pi/pull/25253) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 

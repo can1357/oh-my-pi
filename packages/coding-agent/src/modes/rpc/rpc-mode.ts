@@ -1907,6 +1907,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			response => parseValueDialogResponse(response, undefined),
 		),
 	);
+	/** Starts the turn that carries out a plan approved through `/plan-review`; settles once it is admitted. */
+	const executeApprovedPlan = async (approvedPrompt: string): Promise<void> => {
+		const admitted = Promise.withResolvers<void>();
+		const run = session
+			.prompt(approvedPrompt, {
+				synthetic: true,
+				expandPromptTemplates: false,
+				// A turn that got in first keeps running; the plan follows it.
+				streamingBehavior: "followUp",
+				throwOnDrop: true,
+				onPromptAdmitted: admitted.resolve,
+			})
+			.catch((cause: unknown) => {
+				// The turn never carried the plan: the next prompt does.
+				session.resetPlanReferenceSent();
+				output({ type: "notice", level: "error", message: toError(cause).message, source: "plan" });
+			});
+		await Promise.race([admitted.promise, run]);
+	};
 	// The session's one switch reconciler runs once a transcript change commits, whoever started it: a loop on
 	// another transcript ends, and plan mode is reconciled.
 	session.setSessionSwitchReconciler(async () => {
@@ -2342,7 +2361,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
-	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
+	const hostFeatures: Record<SlashCommandHostFeature, boolean> = {
+		plan: !options.headless,
+		"plan-review": !options.headless,
+		loop: true,
+		goal: true,
+	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
@@ -2457,6 +2481,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							signal: builtinAbort.signal,
 							// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 							setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+							preparePlanReview: options.headless
+								? undefined
+								: () => planController.prepareReview(executeApprovedPlan, builtinAbort.signal),
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
