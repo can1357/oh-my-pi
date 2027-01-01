@@ -1457,7 +1457,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (current !== before && current !== JSON.stringify(entry.credential)) {
 			await this.refreshSnapshot();
 			const latest = local();
-			if (!latest) throw new AIError.AuthBrokerError(`Credential id=${credentialId} was removed during refresh`);
+			if (!latest) {
+				throw new AIError.OAuthError(`Credential id=${credentialId} was removed during refresh`, {
+					kind: "token-refresh",
+					definitive: true,
+				});
+			}
 			entry = latest;
 		}
 		if (entry.credential.type !== "oauth") {

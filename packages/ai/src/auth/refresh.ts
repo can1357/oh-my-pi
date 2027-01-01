@@ -2,7 +2,12 @@ import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { normalizeOAuthCredentialExpiry, providerPauseReason, refreshProviderOAuthToken } from "../registry/oauth";
+import {
+	getOAuthProvider,
+	normalizeOAuthCredentialExpiry,
+	providerPauseReason,
+	refreshProviderOAuthToken,
+} from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
@@ -25,6 +30,7 @@ import {
 	type AuthStorageOptions,
 	type OAuthAdoption,
 	type OAuthCredential,
+	type OAuthCredentialRefreshOptions,
 	type OAuthRefreshByIdOptions,
 	type OAuthRefreshReason,
 	type OAuthSourceLease,
@@ -51,8 +57,16 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
 /** How long before expiry `provider`'s OAuth access tokens are refreshed. */
 export function oauthRefreshSkewMs(provider: string): number {
 	const refresh = authPolicyFor(provider)?.refresh;
-	if (refresh?.kind === "none") return 0;
-	return refresh?.windowMs ?? OAUTH_REFRESH_SKEW_MS;
+	// `refresh "none"` describes the built-in login only: an extension login under
+	// the same id may still mint tokens and keeps the normal renewal window.
+	if (refresh?.kind === "none" && getOAuthProvider(provider)?.refreshToken === undefined) return 0;
+	return refreshWindowMs(provider);
+}
+
+/** Renewal window a refreshing owner keeps (policy `window-ms` or the 60s default). */
+function refreshWindowMs(provider: string): number {
+	const refresh = authPolicyFor(provider)?.refresh;
+	return (refresh?.kind !== "none" ? refresh?.windowMs : undefined) ?? OAUTH_REFRESH_SKEW_MS;
 }
 
 /**
@@ -217,12 +231,26 @@ export class OAuthRefresher {
 		if (
 			credential?.type !== "oauth" ||
 			credential.access !== mint.access ||
-			credential.expires <= now + oauthRefreshSkewMs(mint.provider)
+			credential.expires <= now + this.#refreshSkewMs(mint.provider, id)
 		) {
 			this.#recentMints.delete(id);
 			return undefined;
 		}
 		return { provider: mint.provider, credential };
+	}
+
+	/** Renewal window of this refresher's effective refresh owner for `provider` and row. */
+	#refreshSkewMs(provider: string, credentialId: number | undefined): number {
+		// A caller override, store refresh hook, or lent-login refetch owns the exchange
+		// for a stored row, so it keeps the normal renewal window.
+		const { store, override } = this.#deps;
+		const storeHook =
+			credentialId !== undefined &&
+			(store.hasOAuthRefreshHook?.(credentialId) ?? store.refreshOAuthCredential !== undefined);
+		if (credentialId !== undefined && (override !== undefined || storeHook)) {
+			return refreshWindowMs(provider);
+		}
+		return oauthRefreshSkewMs(provider);
 	}
 
 	#rememberMint(provider: string, id: number, credential: OAuthCredentials): void {
@@ -982,11 +1010,9 @@ export class OAuthRefresher {
 		provider: Provider,
 		credential: OAuthCredential,
 		credentialId: number | undefined,
-		signal?: AbortSignal,
-		reason?: OAuthRefreshReason,
-		rejectedAccess?: string,
-		forceRefresh = false,
+		options?: OAuthCredentialRefreshOptions,
 	): Promise<OAuthCredentials> {
+		const { signal, reason, rejectedAccess, forceRefresh = false } = options ?? {};
 		if (this.#shuttingDown) {
 			// Shutdown refuses new token exchanges, not tokens that need none: join one
 			// already under way (the drain waits for it) or serve a still-fresh token.
@@ -994,7 +1020,7 @@ export class OAuthRefresher {
 				credentialId === undefined ? undefined : this.#oauthCredentialRefreshInFlight.get(credentialId);
 			if (inFlight) return raceSignal(inFlight, signal, "credential refresh aborted");
 			const current = normalizeOAuthCredentialExpiry(provider, credential);
-			if (!forceRefresh && Date.now() + oauthRefreshSkewMs(provider) < current.expires) {
+			if (!forceRefresh && Date.now() + this.#refreshSkewMs(provider, credentialId) < current.expires) {
 				return Promise.resolve(current);
 			}
 			return Promise.reject(new AIError.AbortError("OAuth refresh stopped during shutdown"));
@@ -1015,7 +1041,12 @@ export class OAuthRefresher {
 			return Promise.resolve(current);
 		}
 		const refreshed = this.#track(
-			this.#refreshSingleFlight(provider, credential, credentialId, signal, reason, rejectedAccess, forceRefresh),
+			this.#refreshSingleFlight(provider, credential, credentialId, {
+				signal,
+				reason,
+				rejectedAccess,
+				forceRefresh,
+			}),
 		);
 		if (forceRefresh || reason !== undefined || credentialId === undefined) return refreshed;
 		return refreshed.catch(error => {
@@ -1059,11 +1090,9 @@ export class OAuthRefresher {
 		provider: Provider,
 		credential: OAuthCredential,
 		credentialId: number | undefined,
-		signal?: AbortSignal,
-		reason?: OAuthRefreshReason,
-		rejectedAccess?: string,
-		forceRefresh = false,
+		options: OAuthCredentialRefreshOptions = {},
 	): Promise<OAuthCredentials> {
+		const { signal, rejectedAccess, forceRefresh = false } = options;
 		credential = normalizeOAuthCredentialExpiry(provider, credential);
 		if (credentialId !== undefined) {
 			const existing = this.#oauthCredentialRefreshInFlight.get(credentialId);
@@ -1072,41 +1101,19 @@ export class OAuthRefresher {
 				// A refresh started for another request may adopt the very token this
 				// request was refused with; refresh again instead of returning it.
 				if (rejectedAccess === undefined || joined.access !== rejectedAccess) return joined;
-				return this.#refreshSingleFlight(
-					provider,
-					credential,
-					credentialId,
-					signal,
-					reason,
-					rejectedAccess,
-					forceRefresh,
-				);
+				return this.#refreshSingleFlight(provider, credential, credentialId, options);
 			}
 		}
-		if (!forceRefresh && Date.now() + oauthRefreshSkewMs(provider) < credential.expires) return credential;
+		if (!forceRefresh && Date.now() + this.#refreshSkewMs(provider, credentialId) < credential.expires) {
+			return credential;
+		}
 		// A caller that already left must not own a refresh that later callers join:
 		// they would inherit its cancellation instead of a credential.
 		if (signal?.aborted) throw new AIError.AbortError("credential refresh aborted");
 		if (credentialId === undefined) {
-			return this.#refreshOAuthCredentialUnshared(
-				provider,
-				credential,
-				undefined,
-				signal,
-				reason,
-				rejectedAccess,
-				forceRefresh,
-			);
+			return this.#refreshOAuthCredentialUnshared(provider, credential, undefined, options);
 		}
-		const promise = this.#refreshOAuthCredentialUnshared(
-			provider,
-			credential,
-			credentialId,
-			signal,
-			reason,
-			rejectedAccess,
-			forceRefresh,
-		)
+		const promise = this.#refreshOAuthCredentialUnshared(provider, credential, credentialId, options)
 			.then(refreshed => {
 				// A delegated refresh may have returned a broker-cached token rather
 				// than minting one. Only direct local requests can establish mint time.
@@ -1127,12 +1134,11 @@ export class OAuthRefresher {
 		provider: Provider,
 		credential: OAuthCredential,
 		credentialId: number | undefined,
-		signal?: AbortSignal,
-		reason?: OAuthRefreshReason,
-		rejectedAccess?: string,
-		forceRefresh = false,
+		options: OAuthCredentialRefreshOptions = {},
 	): Promise<OAuthCredentials> {
+		const { signal, reason, rejectedAccess, forceRefresh = false } = options;
 		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store, credentialId)) {
+			const refreshSkewMs = this.#refreshSkewMs(provider, credentialId);
 			const result = await this.refreshStored(provider, {
 				credentialId,
 				// A forced refresh still names the tokens it wants replaced: when the
@@ -1140,6 +1146,7 @@ export class OAuthRefresher {
 				observedCredential: credential,
 				credentialFromRow: row => row,
 				forceRefresh,
+				refreshSkewMs,
 				rejectedAccess: reason === "auth-recovery" ? rejectedAccess : undefined,
 				signal,
 				// `refreshStored` owns the caller budget and the exchange backstop.
@@ -1157,7 +1164,7 @@ export class OAuthRefresher {
 					// are legitimately short-lived); the next resolve simply treats it as
 					// due for refresh again instead of rejecting a token we just minted.
 					if (Date.now() < result.credential.expires) return result.credential;
-				} else if (Date.now() + oauthRefreshSkewMs(provider) < result.credential.expires) {
+				} else if (Date.now() + refreshSkewMs < result.credential.expires) {
 					// Reloaded (not refreshed by us) credential — match refresh's
 					// freshness contract: a reload within the refresh skew still counts as
 					// needing refresh, so returning it here would make the final candidate pass
@@ -1445,15 +1452,12 @@ export class OAuthRefresher {
 			// mint, unless the stored row already holds a token the provider has not rejected.
 			let refreshed: OAuthCredentials;
 			try {
-				refreshed = await this.#refreshSingleFlight(
-					provider as Provider,
-					attempted,
-					id,
+				refreshed = await this.#refreshSingleFlight(provider as Provider, attempted, id, {
 					signal,
 					reason,
 					rejectedAccess,
-					true,
-				);
+					forceRefresh: true,
+				});
 			} catch (error) {
 				// A definitively-dead grant tears the row down here, where the
 				// attempted credential is known. CAS on the persisted credential so a

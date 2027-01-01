@@ -417,8 +417,7 @@ export class UsageService implements UsageApi {
 						request.provider,
 						refreshableCredential,
 						refreshableCredentialId,
-						timeoutSignal,
-						"usage-probe",
+						{ signal: timeoutSignal, reason: "usage-probe" },
 					);
 					const refreshedCredential = mergeRefreshedUsageCredential(request.credential, refreshed);
 					this.persistRefreshedCredential(

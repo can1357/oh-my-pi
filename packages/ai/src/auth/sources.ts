@@ -701,6 +701,10 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		);
 	}
 
+	hasOAuthRefreshHook(credentialId: number): boolean {
+		return isLentId(credentialId) || this.#base.refreshOAuthCredential !== undefined;
+	}
+
 	refreshMintsLocally(credentialId: number): boolean {
 		if (isLentId(credentialId)) return false;
 		const base = this.#base;

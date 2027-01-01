@@ -201,6 +201,12 @@ export interface CredentialUpstream {
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials>;
 	/**
+	 * Whether `refreshOAuthCredential` routes `credentialId` to a store or source
+	 * refresh hook rather than the local per-provider refresh. Distinguishes a real
+	 * hook from a wrapper that falls back to local refresh for base rows.
+	 */
+	hasOAuthRefreshHook(credentialId: number): boolean;
+	/**
 	 * Whether {@link refreshOAuthCredential} exchanges `credentialId`'s refresh
 	 * token in this process, so a refresh mints a token `AuthStorage` may reuse
 	 * for auth recovery. Absent, every row refreshed through the hook counts as

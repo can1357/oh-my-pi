@@ -1079,10 +1079,12 @@ export class CredentialSelector {
 						provider,
 						candidate.selection.credential,
 						credentialId,
-						options?.signal,
-						force ? options?.refreshReason : undefined,
-						rejectedAccess,
-						force,
+						{
+							signal: options?.signal,
+							reason: force ? options?.refreshReason : undefined,
+							rejectedAccess,
+							forceRefresh: force,
+						},
 					);
 					const beforeRefresh = candidate.selection.credential;
 					const updated = mergeRefreshedCredential(beforeRefresh, refreshedCredentials);
@@ -1471,7 +1473,9 @@ export class CredentialSelector {
 			// from the merged row, which keeps provider routing metadata.
 			const refreshed = mergeRefreshedCredential(
 				selection.credential,
-				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, options?.signal),
+				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, {
+					signal: options?.signal,
+				}),
 			);
 			const customProvider = getOAuthProvider(provider);
 			const result = customProvider

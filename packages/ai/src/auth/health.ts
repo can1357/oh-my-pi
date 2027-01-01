@@ -332,12 +332,9 @@ export class CredentialHealth implements HealthApi {
 				const refreshable = buildRefreshableOauthCredential(initialRequest.credential);
 				if (refreshable) {
 					try {
-						const refreshed = await this.#deps.refresher.refresh(
-							row.provider as Provider,
-							refreshable,
-							row.id,
-							probeSignal,
-						);
+						const refreshed = await this.#deps.refresher.refresh(row.provider as Provider, refreshable, row.id, {
+							signal: probeSignal,
+						});
 						const refreshedCredential = mergeRefreshedUsageCredential(initialRequest.credential, refreshed);
 						oauthCredential = mergeRefreshedCredential(cred, refreshed);
 						this.#deps.usage.persistRefreshedCredential(
