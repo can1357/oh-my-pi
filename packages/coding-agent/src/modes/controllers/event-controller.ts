@@ -691,6 +691,8 @@ export class EventController {
 			},
 			advisor_catchup_start: async e => this.#handleAdvisorCatchupStart(e),
 			advisor_catchup_end: async () => this.#handleAdvisorCatchupEnd(),
+			// For RPC and SDK clients; the status line draws the eye from `advisor_yielded`.
+			advisor_reviewing_changed: async () => {},
 			advisor_yielded: async () => {
 				// The advisor finished reviewing the yielded primary turn (no more
 				// comments coming): the closed-eye state lands.
