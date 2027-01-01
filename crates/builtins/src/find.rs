@@ -929,7 +929,17 @@ pub mod matchers {
 		// license that can be found in the LICENSE file or at
 		// https://opensource.org/licenses/MIT.
 
-		use onig::{Regex, RegexOptions, Syntax};
+		use std::{collections::BTreeSet, mem::take};
+
+		use onig::{MatchParam, Regex, RegexOptions, SearchOptions, Syntax};
+
+		/// The regex for `*`.
+		const ANY_TEXT: &str = ".*";
+
+		/// How often the regex may backtrack in one name before
+		/// [`matches_parts`] takes over. Oniguruma's own limit, 100 times
+		/// higher, takes a tenth of a second to reach, for every such name.
+		const RETRY_LIMIT: u32 = 100_000;
 
 		/// Parse a string as a POSIX Basic Regular Expression.
 		fn parse_bre(expr: &str, options: RegexOptions) -> Result<Regex, onig::Error> {
@@ -1037,34 +1047,40 @@ pub mod matchers {
 			}
 		}
 
-		/// Converts a POSIX glob into a POSIX Basic Regular Expression
-		fn glob_to_regex(pattern: &str) -> Option<String> {
-			let mut regex = String::new();
+		/// Converts a POSIX glob into the parts of a POSIX Basic Regular
+		/// Expression: each wildcard is a part, and so is the literal text
+		/// between two of them.
+		fn glob_to_regex(pattern: &str) -> Option<Vec<String>> {
+			let mut parts = Vec::new();
+			let mut literal = String::new();
 
 			let mut chars = pattern.chars();
 			while let Some(ch) = chars.next() {
 				// https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_13
 				match ch {
-					'?' => regex.push('.'),
-					'*' => regex.push_str(".*"),
+					'?' => parts.extend([take(&mut literal), ".".to_owned()]),
+					'*' => parts.extend([take(&mut literal), ANY_TEXT.to_owned()]),
 					'\\' => {
 						let ch = chars.next()?;
-						regex_push_literal(&mut regex, ch);
+						regex_push_literal(&mut literal, ch);
 					},
 					'[' if let Some((expr, rest)) = extract_bracket_expr(chars.as_str()) => {
-						regex.push_str(&expr);
+						parts.extend([take(&mut literal), expr]);
 						chars = rest.chars();
 					},
-					_ => regex_push_literal(&mut regex, ch),
+					_ => regex_push_literal(&mut literal, ch),
 				}
 			}
 
-			Some(regex)
+			parts.push(literal);
+			Some(parts)
 		}
 
 		/// An fnmatch()-style glob matcher.
 		pub struct Pattern {
 			regex: Option<Regex>,
+			/// The parts of `regex`, with `None` for each `*`.
+			parts: Vec<Option<Regex>>,
 			/// For a case-sensitive glob of only literal characters and `*`:
 			/// its `*`-separated pieces, matched without the regex.
 			pieces: Option<Vec<String>>,
@@ -1098,6 +1114,44 @@ pub mod matchers {
 			a.iter().zip(b).all(|(x, y)| x == y)
 		}
 
+		/// Whether `parts` match the whole of `string`. Follows all offsets the
+		/// parts so far can end at, so unlike the regex it never backtracks.
+		fn matches_parts(parts: &[Option<Regex>], string: &str) -> bool {
+			let mut ends = BTreeSet::from([0]);
+			for part in parts {
+				let Some(&first) = ends.first() else {
+					return false;
+				};
+				ends = match part {
+					Some(regex) => ends.iter().flat_map(|&at| part_ends(regex, string, at)).collect(),
+					None => (first..=string.len()).filter(|&at| string.is_char_boundary(at)).collect(),
+				};
+			}
+			ends.contains(&string.len())
+		}
+
+		/// The offsets at which a match of `part` from `start` can end. Without
+		/// regard to case, a bracket expression can match one to three
+		/// characters: `[ßs]` matches both `s` and `ss`.
+		fn part_ends(part: &Regex, string: &str, start: usize) -> Vec<usize> {
+			// An error is no match, so that no pattern can end the walk.
+			let Ok(Some(len)) = part.match_with_param(
+				string,
+				start,
+				SearchOptions::SEARCH_OPTION_NONE,
+				None,
+				MatchParam::default(),
+			) else {
+				return Vec::new();
+			};
+			(start + 1..=string.len())
+				.filter(|&end| string.is_char_boundary(end))
+				.take(3)
+				.filter(|&end| part.is_match(&string[start..end]))
+				.chain([start + len])
+				.collect()
+		}
+
 		impl Pattern {
 			/// Parse an fnmatch()-style glob.
 			pub fn new(pattern: &str, caseless: bool) -> Self {
@@ -1108,10 +1162,17 @@ pub mod matchers {
 				};
 
 				// As long as glob_to_regex() is correct, this should never fail
-				let regex = glob_to_regex(pattern).map(|r| parse_bre(&r, options).unwrap());
+				let parts = glob_to_regex(pattern);
+				let regex = parts.as_ref().map(|p| parse_bre(&p.concat(), options).unwrap());
+				let parts = parts
+					.unwrap_or_default()
+					.iter()
+					.filter(|p| !p.is_empty())
+					.map(|p| (p != ANY_TEXT).then(|| parse_bre(p, options).unwrap()))
+					.collect();
 				let pieces = (!caseless && !pattern.contains(['?', '[', '\\']))
 					.then(|| pattern.split('*').map(str::to_owned).collect());
-				Self { regex, pieces }
+				Self { regex, parts, pieces }
 			}
 
 			/// Test if this pattern matches a string.
@@ -1122,13 +1183,22 @@ pub mod matchers {
 				{
 					return matches_pieces(pieces, string);
 				}
-				self.regex.as_ref().is_some_and(|r| r.is_match(string))
+				let Some(regex) = &self.regex else {
+					return false;
+				};
+				let mut param = MatchParam::default();
+				param.set_retry_limit_in_match(RETRY_LIMIT);
+				let whole = SearchOptions::SEARCH_OPTION_WHOLE_STRING;
+				match regex.match_with_param(string, 0, whole, None, param) {
+					Ok(end) => end.is_some(),
+					Err(_) => matches_parts(&self.parts, string),
+				}
 			}
 		}
 
 		#[cfg(test)]
 		mod tests {
-			use super::Pattern;
+			use super::{Pattern, matches_parts};
 
 			/// Literal-and-`*` globs match exactly as their regex does.
 			#[test]
@@ -1143,6 +1213,23 @@ pub mod matchers {
 					for name in names {
 						assert_eq!(pattern.matches(name), regex.is_match(name), "{glob:?} vs {name:?}");
 					}
+				}
+			}
+
+			/// Matching part by part folds case exactly as the whole regex does.
+			#[test]
+			fn part_matching_folds_case_like_the_regex() {
+				for (glob, name, expected) in [
+					("*Σ", "ος", true),
+					("ß", "SS", true),
+					("İ", "i", false),
+					("[ßs]", "s", true),
+					("[ßs]", "ss", true),
+					("[ßs]s", "ss", true),
+				] {
+					let pattern = Pattern::new(glob, true);
+					assert_eq!(pattern.matches(name), expected, "{glob:?} vs {name:?}");
+					assert_eq!(matches_parts(&pattern.parts, name), expected, "{glob:?} vs {name:?}");
 				}
 			}
 		}
@@ -6238,5 +6325,39 @@ mod tests {
 		assert_eq!(code, 1);
 		assert!(capture.err().contains("No space left on device"), "stderr: {}", capture.err());
 		assert!(!capture.err().contains("internal error"), "stderr: {}", capture.err());
+	}
+
+	/// Failure mode: a long name that almost matches a glob with many
+	/// wildcards exceeded the regex's retry limit, which panicked the builtin
+	/// (`find: internal error`) and lost the rest of the walk.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn globs_with_many_wildcards_do_not_end_the_walk() {
+		let dir = tempfile::tempdir().unwrap();
+		let [near_a, hit_a] = ["a".repeat(100), format!("{}B", "a".repeat(99))];
+		let [near_s, hit_s] = [format!("{}x", "s".repeat(60)), format!("{}B", "s".repeat(45))];
+		for name in [&near_a, &hit_a, &near_s, &hit_s] {
+			fs::write(dir.path().join(name), b"").unwrap();
+		}
+		for (test, glob, hit) in [
+			("-iname", "*a*a*a*a*b", &hit_a),
+			("-ipath", "./*a*a*a*a*b", &hit_a),
+			("-name", "*a?*a?*a?*a?*a?*a?*B", &hit_a),
+			("-path", "./*[ab]*[ab]*[ab]*[ab]*[ab]*[ab]*B", &hit_a),
+			("-iname", &format!("{}b", "[ßs]".repeat(30)), &hit_s),
+		] {
+			let (code, capture) =
+				run(&dir.path().to_path_buf(), &[".".into(), test.into(), glob.into()]).await;
+			assert_eq!(
+				(code, capture.out(), capture.err()),
+				(0, format!("./{hit}\n"), String::new()),
+				"{test} {glob}"
+			);
+		}
+
+		// This whole glob is read as one bracket expression and what follows it.
+		fs::write(dir.path().join(format!("[{}", "a".repeat(60))), b"").unwrap();
+		let args = [".".into(), "-name".into(), "[[]*a*a*a*a*a*a*a*c".into()];
+		let (code, capture) = run(&dir.path().to_path_buf(), &args).await;
+		assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()));
 	}
 }
