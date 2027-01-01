@@ -32,6 +32,8 @@ import type {
 	SetSessionConfigOptionResponse,
 	SetSessionModeRequest,
 	SetSessionModeResponse,
+	SetSessionTitleRequest,
+	SetSessionTitleResponse,
 	TerminalActionResponse,
 	TerminalOutputResponse,
 	WaitForTerminalExitResponse,
@@ -242,6 +244,10 @@ export class ClientSideConnection {
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		return this.#connection.request("session/close", params);
 	}
+	/** Sets a session title. */
+	setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
+		return this.#connection.request("session/set_title", params);
+	}
 	/** Sets a session mode. */
 	setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		return this.#connection.request("session/set_mode", params);
@@ -278,6 +284,8 @@ async function dispatchAgent(agent: Agent, method: string, params: unknown, noti
 			return invokeRequired(agent, agent.unstable_forkSession, method, params as ForkSessionRequest);
 		case "session/close":
 			return invokeRequired(agent, agent.closeSession, method, params as CloseSessionRequest);
+		case "session/set_title":
+			return invokeRequired(agent, agent.setSessionTitle, method, params as SetSessionTitleRequest);
 		case "session/set_mode":
 			return invokeRequired(agent, agent.setSessionMode, method, params as SetSessionModeRequest);
 		case "session/set_config_option":

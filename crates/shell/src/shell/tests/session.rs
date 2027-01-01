@@ -116,8 +116,8 @@ async fn builtins_read_process_substitution_fds() {
 /// reads them. The bytes read ahead for it were missing from what the shell
 /// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
 /// loop that starts background commands ended early, both without an error
-/// (#23555). (Outside Linux they still do.)
-#[cfg(target_os = "linux")]
+/// (#23555).
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_that_ignores_its_input_takes_none_of_it() {
 	// The foreground external gives the background one's feed time to fill.
@@ -158,7 +158,7 @@ async fn an_external_that_ignores_its_input_takes_none_of_it() {
 /// external, which reads once the shell did, finds the rest. So it does when a
 /// builtin reads more than that line and gives the rest back, with a document
 /// the pump had read to its end and with one it had not.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	let root = tempfile::tempdir().expect("scratch directory");
@@ -182,6 +182,42 @@ async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	.expect("the external reads to the end of its input");
 
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"));
+}
+
+/// The same with Windows programs, whose pipes work differently: `ping` never
+/// reads the input it inherits, `findstr` reads all of it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_externals_share_input_with_the_shell() {
+	let root = std::env::var("SystemRoot")
+		.expect("Windows sets it")
+		.replace('\\', "/");
+	let command = concat!(
+		"idle() { \"$sys/ping.exe\" -n 30 127.0.0.1 <&0 >/dev/null & sleep 0.3; \"$@\"; kill $!; }\n",
+		"count() { local n=0; while read -r x; do n=$((n + 1)); done; echo \"$1 $n\"; }\n",
+		"a=$(seq 60000 | { idle cat; } | cksum)\n",
+		"[ \"$a\" = \"$(seq 60000 | cksum)\" ] && echo same\n",
+		"seq 2000 | { idle count pipe; }\n",
+		"{ idle count here-string; } <<< \"$(seq 2000)\"\n",
+		"seq 60000 | cmp - <(\"$sys/ping.exe\" -n 1 127.0.0.1 >/dev/null; seq 60000) && echo \
+		 identical\n",
+		// The shell takes a line, the external the rest.
+		"printf 'a\\nc\\nb\\n' | { read -r x; echo \"$x\"; \"$sys/findstr.exe\" . | tr -d '\\r'; }\n",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(60),
+		&format!("sys='{root}/System32'\n{command}"),
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the idle externals are killed");
+
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "same\npipe 2000\nhere-string 2000\nidentical\na\nc\nb\n")
+	);
 }
 
 /// Every run reads through a cancellable filesystem, and its redirects must
@@ -1352,7 +1388,6 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 }
 
 /// Run `command` on `shell`, which must succeed; its output.
-#[cfg(unix)]
 async fn run_ok(shell: &Shell, command: &str) -> String {
 	let (tx, rx) = flume::unbounded();
 	let result = shell
@@ -1485,6 +1520,136 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 
 	release_held(owner, &gate).await;
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
+}
+
+/// A fork of a busy shell leaves the jobs that shell still runs out of its
+/// listings. Named, they say whose they are; the fork cannot wait for them
+/// and can signal only one that is a program.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_hides_the_jobs_the_busy_shell_still_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
+	let owner = run_held(&shell, ":", &gate).await;
+	for (command, expected) in [
+		("jobs; jobs -l; emulate zsh; jobs; jobs -p; jobs -r; echo end", "end\n"),
+		("jobs %1 | grep -c 'Running .* &  (from another session)$'", "1\n"),
+		("sleep 9 & jobs | grep -c Running; jobs | grep -c another; kill $!", "1\n0\n"),
+		(
+			"m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'it runs in another session$'",
+			"2\n",
+		),
+		("wait %1 2> /dev/null; echo $?", "127\n"),
+		("wait $! 2> /dev/null; echo $?", "127\n"),
+		("wait -n %1 2> /dev/null; echo $?", "127\n"),
+		("wait -n; echo $?", "127\n"),
+		("jobs -p; jobs -r; jobs -s; echo end", "end\n"),
+		("(exit 3) & for pid in $(jobs -p); do wait $pid; echo $?; done", "3\n"),
+		("emulate zsh; : & disown %3; echo $?", "0\n"),
+		// Its own job is all a plain `wait` waits for, without a complaint.
+		("(exit 3) & wait; echo $?", "0\n"),
+		("kill %1 2> /dev/null; echo $?", "1\n"),
+		("kill -0 %2 && kill -0 $! && kill %2; echo $?", "0\n"),
+	] {
+		let seen = time::timeout(Duration::from_secs(5), run_ok(&shell.fork(), command))
+			.await
+			.unwrap_or_else(|_| panic!("{command} hung"));
+		assert_eq!(seen, expected, "{command}");
+	}
+	release_held(owner, &gate).await;
+	assert_eq!(run_ok(&shell, "wait %2; echo $?; kill %1; wait %1; echo $?").await, "143\n143\n");
+}
+
+/// A fork follows the busy shell's jobs while it runs, and that shell's end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_end_while_it_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) & /bin/sleep 60 &"),
+	)
+	.await;
+	let owner = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let poll = async |command: &str| {
+		time::timeout(Duration::from_secs(5), run_ok(&fork, command))
+			.await
+			.expect("the job never ended for the fork")
+	};
+	let seen =
+		poll("jobs; : > go; until jobs | grep -q 'Exit 3'; do sleep 0.01; done; wait %1; echo $?")
+			.await;
+	assert_eq!(seen, "3\n");
+	release_held(owner, &gate).await;
+	drop(shell);
+	let lost = poll("until jobs | grep -q 'sleep 60'; do sleep 0.01; done; wait %2; echo $?").await;
+	assert_eq!(lost, "137\n");
+}
+
+/// A fork of a fork follows a job from the shell that runs it, not from the
+/// idle fork between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_fork_follows_the_shell_that_runs_the_job() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let shell = Shell::new(None);
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!(
+			"cd {cwd}; serve() {{ while [ ! -e go ]; do sleep 0.01; done; return 3; }}; serve &"
+		),
+	)
+	.await;
+	let fork = shell.fork();
+	assert_eq!(run_ok(&fork, "jobs").await, "");
+	let nested = fork.fork();
+	let seen = time::timeout(
+		Duration::from_secs(5),
+		run_ok(
+			&nested,
+			"jobs; : > go; until jobs | grep -q 'Exit 3 .*  (from another session)$'; do sleep 0.01; \
+			 done; wait %1; echo $?",
+		),
+	)
+	.await
+	.expect("the job never ended for the nested fork");
+	assert_eq!(seen, "3\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
+}
+
+/// A job that ends while the shell is busy has ended in the next fork too,
+/// with its status, whether or not the running command waited for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_ended_during_the_running_command() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	let wait_for_go = "while [ ! -e go ]; do sleep 0.01; done";
+	run_ok(&shell, &format!("cd {cwd}; ({wait_for_go}; exit 3) & ({wait_for_go}; exit 4) &")).await;
+	let owner = run_held(
+		&shell,
+		"set_by_owner=1; : > go; wait %2; while [ \"$(jobs -r)\" ]; do :; done",
+		&gate,
+	)
+	.await;
+	let seen =
+		run_ok(&shell.fork(), "jobs -r; wait %1; echo $?; wait %2; echo $? ${set_by_owner-unset}")
+			.await;
+	release_held(owner, &gate).await;
+	assert_eq!(seen, "3\n4 unset\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 
 /// `adopt` carries what a fork of a busy shell set back into it: forks taken
@@ -1910,6 +2075,38 @@ async fn segmented_chain_with_redirect_executes_correctly() {
 	assert_eq!(minimized.original_text, expected);
 	assert_eq!(minimized.text, "HI\n".repeat(200));
 	assert!(!output.contains("syntax error"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_chain_carries_changes_to_run_variables() {
+	let _guard = shell_test_lock().lock().await;
+	let root = unique_temp_dir("chain-env");
+	let shell = Shell::new(Some(ShellOptions {
+		minimizer: Some(printf_minimizer(&root.join("minimizer.toml"), None)),
+		..Default::default()
+	}));
+	let long = format!("printf '{}'", "hello\\n".repeat(200));
+	let hello = "hello\n".repeat(200);
+	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	for (env, command, expected) in [
+		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
+		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
+		(Some(&run), format!("export CI=no; {long}; /bin/sh -c 'echo $CI'"), "no\n"),
+		// The session never had the variable.
+		(None, format!("{long}; echo \"${{CI-unset}}\""), "unset\n"),
+	] {
+		let (tx, rx) = flume::unbounded::<String>();
+		let options =
+			ShellRunOptions { command: command.clone(), env: env.cloned(), ..Default::default() };
+		let result = shell
+			.run(options, Some(tx), CancelToken::default())
+			.await
+			.expect("run");
+		assert_eq!(rx.drain().collect::<String>(), format!("{hello}{expected}"), "{command}");
+		assert!(result.minimized.is_some(), "{command}");
+	}
+	let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -2726,6 +2923,228 @@ async fn read_output_stops_when_cancelled_before_pipe_eof() {
 		.await
 		.expect("reader task should stop after cancellation")
 		.expect("reader task should not panic");
+}
+
+/// A background job holds only stderr. Its cutoff cannot invalidate stdout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_stderr_cutoff_preserves_complete_stdout() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::unbounded();
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options =
+		ShellRunOptions { command: "sleep 3 >/dev/null & printf done".into(), ..Default::default() };
+	let result = shell
+		.run_streams(options, streams, CancelToken::default())
+		.await
+		.unwrap();
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(&out.try_recv().unwrap()[..], b"done");
+	assert!(!result.incomplete);
+}
+
+/// A background job that keeps writing to an ignored stderr cannot hold its
+/// reader past the cutoff, nor invalidate stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chatty_ignored_stderr_preserves_complete_stdout() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::unbounded();
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellRunOptions {
+		command: "while :; do echo x >&2; sleep 0.02; done >/dev/null & printf done".into(),
+		..Default::default()
+	};
+	let result = shell
+		.run_streams(options, streams, CancelToken::default())
+		.await
+		.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(&out.try_recv().expect("stdout")[..], b"done");
+	assert!(!result.incomplete);
+}
+
+/// Cancelling a run with an unread sink must close the sender without resetting
+/// the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_releases_stalled_stream_and_preserves_session() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(0);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let mut token = CancelToken::default();
+	let abort = token.emplace_abort_token();
+	let options = ShellRunOptions {
+		command: "marker=kept; printf blocked; printf ready >&2; sleep 30".into(),
+		..Default::default()
+	};
+	let cancel = async move {
+		err.recv_async().await.expect("command started");
+		abort.abort(AbortReason::Signal);
+	};
+	let (result, ()) = time::timeout(Duration::from_secs(12), async {
+		tokio::join!(shell.run_streams(options, streams, token), cancel)
+	})
+	.await
+	.expect("cancellation stalled");
+	let result = result.expect("cancelled run");
+	assert!(result.cancelled && result.incomplete);
+	assert!(out.is_disconnected(), "a detached reader still owns the sender");
+	let options =
+		ShellRunOptions { command: r#"test "$marker" = kept"#.into(), ..Default::default() };
+	let next = shell
+		.run(options, None, CancelToken::default())
+		.await
+		.expect("next command");
+	assert_eq!(next.exit_code, Some(0), "session state lost");
+}
+
+/// A continuous one-shot writer must see a broken pipe when its receiver goes
+/// away.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_disconnect_stops_continuous_writer() {
+	let (stdout, out) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellExecuteOptions { command: "/usr/bin/yes".into(), ..Default::default() };
+	let consume = async move {
+		out.recv_async().await.expect("writer started");
+		drop(out);
+	};
+	let (result, ()) =
+		tokio::join!(execute_shell_streams(options, streams, CancelToken::new(Some(5000))), consume);
+	let result = result.expect("one-shot execution");
+	assert!(!result.timed_out && !result.cancelled);
+	assert!(result.incomplete);
+	assert_eq!(result.exit_code, Some(128 + libc::SIGPIPE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_session_sink_reports_loss_without_breaking_the_writer() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options =
+		ShellRunOptions { command: "printf '%1048576s' x".to_owned(), ..Default::default() };
+	let result = time::timeout(
+		Duration::from_secs(10),
+		shell.run_streams(options, streams, CancelToken::default()),
+	)
+	.await
+	.expect("session wedged")
+	.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(result.incomplete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_timeout_preserves_a_disconnected_streams_delivery_failure() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options = ShellRunOptions {
+		command: "printf lost; printf ready >&2; sleep 30".to_owned(),
+		..Default::default()
+	};
+	let result = shell
+		.run_streams(options, streams, CancelToken::new(Some(1000)))
+		.await
+		.expect("session run");
+	assert_eq!(&err.try_recv().expect("command started")[..], b"ready");
+	assert!(result.timed_out);
+	assert!(result.incomplete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_cancel_preserves_a_disconnected_streams_delivery_failure() {
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options = ShellExecuteOptions {
+		command: "printf lost; printf ready >&2; sleep 30".to_owned(),
+		..Default::default()
+	};
+	let mut token = CancelToken::default();
+	let abort = token.emplace_abort_token();
+	let cancel = async move {
+		err.recv_async().await.expect("command started");
+		abort.abort(AbortReason::Signal);
+	};
+	let (result, ()) = tokio::join!(execute_shell_streams(options, streams, token), cancel);
+	let result = result.expect("one-shot run");
+	assert!(result.cancelled);
+	assert!(result.incomplete);
+}
+
+/// A sink that never reads cannot hold the session after the writer exits
+/// or make a truncated response appear complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_reports_undelivered_bytes_when_a_sink_stops_reading() {
+	let shell = Shell::new(None);
+	let (stdout, _out) = flume::bounded(0);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellRunOptions { command: "printf data".to_owned(), ..Default::default() };
+	let result = time::timeout(
+		Duration::from_secs(10),
+		shell.run_streams(options, streams, CancelToken::default()),
+	)
+	.await
+	.expect("session wedged")
+	.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(result.incomplete);
+}
+
+/// A consumer that pauses past the post-exit idle wait gets every byte, and the
+/// result says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_streams_are_complete_after_a_consumer_pause() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	// One chunk taken, one queued, one parked on the sink, the rest in the pipe.
+	let options = ShellRunOptions {
+		command: "for c in a b c d e; do printf $c; sleep 0.05; done".to_owned(),
+		..Default::default()
+	};
+	let consume = async move {
+		let mut read = out.recv_async().await.expect("first chunk").to_vec();
+		time::sleep(Duration::from_millis(1000)).await;
+		while let Ok(chunk) = out.recv_async().await {
+			read.extend_from_slice(&chunk);
+		}
+		read
+	};
+	let (result, read) =
+		tokio::join!(shell.run_streams(options, streams, CancelToken::default()), consume);
+	let result = result.expect("session run");
+	assert_eq!(read, b"abcde");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.incomplete);
+}
+
+/// A consumer can wait for a diagnostic before accepting any stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_stderr_progresses_while_stdout_is_backpressured() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(0);
+	let (stderr, err) = flume::bounded(0);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options =
+		ShellRunOptions { command: "printf A; printf B >&2".to_owned(), ..Default::default() };
+	let consume = async {
+		assert_eq!(err.recv_async().await.expect("diagnostic").as_ref(), b"B");
+		assert_eq!(out.recv_async().await.expect("payload").as_ref(), b"A");
+	};
+	let (result, ()) = time::timeout(Duration::from_secs(5), async {
+		tokio::join!(shell.run_streams(options, streams, CancelToken::default()), consume)
+	})
+	.await
+	.expect("the streams blocked each other");
+	assert_eq!(result.expect("session run").exit_code, Some(0));
 }
 
 #[cfg(unix)]

@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
 import { LIVE_MODEL } from "../../live/protocol";
@@ -126,18 +127,31 @@ export type AssistantErrorPresentation =
 	| { kind: "compact-recovered"; text: string; outcome: string; detail: string; isError: false };
 
 /**
+ * Whether retrying `errorMessage` is a routine reconnect: the connection dropped and this is the
+ * first attempt since. Neither the retry row nor the transcript mentions one; a connection that
+ * keeps dropping is reported like any other retry.
+ */
+export function isRoutineReconnect(attempt: number, errorMessage: string | undefined): boolean {
+	return attempt === 1 && AIError.isTransientStreamDropError(errorMessage);
+}
+
+/**
  * Resolve the turn-ending assistant error presentation, if any.
  * Silent and user-interrupt aborts yield no label. Recovered retry attempts
- * render a compact note; attempts superseded by an exhausted budget are hidden
- * while the final terminal error keeps its full presentation.
+ * render a compact note, except a routine reconnect ({@link isRoutineReconnect}).
+ * Attempts superseded by an exhausted budget are hidden while the final terminal
+ * error keeps its full presentation, and so are turns the session continued from.
  */
 export function resolveAssistantErrorPresentation(
 	message: AssistantAgentMessage,
 	retryAttempt = 0,
 ): AssistantErrorPresentation {
-	if (message.retryRecovery?.status === "superseded") return { kind: "none" };
+	if (message.retryRecovery?.status === "superseded" || message.retryRecovery?.status === "continued") {
+		return { kind: "none" };
+	}
 	if (message.retryRecovery?.status === "recovered") {
-		const { note, recovery, supersededBy } = message.retryRecovery;
+		const { attempt, note, recovery, supersededBy } = message.retryRecovery;
+		if (recovery === "plain" && isRoutineReconnect(attempt, message.errorMessage)) return { kind: "none" };
 		const model = recovery === "model" ? supersededBy : undefined;
 		const savedNote = flattenLine(sanitizeText(note));
 		const outcome = model

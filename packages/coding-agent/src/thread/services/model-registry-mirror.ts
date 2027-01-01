@@ -270,7 +270,12 @@ function streamOptionsForMain(options: SimpleStreamOptions | undefined): WireStr
  */
 function contextForMain(context: Context): Context {
 	if (!context.tools && !context.inactiveTools) return context;
-	return { ...context, tools: declaredTools(context.tools), inactiveTools: declaredTools(context.inactiveTools) };
+	return {
+		...context,
+		tools: declaredTools(context.tools),
+		inactiveTools: declaredTools(context.inactiveTools),
+		supersededTools: declaredTools(context.supersededTools),
+	};
 }
 
 /**

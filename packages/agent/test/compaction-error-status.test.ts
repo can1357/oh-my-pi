@@ -161,6 +161,38 @@ describe("incomplete local summaries", () => {
 		);
 		expectIncompleteSummaryError(await run.catch((caught: unknown) => caught), "Turn prefix summarization failed");
 	});
+
+	test("rejects a reasoning-only history even when the split-turn prefix has text", async () => {
+		const { run, started } = runSplit(async kind =>
+			kind === "history"
+				? createAssistantMessage([{ type: "thinking", thinking: "Planning" }])
+				: textReply("Progress."),
+		);
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only turn prefix even when history has text", async () => {
+		const { run, started } = runSplit(async kind => textReply(kind === "prefix" ? " \t\n " : "History."));
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("aborts a cancelled prefix-only split summary with empty content as AbortError", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled prefix");
+		const { run, started } = runSplit(
+			async (_kind, _ctx, signal) => {
+				controller.abort(reason);
+				expect(signal?.aborted).toBe(true);
+				return createAssistantMessage([], "aborted");
+			},
+			{ signal: controller.signal, preparation: { messagesToSummarize: [] } },
+		);
+		const error = await run.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(AIError.AbortError);
+		expect(started).toEqual({ history: 0, prefix: 1, short: 0 });
+	});
 });
 
 describe("split-turn summary fan-out", () => {
