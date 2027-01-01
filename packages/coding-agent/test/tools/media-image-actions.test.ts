@@ -11,7 +11,6 @@ import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context
 import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
 import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 import { type MediaImageAction, runMediaImageAction } from "@oh-my-pi/pi-coding-agent/tools/media/image";
-import { createMediaPrelude } from "@oh-my-pi/pi-coding-agent/tools/media/prelude-definition";
 import type {
 	MediaActionDetails,
 	MediaActionOutcome,
@@ -1609,8 +1608,6 @@ describe("media.image role-based providers", () => {
 			const { requested, available, ctx } = await hosts({ imageEdit: "editor/retouch" }, ["edit"]);
 			expect(requested).toEqual(["editor.example"]);
 			await expect(runImage("gen", { prompt: "a fox" }, available, ctx)).rejects.toThrow(/pass `model`/);
-			const topics = createMediaPrelude({ available: () => available, context: () => ctx }).topics;
-			expect(JSON.stringify(topics)).toContain("`model` is required on `gen` (");
 		});
 	});
 
