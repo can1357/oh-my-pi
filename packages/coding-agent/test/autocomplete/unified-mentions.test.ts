@@ -747,6 +747,106 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	const miniItem = fakeItem("models", "^openai/gpt-5-mini", "GPT-5 Mini", MATCH_TIER.Exact, {
+		modelEffort: {
+			selector: "openai/gpt-5-mini",
+			displayName: "GPT-5 Mini",
+			supported: [Effort.Medium],
+			selected: "auto",
+			provider: "openai",
+		},
+	});
+	const opusItem = (supported: Effort[]) =>
+		fakeItem("models", "^anthropic/claude-opus-4-6", "Claude Opus 4.6", MATCH_TIER.Exact, opusEffort(supported));
+
+	it("shows the highlighted model's thinking levels as soon as ^ opens", () => {
+		createRoot(() => {
+			const plain = fakeItem("models", "^local/plain", "Plain Model", MATCH_TIER.Exact);
+			const ui = mentionComposer([staticSource("models", "Models", [opusItem([Effort.Low]), miniItem, plain])]);
+			const steps = () => ui.picker()?.level?.steps.map(step => step.id);
+			ui.type("^");
+			expect(steps()).toEqual(["auto", Effort.Low]);
+			ui.press("down");
+			expect(steps()).toEqual(["auto", Effort.Medium]);
+			ui.press("down");
+			expect(ui.picker()?.level).toBeNull();
+		});
+	});
+
+	it("keeps the stepped level when navigation wraps back onto the only row", () => {
+		createRoot(() => {
+			const ui = mentionComposer([staticSource("models", "Models", [opusItem([Effort.Low])])]);
+			ui.type("^");
+			ui.press("shift+right");
+			ui.press("down");
+			ui.tab();
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:low" }),
+				" ",
+			]);
+		});
+	});
+
+	it("does not apply the highlighted row's stepped level to another activated row", () => {
+		createRoot(() => {
+			const ui = mentionComposer([staticSource("models", "Models", [opusItem([Effort.Low]), miniItem])]);
+			ui.type("^");
+			ui.press("shift+right");
+			bubbleEvent([findPicker(ui.composer.node)!], {
+				type: "activate",
+				key: "",
+				item: "models:^openai/gpt-5-mini",
+			});
+			expect(ui.composer.text()).toBe("^openai/gpt-5-mini ");
+		});
+	});
+
+	it("drops a stepped level that a refresh removes from the row", async () => {
+		await createRoot(async () => {
+			const refresh = Promise.withResolvers<MentionSourceResult | null>();
+			const ui = mentionComposer([
+				{
+					id: "models",
+					label: "Models",
+					querySync: () => res("models", [opusItem([Effort.Low, Effort.Max])]),
+					queryAsync: () => refresh.promise,
+				},
+			]);
+			const level = () => ui.picker()?.level;
+			ui.type("^");
+			ui.press("shift+right");
+			ui.press("shift+right");
+			expect(level()?.value).toBe(Effort.Max);
+			refresh.resolve(res("models", [opusItem([Effort.Low])]));
+			for (let i = 0; i < 100 && level()?.steps.length === 3; i++) await Promise.resolve();
+			expect(level()).toMatchObject({ value: "auto", steps: [{ id: "auto" }, { id: Effort.Low }] });
+			// A drag on the replaced ladder can still report the removed level.
+			bubbleEvent([findPicker(ui.composer.node)!], {
+				type: "action",
+				key: "",
+				act: "level",
+				value: Effort.Max,
+				mods: [],
+			});
+			expect(level()?.value).toBe("auto");
+		});
+	});
+
+	it("previews the stepped level natively, as accepting inserts it", () => {
+		createRoot(() => {
+			setNativeRenderingForTest(true);
+			const ui = mentionComposer([staticSource("models", "Models", [opusItem([Effort.Low])])]);
+			ui.type("^anthropic/claude-opus-4");
+			ui.press("shift+right");
+			expect(ui.picker()?.completion).toBe("-6:low");
+			ui.tab();
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:low" }),
+				" ",
+			]);
+		});
+	});
+
 	it("completes a /model or /switch argument from the model palette with the bare selector", () => {
 		createRoot(() => {
 			const ui = mentionComposer(undefined, [
