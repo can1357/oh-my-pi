@@ -386,6 +386,7 @@ describe("RpcShutdownCoordinator", () => {
 		const state = { calls: 0, outputsAtShutdown: -1 };
 		const coordinator = new RpcShutdownCoordinator({
 			isShutdownRequested,
+			beforeDrain: async () => {},
 			performShutdown: async () => {
 				state.calls++;
 				state.outputsAtShutdown = outputs.length;
