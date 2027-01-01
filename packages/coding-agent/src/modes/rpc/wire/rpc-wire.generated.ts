@@ -410,7 +410,7 @@ export type QueuedMessageQueue = "steering" | "followUp";
 
 export type CacheWarmingMode = "off" | "streaming" | "idle";
 
-/** Sleep the host machine is kept from while a turn runs; each mode includes the ones before it. */
+/** Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it. */
 export type SleepPreventionMode = "off" | "idle" | "display" | "system";
 
 /** `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches. */
@@ -605,7 +605,7 @@ export interface SessionState {
 	computerActive?: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable?: boolean;
-	/** Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	/** Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it. */
 	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;

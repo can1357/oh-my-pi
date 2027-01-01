@@ -17,7 +17,7 @@ export const stateDefs = {
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
 	SleepPreventionMode: doc(
 		"'off' | 'idle' | 'display' | 'system'",
-		"Sleep the host machine is kept from while a turn runs; each mode includes the ones before it.",
+		"Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.",
 	),
 	MessageUpdates: doc(
 		"'full' | 'delta'",
@@ -200,7 +200,7 @@ export const stateDefs = {
 		),
 		"sleepPrevention?": doc(
 			"SleepPreventionMode",
-			"Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it.",
+			"Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.",
 		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(

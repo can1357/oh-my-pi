@@ -2866,7 +2866,7 @@ impl CacheWarmingMode {
 	}
 }
 
-/// Sleep the host machine is kept from while a turn runs; each mode includes the ones before it.
+/// Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SleepPreventionMode {
 	#[serde(rename = "off")]
@@ -3436,7 +3436,7 @@ pub struct SessionState {
 	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
 	pub dictation_available: bool,
-	/// Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	/// Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.
 	#[serde(rename = "sleepPrevention", default, skip_serializing_if = "Option::is_none")]
 	pub sleep_prevention: Option<SleepPreventionMode>,
 	/// `/slow` applies to the active model.
@@ -7834,7 +7834,7 @@ impl Command for SetCacheWarmingCommand {
 	}
 }
 
-/// Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.
+/// Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSleepPreventionCommand {
 	pub mode: SleepPreventionMode,

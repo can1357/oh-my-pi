@@ -563,7 +563,7 @@
 			},
 			{
 				"name": "set_sleep_prevention",
-				"doc": "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.",
+				"doc": "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
 				"params": "SetSleepPreventionParams",
 				"result": "SetSleepPreventionResult",
 				"nullable": false,
@@ -2424,7 +2424,7 @@
 				"system"
 			],
 			"type": "string",
-			"description": "Sleep the host machine is kept from while a turn runs; each mode includes the ones before it."
+			"description": "Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it."
 		},
 		"MessageUpdates": {
 			"enum": [
@@ -3048,7 +3048,7 @@
 				},
 				"sleepPrevention": {
 					"$ref": "#/$defs/SleepPreventionMode",
-					"description": "Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it."
+					"description": "Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it."
 				},
 				"slowModeSupported": {
 					"type": "boolean",

@@ -302,7 +302,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "set_sleep_prevention",
-		doc: "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.",
+		doc: "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
 		params: { mode: "SleepPreventionMode" },
 		result: { mode: "SleepPreventionMode" },
 		unwrap: "mode",

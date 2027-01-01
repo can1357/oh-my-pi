@@ -1188,7 +1188,7 @@ export class RpcClient {
 		return this.#getData<{ mode: CacheWarmingMode }>(response).mode;
 	}
 
-	/** Set the sleep prevention mode until omp exits, also for a turn in progress and after a session switch, and return the effective mode. */
+	/** Set the sleep prevention mode until omp exits, also for a turn in progress and after a session switch, and return the configured mode. */
 	async setSleepPrevention(mode: SleepPreventionMode): Promise<SleepPreventionMode> {
 		const response = await this.#send({ type: "set_sleep_prevention", mode });
 		return this.#getData<{ mode: SleepPreventionMode }>(response).mode;

@@ -237,7 +237,7 @@ export interface RpcSessionState {
 	computerActive: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable: boolean;
-	/** Sleep the host machine is kept from while a turn runs (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	/** Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it. */
 	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;

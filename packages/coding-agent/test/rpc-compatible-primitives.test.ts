@@ -296,7 +296,7 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		data,
 	});
 
-	test("validates cache warming, slow mode, and clear_context arguments", async () => {
+	test("validates cache warming, sleep prevention, slow mode, and clear_context arguments", async () => {
 		expect(await request({ type: "set_cache_warming", id: "bad-warming", mode: "always" })).toEqual({
 			...failed("bad-warming", "set_cache_warming"),
 			error: "Invalid cache warming mode: always",
@@ -304,6 +304,18 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		expect(await request({ type: "set_cache_warming", id: "warming-off", mode: "off" })).toEqual(
 			succeeded("warming-off", "set_cache_warming", { mode: "off" }),
 		);
+
+		// A refused sleep prevention mode leaves the last one in place.
+		expect(await request({ type: "set_sleep_prevention", id: "sleep-display", mode: "display" })).toEqual(
+			succeeded("sleep-display", "set_sleep_prevention", { mode: "display" }),
+		);
+		expect(await request({ type: "set_sleep_prevention", id: "bad-sleep", mode: "always" })).toEqual({
+			...failed("bad-sleep", "set_sleep_prevention"),
+			error: "Invalid sleep prevention mode: always",
+		});
+		expect(await request({ type: "get_state", id: "sleep-state" })).toMatchObject({
+			data: { sleepPrevention: "display" },
+		});
 
 		// set_slow_mode rejects a non-boolean before touching the persisted Claude setting.
 		expect(await request({ type: "get_state", id: "slow-state" })).toMatchObject({

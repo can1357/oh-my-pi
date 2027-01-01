@@ -88,7 +88,7 @@ _decode_cache_warming_mode = cast("Decoder[CacheWarmingMode]", literal(_CACHE_WA
 
 
 SleepPreventionMode: TypeAlias = Literal["off", "idle", "display", "system"]
-"""Sleep the host machine is kept from while a turn runs; each mode includes the ones before it."""
+"""Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it."""
 _SLEEP_PREVENTION_MODE_VALUES: Final[frozenset[str]] = frozenset({"off", "idle", "display", "system"})
 _decode_sleep_prevention_mode = cast("Decoder[SleepPreventionMode]", literal(_SLEEP_PREVENTION_MODE_VALUES))
 
@@ -780,7 +780,7 @@ class SessionState:
     dictation_available: bool = False
     """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     sleep_prevention: SleepPreventionMode | None = None
-    """Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it."""
+    """Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -4290,7 +4290,7 @@ class WireClient:
         return required(expect_object(self._command("set_cache_warming", params), "set_cache_warming"), "mode", _decode_cache_warming_mode, "set_cache_warming")
 
     def set_sleep_prevention(self, mode: SleepPreventionMode) -> SleepPreventionMode:
-        """Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode."""
+        """Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply."""
         params: dict[str, object] = {}
         params["mode"] = mode
         return required(expect_object(self._command("set_sleep_prevention", params), "set_sleep_prevention"), "mode", _decode_sleep_prevention_mode, "set_sleep_prevention")

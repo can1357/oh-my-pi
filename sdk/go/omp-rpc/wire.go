@@ -2052,7 +2052,7 @@ func (v *CacheWarmingMode) UnmarshalJSON(data []byte) error {
 	return unknownValue("CacheWarmingMode", s)
 }
 
-// Sleep the host machine is kept from while a turn runs; each mode includes the ones before it.
+// Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.
 type SleepPreventionMode string
 
 const (
@@ -2931,7 +2931,7 @@ type SessionState struct {
 	ComputerActive bool `json:"computerActive"`
 	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	DictationAvailable bool `json:"dictationAvailable"`
-	// Sleep prevention in effect (`power.sleepPrevention`); `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	// Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.
 	SleepPrevention *SleepPreventionMode `json:"sleepPrevention,omitempty"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
@@ -9403,7 +9403,7 @@ type SetSleepPreventionCommand struct {
 	Mode SleepPreventionMode `json:"mode"`
 }
 
-// SetSleepPrevention sends "set_sleep_prevention": Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the effective mode.
+// SetSleepPrevention sends "set_sleep_prevention": Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.
 func (c Commands) SetSleepPrevention(ctx context.Context, p SetSleepPreventionCommand) (SleepPreventionMode, error) {
 	var out SetSleepPreventionResult
 	err := c.call(ctx, "set_sleep_prevention", p, 0, &out)
