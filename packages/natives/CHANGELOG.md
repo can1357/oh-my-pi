@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Embedded `awk` no longer slows down sharply when a script assigns many fields of one line ([#25091](https://github.com/can1357/oh-my-pi/issues/25091)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Fixed

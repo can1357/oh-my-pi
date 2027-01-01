@@ -1,7 +1,10 @@
 //! Behavior tests, largely ported from GoAWK's `interp/interp_test.go` table
 //! (MIT).
 
-use std::path::Path;
+use std::{
+	path::Path,
+	time::{Duration, Instant},
+};
 
 use super::Awk;
 use crate::host::run_util;
@@ -149,6 +152,39 @@ fn goawk_table() {
 		assert_eq!((code, err.as_str()), (0, ""), "{prog}");
 		assert_eq!(out, expected, "{prog}");
 	}
+}
+
+#[test]
+fn field_changes_reach_the_record_when_it_is_read() {
+	for (prog, expected) in [
+		("{ $2 = \"x\" } 1", "a x c d\n"),
+		("{ $2 = \"x\"; print }", "a x c d\n"),
+		("{ $2 = \"x\"; y = $0; print y }", "a x c d\n"),
+		("{ $2 = \"x\"; print length }", "7\n"),
+		("{ $2 = \"x\"; print /x/, /b/ }", "1 0\n"),
+		("{ $2 = \"x\" } /x/ { print \"yes\" }", "yes\n"),
+		("{ $2 = \"x\"; sub(/a x/, \"y\"); print; print NF }", "y c d\n3\n"),
+		("{ $6 = \"x\"; print; print NF }", "a b c d  x\n6\n"),
+		("{ while (NF > 2) NF--; print }", "a b\n"),
+		("{ $2 = \"x\" } END { print }", "a x c d\n"),
+		// A new record or `$0` drops the pending change.
+		("{ $2 = \"x\"; $0 = \"new one\"; print; print $2 }", "new one\none\n"),
+		// `OFS` and `CONVFMT` apply as of the assignment.
+		("{ $2 = \"x\"; OFS = \"-\"; print; $2 = \"y\"; print }", "a x c d\na-y-c-d\n"),
+		("{ $2 = 3.14159; CONVFMT = \"%.2f\"; print; $2 = $2; print }", "a 3.14159 c d\na 3.14 c d\n"),
+	] {
+		assert_eq!(run(prog, "a b c d\n"), expected, "{prog}");
+	}
+	assert_eq!(run("NR == 1 { $1 = \"x\"; getline; print }", "a b\nc d\n"), "c d\n");
+}
+
+#[test]
+fn assigning_every_field_stays_linear() {
+	const FIELDS: usize = 50_000;
+	let started = Instant::now();
+	let out = run("{ for (i = 1; i <= NF; i++) $i = $i + 1; print }", &"1 ".repeat(FIELDS));
+	assert_eq!(out, format!("{}\n", vec!["2"; FIELDS].join(" ")));
+	assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
 }
 
 #[test]
