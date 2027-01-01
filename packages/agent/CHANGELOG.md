@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
+
+## [19.9.1] - 2026-12-30
+
 ### Fixed
 
 - Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
