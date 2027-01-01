@@ -59,6 +59,8 @@ import {
 export interface ShakeConfig {
 	/** Keep the most recent context tokens (across all entries) intact during Stages 1–3. */
 	protectTokens: number;
+	/** Leave everything after the latest assistant message intact in every stage: the model has not read it yet. */
+	protectUnread?: boolean;
 	/** Only shake when total estimated savings meets this threshold. */
 	minSavings: number;
 	/** Tool-result protection matchers. String entries protect every result from that tool; predicates may inspect the paired tool call. */
@@ -730,7 +732,8 @@ function scanBranchRegions(
 	const minInputTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
 	const regions: ShakeRegion[] = [];
 
-	for (let i = boundaryIndex; i < n; i++) {
+	const scanEnd = config.protectUnread ? lastAssistantEntryIndex + 1 : n;
+	for (let i = boundaryIndex; i < scanEnd; i++) {
 		const entry = entries[i];
 		const turnIndex = turnByEntry[i];
 		const inProtectTail = accumulatedAfter[i] < config.protectTokens;
