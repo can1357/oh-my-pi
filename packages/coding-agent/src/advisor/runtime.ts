@@ -113,6 +113,8 @@ export interface AdvisorRuntimeHost {
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
 	notifyIdle?(): void;
+	/** Called when {@link AdvisorRuntime.reviewing} changes; the runtime already reports the new value. */
+	notifyReviewing?(reviewing: boolean): void;
 	/**
 	 * Whether primary assistant thinking blocks (`_thinking:_`) are included in
 	 * deltas rendered for this advisor. Defaults to `true`. Setting `false`
@@ -320,7 +322,9 @@ export class AdvisorRuntime {
 	 * resetting); the next dispatch sends them ahead of its own delta.
 	 */
 	#held: PendingDelta[] = [];
-	#busy = false;
+	#draining = false;
+	/** Last {@link reviewing} value the host was told. */
+	#notifiedReviewing = false;
 	#sessionTransitionPaused = false;
 	#promptInFlight: Promise<void> | undefined;
 	/** True while the drain awaits batch collection (context maintenance). */
@@ -328,7 +332,7 @@ export class AdvisorRuntime {
 	/** Set by {@link supersede} for the batch collecting or in flight: it is held, not reviewed. */
 	#superseded = false;
 	#iterationAbort: AbortController | undefined;
-	#backlog = 0;
+	#unreviewed = 0;
 	#consecutiveFailures = 0;
 	#failureNotified = false;
 	/** Consecutive quarantined turns since the last success/reset (issue #6661). */
@@ -429,6 +433,46 @@ export class AdvisorRuntime {
 			this.#halted ||
 			(this.#hasReviewed && !this.#busy && this.#backlog === 0 && this.#pending.length === 0)
 		);
+	}
+
+	/**
+	 * True while a review is queued or running, including the wait before a retry.
+	 * The backlog alone does not tell: a quota pause or a halt can leave reviews
+	 * in it that nothing is working on.
+	 */
+	get reviewing(): boolean {
+		return this.#busy && this.#backlog > 0;
+	}
+
+	// {@link reviewing} derives from these two, so every write reports a change of it.
+	get #busy(): boolean {
+		return this.#draining;
+	}
+
+	set #busy(busy: boolean) {
+		this.#draining = busy;
+		this.#notifyReviewing();
+	}
+
+	get #backlog(): number {
+		return this.#unreviewed;
+	}
+
+	set #backlog(turns: number) {
+		this.#unreviewed = turns;
+		this.#notifyReviewing();
+	}
+
+	/** Tell the host when {@link reviewing} differs from what it was last told. */
+	#notifyReviewing(): void {
+		const reviewing = this.reviewing;
+		if (reviewing === this.#notifiedReviewing) return;
+		this.#notifiedReviewing = reviewing;
+		try {
+			this.host.notifyReviewing?.(reviewing);
+		} catch (err) {
+			logger.debug("advisor reviewing notification failed", { err: String(err) });
+		}
 	}
 
 	/**
