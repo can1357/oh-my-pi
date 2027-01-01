@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A script run with `bash x.sh` or `sh x.sh` keeps its own functions, such as `debug()`, when one has the name of a tool command, instead of running the tool ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.9.2] - 2027-01-01
 
 ### Added
