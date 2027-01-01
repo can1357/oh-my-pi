@@ -203,6 +203,7 @@ class LeaseBridge {
 	enroll(): void {
 		for (const [lease, endpoint] of offline) {
 			if (endpoint !== this.endpoint || this.#posted.includes(lease)) continue;
+			if (lease.refusal && Date.now() < lease.refusal.retryAt) continue;
 			const { profile, key, session } = lease;
 			this.#post({ method: "claim", params: { profile, key, session } }, lease);
 		}
@@ -234,14 +235,14 @@ class LeaseBridge {
 			if (granted) this.#post({ method: "release", params: { profile: lease.profile, key: lease.key } });
 			return;
 		}
-		if (granted) lease.client = this;
-		else {
+		if (!granted) {
 			const refusal =
 				"error" in reply ? reply.error : `Another writer holds ${lease.key}; cannot enroll an offline session`;
-			failEnrollment(lease, new Error(refusal));
+			failEnrollment(lease, refusal);
+			return;
 		}
-		offline.delete(lease);
-		stopEmptyRetry();
+		lease.client = this;
+		leaveOffline(lease);
 	}
 
 	/** Answer `request` without the daemon after its connection was lost; held claims go back to the offline queue. */
@@ -315,16 +316,34 @@ interface HeldLease {
 	share: boolean;
 	refs: number;
 	rawHolders: number;
-	error?: Error;
+	refusal?: { retryAt: number; delayMs: number };
 }
 const heldKeys = new Map<string, HeldLease>();
 const offline = new Map<HeldLease, string>();
 // A managed descriptor can outlive the session's initial offline registration.
 // A refused enrollment must also stop that descriptor from writing unlocked.
-const failedProfiles = new Map<string, Set<HeldLease>>();
+export class SessionLeaseRefusal extends Error {
+	constructor(
+		message: string,
+		readonly recovered: Promise<void>,
+	) {
+		super(message);
+	}
+}
+const failedProfiles = new Map<string, { error: SessionLeaseRefusal; recover: () => void; count: number }>();
 let retry: Timer | undefined;
 
-function stopEmptyRetry(): void {
+/** Only a grant or the last local holder giving up its claim can lift a refusal. */
+function leaveOffline(lease: HeldLease): void {
+	if (!offline.delete(lease)) return;
+	if (lease.refusal) {
+		lease.refusal = undefined;
+		const failed = failedProfiles.get(lease.profile)!;
+		if (--failed.count === 0) {
+			failedProfiles.delete(lease.profile);
+			failed.recover();
+		}
+	}
 	if (!offline.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
@@ -332,11 +351,19 @@ function stopEmptyRetry(): void {
 }
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
-	lease.error = error instanceof Error ? error : new Error(String(error));
+	const previous = lease.refusal;
+	const delayMs = Math.min((previous?.delayMs ?? 500) * 2, 30_000);
+	lease.refusal = { retryAt: Date.now() + delayMs, delayMs };
+	if (previous) return;
+	const message = error instanceof Error ? error.message : String(error);
 	let failed = failedProfiles.get(lease.profile);
-	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
-	failed.add(lease);
-	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
+	if (!failed) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		failed = { error: new SessionLeaseRefusal(message, promise), recover: resolve, count: 0 };
+		failedProfiles.set(lease.profile, failed);
+	}
+	failed.count++;
+	logger.error("Could not enroll an offline session lease; retrying", { error: message });
 }
 
 /**
@@ -362,11 +389,9 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 				bridge(target)?.enroll();
 			} catch (error) {
 				for (const [pending, address] of offline) {
-					if (address !== target.endpoint) continue;
+					if (address !== target.endpoint || (pending.refusal && Date.now() < pending.refusal.retryAt)) continue;
 					failEnrollment(pending, error);
-					offline.delete(pending);
 				}
-				stopEmptyRetry();
 			}
 		}, 500).unref();
 }
@@ -378,7 +403,7 @@ function recoverLost(lease: HeldLease): void {
 
 function assertProfile(profile: string): void {
 	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+	if (failed) throw failed.error;
 }
 
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
@@ -420,12 +445,7 @@ export function claimLease(
 			if (raw) claim.rawHolders--;
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
-			if (offline.delete(claim)) stopEmptyRetry();
-			if (claim.error) {
-				const failed = failedProfiles.get(profile)!;
-				failed.delete(claim);
-				if (!failed.size) failedProfiles.delete(profile);
-			}
+			leaveOffline(claim);
 			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
