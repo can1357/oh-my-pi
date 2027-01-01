@@ -3584,7 +3584,7 @@ export class ModelRegistry {
 	 * and the first reader loads it through {@link #getCachedStandardModels} and
 	 * the bundled catalog. Rows a provider just returned land as usual.
 	 */
-	#withoutUnavailableCacheHits(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
+	#withoutUnavailableRows(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
 		if (this.#hasFullSnapshot || this.#owner) return discovery;
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const landed = new Set(this.#runtimeDiscoveredModels.map(model => model.provider));
@@ -3628,7 +3628,7 @@ export class ModelRegistry {
 		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
-		const builtInDiscovery = this.#withoutUnavailableCacheHits(allBuiltInDiscovery);
+		const builtInDiscovery = this.#withoutUnavailableRows(allBuiltInDiscovery);
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;

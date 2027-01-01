@@ -181,7 +181,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 					JSON.stringify({
 						groqBuilt: builtProviders.has("groq"),
 						cerebrasBuilt: builtProviders.has("cerebras"),
-						allCount: registry.getAll().length,
+						cerebrasRestored: registry.getAll().some(model => model.provider === "cerebras"),
 					}),
 				);
 			} finally {
@@ -201,10 +201,14 @@ describe("ModelRegistry lazy bundled composition", () => {
 			proc.exited,
 		]);
 		expect(exitCode, stderr).toBe(0);
-		const parsed = JSON.parse(stdout) as { groqBuilt: boolean; cerebrasBuilt: boolean; allCount: number };
+		const parsed = JSON.parse(stdout) as {
+			groqBuilt: boolean;
+			cerebrasBuilt: boolean;
+			cerebrasRestored: boolean;
+		};
 		expect(parsed.groqBuilt).toBe(true);
 		expect(parsed.cerebrasBuilt).toBe(false);
-		expect(parsed.allCount).toBeGreaterThan(0);
+		expect(parsed.cerebrasRestored).toBe(true);
 	});
 
 	test("a background pass without cached lists defers bundled rows with a baseUrl override until read", async () => {
