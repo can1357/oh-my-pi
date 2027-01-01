@@ -29,8 +29,14 @@ export class AgentPauseGate {
 	#userPaused = false;
 	#holds = 0;
 	#listeners = new Set<AgentPauseListener>();
+	#userListeners = new Set<AgentPauseListener>();
 
-	/** True while the gate is engaged. */
+	/** True while the user pause is on, whatever host holds do. */
+	get userPaused(): boolean {
+		return this.#userPaused;
+	}
+
+	/** True while the gate is engaged, by the user pause or a host hold. */
 	get paused(): boolean {
 		return this.#gate !== undefined;
 	}
@@ -45,6 +51,7 @@ export class AgentPauseGate {
 		if (this.#userPaused) return false;
 		this.#userPaused = true;
 		this.#engage();
+		this.#notify(this.#userListeners, true);
 		return true;
 	}
 
@@ -65,7 +72,7 @@ export class AgentPauseGate {
 		if (this.#gate) return;
 		this.#gate = Promise.withResolvers<void>();
 		this.#pausedAt = Date.now();
-		this.#notify(true);
+		this.#notify(this.#listeners, true);
 	}
 
 	/**
@@ -77,6 +84,7 @@ export class AgentPauseGate {
 		this.#userPaused = false;
 		const duration = Date.now() - this.#pausedAt;
 		this.#releaseIfUnheld();
+		this.#notify(this.#userListeners, false);
 		return duration;
 	}
 
@@ -85,13 +93,19 @@ export class AgentPauseGate {
 		const gate = this.#gate;
 		this.#gate = undefined;
 		gate.resolve();
-		this.#notify(false);
+		this.#notify(this.#listeners, false);
 	}
 
-	/** Subscribe to pause/resume transitions. Returns an unsubscribe function. */
+	/** Subscribe to the gate engaging and releasing. Returns an unsubscribe function. */
 	onChange(listener: AgentPauseListener): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Subscribe to the user pause alone; host holds do not notify. Returns an unsubscribe function. */
+	onUserPauseChange(listener: AgentPauseListener): () => void {
+		this.#userListeners.add(listener);
+		return () => this.#userListeners.delete(listener);
 	}
 
 	/**
@@ -120,8 +134,8 @@ export class AgentPauseGate {
 		}
 	}
 
-	#notify(paused: boolean): void {
-		for (const listener of this.#listeners) {
+	#notify(listeners: ReadonlySet<AgentPauseListener>, paused: boolean): void {
+		for (const listener of listeners) {
 			try {
 				listener(paused);
 			} catch {
