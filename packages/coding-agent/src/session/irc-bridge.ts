@@ -120,6 +120,16 @@ export class IrcBridge {
 		return [...senders];
 	}
 
+	/**
+	 * Whether another agent's message is queued where it wakes a turn once the session idles: the
+	 * queues {@link hasWakeable} reads, without the parked deferred wakes.
+	 */
+	hasWakeableMessage(): boolean {
+		return [this.#interrupts, this.#asides, this.#idleWakes].some(queue =>
+			queue.some(record => record.role === "custom" && record.customType === "irc:incoming"),
+		);
+	}
+
 	/** Waits until every in-flight wake-turn relay has settled. */
 	async waitForReplies(): Promise<void> {
 		while (this.#pendingReplies.size > 0) {

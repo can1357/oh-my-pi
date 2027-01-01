@@ -1575,7 +1575,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		modelRegistry: ctx.modelRegistry,
 		model: ctx.model,
 		isIdle: ctx.isIdle,
-		hasQueuedMessages: ctx.hasPendingMessages,
+		hasQueuedMessages: ctx.hasQueuedMessages,
 		abort: ctx.abort,
 		localProtocolOptions: ctx.localProtocolOptions,
 		// The call's own UI, not the extension's: plain RPC mode gives tools none.

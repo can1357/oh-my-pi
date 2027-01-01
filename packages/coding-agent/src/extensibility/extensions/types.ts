@@ -1049,8 +1049,14 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Abort the current agent operation */
 	abort(): void;
-	/** Whether there are queued messages waiting */
+	/**
+	 * Whether a message still waits for its turn: a queued steer or follow-up, an aside, another agent's message or a
+	 * background delivery such as a job result, an MCP resource change or a late LSP diagnostic. An idle session collects deliveries for one second, so that those that arrive together
+	 * share one turn.
+	 */
 	hasPendingMessages(): boolean;
+	/** Whether input is queued for the agent: a steer, a follow-up or a message for the next turn. */
+	hasQueuedMessages(): boolean;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -2897,6 +2903,8 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	/** Whether input is queued for the agent alone: a steer, a follow-up or a message for the next turn. */
+	hasQueuedMessages: () => boolean;
 	shutdown: () => void;
 	resolvePlanReview?: (
 		reviewId: string,

@@ -108,6 +108,7 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	isIdle: () => true,
 	abort: () => {},
 	hasPendingMessages: () => false,
+	hasQueuedMessages: () => false,
 	shutdown: () => {},
 	getContextUsage: () => undefined,
 	compact: async () => {},

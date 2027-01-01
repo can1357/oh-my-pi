@@ -1,13 +1,24 @@
 /** A run stays open while a child agent or a job of its own can still wake it and ends on its own once nothing can. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
-import { TAN_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	TAN_RESULT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { useSessionHarness } from "./helpers/agent-session-8";
+import { toolSession } from "./helpers/ucodingagen7";
 
 describe("AgentSession run held open by a child agent or an owned job", () => {
 	const harness = useSessionHarness();
@@ -21,13 +32,14 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	/** Holds and open jobs to release once the test ends. */
 	let cleanup: Array<() => void>;
 
-	beforeEach(() => {
-		modelCalls = 0;
-		cleanup = [];
-		registry = new AgentRegistry();
-		bus = new IrcBus(registry);
-		IrcBus.installGlobal(bus);
-		jobs = new AsyncJobManager({});
+	function openSession(evalToolSession?: ToolSession, agentId = "Main"): void {
+		const extensionRunner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			harness.cwd,
+			SessionManager.inMemory(harness.cwd),
+			harness.modelRegistry,
+		);
 		({ session } = harness.create({
 			mock: {
 				handler: () => {
@@ -36,8 +48,18 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 				},
 			},
 			settings: { "todo.enabled": false },
-			config: { agentId: "Main", agentRegistry: registry, asyncJobManager: jobs },
+			config: { agentId, agentRegistry: registry, asyncJobManager: jobs, extensionRunner, evalToolSession },
 		}));
+	}
+
+	beforeEach(() => {
+		modelCalls = 0;
+		cleanup = [];
+		registry = new AgentRegistry();
+		bus = new IrcBus(registry);
+		IrcBus.installGlobal(bus);
+		jobs = new AsyncJobManager({});
+		openSession();
 		runEvents = [];
 		runStates = [];
 		session.subscribe(event => {
@@ -85,6 +107,44 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		await session.prompt(text);
 		await session.waitForIdle();
 		await Promise.resolve();
+	}
+
+	/** What an extension bound to the session reads from its context. */
+	async function boundExtension() {
+		await initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
+		const ctx = session.extensionRunner!.createContext();
+		return {
+			waits: () => ({ idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), queued: ctx.hasQueuedMessages() }),
+		};
+	}
+
+	/** Waits up to 5 s for `condition`; `failure` says what did not happen. */
+	async function until(condition: () => boolean, failure: string): Promise<void> {
+		const deadline = Date.now() + 5_000;
+		while (!condition()) {
+			if (Date.now() > deadline) throw new Error(`${failure} within 5 s`);
+			await setImmediate();
+		}
+	}
+
+	/**
+	 * Registers `kind` on the session's yield queue as the SDK registers MCP resource changes and late LSP
+	 * diagnostics: delivered by the idle flush, and dropped when the entry's own stale check says so.
+	 */
+	function registerDeliveryKind(kind: string): void {
+		const build = (entries: unknown[]): CustomMessage => ({
+			role: "custom",
+			customType: kind,
+			content: `${entries.length} ${kind}`,
+			display: false,
+			timestamp: Date.now(),
+		});
+		cleanup.push(
+			session.yieldQueue.register<{ isStale?: () => boolean }>(kind, {
+				build,
+				isStale: entry => entry.isStale?.() === true,
+			}),
+		);
 	}
 
 	/** Texts of the stall guard's notices in Main's transcript. */
@@ -300,6 +360,140 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(session.isRunActive).toBe(false);
 		expect(runEvents).toEqual(["pause:true", "end"]);
 		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("counts a delivered job result as pending until the turn that takes it starts, and never as queued input", async () => {
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		await promptUntilIdle("Start the build, then wait");
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+
+		job.resolve("built");
+		// The session holds the result for the idle delivery window: no turn runs, and one is on its way.
+		await until(() => waits().pending, "the session held nothing for its next turn");
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+
+		await session.waitForRunEnd();
+		expect(modelCalls).toBe(2);
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("counts the result of a job that holds no run as pending, where an idle session gives it a turn", async () => {
+		await harness.disposeAll();
+		openSession(toolSession(harness.cwd, { backgroundLifecycle: "interactive" }));
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "watch", () => job.promise, { ownerId: "Main", holdsRun: false });
+		await promptUntilIdle("Start the watcher");
+		expect(session.isRunActive).toBe(false);
+
+		job.resolve("the watcher ended");
+		await until(() => waits().pending, "the session held nothing for its next turn");
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		await until(() => modelCalls >= 2, "no second model call");
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("after a user interrupt, counts another agent's message as pending and a job result not", async () => {
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		await promptUntilIdle("Start the build, then wait");
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		job.resolve("built");
+		// The result waits for the idle flush, which folds it into context without a turn.
+		await until(() => session.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE), "the result was not queued");
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		expect(modelCalls).toBe(1);
+
+		await session.deliverIrcMessage({ id: "note", from: "Peer", to: "Main", body: "look at this", ts: Date.now() });
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		await until(() => modelCalls >= 2, "no second model call");
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("after a user interrupt, counts a peer's message parked under a wake hold as pending only once the hold ends", async () => {
+		// A subagent of Main's: a peer's message gets a turn of its own, which a wake hold parks for a later run.
+		await harness.disposeAll();
+		openSession(undefined, "Worker");
+		const worker = AgentRegistry.global().register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+		});
+		cleanup.push(() => AgentRegistry.global().unregister(worker.id, worker));
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Worker" });
+		await promptUntilIdle("Start the build, then wait");
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		job.resolve("built");
+		await jobs.drainDeliveries({ filter: { ownerId: "Worker" } });
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		const release = session.holdIrcWakes();
+		await session.deliverIrcMessage({ id: "note", from: "Peer", to: "Worker", body: "look at this", ts: Date.now() });
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+
+		// The idle delivery window closes, and the hold parks the message: no turn starts.
+		await session.waitForIdle();
+		expect(modelCalls).toBe(1);
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+
+		release();
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		await until(() => modelCalls >= 2, "no second model call");
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it.each([
+		["an MCP resource change", "mcp-notification", { serverName: "docs", uri: "file:///notes.md" }],
+		["a late LSP diagnostic", LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, { path: "/src/a.ts", isStale: () => false }],
+	] as const)("counts %s as pending until the turn that takes it starts", async (_name, kind, entry) => {
+		const { waits } = await boundExtension();
+		registerDeliveryKind(kind);
+		session.yieldQueue.enqueue(kind, entry);
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+
+		await until(() => modelCalls >= 1, "no model call");
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("does not count a late LSP diagnostic that a newer edit made stale", async () => {
+		const { waits } = await boundExtension();
+		registerDeliveryKind(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE);
+		session.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, { path: "/src/a.ts", isStale: () => true });
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+
+		await session.waitForIdle();
+		expect(modelCalls).toBe(0);
+	});
+
+	it("for a client that defers agent-initiated turns, counts another agent's message as pending and a yield alone not", async () => {
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		const { waits } = await boundExtension();
+		registerDeliveryKind("mcp-notification");
+		// The client starts no turn for a yield alone: the idle flush folds it into context.
+		session.yieldQueue.enqueue("mcp-notification", { serverName: "docs", uri: "file:///notes.md" });
+		expect(session.yieldQueue.hasIdleDeliverable()).toBe(true);
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		await session.waitForIdle();
+		expect(modelCalls).toBe(0);
+
+		// Another agent's message still starts a turn.
+		await session.deliverIrcMessage({ id: "note", from: "Peer", to: "Main", body: "look at this", ts: Date.now() });
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		await until(() => modelCalls >= 1, "no model call");
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
 	});
 
 	it("ends the paused run when the job it waited on is cancelled", async () => {

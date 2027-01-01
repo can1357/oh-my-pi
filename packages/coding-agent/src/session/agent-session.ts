@@ -3426,7 +3426,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// the run the user stopped. Fold them into context so the next deliberate
 				// prompt sees them — same policy as #resumeStrandedIrcAsides — until a later
 				// turn has ended on its own.
-				if (this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt) {
+				if (this.#userInterruptInEffect()) {
 					logger.debug("Background delivery folded into context without a turn", {
 						count: messages.length,
 						customTypes: messages.map(message => (message.role === "custom" ? message.customType : message.role)),
@@ -4856,6 +4856,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
 		if (this.#projectMoveInput || this.#clientBridge?.deferAgentInitiatedTurns) return true;
+		return this.#userInterruptInEffect();
+	}
+
+	/** Whether a user interrupt stopped the run and no later turn has ended on its own since. */
+	#userInterruptInEffect(): boolean {
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -13160,7 +13165,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			abort: () => {
 				void this.abort();
 			},
-			hasPendingMessages: () => this.queuedMessageCount > 0,
+			hasPendingMessages: () => this.hasPendingMessages,
+			hasQueuedMessages: () => this.queuedMessageCount > 0,
 			shutdown: () => {
 				// Await the idempotent dispose() before exiting so the browser
 				// reaper and other bounded teardown complete — a fire-and-forget
@@ -13258,7 +13264,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#commandAbortControllers.add(controller);
 		const ctx = {
 			...baseCtx,
-			hasQueuedMessages: baseCtx.hasPendingMessages,
+			hasQueuedMessages: baseCtx.hasQueuedMessages,
 			signal: controller.signal,
 		} as unknown as CustomCommandContext;
 
@@ -14680,6 +14686,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.peekFollowUpQueue().filter(isDisplayableQueuedMessage).length +
 			pendingNextTurnCount
 		);
+	}
+
+	/**
+	 * Whether something delivered to this session still waits for its turn, as an extension's `ctx.hasPendingMessages()`
+	 * reports it: beside {@link queuedMessageCount}, which displays show, what starts a turn once the idle delivery
+	 * window closes. That is an aside, another agent's message, or whatever the yield queue delivers by itself, such as
+	 * a job result, an MCP resource change or a late LSP diagnostic.
+	 */
+	get hasPendingMessages(): boolean {
+		if (this.queuedMessageCount > 0) return true;
+		if (this.#projectMoveInput) return false;
+		// After a user interrupt only another agent's message still wakes a turn; the rest folds into context.
+		// One parked under a wake hold waits for a later run, as in #hasQueuedWake().
+		if (this.#userInterruptInEffect()) return this.#irc.hasWakeableMessage();
+		// A client that defers agent-initiated turns gets yield deliveries folded into context, but an IRC wake still
+		// starts its turn.
+		if (this.#clientBridge?.deferAgentInitiatedTurns) {
+			return this.#irc.hasWakeable() || this.#ircWakesAwaitingCompaction > 0;
+		}
+		return this.#hasQueuedWake() || this.yieldQueue.hasIdleDeliverable();
 	}
 
 	/** Whether an empty submit should interrupt the streaming turn: displayable input is
