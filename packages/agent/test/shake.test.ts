@@ -448,6 +448,26 @@ describe("planProgressiveShake", () => {
 		expect(result?.content).toEqual([{ type: "text", text: answer }]);
 	});
 
+	test("protectUnread spares results and messages until the next assistant message, even far over budget", () => {
+		const call = createAssistantMessage([
+			{ type: "toolCall", id: "search-1", name: "search", arguments: { pattern: "TODO" } },
+		]);
+		const useless = toolResult("search", uselessText, { toolCallId: "search-1", useless: true });
+		const pasted = {
+			role: "user" as const,
+			content: `\`\`\`\n${"pasted log line\n".repeat(1_000)}\`\`\``,
+			timestamp: Date.now(),
+		};
+		const entries = [call, useless, pasted].map(messageEntry);
+		const config = { ...DEFAULT_SHAKE_CONFIG, protectUnread: true, protectTokens: 0, minSavings: 0, targetTokens: 1 };
+		const planned = () =>
+			new Set(planProgressiveShake(entries, tokenizer, config, { artifactId: "7" }).items.map(i => i.region.entry));
+		expect(planned()).toEqual(new Set());
+
+		entries.push(messageEntry(assistantText("No matches; the log shows the cause.")));
+		expect(planned()).toEqual(new Set([entries[1], entries[2]]));
+	});
+
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {
 		const entries: SessionMessageEntry[] = [];
 		for (let i = 0; i < 12; i++) {
