@@ -42,6 +42,7 @@ import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
 	isSkillListed,
+	type ListedSkill,
 	type LoadSkillsResult,
 	loadSkills,
 	type Skill,
@@ -275,6 +276,8 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Skills listed in the initial base prompt, as returned by `buildSystemPrompt`. */
+	listedPromptSkills?: readonly ListedSkill[];
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -374,6 +377,7 @@ const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
+export const SKILLFUL_NOTICE_MESSAGE_TYPE = "skillful-notice";
 
 /**
  * Least time between two rediscoveries started by `skill://` names no loaded skill owns, so a typo
@@ -470,7 +474,7 @@ interface EvalPreludeGuideDetails {
 
 /** Skills one hidden {@link SKILL_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
 interface SkillNoticeDetails {
-	announced: Array<{ name: string; description: string }>;
+	announced: ListedSkill[];
 	removed: string[];
 }
 
@@ -527,6 +531,11 @@ interface CommittedHead {
 	readonly wire: WireTools | undefined;
 	readonly surface: PromptSurface;
 	readonly promptSkills: Skill[];
+	/**
+	 * The `{ name, description }` listing rendered into this head's prompt; frozen across `toolsOnly` updates.
+	 * Undefined when the prompt's listing is unknown (an older persisted head or renderer-less session).
+	 */
+	readonly listedPromptSkills: readonly ListedSkill[] | undefined;
 	readonly signature: string | undefined;
 	readonly toolCommandNames: ReadonlySet<string>;
 	readonly routedToolCommandNames: ReadonlySet<string>;
@@ -556,6 +565,7 @@ interface RenderedHead {
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
+	readonly promptSkills: Skill[];
 }
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
@@ -570,6 +580,12 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/**
+	 * The skills the head's `<skills>` listing actually showed, as the skill notice diffs live skills
+	 * against them on resume. Empty when the listing was empty (`skillful` off, no skill reader, or no
+	 * listed skills); absent in older entries, which fall back to the live skills on restore.
+	 */
+	readonly promptSkills?: readonly ListedSkill[];
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +607,17 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			parameterHashes[name] = hash;
 		}
 	}
+	let promptSkills: ListedSkill[] | undefined;
+	if (data.promptSkills !== undefined) {
+		if (!Array.isArray(data.promptSkills)) return undefined;
+		promptSkills = [];
+		for (const entry of data.promptSkills) {
+			if (!isRecord(entry) || typeof entry.name !== "string" || typeof entry.description !== "string") {
+				return undefined;
+			}
+			promptSkills.push({ name: entry.name, description: entry.description });
+		}
+	}
 	const version = typeof data.version === "string" ? data.version : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
@@ -600,6 +627,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			promptSkills,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -621,6 +649,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		promptSkills,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -641,6 +670,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.promptSkills}. */
+	readonly promptSkills?: readonly ListedSkill[];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -800,6 +831,7 @@ export class SessionTools {
 	#skills: Skill[];
 	readonly #publishesSkills: boolean;
 	#promptSkills: Skill[];
+	#listedPromptSkills: readonly ListedSkill[] | undefined;
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
@@ -895,11 +927,9 @@ export class SessionTools {
 		} else {
 			// Tool specs pinned before session wiring finished (e.g. eval's session tool list): the
 			// head is unsent, so the first reconcile pins them again for free.
-			const head = this.#recordCommittedHead(
-				host.agent.commitWireTools(),
-				host.agent.state.tools.map(tool => tool.name),
-				false,
-			);
+			const activeToolNames = host.agent.state.tools.map(tool => tool.name);
+			this.#listedPromptSkills = options.listedPromptSkills;
+			const head = this.#recordCommittedHead(host.agent.commitWireTools(), activeToolNames, false);
 			// Nothing was sent from this process yet: an inherited key still matches.
 			if (head) host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "start" });
 		}
@@ -2130,10 +2160,11 @@ export class SessionTools {
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
+		const promptSkills = this.#skills;
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
-		return { built, candidate, signature, activeToolNames };
+		return { built, candidate, signature, activeToolNames, promptSkills };
 	}
 
 	/**
@@ -2178,23 +2209,26 @@ export class SessionTools {
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
+		const activeToolNames = rendered?.activeToolNames ?? this.getActiveToolNames();
 		if (rendered) {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
 			this.#promptSurface = rendered.candidate;
+			this.#promptSkills = rendered.promptSkills;
+			this.#listedPromptSkills = built.listedSkills;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
 			this.#host.clearMemoryPromotionSnapshot();
-		}
-		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
-		if (rendered || !this.#rebuildSystemPrompt) {
+		} else if (!this.#rebuildSystemPrompt) {
+			// Notice baselines follow only what a render (or a renderer-less head) actually declares.
 			this.#promptSkills = this.#skills;
+			this.#listedPromptSkills = undefined;
 		}
 		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 		const wire = this.#host.agent.commitWireTools();
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
+		const head = this.#recordCommittedHead(wire, activeToolNames, false);
 		if (!head) return;
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
@@ -2219,6 +2253,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptSkills: head.listedPromptSkills,
 		};
 	}
 
@@ -2241,6 +2276,7 @@ export class SessionTools {
 			wire,
 			surface: this.#promptSurface,
 			promptSkills: this.#promptSkills,
+			listedPromptSkills: this.#listedPromptSkills,
 			signature: this.#headSignature,
 			toolCommandNames: this.#basePromptToolCommandNames,
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
@@ -2268,12 +2304,15 @@ export class SessionTools {
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
-		this.#recordCommittedHead(
-			restored.wire,
-			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
-			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
-		);
+		const activeToolNames = restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames();
+		// Leave #promptSurface intact so snapshotSkillVisibility() keeps parked hides across warm revives.
+		// A persisted listing is already filtered; older entries leave it undefined and fall back to #promptSkills.
+		this.#promptSkills = this.#skills;
+		this.#listedPromptSkills = restored.promptSkills;
+		this.#recordCommittedHead(restored.wire, activeToolNames, true, {
+			foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+			parameterHashes: restored.parameterHashes,
+		});
 		this.#headDrift = true;
 	}
 
@@ -2293,6 +2332,7 @@ export class SessionTools {
 		this.#systemPromptSources = head.sources;
 		this.#promptSurface = head.surface;
 		this.#promptSkills = head.promptSkills;
+		this.#listedPromptSkills = head.listedPromptSkills;
 		this.#headSignature = head.signature;
 		this.#basePromptToolCommandNames = head.toolCommandNames;
 		this.#basePromptRoutedToolCommandNames = head.routedToolCommandNames;
@@ -2372,6 +2412,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptSkills: head.listedPromptSkills,
 		};
 	}
 
@@ -2843,22 +2884,27 @@ export class SessionTools {
 	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
-		const promptHidden = this.#promptSurface.hiddenSkillNames;
 		const known = new Map(
-			this.#promptSkills
-				.filter(skill => isSkillListed(skill, promptHidden))
-				.map(skill => [skill.name, skill.description]),
+			(this.#listedPromptSkills !== undefined
+				? this.#listedPromptSkills
+				: this.#promptSkills.filter(skill => isSkillListed(skill, this.#promptSurface.hiddenSkillNames))
+			).map(skill => [skill.name, skill.description]),
 		);
 		for (const message of this.#host.agent.state.messages) {
-			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
+			if (message.role !== "custom") continue;
+			const isSkillfulNotice = message.customType === SKILLFUL_NOTICE_MESSAGE_TYPE;
+			if (!isSkillfulNotice && message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
-			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
+			if (!isRecord(details) || !Array.isArray(details.announced)) continue;
+			if (!isSkillfulNotice && !Array.isArray(details.removed)) continue;
 			for (const entry of details.announced) {
 				if (isRecord(entry) && typeof entry.name === "string" && typeof entry.description === "string") {
 					known.set(entry.name, entry.description);
 				}
 			}
-			for (const name of details.removed) if (typeof name === "string") known.delete(name);
+			if (!isSkillfulNotice && Array.isArray(details.removed)) {
+				for (const name of details.removed) if (typeof name === "string") known.delete(name);
+			}
 		}
 		const live = this.#skills.filter(skill => isSkillListed(skill, this.#hiddenSkillNames));
 		const liveNames = new Set(live.map(skill => skill.name));
