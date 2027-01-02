@@ -907,9 +907,10 @@ export class FrameWriter {
 		const stream = past.length > 0 ? [...past, ...viewport] : viewport;
 		const streamWidths = past.length > 0 ? [...pastWidths, ...viewportWidths] : viewportWidths;
 		const streamOsc66 = pastOsc66 || this.#shownOsc66;
+		const graphics = previousGraphics || this.#shownGraphics || pastGraphics;
 		if (stream.length > 0) this.#inlineWritten = true;
 		const sync = this.#options.synchronizedOutput();
-		let shift = this.#topKnown() && !previousGraphics && !this.#shownGraphics && !pastGraphics;
+		let shift = this.#topKnown() && !graphics;
 		if (shift && sync) {
 			if (this.#shown.length === 0) {
 				shift = false;
@@ -935,7 +936,7 @@ export class FrameWriter {
 		const placed = this.#placeBands(stream);
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
-			: this.#rewritten(stream, placed.rows, streamWidths, streamOsc66);
+			: this.#rewritten(stream, placed.rows, streamWidths, streamOsc66, graphics);
 		body += placed.retired + pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
@@ -999,11 +1000,16 @@ export class FrameWriter {
 		drawn: readonly string[],
 		widths: readonly (number | undefined)[],
 		osc66: boolean,
+		graphics: boolean,
 	): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
+		// An anchored image can damage rows above its draw row even if their strings are unchanged.
+		// Like the equality check, compare at the old viewport origin, including any history prefix:
+		// an unchanged history row is not retransmitted unless it has stale pixels to erase.
+		const damaged = graphics ? rasterDamage(shown, stream) : undefined;
 		for (let k = 0; k < stream.length; k++) {
-			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
+			if (k < shown.length && k < pen.limit && shown[k] === stream[k] && !damaged?.[k]) continue;
 			pen.goto(k);
 			pen.out += drawRow(drawn[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}
