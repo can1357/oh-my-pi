@@ -588,7 +588,8 @@ function mergeLlmCompactionPreserveData(
 	hookPreserveData: Record<string, unknown> | undefined,
 	resultPreserveData: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
-	const preserveData = { ...hookPreserveData, ...resultPreserveData };
+	// Fresh session.compacting keys win over keys an earlier compaction carried into the result.
+	const preserveData = { ...resultPreserveData, ...hookPreserveData };
 	return stripSnapcompactState(Object.keys(preserveData).length > 0 ? preserveData : undefined);
 }
 
@@ -2208,7 +2209,7 @@ export class SessionMaintenance {
 				} = compactionPrep);
 			} else if (snapcompactResult) {
 				({ summary, shortSummary, firstKeptEntryId, tokensBefore, details } = snapcompactResult);
-				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
+				preserveData = { ...snapcompactResult.preserveData, ...compactionPrep.preserveData };
 			} else if (selectedMethod === "handoff") {
 				if (
 					snapshot &&
@@ -2226,6 +2227,7 @@ export class SessionMaintenance {
 				shortSummary = undefined;
 				firstKeptEntryId = preparation.firstKeptEntryId;
 				tokensBefore = preparation.tokensBefore;
+				preserveData = compactionPrep.preserveData;
 			} else {
 				codexCompaction = createCodexCompactionContext({
 					trigger: "manual",
@@ -3304,11 +3306,14 @@ export class SessionMaintenance {
 				pendingEntry < 0
 					? findPendingToolCall(liveMessages, message => message)
 					: liveMessages.findLastIndex(message => message.role === "assistant");
+			// Snapshot before session.compacting handlers can yield to a new tool result.
+			const handoffMessages = liveMessages.slice(0, pendingMessage < 0 ? undefined : pendingMessage);
+			const compactionPrep = await this.#prepareCompactionFromHooks(preparation, undefined, signal);
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				model,
 				autoTriggered: true,
 				signal,
-				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
+				messages: handoffMessages,
 				onAttempt,
 			});
 			if (!document) throw new Error("Speculative handoff returned no usable document");
@@ -3320,6 +3325,7 @@ export class SessionMaintenance {
 					firstKeptEntryId: preparation.firstKeptEntryId,
 					tokensBefore: preparation.tokensBefore,
 					details,
+					preserveData: compactionPrep.preserveData,
 				},
 				action: "handoff",
 				method,
@@ -5396,7 +5402,9 @@ export class SessionMaintenance {
 
 			hookContext = result?.context;
 			hookPrompt = result?.prompt;
-			preserveData = result?.preserveData;
+			// Extensions may not supply engine-owned provider replay, snapcompact archive or retained-prompt budget keys.
+			preserveData = snapcompact.stripProviderCompactionPreserveData(result?.preserveData);
+			preserveData = stripSnapcompactState(preserveData);
 		}
 
 		if (hookCompaction) {
@@ -8020,7 +8028,7 @@ export class SessionMaintenance {
 				preserveData = compactionPrep.preserveData;
 			} else if (snapcompactResult) {
 				({ summary, shortSummary, firstKeptEntryId, tokensBefore, details } = snapcompactResult);
-				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
+				preserveData = { ...snapcompactResult.preserveData, ...compactionPrep.preserveData };
 			} else {
 				const liveModel = this.#model;
 				const candidates = this.#getCompactionModelCandidates(
