@@ -10,8 +10,13 @@
  *    collapse so skeleton framing from irrelevant turns never starves
  *    high-relevance turns of budget.
  * 4. High-relevance compaction/elision and (as a last resort under tight
- *    budgets) long non-tail prose and soft protect-tail trimming, always keeping
- *    the newest user message and latest assistant reply intact.
+ *    budgets) long non-tail assistant prose and soft protect-tail trimming,
+ *    always keeping the latest assistant reply intact, and the newest user
+ *    message unless `ShakeConfig.newestUserBlocks` is set.
+ *
+ * Text the user typed is never trimmed; only large fenced/XML blocks inside
+ * their older messages are. Their newest message loses such a block only in a
+ * rescue pass or a manual shake (`ShakeConfig.newestUserBlocks`).
  *
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
@@ -92,6 +97,11 @@ export interface ShakeConfig {
 	 */
 	compactStage?: boolean;
 	/**
+	 * Make large fenced/XML blocks in the newest user message eligible; `"only"` makes nothing else eligible.
+	 * Off by default: only a manual shake and a rescue may cut what the user just sent.
+	 */
+	newestUserBlocks?: boolean | "only";
+	/**
 	 * Context tokens the next request stops sending when an assistant turn drops
 	 * its thinking blocks; `undefined` when the provider replays the turn
 	 * natively, which keeps them. Thinking is a shake candidate only when set:
@@ -109,10 +119,9 @@ export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 };
 
 /**
- * Manual `/shake`: aggressive — no savings threshold and trims eligible
- * regions across history, artifact recovery reads included (the user's full
- * escape hatch). Still keeps a small recent tail so it cannot strip the tool
- * results the agent is currently working from (#7776).
+ * Aggressive: no savings threshold and trims eligible regions across history,
+ * artifact recovery reads included. Still keeps a small recent tail so it
+ * cannot strip the tool results the agent is currently working from (#7776).
  */
 export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 4_000,
@@ -120,6 +129,9 @@ export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
 	protectedTools: BASE_PROTECTED_TOOLS,
 	fenceMinTokens: 400,
 };
+
+/** Manual shakes (`/shake`, `/compact shake`, `/compact spotlight`): the user's full escape hatch, newest message included. */
+export const MANUAL_SHAKE_CONFIG: ShakeConfig = { ...AGGRESSIVE_SHAKE_CONFIG, newestUserBlocks: true };
 
 /** Compaction dead-end rescue: aggressive reach, full elision, artifact recovery reads stay protected. */
 export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
@@ -129,6 +141,7 @@ export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
 	// cannot drop its blocker is not a recovery.
 	protectTokens: 0,
 	compactStage: false,
+	newestUserBlocks: true,
 	protectedTools: [...AGGRESSIVE_SHAKE_CONFIG.protectedTools, isArtifactRecoveryToolResult],
 };
 
@@ -230,7 +243,7 @@ export interface BlockShakeRegion extends ShakeRegionBase {
 	end: number;
 }
 
-/** A long prose text block eligible only during Stage 4 deep trim when a strict token budget is set. */
+/** A long assistant text block eligible only during Stage 4 deep trim when a strict token budget is set. */
 export interface ProseShakeRegion extends ShakeRegionBase {
 	kind: "prose";
 	entry: SessionMessageEntry | CustomMessageEntry;
@@ -578,7 +591,6 @@ function collectMessageTextRegions(
 				tokenizer,
 				config,
 				message.role,
-				includeProse && message.role === "user",
 				out,
 			);
 		}
@@ -593,11 +605,11 @@ function collectMessageTextRegions(
 		tokenizer,
 		config,
 		entry.customType,
-		false,
 		out,
 	);
 }
 
+/** Regions of a message the user or an extension wrote: large blocks only, its own text is never trimmed. */
 function scanContentBlocks(
 	entry: SessionMessageEntry | CustomMessageEntry,
 	entryIndex: number,
@@ -607,7 +619,6 @@ function scanContentBlocks(
 	tokenizer: Tokenizer,
 	config: ShakeConfig,
 	label: string,
-	includeProse: boolean,
 	out: ShakeRegion[],
 ): void {
 	if (typeof content === "string") {
@@ -621,7 +632,7 @@ function scanContentBlocks(
 			tokenizer,
 			config,
 			label,
-			includeProse,
+			false,
 			out,
 		);
 		return;
@@ -639,7 +650,7 @@ function scanContentBlocks(
 				tokenizer,
 				config,
 				label,
-				includeProse,
+				false,
 				out,
 			);
 		}
@@ -655,7 +666,6 @@ interface BranchScan {
 	regions: ShakeRegion[];
 	lastTurnIndex: number;
 	lastAssistantEntryIndex: number;
-	lastUserEntryIndex: number;
 }
 
 function scanBranchRegions(
@@ -684,7 +694,6 @@ function scanBranchRegions(
 			regions: [],
 			lastTurnIndex: 0,
 			lastAssistantEntryIndex: -1,
-			lastUserEntryIndex: -1,
 		};
 	}
 
@@ -734,6 +743,7 @@ function scanBranchRegions(
 
 	const scanEnd = config.protectUnread ? lastAssistantEntryIndex + 1 : n;
 	for (let i = boundaryIndex; i < scanEnd; i++) {
+		if (config.newestUserBlocks === "only" && i !== lastUserEntryIndex) continue;
 		const entry = entries[i];
 		const turnIndex = turnByEntry[i];
 		const inProtectTail = accumulatedAfter[i] < config.protectTokens;
@@ -817,6 +827,7 @@ function scanBranchRegions(
 			if (thinkingSavings && entry.type === "message" && entry.message.role === "assistant") {
 				pushThinkingRegion(entry, entry.message, i, turnIndex, inProtectTail, thinkingSavings, regions);
 			}
+			if (i === lastUserEntryIndex && !config.newestUserBlocks) continue;
 			collectMessageTextRegions(
 				entry as SessionMessageEntry | CustomMessageEntry,
 				i,
@@ -836,7 +847,6 @@ function scanBranchRegions(
 		regions,
 		lastTurnIndex: currentTurn,
 		lastAssistantEntryIndex,
-		lastUserEntryIndex,
 	};
 }
 
@@ -920,7 +930,7 @@ export function scoreShakeRegionsAlgorithmically(
 		} else if (region.kind === "block") {
 			kindBonus = region.label === "user" ? 0.14 : 0.06;
 		} else if (region.kind === "prose") {
-			kindBonus = region.label === "user" ? 0.18 : 0.12;
+			kindBonus = 0.12;
 		}
 		// Thinking earns no bonus: the turn's visible reply and tool calls already carry its outcome.
 		const score = Math.min(1, Math.max(0.06, 0.1 + 0.65 * recency + kindBonus));
@@ -970,8 +980,9 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  *   collapsed atomically so placeholder framing never starves relevant turns.
  * - Stage 2b → 3b → 3.5b: Only if still over budget, compact/elide/collapse
  *   high-relevance regions in ascending score order.
- * - Stage 4: Older long prose and soft protect-tail trimming (tail thinking
- *   first; still preserving the newest user message and latest assistant reply).
+ * - Stage 4: Older long assistant prose and soft protect-tail trimming (tail thinking
+ *   first; still preserving the latest assistant reply, and the newest user
+ *   message unless `newestUserBlocks` is set).
  *
  * When `config.targetTokens` is unset:
  * - If `config.compactStage === false` (e.g. overflow rescue), elides all
@@ -1274,15 +1285,14 @@ export function planProgressiveShake(
 			}
 		}
 
-		// Stage 4a: Deep trim of older long prose (outside protect tail and never the newest user/assistant turn).
+		// Stage 4a: Deep trim of older long assistant prose (outside protect tail and never the newest reply).
 		if (currentTokens > targetTokens) {
 			const proseCandidates = candidates
 				.filter(
 					region =>
 						region.kind === "prose" &&
 						!region.inProtectTail &&
-						region.entryIndex !== scan.lastAssistantEntryIndex &&
-						region.entryIndex !== scan.lastUserEntryIndex,
+						region.entryIndex !== scan.lastAssistantEntryIndex,
 				)
 				.sort(byShedOrder);
 			if (allowCompactStage) {
@@ -1297,7 +1307,7 @@ export function planProgressiveShake(
 			}
 		}
 
-		// Stage 4b: Relax soft protect tail (still preserving the final assistant reply & newest user prompt).
+		// Stage 4b: Relax soft protect tail (still preserving the final assistant reply & (unless `newestUserBlocks`) newest user prompt).
 		if (currentTokens > targetTokens) {
 			const tailCandidates = candidates
 				.filter(
@@ -1306,7 +1316,6 @@ export function planProgressiveShake(
 						region.kind !== "prose" &&
 						region.kind !== "toolExchange" &&
 						region.entryIndex !== scan.lastAssistantEntryIndex &&
-						region.entryIndex !== scan.lastUserEntryIndex &&
 						!decisions.has(region),
 				)
 				.sort(byShedOrder);
@@ -1329,8 +1338,7 @@ export function planProgressiveShake(
 					(region): region is ToolExchangeCollapseRegion =>
 						region.kind === "toolExchange" &&
 						region.inProtectTail &&
-						region.assistantEntryIndex !== scan.lastAssistantEntryIndex &&
-						region.entryIndex !== scan.lastUserEntryIndex,
+						region.assistantEntryIndex !== scan.lastAssistantEntryIndex,
 				)
 				.sort(byShedOrder);
 			for (const ex of tailExchanges) {
