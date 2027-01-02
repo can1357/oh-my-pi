@@ -230,7 +230,10 @@ const ENTITY_PATTERN = /&(#(?:x[0-9a-f]+|\d+)|[a-z][a-z0-9]+);/gi;
 export function decodeEntities(value: string): string {
 	if (!value.includes("&")) return value;
 	return value.replace(ENTITY_PATTERN, (whole, entity: string) => {
-		if (entity[0] !== "#") return NAMED_ENTITIES[entity] ?? NAMED_ENTITIES[entity.toLowerCase()] ?? whole;
+		if (entity[0] !== "#") {
+			const name = Object.hasOwn(NAMED_ENTITIES, entity) ? entity : entity.toLowerCase();
+			return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : whole;
+		}
 		const hexadecimal = entity[1]?.toLowerCase() === "x";
 		const codePoint = Number.parseInt(entity.slice(hexadecimal ? 2 : 1), hexadecimal ? 16 : 10);
 		if (
@@ -316,12 +319,11 @@ function parseStartTag(
 function closeOptionalElements(stack: Element[], incoming: string): void {
 	const current = stack[stack.length - 1];
 	if (!current) return;
-	if (current.localName === "p" && P_CLOSERS[incoming]) {
+	if (current.localName === "p" && Object.hasOwn(P_CLOSERS, incoming)) {
 		stack.pop();
 		return;
 	}
-	const closeable = CLOSE_ON_OPEN[incoming];
-	if (closeable?.includes(current.localName)) stack.pop();
+	if (Object.hasOwn(CLOSE_ON_OPEN, incoming) && CLOSE_ON_OPEN[incoming].includes(current.localName)) stack.pop();
 }
 
 /** Parse markup, appending the resulting nodes to `root` (a document, fragment, or element). */
@@ -401,12 +403,8 @@ export function parseInto(html: string, document: Document, root: Document | Doc
 		}
 		parent.appendChild(element);
 		index = end + 1;
-		if (RAW_TEXT_CLOSE[parsed.name] && !parsed.selfClosing) {
-			// Prototype keys (e.g. `<constructor>`) were historically treated as raw text too; keep that.
-			const closePattern = Object.hasOwn(RAW_TEXT_CLOSE, parsed.name)
-				? RAW_TEXT_CLOSE[parsed.name]
-				: new RegExp(`</${parsed.name}\\s*>`, "ig");
-			const [text, next] = readUntilClose(html, index, closePattern);
+		if (Object.hasOwn(RAW_TEXT_CLOSE, parsed.name) && !parsed.selfClosing) {
+			const [text, next] = readUntilClose(html, index, RAW_TEXT_CLOSE[parsed.name]);
 			element.appendChild(new Text(text, document));
 			index = next;
 			continue;
@@ -423,7 +421,7 @@ export function parseInto(html: string, document: Document, root: Document | Doc
 		// keeps its text instead of being treated as an HTML void element.
 		const isVoid = xmlLike
 			? parsed.selfClosing
-			: VOID_ELEMENTS[parsed.name] || (namespace === SVG_NAMESPACE && parsed.selfClosing);
+			: Object.hasOwn(VOID_ELEMENTS, parsed.name) || (namespace === SVG_NAMESPACE && parsed.selfClosing);
 		if (!isVoid) {
 			stack.push(element);
 			parent = element;

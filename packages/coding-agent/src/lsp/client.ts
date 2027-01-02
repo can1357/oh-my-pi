@@ -54,6 +54,7 @@ import {
 	type LspTransport,
 	type LspWorkProgress,
 	type LspWriteSink,
+	type OpenFile,
 	type PublishDiagnosticsParams,
 	type ServerConfig,
 	type WorkspaceEdit,
@@ -106,7 +107,7 @@ interface PendingClient {
 const clientLocks = new Map<string, PendingClient>();
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
-const fileOperationLocks = new Map<string, Promise<void>>();
+const fileOperationLocks = new Map<string, Promise<unknown>>();
 /**
  * URIs whose server overlay OMP has intentionally advanced ahead of the on-disk
  * file for an in-flight write/edit: the writethrough syncs the new (and possibly
@@ -2171,7 +2172,7 @@ async function openTrackedDocument(
 	content: string,
 	signal: AbortSignal | undefined,
 	invalidateDiagnostics = false,
-): Promise<void> {
+): Promise<OpenFile> {
 	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
 	await sendNotification(
 		client,
@@ -2179,7 +2180,7 @@ async function openTrackedDocument(
 		{ textDocument: { uri, languageId, version, text: content } },
 		signal,
 	);
-	trackOpenedFile(client, uri, languageId, version, content, invalidateDiagnostics);
+	return trackOpenedFile(client, uri, languageId, version, content, invalidateDiagnostics);
 }
 
 /**
@@ -2194,22 +2195,24 @@ function trackOpenedFile(
 	version: number,
 	content: string,
 	invalidateDiagnostics = false,
-): void {
+): OpenFile {
 	const reopened = client.idleClosedFiles?.delete(uri) === true;
 	const hasFreshReport = !supportsDocumentDiagnostics(client) && client.diagnostics.get(uri)?.version === version;
-	client.openFiles.set(uri, {
+	const document: OpenFile = {
 		version,
 		languageId,
 		syncedHash: documentSignature(content),
 		lastUsedAt: Date.now(),
 		reopenedAt: reopened ? Date.now() : undefined,
 		diagnosticsPending: (reopened || invalidateDiagnostics) && !hasFreshReport ? true : undefined,
-	});
+	};
+	client.openFiles.set(uri, document);
 	client.lastActivity = Date.now();
 	if (!silentLoadOpenedClients.has(client)) {
 		silentLoadOpenedClients.add(client);
 		settleProjectLoadWithoutProgress(client);
 	}
+	return document;
 }
 
 /**
@@ -2485,16 +2488,21 @@ export async function waitForProjectLoaded(client: LspClient, signal?: AbortSign
 	}
 }
 
-/**
- * Sync in-memory content to the LSP client without reading from disk.
- * Use this to provide instant feedback during edits before the file is saved.
- */
+/** The client and document revision to which in-memory content was sent. */
+export interface SyncedDocument {
+	client: LspClient;
+	uri: string;
+	document: OpenFile;
+	version: number;
+}
+
+/** Send in-memory content before saving, recording the revision for versionless LSP requests. */
 export async function syncContent(
 	client: LspClient,
 	filePath: string,
 	content: string,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<SyncedDocument> {
 	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 	throwIfAborted(signal);
@@ -2517,8 +2525,8 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			await openTrackedDocument(client, uri, languageId, content, signal, true);
-			return;
+			const document = await openTrackedDocument(client, uri, languageId, content, signal, true);
+			return { client, uri, document, version: document.version };
 		}
 
 		info.lastUsedAt = Date.now();
@@ -2536,11 +2544,12 @@ export async function syncContent(
 		);
 		info.syncedHash = documentSignature(content);
 		client.lastActivity = Date.now();
+		return { client, uri, document: info, version };
 	})();
 
 	fileOperationLocks.set(lockKey, syncPromise);
 	try {
-		await syncPromise;
+		return await syncPromise;
 	} finally {
 		fileOperationLocks.delete(lockKey);
 	}
