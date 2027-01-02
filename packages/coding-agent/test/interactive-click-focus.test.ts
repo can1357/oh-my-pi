@@ -620,6 +620,21 @@ describe("inline click-to-focus geometry", () => {
 		expect(statuses.filter(status => status === "No extension links in the transcript")).toHaveLength(1);
 	});
 
+	it("hides the screen under the link browser to the right of its short rows", async () => {
+		installDemoLinkExtension();
+		await start();
+		appendReply("See [the late link](demo:late) here.");
+		// A full screen puts the composer's border under the browser's key hints.
+		scrollPastReply();
+		await mode.renderInitialMessages();
+		await term.waitFor(() => screenHas("Filler paragraph 39."));
+
+		term.feed("\x1bo");
+		await term.waitFor(browsing);
+		const hints = term.screen()[screenRow("Type a tag or click a link")]!;
+		expect(hints.trimEnd()).toEndWith("Esc close");
+	});
+
 	it("closes the link browser when extension renderers are turned off or the extension is suspended", async () => {
 		const { runner } = installDemoLinkExtension();
 		await start();
