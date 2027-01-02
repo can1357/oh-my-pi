@@ -1,9 +1,5 @@
-import {
-	Ellipsis,
-	truncateToWidth as nativeTruncateToWidth,
-	wrapTextWithAnsi as nativeWrapTextWithAnsi,
-} from "@oh-my-pi/pi-natives";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { Ellipsis, wrapTextWithAnsi as nativeWrapTextWithAnsi } from "@oh-my-pi/pi-natives";
+import { replaceTabs, truncateWithHyperlink } from "@oh-my-pi/pi-tui/text/width";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 
 export { replaceTabs };
@@ -99,7 +95,7 @@ export function truncateToWidth(
 	// Printable ASCII is one cell per unit: a row that fits is returned as is, without a native call.
 	if (!pad && text.length <= maxWidth && PRINTABLE_ASCII.test(text)) return text;
 	const kind = (typeof ellipsisKind === "string" ? Ellipsis.Omit : ellipsisKind) ?? Ellipsis.Unicode;
-	const truncated = nativeTruncateToWidth(text, maxWidth, kind, pad ?? false, DEFAULT_TAB_WIDTH);
+	const truncated = truncateWithHyperlink(text, maxWidth, kind, pad ?? false);
 	return preserveTruncatedBackground(text, truncated, kind);
 }
 
