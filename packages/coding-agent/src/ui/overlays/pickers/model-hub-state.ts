@@ -36,11 +36,13 @@ import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
+	buildBrowserItems,
 	type ModelBrowserItem,
 	type ModelRoleLookup,
 	type ResolvedModelRoleValue,
 	type RoleAssignments,
 	scopedRolePool,
+	roleResolutionPool,
 } from "../../../modes/view-model/overlays/model-browser";
 import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
@@ -232,8 +234,12 @@ export class ModelHubState {
 
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
 	#roles: RoleAssignments = {};
+	/** Whether the provider sidebar was last built with the Web role's Vertex-only rows (see #bump). */
+	#sidebarForWeb = false;
 	readonly #searchIndex = new ModelSearchIndex();
 	#availableItems: ModelBrowserItem[] = [];
+	/** The Web role's Vertex-only rows, listed only while the Web role is assigned (see availableItems). */
+	#webRows: ModelBrowserItem[] = [];
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
@@ -409,8 +415,12 @@ export class ModelHubState {
 		return this.#modelKindTab;
 	}
 
+	/**
+	 * The models the picker lists: the scope's available models, plus the Web role's Vertex-only rows while the Web
+	 * role is assigned. The terminal and the native picker both read this list, so filters and records agree.
+	 */
 	get availableItems(): readonly ModelBrowserItem[] {
-		return this.#availableItems;
+		return this.#assignedRole() === "web" ? [...this.#availableItems, ...this.#webRows] : this.#availableItems;
 	}
 
 	get candidateItems(): readonly ModelBrowserItem[] {
@@ -702,6 +712,8 @@ export class ModelHubState {
 	// ─── Data pipeline ──────────────────────────────────────────────────────
 
 	#bump(): void {
+		// The provider sidebar lists the Web role's Vertex-only rows only while the Web role is assigned: rebuild when that changes.
+		if (this.#sidebarForWeb !== (this.#assignedRole() === "web")) this.#sync();
 		this.browser.setFocused(this.#focus === "list");
 		this.#version.update(v => v + 1);
 	}
@@ -716,6 +728,7 @@ export class ModelHubState {
 		);
 		this.#configError = scope.error;
 		this.#roles = scope.roles;
+		this.#webRows = buildBrowserItems(this.registry.getWebSearchOnly());
 		this.#buildRolesRows();
 
 		const { mruOrder } = scope;
@@ -726,7 +739,7 @@ export class ModelHubState {
 		this.browser.setRoles(this.#roles);
 		this.browser.setMruOrder(mruOrder);
 		this.browser.setPerfStats(this.source.modelPerf);
-		const bySelector = new Map(this.#availableItems.map(item => [item.selector, item]));
+		const bySelector = new Map(this.availableItems.map(item => [item.selector, item]));
 		this.#recentItems = [];
 		for (const key of mruOrder) {
 			const item = bySelector.get(key);
@@ -734,7 +747,8 @@ export class ModelHubState {
 			if (this.#recentItems.length >= RECENT_LIMIT) break;
 		}
 		this.#recentSelectors = new Set(this.#recentItems.map(item => item.selector));
-		this.#buildSidebar(scope.catalogModels, scope.availableItems);
+		this.#sidebarForWeb = this.#assignedRole() === "web";
+		this.#buildSidebar(scope.catalogModels, this.availableItems);
 		// A background rebuild keeps the focused entry's screen row (or its nearest survivor's).
 		if (anchor.index >= 0) {
 			const survivor = this.#entries.findIndex(entry => entry.id === anchor.id);
@@ -883,14 +897,14 @@ export class ModelHubState {
 					break;
 				}
 				this.browser.setShowProvider(false);
-				this.#setCandidateItems(this.#availableItems.filter(item => item.provider === entry.providerId));
+				this.#setCandidateItems(this.availableItems.filter(item => item.provider === entry.providerId));
 				break;
 			case "roles":
 				this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
 				break;
 			default:
 				this.browser.setShowProvider(true);
-				this.#setCandidateItems(this.#availableItems);
+				this.#setCandidateItems(this.availableItems);
 				break;
 		}
 	}
@@ -902,12 +916,17 @@ export class ModelHubState {
 	 * `accepts` is `acceptsTinyOrChat`), so a model is eligible when any chat-section role accepts
 	 * it — not only `default`. Kind-section models (image, judge, …) stay out. Regression: #20897.
 	 */
+	/** The role being assigned: a role row, or a fallback entry of a role chain. */
+	#assignedRole(): string | undefined {
+		const assigning = this.#assigning;
+		if (assigning?.kind === "role") return assigning.role;
+		if (assigning?.kind === "fallback" && !assigning.role.includes("/")) return assigning.role;
+		return undefined;
+	}
+
 	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
 		const assigning = this.#assigning;
-		const role =
-			assigning?.kind === "role" || (assigning?.kind === "fallback" && !assigning.role.includes("/"))
-				? assigning.role
-				: undefined;
+		const role = this.#assignedRole();
 		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
 			role !== undefined
@@ -991,7 +1010,7 @@ export class ModelHubState {
 		let total = 0;
 		const counts = new Map<string, number>();
 		let recent = 0;
-		for (const item of this.#availableItems) {
+		for (const item of this.availableItems) {
 			if (!this.#searchIndex.match(item, prepared).matches) continue;
 			total++;
 			counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
@@ -1125,7 +1144,8 @@ export class ModelHubState {
 					? (this.source.getProjectModelRole(other) ?? this.source.getGlobalModelRole(other))
 					: this.source.getGlobalModelRole(other),
 		};
-		return this.source.resolveRoleValue(value, allModels, lookup);
+		const pool = roleResolutionPool(role, allModels, this.registry.getWebSearchOnly());
+		return this.source.resolveRoleValue(value, [...pool], lookup);
 	}
 
 	#thinkingLevelForScope(role: string, scope: ModelRoleSelectionScope): ConfiguredThinkingLevel {
@@ -1447,7 +1467,7 @@ export class ModelHubState {
 	#startBrowsing(): void {
 		this.#focus = "list";
 		this.browser.setShowProvider(true);
-		this.#setCandidateItems(this.#availableItems);
+		this.#setCandidateItems(this.availableItems);
 		this.browser.setQuery("");
 	}
 

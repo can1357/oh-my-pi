@@ -16,6 +16,9 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Typing a query in `/model` → Roles → Web now finds the Vertex-only google models (such as `gemini-2.5-flash`) and the provider filter lists Google for them, as the Roles list does
+- Gemini web search with `GOOGLE_CLOUD_API_KEY` now offers its google models in `/model` → Roles → Web, and refuses a Vertex location that is not a region name instead of sending the key to another host
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` for a `google/<model>` that `modelRoles.web` names, when the `google` provider has no Developer API key; the search goes to the Vertex endpoint, and the automatic web chain does not pick a Google model on that key alone ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.

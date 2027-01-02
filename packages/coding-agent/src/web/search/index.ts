@@ -13,9 +13,9 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
-import { ModelRegistry } from "../../config/model-registry";
+import { ModelRegistry, getDisabledProviderIdsFromSettings } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
-import { roleCandidatePool } from "../../config/model-roles";
+import { getRoleInfo, roleCandidatePool } from "../../config/model-roles";
 import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
@@ -37,6 +37,7 @@ import {
 	type SearchProviderFailure,
 } from "./provider";
 import { linkFullExcerpts, sessionSpillSaver } from "./excerpts";
+import { vertexApiKey } from "./providers/gemini-availability";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -90,7 +91,7 @@ function searchFamilyOf(model: Model<Api>): string | undefined {
 
 /** Distinct search families of the `web` chain `auto` walks, in chain order. */
 function webChainFamilies(activeSettings: Settings, modelRegistry: ModelRegistry): string[] {
-	const chain = resolveRoleChain("web", activeSettings, roleCandidatePool("web", activeSettings, modelRegistry));
+	const chain = resolveRoleChain("web", activeSettings, webCandidatePool(activeSettings, modelRegistry));
 	const families = new Set<string>();
 	for (const candidate of chain) {
 		const family = searchFamilyOf(candidate.model);
@@ -290,16 +291,25 @@ function isHostedPlaceholder(model: Model<Api>): boolean {
  * session model's cheaper `webSearchModel` swap, then the session model itself.
  * A swap the host does not expose is skipped; a failing swap falls through to
  * the session model. Left unexpanded when neither can search.
+ *
+ * The registry gives a disabled provider's model no credential, but GOOGLE_CLOUD_API_KEY does not come
+ * from the registry, so a session model on a disabled `google` that would search on it is dropped here.
  */
 function expandHostedCandidate(
 	candidate: RoleChainCandidate,
 	sessionModel: Model<Api> | undefined,
 	pool: Model<Api>[],
+	activeSettings: Settings,
+	authStorage: AuthStorage,
 ): RoleChainCandidate[] {
 	if (!isHostedPlaceholder(candidate.model) || !sessionModel) return [candidate];
 	const swap = resolveConfiguredModelTarget(sessionModel.webSearchModel, sessionModel, pool);
 	const distinctSwap = swap?.provider === sessionModel.provider && swap.id === sessionModel.id ? undefined : swap;
-	const models = [distinctSwap, sessionModel].filter((model): model is Model<Api> => !!model?.webSearch);
+	const disabled = getDisabledProviderIdsFromSettings(activeSettings);
+	const models = [distinctSwap, sessionModel].filter(
+		(model): model is Model<Api> =>
+			!!model?.webSearch && !(disabled.has(model.provider) && vertexApiKey(authStorage, model) !== undefined),
+	);
 	if (models.length === 0) return [candidate];
 	return models.map(model => ({ ...candidate, model }));
 }
@@ -334,6 +344,21 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 	return model ? [{ model, explicit: false }, ...chain] : chain;
 }
 
+/**
+ * The web role's candidates: the registry's available models, plus the google models that Gemini web
+ * search takes on GOOGLE_CLOUD_API_KEY alone. The registry lists `google` only with a Developer API key
+ * (model-registry.ts, #createProviderAvailabilityCheck), so without this the Vertex endpoint is never reached.
+ * A provider the disabledProviders setting lists stays out, as the registry keeps it out.
+ */
+function webCandidatePool(activeSettings: Settings, modelRegistry: ModelRegistry): Model[] {
+	const accepts = getRoleInfo("web", activeSettings).accepts;
+	const disabled = getDisabledProviderIdsFromSettings(activeSettings);
+	return [
+		...roleCandidatePool("web", activeSettings, modelRegistry),
+		...modelRegistry.getWebSearchOnly().filter(model => accepts(model) && !disabled.has(model.provider)),
+	];
+}
+
 /** Execute web search */
 async function executeSearch(
 	toolCallId: string,
@@ -346,7 +371,7 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	using _temporaryRegistry = options.modelRegistry ? undefined : modelRegistry;
-	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const pool = webCandidatePool(activeSettings, modelRegistry);
 	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
 	// in; otherwise (or for `auto`) the whole configured chain runs.
@@ -380,7 +405,9 @@ async function executeSearch(
 	}
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
-		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
+		candidates.flatMap(candidate =>
+			expandHostedCandidate(candidate, options.sessionModel, pool, activeSettings, authStorage),
+		),
 		candidate => candidate.model,
 		activeSettings,
 	);

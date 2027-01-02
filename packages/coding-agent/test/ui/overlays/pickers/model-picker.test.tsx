@@ -13,6 +13,7 @@ function registry(models: Model[], refresh: () => Promise<boolean>): ModelPicker
 		getError: () => undefined,
 		getAvailable: () => models,
 		getAll: () => models,
+		getWebSearchOnly: () => [],
 		refreshIfStale: refresh,
 		onCatalogLanded: () => () => {},
 	};
@@ -38,9 +39,7 @@ test("agent picker resolves an effort alias to the served max tier", () => {
 	try {
 		term.type("deepseek-v4.1-flash-fast:xhigh");
 		term.press("enter");
-		expect(picked).toEqual([
-			["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }],
-		]);
+		expect(picked).toEqual([["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }]]);
 	} finally {
 		term.dispose();
 	}
@@ -90,4 +89,3 @@ test("agent picker keeps suffix queries searchable and applies both modifiers wi
 		term.dispose();
 	}
 });
-

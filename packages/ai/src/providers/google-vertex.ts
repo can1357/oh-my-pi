@@ -67,27 +67,11 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 			}
 
 			if (apiKey) {
-				// Explicit `location` is a deliberate residency choice: honor it and let
-				// a 404 surface. An ambient env-derived region falls back to the global
-				// endpoint so a stray GOOGLE_*_LOCATION never breaks a previously-working
-				// global-only request.
-				const explicitLocation = options?.location;
-				const location = explicitLocation ?? resolveAmbientLocation() ?? "global";
-				const host = resolveVertexEndpointHost(location);
-				// With a known project, use the explicit project/location path: the
-				// project-less express URL resolves to the key's default region, which
-				// 404s for models published only on `locations/global`.
-				const project = resolveOptionalProject(options);
-				const modelPath = `publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
-				const pathFor = (loc: string) =>
-					project
-						? `${API_VERSION}/projects/${project}/locations/${loc}/${modelPath}`
-						: `${API_VERSION}/${modelPath}`;
-				const useGlobalFallback = !explicitLocation && host !== "aiplatform.googleapis.com";
+				const { url, fallbackUrl } = resolveVertexApiKeyEndpoint(model.id, options);
 				return {
 					params,
-					url: `https://${host}/${pathFor(location)}`,
-					fallbackUrl: useGlobalFallback ? `https://aiplatform.googleapis.com/${pathFor("global")}` : undefined,
+					url,
+					fallbackUrl,
 					headers: {
 						...baseHeaders,
 						"x-goog-api-key": apiKey,
@@ -110,6 +94,32 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 		},
 	});
 };
+
+/** Request URLs for API-key auth. `fallbackUrl` is the URL to retry once when `url` returns 404. */
+export function resolveVertexApiKeyEndpoint(
+	modelId: string,
+	options?: Pick<GoogleVertexOptions, "project" | "location">,
+): { url: string; fallbackUrl: string | undefined } {
+	// With a known project, use the explicit project/location path: the
+	// project-less express URL resolves to the key's default region, which
+	// 404s for models published only on `locations/global`.
+	const project = resolveOptionalProject(options);
+	// Explicit `location` is a deliberate residency choice: honor it and let
+	// a 404 surface. An ambient env-derived region falls back to the global
+	// endpoint so a stray GOOGLE_*_LOCATION never breaks a previously-working
+	// global-only request.
+	const explicitLocation = options?.location;
+	const location = explicitLocation ?? resolveAmbientLocation() ?? "global";
+	const host = resolveVertexEndpointHost(location);
+	const modelPath = `publishers/google/models/${modelId}:streamGenerateContent?alt=sse`;
+	const pathFor = (loc: string) =>
+		project ? `${API_VERSION}/projects/${project}/locations/${loc}/${modelPath}` : `${API_VERSION}/${modelPath}`;
+	const useGlobalFallback = !explicitLocation && host !== "aiplatform.googleapis.com";
+	return {
+		url: `https://${host}/${pathFor(location)}`,
+		fallbackUrl: useGlobalFallback ? `https://aiplatform.googleapis.com/${pathFor("global")}` : undefined,
+	};
+}
 
 function resolveApiKey(options?: GoogleVertexOptions): string | undefined {
 	// options.apiKey may contain sentinel values like "<authenticated>" or "N/A"

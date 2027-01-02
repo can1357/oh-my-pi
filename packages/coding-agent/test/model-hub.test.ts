@@ -127,6 +127,7 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 		getError: () => undefined,
 		getAvailable: overrides.getAvailable ?? models,
 		getAll,
+		getWebSearchOnly: () => [],
 		// Mirrors the production lookup's case-insensitivity.
 		find: (provider: string, id: string) =>
 			getAll().find(

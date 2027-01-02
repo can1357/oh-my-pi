@@ -483,16 +483,23 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 	const { project, location } = values;
 
 	const rewriteUrl = (url: string): string => {
-		const host = resolveVertexEndpointHost(location);
-		const rewritten = hasVertexUrlTemplate(url)
-			? url
-					.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
-					.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
-					.replaceAll("{project}", encodeURIComponent(project))
-					.replaceAll("%7Bproject%7D", encodeURIComponent(project))
-					.replaceAll("{location}", encodeURIComponent(location))
-					.replaceAll("%7Blocation%7D", encodeURIComponent(location))
-			: url;
+		let rewritten = url;
+		if (
+			url.includes("{location}-aiplatform.googleapis.com") ||
+			url.includes("%7Blocation%7D-aiplatform.googleapis.com")
+		) {
+			const host = resolveVertexEndpointHost(location);
+			rewritten = rewritten
+				.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
+				.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`);
+		}
+		if (hasVertexUrlTemplate(url)) {
+			rewritten = rewritten
+				.replaceAll("{project}", encodeURIComponent(project))
+				.replaceAll("%7Bproject%7D", encodeURIComponent(project))
+				.replaceAll("{location}", encodeURIComponent(location))
+				.replaceAll("%7Blocation%7D", encodeURIComponent(location));
+		}
 		return rewritten
 			.replace(":streamRawPredict/v1/messages", ":streamRawPredict")
 			.replace(":streamRawPredict/chat/completions", ":streamRawPredict");

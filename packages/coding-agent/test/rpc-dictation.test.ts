@@ -84,6 +84,7 @@ function sttHarness(
 		getError: () => undefined,
 		getAvailable: () => [model],
 		getAll: () => [model],
+		getWebSearchOnly: () => [],
 		resolver: vi.fn(() => vi.fn().mockResolvedValue(apiKey)),
 	};
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;

@@ -47,4 +47,6 @@ test("Vertex URL shape predicates and endpoint hosts", () => {
 		"aiplatform.us.rep.googleapis.com",
 		"europe-west4-aiplatform.googleapis.com",
 	]);
+	expect(resolveVertexEndpointHost("US-central1")).toBe("US-central1-aiplatform.googleapis.com");
+	expect(() => resolveVertexEndpointHost("us-central1.example.com/path")).toThrow();
 });
