@@ -3644,6 +3644,31 @@ function speculativeFinalCalls(
 	return calls;
 }
 
+// Background tools can retain this callback long after the turn ends. Keep it
+// outside the dispatch scope: even a completed stream owns the run's messages.
+function createToolUpdateCallback(
+	streamRef: WeakRef<EventStream<AgentEvent, AgentMessage[]>>,
+	toolCallId: string,
+	toolName: string,
+	observableArgs: Record<string, unknown>,
+	transformToolResult: AgentLoopConfig["transformToolResult"],
+	config: AgentLoopConfig,
+): (partialResult: unknown) => void {
+	return partialResult => {
+		const { result } = coerceToolResult(partialResult);
+		const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
+			type: "tool_execution_update",
+			toolCallId,
+			toolName,
+			args: observableArgs,
+			partialResult: transformToolResult ? transformToolResult(result, toolName) : result,
+		};
+		const stream = streamRef.deref();
+		if (stream && !stream.done) stream.push(event);
+		else config.onDetachedToolUpdate?.(event);
+	};
+}
+
 /**
  * Execute tool calls from an assistant message. Returns model-visible context
  * only after every result has settled, preserving assistant call order.
@@ -3696,6 +3721,7 @@ async function executeToolCalls(
 			c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
 	);
 	const emittedToolResults: ToolResultMessage[] = [];
+	const updateStreamRef = new WeakRef(stream);
 	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
 	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
 	// `interruptMode: "wait"` only spares side-effecting work from steering:
@@ -4092,17 +4118,14 @@ async function executeToolCalls(
 						toolCall.id,
 						privateArgs,
 						record.signal,
-						partialResult => {
-							const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
-								type: "tool_execution_update",
-								toolCallId: toolCall.id,
-								toolName: toolCall.name,
-								args: observableArgs,
-								partialResult: transformResult(coerceToolResult(partialResult).result),
-							};
-							if (stream.done) config.onDetachedToolUpdate?.(event);
-							else stream.push(event);
-						},
+						createToolUpdateCallback(
+							updateStreamRef,
+							toolCall.id,
+							toolCall.name,
+							observableArgs,
+							transformToolResult,
+							config,
+						),
 						toolContext,
 					);
 				} finally {

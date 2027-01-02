@@ -2522,6 +2522,8 @@ export class Agent {
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, this.streamFn)
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+			// A detached update can keep the config's closures alive. The loop now owns the prompts.
+			messages = undefined;
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
