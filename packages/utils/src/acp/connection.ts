@@ -8,6 +8,8 @@ import type {
 	CreateElicitationRequest,
 	CreateElicitationResponse,
 	CreateTerminalRequest,
+	DeleteSessionRequest,
+	DeleteSessionResponse,
 	ForkSessionRequest,
 	ForkSessionResponse,
 	InitializeRequest,
@@ -244,6 +246,10 @@ export class ClientSideConnection {
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		return this.#connection.request("session/close", params);
 	}
+	/** Deletes a session and its transcript. */
+	deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		return this.#connection.request("session/delete", params);
+	}
 	/** Sets a session title. */
 	setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
 		return this.#connection.request("session/set_title", params);
@@ -284,6 +290,8 @@ async function dispatchAgent(agent: Agent, method: string, params: unknown, noti
 			return invokeRequired(agent, agent.unstable_forkSession, method, params as ForkSessionRequest);
 		case "session/close":
 			return invokeRequired(agent, agent.closeSession, method, params as CloseSessionRequest);
+		case "session/delete":
+			return invokeRequired(agent, agent.deleteSession, method, params as DeleteSessionRequest);
 		case "session/set_title":
 			return invokeRequired(agent, agent.setSessionTitle, method, params as SetSessionTitleRequest);
 		case "session/set_mode":

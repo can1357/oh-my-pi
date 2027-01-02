@@ -268,6 +268,12 @@ export interface CloseSessionRequest extends Meta {
 }
 /** Close-session response. */
 export interface CloseSessionResponse extends Meta {}
+/** Delete-session request. */
+export interface DeleteSessionRequest extends Meta {
+	sessionId: SessionId;
+}
+/** Delete-session response. */
+export interface DeleteSessionResponse extends Meta {}
 /** Set-title request. */
 export interface SetSessionTitleRequest extends Meta {
 	sessionId: SessionId;
@@ -469,6 +475,7 @@ export interface Agent {
 	resumeSession?(params: ResumeSessionRequest): MaybePromise<ResumeSessionResponse>;
 	unstable_forkSession?(params: ForkSessionRequest): MaybePromise<ForkSessionResponse>;
 	closeSession?(params: CloseSessionRequest): MaybePromise<CloseSessionResponse | void>;
+	deleteSession?(params: DeleteSessionRequest): MaybePromise<DeleteSessionResponse | void>;
 	setSessionTitle?(params: SetSessionTitleRequest): MaybePromise<SetSessionTitleResponse>;
 	setSessionMode?(params: SetSessionModeRequest): MaybePromise<SetSessionModeResponse | void>;
 	setSessionConfigOption?(params: SetSessionConfigOptionRequest): MaybePromise<SetSessionConfigOptionResponse>;

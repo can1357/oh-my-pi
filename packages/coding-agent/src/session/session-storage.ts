@@ -1135,10 +1135,39 @@ export class FileSessionStorage implements SessionStorage {
 	/** A session claimed by this realm is not owned elsewhere. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined) return false;
+		return this.#sessionOwnedElsewhere(sessionId);
+	}
+
+	/**
+	 * Whether another process may own session `sessionId`. Ownership the daemon does not answer for is unknown, and
+	 * unknown counts as owned elsewhere.
+	 */
+	#sessionOwnedElsewhere(sessionId: string): boolean {
 		const profile = this.profile ?? getSessionsDir();
-		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
+		if (localLeaseHeld(profile, `session:${sessionId}`)) return false;
 		const { held, unknown } = probeSessionLeases([sessionId], profile);
 		return held.length !== 0 || unknown.length !== 0;
+	}
+
+	/**
+	 * Run `operation` while this realm holds the lease on session `sessionId`, from the claim until the operation settles.
+	 * Returns false, without running `operation`, while another process owns the session or the daemon cannot say whether
+	 * one does, so a deletion cannot race that process's writer between its ownership check and its unlink. This realm's
+	 * own writers share the lease.
+	 */
+	async withSessionLease(sessionId: string, operation: () => Promise<void>): Promise<boolean> {
+		// claimLease grants an offline claim when the daemon never answers the claim, so the ownership check that refuses
+		// unknown ownership runs first.
+		if (this.#sessionOwnedElsewhere(sessionId)) return false;
+		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, { share: true });
+		if (!lease) return false;
+		try {
+			await operation();
+			return true;
+		} finally {
+			lease.release();
+		}
 	}
 
 	/**
