@@ -55,6 +55,19 @@ export const cfgBrowserRelayUrl = register({
 	},
 });
 
+export const cfgBrowserRelayPreserveForeignFrames = register({
+	id: "browser.relayPreserveForeignFrames",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Relay Preserve Foreign Frames",
+		description:
+			"Leave other extensions' frames (a password manager's inline menu) alone in tabs the agent drives instead of emptying them to get past Chrome's debugger refusal. On, a call Chrome refuses while such a frame is open surfaces that refusal; off, the relay sweeps the frames as before and retries.",
+	},
+});
+
 /** Chromium browsers `omp browser-relay` can install into and restart, as `browser.relayBrowser` names them. */
 export const RELAY_BROWSER_IDS = [
 	"chrome",

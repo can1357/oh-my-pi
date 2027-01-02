@@ -9,6 +9,21 @@ import type { WithheldPage } from "./relay/withheld";
 
 export type Transferable = Bun.Transferable;
 
+/** An old relay ignores unknown query parameters but rejects an unknown upgrade path.
+ * Negotiate before a claim, auto-attach or Target.createTarget can trigger a sweep. */
+export function relayWorkerEndpoint(endpoint: string, targetId?: string, preserve = false): string {
+	const url = new URL(endpoint);
+	if (targetId) url.searchParams.set("claim", targetId);
+	if (preserve) url.pathname = `${url.pathname.replace(/\/+$/, "")}/preserve-foreign-frames`;
+	return url.toString();
+}
+
+export function relayUpgradeRequired(): ToolError {
+	return new ToolError(
+		"Could not confirm browser.relayPreserveForeignFrames support. Update and restart the omp relay or turn the setting off. No sweep fallback was attempted.",
+	);
+}
+
 export interface ObservationEntry {
 	id: number;
 	role: string;
@@ -127,6 +142,11 @@ interface WorkerInitCommon {
 	userAgent?: string;
 	/** Ignore invalid HTTPS certificates for this page. */
 	insecure?: boolean;
+	/**
+	 * The tab drives a relay page whose worker asked the relay to leave other extensions' frames alone
+	 * (`browser.relayPreserveForeignFrames`): Chrome's debugger refusal reaches the call instead of a sweep.
+	 */
+	preserveForeignFrames?: boolean;
 	/**
 	 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
 	 * whether the call's tab is the one in front of its window. Unset for a headless browser (whose recycled tabs

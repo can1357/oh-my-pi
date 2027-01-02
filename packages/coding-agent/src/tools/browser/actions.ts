@@ -70,7 +70,13 @@ import { ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { clampTimeout } from "../tool-timeouts";
 
-import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
+import {
+	cfgBrowserHeadless,
+	cfgBrowserIdleCloseSec,
+	cfgBrowserRelayPreserveForeignFrames,
+	cfgBrowserWebKit,
+	cfgBrowserWebKitPath,
+} from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
 import {
@@ -805,6 +811,7 @@ async function openOnKind(
 					downloadsPath,
 					userAgent: params.user_agent,
 					insecure: params.insecure,
+					preserveForeignFrames: cfgBrowserRelayPreserveForeignFrames.get(session.settings),
 					visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
 					signal: openSignal,
 					...opener,

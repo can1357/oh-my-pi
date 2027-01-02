@@ -8,6 +8,8 @@ import type {
 	RelayToExtMessage,
 	TabSnapshot,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import { relayWorkerEndpoint } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
+import { startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type { CDPSession } from "puppeteer-core";
 
 /** Same derivation as the bridge: target ids embed this per-instance code. */
@@ -170,10 +172,18 @@ function relay(tabs: TabSnapshot[], opts: { group?: { title: string; color: stri
 	return { bridge, ext: extension(bridge, tabs, hello) };
 }
 
+async function waitForRpc(ext: FakeExtSocket, op: RelayRpcRequest["op"]): Promise<void> {
+	const deadline = Date.now() + 1500;
+	while (!ext.pending(op).length) {
+		if (Date.now() >= deadline) throw new Error(`No ${op} RPC`);
+		await Bun.sleep(5);
+	}
+}
+
 /** A client connection to `bridge`, claiming `claim` when given. */
-function client(bridge: RelayBridge, claim?: string): [FakeCdpSocket, number] {
+function client(bridge: RelayBridge, claim?: string, preserveForeignFrames = false): [FakeCdpSocket, number] {
 	const socket = new FakeCdpSocket();
-	return [socket, bridge.cdpConnected(socket, claim)];
+	return [socket, bridge.cdpConnected(socket, claim, preserveForeignFrames)];
 }
 
 /** Attach to a tab's page target and return the minted page session id. */
@@ -1657,6 +1667,115 @@ describe("RelayBridge auto-attach gating", () => {
 		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(1), pageId(2)]);
 	});
 
+	it.each([true, false])("negotiates preservation before the first relay claim (borrowed: %s)", async borrowed => {
+		const server = startRelayServer({ port: 0, group: false });
+		const ext = extension(server.bridge, borrowed ? [tab({ tabId: 1 })] : []);
+		const endpoint = `ws://127.0.0.1:${server.port}/cdp`;
+		const target = borrowed ? pageId(1) : undefined;
+		expect(new URL(relayWorkerEndpoint(endpoint, target, false)).pathname).toBe("/cdp");
+		const url = relayWorkerEndpoint(endpoint, target, true);
+		expect(new URL(url).pathname).toBe("/cdp/preserve-foreign-frames");
+		const socket = new WebSocket(url);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				socket.onopen = () => resolve();
+				socket.onerror = () => reject(new Error("upgrade failed"));
+			});
+			if (!borrowed) {
+				socket.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank" } }));
+				await waitForRpc(ext, "createTab");
+				await ack(server.bridge, ext, "createTab", { tab: tab({ tabId: 1 }) });
+			}
+			socket.send(
+				JSON.stringify({ id: 2, method: "Target.attachToTarget", params: { targetId: pageId(1), flatten: true } }),
+			);
+			await waitForRpc(ext, "attach");
+			expect(ext.pending("attach").map(r => [r.tabId, r.clearForeignFrames])).toEqual([[1, false]]);
+			await ack(server.bridge, ext, "attach");
+		} finally {
+			socket.close();
+			server.stop();
+		}
+	});
+
+	it("leaves other extensions' frames alone when the claiming worker set preserveForeignFrames", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], GROUP);
+		// The supervisor built `/cdp/preserve-foreign-frames?claim=…` from browser.relayPreserveForeignFrames.
+		const [preserving, preservingConn] = client(bridge, pageId(1), true);
+		const firstAttach = sendCdp(bridge, preservingConn, {
+			method: "Target.attachToTarget",
+			params: { targetId: pageId(1), flatten: true },
+		});
+		await flush();
+		expect(ext.pending("attach").map(r => [r.tabId, r.clearForeignFrames])).toEqual([[1, false]]);
+		await ack(bridge, ext, "attach");
+		if (!preserving.sessionFor(firstAttach)) throw new Error("attach did not produce a session");
+
+		// Another worker on the same relay, without the setting, still sweeps its own claimed tab.
+		const [, plainConn] = client(bridge, pageId(2));
+		sendCdp(bridge, plainConn, {
+			method: "Target.attachToTarget",
+			params: { targetId: pageId(2), flatten: true },
+		});
+		await flush();
+		expect(ext.pending("attach").map(r => [r.tabId, r.clearForeignFrames])).toEqual([[2, true]]);
+		await ack(bridge, ext, "attach");
+	});
+
+	it("lets the preserveForeignFrames claimant win over another claimant of the same tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], GROUP);
+		client(bridge, pageId(1), true);
+		const [, plainConn] = client(bridge, pageId(1));
+		sendCdp(bridge, plainConn, { method: "Target.attachToTarget", params: { targetId: pageId(1), flatten: true } });
+		await flush();
+		expect(ext.pending("attach").map(r => [r.tabId, r.clearForeignFrames])).toEqual([[1, false]]);
+	});
+
+	it("learns the sweep preference from OMP.claimTarget params on a real page session of a relay that claims only there", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], GROUP);
+		const cdp = new FakeCdpSocket();
+		const connId = bridge.cdpConnected(cdp);
+		autoAttach(bridge, connId);
+		await ack(bridge, ext, "attach");
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		// A real page session: without a sessionId the command lands on the browser handler, which
+		// returns method-not-found, and `#forwardToTab` never sees the claim.
+		const sessionId = await attachPage(bridge, ext, cdp, connId, 1);
+		const claimId = await request(bridge, connId, {
+			sessionId,
+			method: "OMP.claimTarget",
+			params: { preserveForeignFrames: true },
+		});
+		// `acknowledged` tells the worker the relay read the preference; a relay predating the setting
+		// answers `{}`, and the worker refuses the open instead of silently going back on it.
+		expect(cdp.reply(claimId)).toEqual({ id: claimId, sessionId, result: { acknowledged: true } });
+		await flush();
+		await request(bridge, connId, {
+			sessionId,
+			method: "Page.getFrameTree",
+		});
+		await flush();
+		expect(ext.rpcs("send").map(rpc => [rpc.method, rpc.clearForeignFrames])).toContainEqual([
+			"Page.getFrameTree",
+			false,
+		]);
+	});
+
+	it("carries the sweep preference to a created tab when the open had no target", async () => {
+		const { bridge, ext } = relay([], GROUP);
+		// The supervisor built `/cdp/preserve-foreign-frames` for a no-`target` open: the relay claims
+		// the created tab inside `Target.createTarget`, so the preference must already be on the connection.
+		const [, connId] = client(bridge, undefined, true);
+		sendCdp(bridge, connId, { method: "Target.createTarget", params: { url: "https://example.com/" } });
+		await ack(bridge, ext, "createTab", { tab: tab({ tabId: 9 }) });
+		await request(bridge, connId, {
+			method: "Target.attachToTarget",
+			params: { targetId: pageId(9), flatten: true },
+		});
+		await flush();
+		expect(ext.pending("attach").map(r => [r.tabId, r.clearForeignFrames])).toEqual([[9, false]]);
+	});
+
 	it.each([
 		["an initially discovered", true],
 		["a newly announced", false],
@@ -2202,7 +2321,7 @@ describe("RelayBridge foreign extension frames", () => {
 		const connId = bridge.cdpConnected(cdp);
 		const sessionId = await attachPage(bridge, ext, cdp, connId, 1);
 		const claimId = await request(bridge, connId, { sessionId, method: "OMP.claimTarget" });
-		expect(cdp.reply(claimId)).toEqual({ id: claimId, sessionId, result: {} });
+		expect(cdp.reply(claimId)).toEqual({ id: claimId, sessionId, result: { acknowledged: true } });
 		await request(bridge, connId, { sessionId, method: "Page.getFrameTree" });
 		expect(ext.rpcs("send").map(rpc => [rpc.method, rpc.clearForeignFrames])).toContainEqual([
 			"Page.getFrameTree",
