@@ -45,7 +45,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
-import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { formatShakeSummary, type ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 
@@ -1381,6 +1381,46 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
 			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
 			expect(session.getContextUsage()?.tokens).toBeLessThan(50_000);
+		});
+
+		it.each([
+			{ name: "trims old answers until the retry fits", rejected: 76_000, fallsBack: false },
+			{ name: "hands over to the next method when it cannot free enough", rejected: 100_000, fallsBack: true },
+		])("Spotlight counts the usage of the rejected request and $name", async ({ rejected, fallsBack }) => {
+			useShake({ tokens: 50_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			session.agent.setModel({ ...SONNET, contextWindow: 64_000 });
+			const shakeSpy = rankWithStub();
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			vi.spyOn(session.agent, "continue").mockResolvedValue();
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+			for (let index = 0; index < 29; index++) {
+				sessionManager.appendMessage(userText(`question ${index}`));
+				const answer = `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`;
+				sessionManager.appendMessage(assistant([{ type: "text", text: answer }]));
+			}
+			sessionManager.appendMessage(userText("go on"));
+			syncAgent();
+			// Our own count is below the window: it has never seen the size the provider reports below.
+			expect(session.getContextUsage()?.tokens).toBeLessThan(64_000);
+
+			endTurn(
+				{ input: rejected, output: 0, totalTokens: rejected },
+				{ stopReason: "error", errorMessage: `prompt is too long: ${rejected} tokens > 64000 maximum` },
+			);
+			await session.waitForIdle();
+
+			const freed = shakeSpy.mock.results.map(result => result.value as Promise<ShakeResult>);
+			// The recovery band is 40K.
+			expect(rejected - (await freed[0]!).tokensFreed > 41_000).toBe(fallsBack);
+			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 
 		it.each([

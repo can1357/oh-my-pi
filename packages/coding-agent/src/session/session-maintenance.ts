@@ -21,6 +21,7 @@ import {
 	type CompactionResult,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
+	calculatePromptTokens,
 	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectAllShakeRegions,
@@ -745,6 +746,7 @@ export interface SessionMaintenanceHost {
 		options: {
 			autoContinue: boolean;
 			triggerContextTokens?: number;
+			rejectedTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
 		},
@@ -4653,6 +4655,7 @@ export class SessionMaintenance {
 				if (providerRequiresCompaction) this.#providerCompactRecoveryAttempts++;
 				const compactionResult = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
 					autoContinue,
+					rejectedTokens: overflowEvidence ? calculatePromptTokens(assistantMessage.usage) : 0,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
 					suppressContinuation: providerRequiresCompaction,
 				});
@@ -7204,6 +7207,8 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 			/** Tokens that earlier methods of this pass already trimmed from the history. */
 			freedTokens?: number;
+			/** Prompt size the provider reported for the request an overflow rejected; 0 when it reported none. */
+			rejectedTokens?: number;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
@@ -7412,6 +7417,7 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 				!laterMethodUsable(methodIndex),
 				options.freedTokens,
+				options.rejectedTokens,
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
 			return await tryNextMethod(outcome.tokensFreed);
@@ -8861,6 +8867,8 @@ export class SessionMaintenance {
 		lastMethod = false,
 		/** Tokens that earlier methods of this pass already trimmed from the history. */
 		freedEarlier = 0,
+		/** Prompt size the provider reported for the request an overflow rejected. */
+		rejectedTokens = 0,
 	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
@@ -8875,30 +8883,27 @@ export class SessionMaintenance {
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
 			const idleConfig = this.#idleShakeConfig(tokensBefore);
-			// A rejected request filled at least the whole window, whatever our own count says, less what an earlier method
-			// freed since. The check after the pass reads the provider-anchored usage, which can be higher still.
-			const filledTokens =
-				reason === "overflow"
-					? Math.max(
-							tokensBefore,
-							(this.#model?.contextWindow ?? 0) - freedEarlier,
-							this.#host.getContextUsage()?.tokens ?? 0,
-						)
-					: tokensBefore;
-			// A forced pass needs whatever it can get from older context. It trims answers no further than the recovery band.
-			const shakeConfig: ShakeConfig =
-				reason === "idle"
-					? idleConfig
-					: action === "spotlight"
-						? {
-								...DEFAULT_SHAKE_CONFIG,
-								protectUnread: true,
-								keepTail: true,
-								minSavings: 0,
-								targetTokens: idleConfig.targetTokens,
-								proseSavings: this.#recoverySavings(filledTokens),
-							}
-						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
+			let shakeConfig: ShakeConfig = idleConfig;
+			if (reason !== "idle") {
+				shakeConfig = { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
+				if (action === "spotlight") {
+					// A rejected request filled at least the whole window, whatever our own count says, less what an earlier
+					// method freed since. The check after the pass reads the provider-anchored usage, which can be higher still.
+					const filledTokens =
+						reason === "overflow"
+							? Math.max(
+									tokensBefore,
+									Math.max(this.#model?.contextWindow ?? 0, rejectedTokens) - freedEarlier,
+									this.#host.getContextUsage()?.tokens ?? 0,
+								)
+							: tokensBefore;
+					// A forced pass needs whatever it can get from older context, but trims answers only to the recovery band.
+					shakeConfig.keepTail = true;
+					shakeConfig.minSavings = 0;
+					shakeConfig.targetTokens = idleConfig.targetTokens;
+					shakeConfig.proseSavings = this.#recoverySavings(filledTokens);
+				}
+			}
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8940,6 +8945,8 @@ export class SessionMaintenance {
 			const contextWindow = this.#model?.contextWindow ?? 0;
 			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
+			// What Spotlight left of the rejected request by the provider's count: the live usage no longer has the failed turn.
+			const rejectedTokensLeft = () => (action === "spotlight" ? rejectedTokens - freedEarlier - tokensFreed : 0);
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
 					const correctedTokens = Math.max(0, triggerContextTokens - tokensFreed);
@@ -8947,7 +8954,10 @@ export class SessionMaintenance {
 					const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 					stillOverThreshold = correctedTokens > recoveryBand;
 				} else {
-					const postShakeTokens = this.#host.getContextUsage({ contextWindow })?.tokens ?? 0;
+					const postShakeTokens = Math.max(
+						this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
+						rejectedTokensLeft(),
+					);
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
@@ -8957,8 +8967,10 @@ export class SessionMaintenance {
 				if (this.#dropUnactionableTrailingTurn(reason) || reclaimed) this.#host.rebaseAfterCompaction();
 				// The newest user message gives up its large blocks when the retry has no other way to fit: no method is
 				// left, or the next one would summarize the history and still not make room.
+				const fitBudget = contextWindow - resolveBudgetReserveTokens(contextWindow, compactionSettings);
+				const retryFits = () => this.#compactionCreatedRetryFit() && rejectedTokensLeft() <= Math.max(0, fitBudget);
 				let rescueConfig: ShakeConfig | undefined;
-				if (!reclaimed || !this.#compactionCreatedRetryFit()) {
+				if (!reclaimed || !retryFits()) {
 					if (lastMethod) rescueConfig = RESCUE_SHAKE_CONFIG;
 					else if (this.#newestBlocksBlockRetry()) rescueConfig = NEWEST_BLOCKS_SHAKE_CONFIG;
 				}
@@ -8970,7 +8982,7 @@ export class SessionMaintenance {
 						this.#host.rebaseAfterCompaction();
 					}
 					signal.throwIfAborted();
-					stillOverThreshold = !this.#compactionCreatedRetryFit();
+					stillOverThreshold = !retryFits();
 				}
 			}
 			const shouldFallBack =
