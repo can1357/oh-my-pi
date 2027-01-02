@@ -10,6 +10,7 @@
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
 ### Added
 
+- Extensions can send prompts and run slash commands with `ctx.ui.composer.submit(text)` without touching your draft ([#25377](https://github.com/can1357/oh-my-pi/pull/25377) by [@rezzminator](https://github.com/rezzminator)).
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
 ### Fixed
