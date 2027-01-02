@@ -415,6 +415,11 @@ export interface TspRowProps {
 	tool?: string;
 	/** On a composer's bar (`omp.composer.bar`): which of the terminal's own chips it shows; absent: all of them. */
 	hostChips?: readonly TspHostChip[];
+	/**
+	 * On a composer's bar (`omp.composer.bar`): the profile the terminal's profile chip names; `""`: no chip.
+	 * Absent: the terminal decides, e.g. from the program's command line.
+	 */
+	profile?: string;
 }
 export interface TspCardProps {
 	/** Header content, inline. */

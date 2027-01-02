@@ -5,8 +5,8 @@
  * (`omp.composer.context`), the session cost (`omp.composer.usage`), every
  * other item of `composer.bar` as a fact (`omp.composer.extras`, the bar's
  * flexible space, in the setting's order), the host's chips the bar takes
- * (`hostChips`), and the model chip's label and the effort level for the
- * composer's own chips.
+ * (`hostChips`), the profile the host names there (`profile`), and the model
+ * chip's label and the effort level for the composer's own chips.
  *
  * Items shown elsewhere stay out of the extras: the usage readout (cost) and
  * Tern's own chips for the folder (path), the branch's pull request (pr) and,
@@ -43,6 +43,7 @@ import {
 	type SegMotion,
 	type SegView,
 	segmentView,
+	shownProfile,
 	spendTotals,
 	thinkingWord,
 } from "./segments";
@@ -193,6 +194,8 @@ export function composerFacts(props: {
 	readonly usage: JSXNode;
 	/** The host's chips the bar shows (`place`, `git`, `pull`): those of the items it lists. */
 	readonly hostChips: Accessor<readonly TspHostChip[]>;
+	/** The profile the host's chip names; "" for no chip. */
+	readonly profile: Accessor<string>;
 	/** The model chip's label. */
 	readonly model: Accessor<TspSpan[]>;
 	/** The model chip's tone (its segment's). */
@@ -305,6 +308,8 @@ export function composerFacts(props: {
 	);
 	const hostChips = computed(() => items().flatMap(id => HOST_CHIPS[id] ?? []));
 
+	const profile = computed(() => shownProfile(props.facts(), effective().segmentOptions));
+
 	// The composer shows effort in its own chip; keep the user's other model options (`showProvider`, `display`).
 	const modelView = computed(() => {
 		const options = effective();
@@ -371,6 +376,7 @@ export function composerFacts(props: {
 			/>
 		),
 		hostChips,
+		profile,
 		model: computed(() => dim(modelView()?.spans ?? [])),
 		modelTone: computed(() => modelView()?.tone),
 		effort: computed(() => thinkingWord(props.facts())),

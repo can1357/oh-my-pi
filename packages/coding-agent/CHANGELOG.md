@@ -44,6 +44,7 @@
 
 ### Added
 
+- In supported Tern versions, the composer bar names the active profile however it was selected, including `OMP_PROFILE`; `statusLine.segmentOptions.pi.showProfile: false` hides it ([#25348](https://github.com/can1357/oh-my-pi/pull/25348) by [@shgew](https://github.com/shgew)).
 - RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
 - RPC clients can show when an advisor is reviewing: each advisor in `get_state` has a `reviewing` flag, and an `advisor_reviewing_changed` event reports each change ([#25242](https://github.com/can1357/oh-my-pi/pull/25242) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can switch sleep prevention until omp exits, without changing the config: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))

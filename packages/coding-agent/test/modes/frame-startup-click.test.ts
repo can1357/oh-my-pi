@@ -4,8 +4,10 @@
  * from empty), and a click on the prediction lands once the interactive mode's input pipeline is ready.
  */
 import { expect, it, vi } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { predictedStatusLine } from "../../src/modes/interactive/status-prediction";
+import type { StatusLineSettings } from "../../src/modes/view-model/status-line/types";
 import type { ComposerBarRoutes } from "../../src/ui/status/composer-facts";
 import { initTheme } from "../../src/ui/theme/service";
 import { nativeShell } from "../helpers/native-shell";
@@ -112,4 +114,18 @@ it("drops a click on the predicted bar when the mode stops before its input is r
 	frame.releaseStartupInput();
 	frame.releaseStartupInput({ replay: true });
 	expect(routes["status.model"]).not.toHaveBeenCalled();
+});
+
+it("names the session's profile on the composer bar until showProfile is turned off", async () => {
+	const { frame, ui } = await predictedFrame();
+	await using _ui = ui;
+	const settings = signal<StatusLineSettings>({ preset: "default" });
+	frame.setStatusLine(
+		{ settings, facts: () => ({ ...prediction.facts(), profile: "work" }) },
+		{ actions: sessionRoutes() },
+	);
+	expect(ui.node("row", "bar").p?.profile).toBe("work");
+
+	settings.set({ preset: "default", segmentOptions: { pi: { showProfile: false } } });
+	expect(ui.node("row", "bar").p?.profile).toBe("");
 });

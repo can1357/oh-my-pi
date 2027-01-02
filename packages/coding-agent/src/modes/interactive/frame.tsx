@@ -503,6 +503,7 @@ export class AppFrame {
 			extras: facts.extras,
 			usage: facts.usage,
 			hostChips: facts.hostChips,
+			profile: facts.profile,
 			dictation: () => {
 				const state = this.dictation();
 				if (state === undefined) return undefined;
