@@ -1904,7 +1904,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			if via == Via::Plain
 				&& (!has_slash || !posix)
 				&& !special
-				&& (has_slash || !cx.host.preempts_functions(BStr::new(name)))
+				&& (has_slash || !super::nested::host_preempts(cx, vp, BStr::new(name)))
 			{
 				let found = match state::record(cx.store, vp, Key::Func(BStr::new(name))) {
 					Ok(Some(Record::Func { .. })) => true,

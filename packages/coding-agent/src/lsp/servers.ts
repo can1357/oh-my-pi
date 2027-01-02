@@ -13,6 +13,7 @@ import {
 	sendNotification,
 	sendRequest,
 	shutdownClientServer,
+	type SyncedDocument,
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
@@ -130,8 +131,7 @@ export function getLspStatus(): LspServerStatus[] {
 }
 
 /**
- * Sync in-memory file content to all applicable LSP servers.
- * Sends didOpen (if new) or didChange (if already open).
+ * Sync in-memory content to all applicable LSP servers and return the attempts in server order.
  *
  * @param absolutePath - Absolute path to the file
  * @param content - The new file content
@@ -145,11 +145,10 @@ export async function syncFileContent(
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
 	createMissing = true,
-): Promise<void> {
-	await forEachServerClient(servers, cwd, signal, createMissing, async client => {
-		throwIfAborted(signal);
-		await syncContent(client, absolutePath, content, signal);
-	});
+): Promise<PromiseSettledResult<SyncedDocument | undefined>[]> {
+	return await settleServerClients(servers, cwd, signal, createMissing, client =>
+		syncContent(client, absolutePath, content, signal),
+	);
 }
 
 /**
@@ -167,22 +166,22 @@ export async function notifyFileSaved(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	await forEachServerClient(servers, cwd, signal, createMissing, client => notifySaved(client, absolutePath, signal));
+	await settleServerClients(servers, cwd, signal, createMissing, client => notifySaved(client, absolutePath, signal));
 }
 
 /**
  * Runs `action` on every LSP server's client, settling all of them: custom linters are
  * skipped, and without `createMissing` only already running or starting clients are used.
  */
-async function forEachServerClient(
+async function settleServerClients<T>(
 	servers: Array<[string, ServerConfig]>,
 	cwd: string,
 	signal: AbortSignal | undefined,
 	createMissing: boolean,
-	action: (client: LspClient) => Promise<void>,
-): Promise<void> {
+	action: (client: LspClient) => Promise<T>,
+): Promise<PromiseSettledResult<T | undefined>[]> {
 	throwIfAborted(signal);
-	await Promise.allSettled(
+	const results = await Promise.allSettled(
 		servers.map(async ([_serverName, serverConfig]) => {
 			throwIfAborted(signal);
 			if (serverConfig.createClient) {
@@ -191,11 +190,11 @@ async function forEachServerClient(
 			const client = createMissing
 				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
 				: await getActiveOrPendingClient(serverConfig, cwd, signal);
-			if (!client) return;
-			await action(client);
+			if (client) return await action(client);
 		}),
 	);
 	throwIfAborted(signal);
+	return results;
 }
 
 function isCustomLinter(serverConfig: ServerConfig): boolean {
