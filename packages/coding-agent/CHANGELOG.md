@@ -4,11 +4,21 @@
 
 ### Changed
 
+- Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))
+- The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
 
 ### Fixed
 
+- One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
+- A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
+- OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
+- `omp gc --stale` now finds partial model downloads left behind when omp was killed mid-download, and removes them with `--apply` once they are a week old and the process that wrote them is gone ([#24150](https://github.com/can1357/oh-my-pi/pull/24150) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern, the usage line under `read` calls now matches the one under other answers (`18:05 · in 1.2K · out 340 · 59.8 tok/s`) instead of showing the terminal's full date and icons ([#24140](https://github.com/can1357/oh-my-pi/pull/24140) by [@deLiseLINO](https://github.com/deLiseLINO)).
+- Fixed a Tern startup warning while keeping the `/btw` steer action’s hover highlight sized to its label ([#24058](https://github.com/can1357/oh-my-pi/pull/24058) by [@bowe0145](https://github.com/bowe0145)).
+- The `lsp.shared` setting and its docs now say that a released language server stays warm for 5 minutes, also after the last omp session exits, instead of only while another omp runs in the project ([#25314](https://github.com/can1357/oh-my-pi/pull/25314) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed broken `docs/extensions.md` link in `examples/extensions/README.md` ([#25301](https://github.com/can1357/oh-my-pi/pull/25301) by [@kevin9327](https://github.com/kevin9327)).
+- The LSP docs now correctly describe how omp watches files for language servers and when `lsp reload` restarts a server ([#25318](https://github.com/can1357/oh-my-pi/pull/25318) by [@sjawhar](https://github.com/sjawhar)).
 - Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
 - `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
@@ -23,15 +33,6 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
-- `omp gc --stale` now finds partial model downloads left behind when omp was killed mid-download, and removes them with `--apply` once they are a week old and the process that wrote them is gone ([#24150](https://github.com/can1357/oh-my-pi/pull/24150) by [@Xytronix](https://github.com/Xytronix)).
-- Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
-- Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Fixed large tool results sent as images being dropped, text and all, to fit an image size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
-- Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
-- A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
@@ -86,7 +87,6 @@
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
 - Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
-- The LSP docs now correctly describe how omp watches files for language servers and when `lsp reload` restarts a server ([#25318](https://github.com/can1357/oh-my-pi/pull/25318) by [@sjawhar](https://github.com/sjawhar)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))
@@ -101,19 +101,6 @@
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
-
-### Fixed
-
-- One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
-
-### Fixed
-
-- A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
-
-### Fixed
-
-- OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
-- The `lsp.shared` setting and its docs now say that a released language server stays warm for 5 minutes, also after the last omp session exits, instead of only while another omp runs in the project ([#25314](https://github.com/can1357/oh-my-pi/pull/25314) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.9.1] - 2026-12-30
 
@@ -177,7 +164,6 @@
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
 - In Tern, the arrow, Page Up/Down, Home and End keys now scroll the answer in the `/btw` history, opening or sending a follow-up jumps to its end, and picking another question starts at its top ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
-- Fixed a Tern startup warning while keeping the `/btw` steer action’s hover highlight sized to its label ([#24058](https://github.com/can1357/oh-my-pi/pull/24058) by [@bowe0145](https://github.com/bowe0145)).
 - Fixed eval's `sh()` returning cut output as if complete when the shell stopped delivering it early; it now starts with the same notice as `bash` ([#24397](https://github.com/can1357/oh-my-pi/pull/24397) by [@will-bogusz](https://github.com/will-bogusz))
 - `task` now reports an error instead of success when the background job limit let none of its agents start ([#24383](https://github.com/can1357/oh-my-pi/pull/24383) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed Spotlight treating `tsc` errors and Bun's pass, fail, skip and todo counts as ordinary output when it shortened a long test log ([#24425](https://github.com/can1357/oh-my-pi/pull/24425) by [@will-bogusz](https://github.com/will-bogusz))
@@ -297,16 +283,6 @@
 - Hindsight warns when a loaded mental model failed its last refresh, explains how to refresh it, and flags it in `/memory mm list` ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - Fixed a Linux startup hang when an `ldd` wrapper took over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes still respect those caps using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias represents.
-- `tab.waitForText` now matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
-- `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without supplying its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).
-- Hindsight now warns when loaded mental models failed their last refresh, explains how to refresh them, and flags them in `/memory mm list` ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
-- Fixed a Linux startup hang caused by an `ldd` wrapper taking over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
-- An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
-- Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
-- On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
-- Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
-- Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
-- In Tern, the usage line under `read` calls now matches the one under other answers (`18:05 · in 1.2K · out 340 · 59.8 tok/s`) instead of showing the terminal's full date and icons ([#24140](https://github.com/can1357/oh-my-pi/pull/24140) by [@deLiseLINO](https://github.com/deLiseLINO)).
 
 ## [19.8.15] - 2026-12-27
 
@@ -539,8 +515,6 @@
 
 ### Changed
 
-- Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))
-- The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - Changed the `advisor` role to try its own model preferences before the `slow` chain when no advisor or slow role is configured, so Claude-only logins review with a different model than the default
 - In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
