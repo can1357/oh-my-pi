@@ -254,12 +254,17 @@ export function createTodoHudStateData(
 	return { ...snapshot, visibility };
 }
 
-export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
+/** An explicit clear returns []. A branch with no saved todo list returns undefined. */
+export function findLatestTodoPhases(entries: SessionEntry[]): TodoPhase[] | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const phases = canonicalTodoPhases(entries[i]);
-		if (phases) return clonePhases(phases);
+		if (phases !== undefined) return clonePhases(phases);
 	}
-	return [];
+	return undefined;
+}
+
+export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
+	return findLatestTodoPhases(entries) ?? [];
 }
 
 /** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */

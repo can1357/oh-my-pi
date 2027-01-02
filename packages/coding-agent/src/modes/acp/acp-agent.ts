@@ -114,6 +114,7 @@ import {
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
+import { findLatestTodoPhases } from "../../tools/todo";
 import { ToolError } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
@@ -3435,6 +3436,7 @@ export class AcpAgent implements Agent {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
+		let replayedPlan: SessionUpdate | undefined;
 		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
@@ -3443,8 +3445,18 @@ export class AcpAgent implements Agent {
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
+				if (notification.update.sessionUpdate === "plan") replayedPlan = notification.update;
 				await this.#connection.sessionUpdate(notification);
 			}
+		}
+		// The messages miss `/todo` edits, which are custom entries, and `todo` results that compaction removed.
+		const phases = findLatestTodoPhases(record.session.sessionManager.getBranch());
+		if (phases === undefined || (phases.length === 0 && !replayedPlan)) return;
+		for (const notification of mapAgentSessionEventToAcpSessionUpdates(
+			{ type: "todo_updated", phases },
+			record.protocolSessionId,
+		)) {
+			if (!Bun.deepEquals(notification.update, replayedPlan)) await this.#connection.sessionUpdate(notification);
 		}
 	}
 

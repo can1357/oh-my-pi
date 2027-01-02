@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
 	ContentBlock,
+	PlanEntry,
 	SessionNotification,
 	SessionUpdate,
 	ToolCall,
@@ -263,14 +264,9 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			}
 			return notifications;
 		}
-		case "todo_reminder": {
-			const entries = event.todos.map(todo => ({
-				content: todo.content,
-				priority: "medium" as const,
-				status: mapTodoStatus(todo.status),
-			}));
-			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries })];
-		}
+		case "todo_reminder":
+			// ACP replaces the entire plan. Reminders only list unfinished tasks and omit their phases.
+			return [];
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
 		case "todo_updated":
@@ -463,15 +459,22 @@ function toSessionNotification(sessionId: string, update: SessionUpdate): Sessio
 	return { sessionId, update };
 }
 
-const todoStatusMap: Record<TodoStatus, "pending" | "in_progress" | "completed"> = {
+const todoStatusMap: Record<TodoStatus, PlanEntry["status"]> = {
 	pending: "pending",
 	in_progress: "in_progress",
 	completed: "completed",
 	abandoned: "completed",
 };
 
-function mapTodoStatus(status: TodoStatus): "pending" | "in_progress" | "completed" {
-	return todoStatusMap[status];
+function toPlanEntry(content: string, status: unknown, phase?: string): PlanEntry {
+	// ACP requires a status, but only a recognized source status belongs in metadata.
+	const entry: PlanEntry = { content, priority: "medium", status: "pending" };
+	if (phase !== undefined) entry._meta = { phase };
+	if (isTodoStatus(status)) {
+		entry.status = todoStatusMap[status];
+		entry._meta = { ...entry._meta, originalStatus: status };
+	}
+	return entry;
 }
 
 function mapTodoResultToPlanUpdate(
@@ -490,11 +493,7 @@ function mapTodoResultToPlanUpdate(
 function toPlanUpdate(phases: unknown[]): SessionUpdate {
 	return {
 		sessionUpdate: "plan",
-		entries: extractTodoEntries(phases).map(todo => ({
-			content: todo.content,
-			priority: "medium" as const,
-			status: mapTodoStatus(todo.status),
-		})),
+		entries: extractTodoEntries(phases),
 	};
 }
 
@@ -509,13 +508,14 @@ function extractTodoPhases(result: unknown): unknown {
 	return (details as { phases?: unknown }).phases;
 }
 
-function extractTodoEntries(phases: unknown[]): Array<{ content: string; status: TodoStatus }> {
-	const entries: Array<{ content: string; status: TodoStatus }> = [];
+function extractTodoEntries(phases: unknown[]): PlanEntry[] {
+	const entries: PlanEntry[] = [];
 	for (const phase of phases) {
 		if (typeof phase !== "object" || phase === null || !("tasks" in phase)) {
 			continue;
 		}
-		const tasks = (phase as { tasks?: unknown }).tasks;
+		const name = "name" in phase && typeof phase.name === "string" ? phase.name : undefined;
+		const tasks = phase.tasks;
 		if (!Array.isArray(tasks)) {
 			continue;
 		}
@@ -527,8 +527,7 @@ function extractTodoEntries(phases: unknown[]): Array<{ content: string; status:
 			if (typeof content !== "string" || content.length === 0) {
 				continue;
 			}
-			const status = (task as { status?: TodoStatus }).status;
-			entries.push({ content, status: isTodoStatus(status) ? status : "pending" });
+			entries.push(toPlanEntry(content, task.status, name));
 		}
 	}
 	return entries;
