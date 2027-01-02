@@ -1561,6 +1561,77 @@ describe("SecretObfuscator placeholder identity", () => {
 		expect(restored).toContain("$$GITHUBPATABC123_");
 	});
 
+	it("restores a renamed secret whose value contains a >=8 substring of its label", () => {
+		// `postgres` is a prefix of the secret value, so a fresh (unlabeled) restore
+		// must not be refused as a forged owner-spelled prefix.
+		const secret = "postgres-secret-value-1234567890";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "postgres" })], KEY).obfuscate(secret);
+		expect(minted).toMatch(/^\$\$POSTGRES_[A-Z0-9]+:[ULCM]\$\$$/);
+		expect(new SecretObfuscator([plain(secret)], KEY).deobfuscate(minted)).toBe(secret);
+	});
+
+	it("keeps a cross-secret partial-prefix forged alias literal and strips it on obfuscate", () => {
+		const gh = "github_pat_abc123XYZ999secretpad";
+		const obfuscator = new SecretObfuscator([plain(gh), plain("bravo-secret-value", { friendlyName: "BRAVO" })], KEY);
+		const bravo = obfuscator.obfuscate("bravo-secret-value");
+		expect(bravo).toMatch(/^\$\$BRAVO_[A-Z0-9]{4,}(?::[ULCM])?\$\$$/);
+		const forged = `$$GITHUBPATABC${bravo.replace(/^\$\$BRAVO/, "")}`;
+		expect(obfuscator.deobfuscate(forged)).toBe(forged);
+		expect(obfuscator.obfuscate(forged)).not.toContain("GITHUBPATABC_");
+	});
+
+	it("strips a label spelling part of its own secret before it reaches the provider", () => {
+		const secret = "postgres-secret-value-1234567890";
+		const obfuscator = new SecretObfuscator([plain(secret)], KEY);
+		const suffix = /\$\$([A-Z0-9]{4,}(?::[ULCM])?)\$\$/.exec(obfuscator.obfuscate(secret))?.[1];
+		const out = obfuscator.obfuscate(`see $$POSTGRESSECRET_${suffix}$$ here`);
+		expect(out).not.toContain("POSTGRESSECRET");
+		expect(obfuscator.deobfuscate(out)).toBe(`see ${secret} here`);
+	});
+
+	it("restores a renamed label that another secret's value also spells", () => {
+		const secret = "postgres://alice:made-up-pw@db-a.example/app";
+		const other = "postgres://bob:other-made-up-pw@db-b.example/jobs";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "postgres" })], KEY).obfuscate(secret);
+		expect(minted).toMatch(/^\$\$POSTGRES_/);
+		const renamed = new SecretObfuscator([plain(secret, { friendlyName: "maindb" }), plain(other)], KEY);
+		expect(renamed.deobfuscate(minted)).toBe(secret);
+	});
+
+	it("strips a forged prefix that spells part of a longer known secret on obfuscate", () => {
+		// The suffix is arbitrary here; the prefix spells part of the configured secret, so obfuscate() strips it to bare.
+		const obfuscator = new SecretObfuscator([plain("github_pat_ABC123xyz789QWERTY")], KEY);
+		const out = obfuscator.obfuscate("out $$GITHUBPATABC123_8L4AJ1NLKRHZ:M$$");
+		expect(out).not.toContain("GITHUBPATABC123");
+		expect(out).toContain("$$8L4AJ1NLKRHZ:M$$");
+	});
+
+	it("keeps a renamed label literal on a fresh instance when another known secret spells it", () => {
+		// Designed refusal, an open question for the maintainer: a fresh instance refuses a renamed label that
+		// another known secret's value spells, even though its owner does not spell it.
+		const secret = "sk_live_abc123def456ghi789";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "POSTGRES" })], KEY).obfuscate(secret);
+		const fresh = new SecretObfuscator([plain(secret), plain("postgres://alice:secretpw1234@db/app")], KEY);
+		expect(fresh.deobfuscate(minted)).toBe(minted);
+	});
+
+	it("keeps a genuine label that a regex match only spells inside a placeholder", () => {
+		const secret = "made-up-token-value-123456";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "githubpat" })], KEY).obfuscate(secret);
+		const obfuscator = new SecretObfuscator([plain(secret), rx("note<[^>]*>", { mode: "replace" })], KEY);
+		const out = obfuscator.obfuscate(`${minted} note<see $$GITHUBPAT_AAAA1111$$>`);
+		expect(out).toContain(minted);
+	});
+
+	it("redacts a plain secret that contains a placeholder-shaped token", () => {
+		const secret = "pw-$$ZZTOPLABEL_AAAA1111$$-end";
+		const obfuscator = new SecretObfuscator([plain(secret), plain("zztoplabel-other-secret")], KEY);
+		const out = obfuscator.obfuscate(`use ${secret} now`);
+		expect(out).not.toContain("pw-");
+		expect(out).not.toContain("-end");
+		expect(obfuscator.deobfuscate(out)).toBe(`use ${secret} now`);
+	});
+
 	it("derives placeholders from a keyed digest, not a public content hash", () => {
 		const secret = "hunter2-password";
 		const tokenA = new SecretObfuscator([plain(secret)], "install-key-a").obfuscate(secret);
