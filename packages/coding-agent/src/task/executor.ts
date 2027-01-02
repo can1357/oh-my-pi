@@ -4708,7 +4708,8 @@ export async function finalizeSubagentLifecycle(args: {
 
 	// Keep-alive: finished and failed subagents both stay interrogable.
 	// The lifecycle manager owns idle-TTL parking + revival from here on.
-	if (!ref || !ownsRef || !registry.setStatus(args.id, "idle", ref)) {
+	// A message sent as this run ended may have opened another: the agent stays `running`, and that run reports its own end.
+	if (!ref || !ownsRef || !(registry.isRunning(ref) || registry.setStatus(args.id, "idle", ref))) {
 		await disposeSession();
 		await releaseOwnedResources();
 		return;
