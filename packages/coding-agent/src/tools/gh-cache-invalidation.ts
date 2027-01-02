@@ -117,23 +117,32 @@ const FORGE_CLIS: ForgeCli[] = [
 function invalidateForMutation(cli: ForgeCli, tokens: readonly string[]): void {
 	const start = tokens.indexOf(cli.command);
 	if (start === -1) return;
-	const subject = tokens[start + 1];
-	const spec = Object.hasOwn(cli.subjects, subject) ? cli.subjects[subject] : undefined;
-	if (!spec?.subcmds.has(tokens[start + 2])) return;
-
-	// Scan repo flags independently: a value-taking flag may be boolean for this subcommand (`gh pr review -c`).
+	// Inherited repo flags can precede either command word or follow the subcommand.
 	let repo: string | undefined;
-	for (let i = start + 3; i < tokens.length; i++) {
+	let subject: string | undefined;
+	let argsStart: number | undefined;
+	for (let i = start + 1; i < tokens.length; i++) {
 		const token = tokens[i];
 		if (token === "-R" || token === "--repo") {
 			const next = tokens[++i];
 			if (next) repo = cli.repoFlag(next);
 		} else if (token.startsWith("--repo=")) {
 			repo = cli.repoFlag(token.slice("--repo=".length));
+		} else if (cli.command === "gh" && token.startsWith("-R")) {
+			repo = cli.repoFlag(token.slice(token[2] === "=" ? 3 : 2));
+		} else if (subject === undefined) {
+			if (!Object.hasOwn(cli.subjects, token)) return;
+			subject = token;
+		} else if (argsStart === undefined) {
+			if (!cli.subjects[subject].subcmds.has(token)) return;
+			argsStart = i + 1;
 		}
 	}
+	if (subject === undefined || argsStart === undefined) return;
+	const spec = cli.subjects[subject];
+	// Scan targets independently: a value-taking flag may be boolean for this subcommand (`gh pr review -c`).
 	const targets: { number: number; urlRepo?: string }[] = [];
-	for (let i = start + 3; i < tokens.length; i++) {
+	for (let i = argsStart; i < tokens.length; i++) {
 		const token = tokens[i];
 		if (token === "-R" || token === "--repo" || cli.valueFlags.has(token)) {
 			i++;

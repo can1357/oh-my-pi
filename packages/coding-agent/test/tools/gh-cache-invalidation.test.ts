@@ -108,6 +108,60 @@ describe("invalidateGithubCacheForBashCommand", () => {
 			keep: [["issue", 60, "b/two"]],
 		},
 		{
+			name: "only the selected issue with -R before the subject",
+			command: "gh -R owner/example issue close 12",
+			drop: [["issue", 12]],
+			keep: [
+				["issue", 12, "other/repo"],
+				["issue", 13],
+			],
+		},
+		{
+			name: "only the selected issue with --repo= before the subcommand",
+			command: "gh issue --repo=owner/example close 12",
+			drop: [["issue", 12]],
+			keep: [["issue", 12, "other/repo"]],
+		},
+		{
+			name: "only the selected issue with -R after the number",
+			command: "gh issue close 12 -R owner/example",
+			drop: [["issue", 12]],
+			keep: [["issue", 12, "other/repo"]],
+		},
+		{
+			name: "the PR in the quoted repository, not the milestone",
+			command: "gh --repo 'owner/example' pr edit --milestone 3 12",
+			drop: [["pr", 12]],
+			keep: [
+				["pr", 3],
+				["pr", 12, "other/repo"],
+			],
+		},
+		{
+			name: "only the selected issue with an attached -R value",
+			command: "gh -Rowner/example issue close 12",
+			drop: [["issue", 12]],
+			keep: [["issue", 12, "other/repo"]],
+		},
+		{
+			name: "the selected issue with a short equals flag before the subcommand",
+			command: "gh issue -R=owner/example close 12",
+			drop: [["issue", 12]],
+			keep: [["issue", 12, "other/repo"]],
+		},
+		{
+			name: "the URL's repository instead of the inherited repository",
+			command: "gh issue -R owner/example close 'https://github.com/other/repo/issues/12'",
+			drop: [["issue", 12, "other/repo"]],
+			keep: [["issue", 12]],
+		},
+		{
+			name: "nothing for a read with an inherited repository",
+			command: "gh -R owner/example issue view 12",
+			drop: [],
+			keep: [["issue", 12]],
+		},
+		{
 			name: "the positional number, skipping value-taking flag arguments",
 			command: "gh pr edit --milestone 3 14",
 			drop: [["pr", 14]],

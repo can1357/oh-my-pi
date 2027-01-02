@@ -85,6 +85,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- `issue://` and `pr://` reads now refresh after `gh` changes an issue or pull request with `-R` or `--repo` before the subject or subcommand ([#24465](https://github.com/can1357/oh-my-pi/pull/24465) by [@jorgoose](https://github.com/jorgoose))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
