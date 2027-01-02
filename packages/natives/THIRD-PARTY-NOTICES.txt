@@ -364,7 +364,8 @@ delaying the exercise of) any rights under this Agreement.
 
 Gemma 4 E4B-it tokenizer.json, Copyright Google LLC, Apache License 2.0
 (full license text below). Source: https://huggingface.co/google/gemma-4-E4B-it
-Revision: 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c. Compressed for distribution.
+Revision: 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c. Repacked as a binary merge
+table (crates/natives/tools/pack-gemma4.ts) and compressed for distribution.
 
 -------------------------------------------------------------------------------
 Qwen 2, MiniMax and Llama 4 / Muse tokenizer data — crates/natives/data
