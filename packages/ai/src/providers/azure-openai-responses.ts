@@ -29,7 +29,6 @@ import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	applyOpenAIReasoningEffortFallback,
 	createOpenAIReasoningEffortFallbackKey,
-	type OpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
 import type { ResponseCreateParamsStreaming, ResponseStreamEvent } from "./openai-responses-wire";
@@ -165,11 +164,11 @@ const streamAzureOpenAIResponsesOnce = (
 					break;
 				} catch (error) {
 					const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
-					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
+					const resolvedFallback = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)
 						: undefined;
-					const retryMarker = `${reasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
-					if (reasoningEffortFallback === undefined || attemptedReasoningEffortFallbacks.has(retryMarker)) {
+					const retryMarker = `${reasoningEffortFallbackKey}:${resolvedFallback?.rejectedEffort ?? ""}:${String(resolvedFallback?.fallback)}`;
+					if (resolvedFallback === undefined || attemptedReasoningEffortFallbacks.has(retryMarker)) {
 						// The transport already retried this status or declined to; the stream replay must not resend it.
 						if (
 							!requestSignal.aborted &&
@@ -180,8 +179,9 @@ const streamAzureOpenAIResponsesOnce = (
 						}
 						throw error;
 					}
+					const { fallback: reasoningEffortFallback, rejectedEffort } = resolvedFallback;
 					attemptedReasoningEffortFallbacks.add(retryMarker);
-					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
+					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback, rejectedEffort);
 					rawRequestDump.body = params;
 				} finally {
 					if (requestTimeout !== undefined) clearTimeout(requestTimeout);

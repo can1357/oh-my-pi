@@ -117,6 +117,7 @@ import {
 	isTemplateKwargReasoningEffortRenderFailure,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
+	readOpenAIReasoningEffort,
 	rememberOpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
@@ -1083,7 +1084,7 @@ const streamOpenAICompletionsOnce = (
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
-			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
+			const requestReasoningEffortFallbacks = createOpenAIReasoningEffortFallbackState();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
@@ -1118,12 +1119,22 @@ const streamOpenAICompletionsOnce = (
 				const reasoningEffortFallbackKey = builtParams.reasoningEffortFallbackAllowed
 					? createOpenAIReasoningEffortFallbackKey("chat-completions", trimmedBaseUrl, params.model)
 					: undefined;
-				const requestReasoningEffortFallback =
-					reasoningEffortFallbackKey === undefined
-						? undefined
-						: requestReasoningEffortFallbacks.has(reasoningEffortFallbackKey)
-							? requestReasoningEffortFallbacks.get(reasoningEffortFallbackKey)
-							: getOpenAIReasoningEffortFallback(providerSessionState, reasoningEffortFallbackKey);
+				let requestReasoningEffortFallback: OpenAIReasoningEffortFallback | undefined;
+				if (reasoningEffortFallbackKey !== undefined) {
+					const requestEffort = readOpenAIReasoningEffort(params);
+					requestReasoningEffortFallback = getOpenAIReasoningEffortFallback(
+						requestReasoningEffortFallbacks,
+						reasoningEffortFallbackKey,
+						requestEffort,
+					);
+					if (requestReasoningEffortFallback === undefined) {
+						requestReasoningEffortFallback = getOpenAIReasoningEffortFallback(
+							providerSessionState,
+							reasoningEffortFallbackKey,
+							requestEffort,
+						);
+					}
+				}
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(params, requestReasoningEffortFallback);
 				}
@@ -1243,17 +1254,23 @@ const streamOpenAICompletionsOnce = (
 				// resulting `none` resolves to a delete-effort retry that gets
 				// cached and strips later enabled turns.
 				const isExplicitDisable = options?.disableReasoning === true;
-				const reasoningEffortFallback =
+				const resolvedFallback =
 					activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 								explicitDisable: isExplicitDisable,
 							})
 						: undefined;
-				if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
-					const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
+				if (resolvedFallback !== undefined && activeReasoningEffortFallbackKey) {
+					const { fallback: reasoningEffortFallback, rejectedEffort } = resolvedFallback;
+					const retryMarker = `${activeReasoningEffortFallbackKey}:${rejectedEffort ?? ""}:${String(reasoningEffortFallback)}`;
 					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 					attemptedReasoningEffortFallbacks.add(retryMarker);
-					requestReasoningEffortFallbacks.set(activeReasoningEffortFallbackKey, reasoningEffortFallback);
+					rememberOpenAIReasoningEffortFallback(
+						requestReasoningEffortFallbacks,
+						activeReasoningEffortFallbackKey,
+						reasoningEffortFallback,
+						rejectedEffort,
+					);
 					openaiStream = await createCompletionsStream();
 					// Explicit-disable fallbacks stay per-request so a reasoning-off
 					// side request cannot downgrade later normal turns sharing
@@ -1263,6 +1280,7 @@ const streamOpenAICompletionsOnce = (
 							providerSessionState,
 							activeReasoningEffortFallbackKey,
 							reasoningEffortFallback,
+							rejectedEffort,
 						);
 					}
 				} else if (
