@@ -38,6 +38,7 @@ import {
 	NativeCompactionError,
 	planProgressiveShake,
 	prepareCompaction,
+	type ProgressiveShakePlan,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
@@ -146,6 +147,7 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
+import { extensionSpotlightPlan } from "./compaction/spotlight-plan";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -1396,6 +1398,7 @@ export class SessionMaintenance {
 		}
 
 		let ranking: SpotlightCompactionRankResult | undefined;
+		let planCandidates: ShakeRegion[] | undefined;
 		if (opts.useSpotlight) {
 			const boundaryIndex =
 				config.keepBoundaryId === undefined
@@ -1420,6 +1423,9 @@ export class SessionMaintenance {
 				await ownedClient?.close();
 			}
 			assertCurrent();
+			if (ranking.usedSpotlight && this.#host.extensionRunner?.hasHandlers("spotlight_plan")) {
+				planCandidates = candidates;
+			}
 			if (opts.requireSpotlight && !ranking.usedSpotlight) {
 				return {
 					mode,
@@ -1446,11 +1452,26 @@ export class SessionMaintenance {
 				toolResultsOnly: opts.toolResultsOnly,
 			});
 
-		let plan = buildPlan(artifactId);
+		let plan: ProgressiveShakePlan;
 		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
 		let reservationFilled = false;
 		try {
 			assertCurrent();
+			const runner = this.#host.extensionRunner;
+			const proposed =
+				planCandidates && ranking && runner && artifactId && reservedArtifact.path
+					? await extensionSpotlightPlan(runner, this.#tokenizer, {
+							candidates: planCandidates,
+							scores: ranking.scores,
+							config,
+							tokensBefore: probePlan.tokensBefore,
+							artifactId,
+							query: opts.query,
+							signal: opts.signal,
+						})
+					: undefined;
+			if (planCandidates) assertCurrent();
+			plan = proposed ?? buildPlan(artifactId);
 			if (plan.items.length === 0) {
 				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 			}

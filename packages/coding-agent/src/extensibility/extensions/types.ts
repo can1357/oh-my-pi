@@ -1899,6 +1899,43 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/**
+ * Fired after successful native Spotlight ranking for a manual or automatic
+ * compaction. The opt-in handler may propose the complete result-only line
+ * selection; OMP validates it and falls back to the stock plan on rejection.
+ */
+export interface SpotlightPlanEvent {
+	readonly type: "spotlight_plan";
+	/** Followup query or compaction focus instructions, when supplied. */
+	readonly query?: string;
+	/** Target token budget for the compacted context. */
+	readonly targetTokens: number;
+	/** Token count before compaction. */
+	readonly tokensBefore: number;
+	/** Reflects compaction cancellation when the caller provides a signal. */
+	readonly signal?: AbortSignal;
+	/** Successful single-text results outside the protected tail. */
+	readonly results: readonly {
+		readonly entryId: string;
+		readonly toolCallId: string;
+		readonly toolName: string;
+		/** Original result text. */
+		readonly text: string;
+		/** Final native region score. */
+		readonly score: number;
+		readonly tokens: number;
+	}[];
+}
+
+/** Complete result-only plan proposed for `spotlight_plan`. */
+export interface SpotlightPlanResult {
+	readonly selections: readonly {
+		readonly entryId: string;
+		/** One-based result line numbers, strictly ascending. Empty omits all lines. */
+		readonly keepLines: readonly number[];
+	}[];
+}
+
 /** Veto only, after rewrites and approval. Each handler gets its own sanitized copy. */
 export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
@@ -2052,7 +2089,8 @@ export type ExtensionEvent =
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
 	| ModeChangedEvent
-	| AgentViewChangedEvent;
+	| AgentViewChangedEvent
+	| SpotlightPlanEvent;
 
 // ============================================================================
 // Event Results
@@ -2283,6 +2321,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>,
 	): void;
 	on(event: "session.compacting", handler: ExtensionHandler<SessionCompactingEvent, SessionCompactingResult>): void;
+	on(event: "spotlight_plan", handler: ExtensionHandler<SpotlightPlanEvent, SpotlightPlanResult>): void;
 	on(
 		event: "cache_warming_decision",
 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,

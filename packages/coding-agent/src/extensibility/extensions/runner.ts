@@ -124,6 +124,7 @@ import type {
 	SessionStopEvent,
 	SessionStopEventResult,
 	ShortcutConflict,
+	SpotlightPlanResult,
 	TodoBackendChange,
 	TodoBackendDefinition,
 	FinalToolCallEvent,
@@ -241,6 +242,7 @@ const RELEASING_SIGNAL_EVENTS: Record<string, true> = {
 	tool_approval_requested: true,
 	session_stop: true,
 	session_before_shutdown: true,
+	spotlight_plan: true,
 };
 
 interface HandlerTimeoutBudget {
@@ -552,7 +554,9 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 						? SessionCompactingResult | undefined
 						: TEvent extends { type: "session_stop" }
 							? SessionStopEventResult | undefined
-							: undefined;
+							: TEvent extends { type: "spotlight_plan" }
+								? SpotlightPlanResult | undefined
+								: undefined;
 
 // Session-lifecycle handler types live once in session-handler-types (imported
 // above for local use); re-exported here to keep this module's public API stable.
@@ -2618,6 +2622,12 @@ export class ExtensionRunner {
 						undefined,
 						signal,
 					);
+
+					// `spotlight_plan` is a complete proposal, not a partial patch: the first
+					// non-undefined answer wins unmerged and the caller validates it.
+					if (event.type === "spotlight_plan" && handlerResult !== undefined) {
+						return handlerResult as RunnerEmitResult<TEvent>;
+					}
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
