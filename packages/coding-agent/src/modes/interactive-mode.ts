@@ -388,6 +388,7 @@ import {
 	cfgTuiShowLinkUrl,
 	cfgTuiRenderMermaid,
 	cfgTuiCodeFrame,
+	cfgTuiReactions,
 	cfgTuiRenderEmbeds,
 	cfgTuiRenderSvg,
 	cfgTuiResizeScrollback,
@@ -609,6 +610,7 @@ const cfgLiveUiSettings = combine({
 	"tui.codeFrame": cfgTuiCodeFrame,
 	"tui.renderSvg": cfgTuiRenderSvg,
 	"tui.renderEmbeds": cfgTuiRenderEmbeds,
+	"tui.reactions": cfgTuiReactions,
 	"extensionRenderers.assistantText": cfgExtensionAssistantTextRenderers,
 	"extensionRenderers.transcriptPresenters": cfgExtensionTranscriptPresenters,
 	"tui.autoGraph": cfgTuiAutoGraph,
@@ -859,6 +861,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
+		reactions: signal(true),
 		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.default * 1000),
 	};
@@ -3893,6 +3896,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
+		display.reactions.set(cfgTuiReactions.get(this.settings));
 		display.usageItems.set(usageItems(this.settings));
 		display.requestDelayMs.set(cfgDisplayRequestStatusDelaySeconds.get(this.settings) * 1000);
 		setMarkdownLook({
@@ -4015,6 +4019,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.codeFrame",
 				"tui.renderSvg",
 				"tui.renderEmbeds",
+				"tui.reactions",
 			)
 		) {
 			this.#syncTranscriptDisplaySettings();
