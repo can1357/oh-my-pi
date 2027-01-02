@@ -594,6 +594,57 @@ describe("async speculative compaction", () => {
 		expect(cleared.all).toEqual(fresh);
 	});
 
+	/** Two parallel calls and their results, in the order a turn stores them. */
+	function toolBatch(): [AssistantMessage, ToolResultMessage, ToolResultMessage] {
+		const callIds = ["call-1", "call-2"];
+		const [first, second] = callIds.map((toolCallId): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId,
+			toolName: "read",
+			content: [{ type: "text", text: `content of ${toolCallId}` }],
+			isError: false,
+			timestamp: Date.now(),
+		}));
+		return [
+			{
+				...assistantMessage("", model),
+				content: callIds.map(id => ({ type: "toolCall", id, name: "read", arguments: {} })),
+				stopReason: "toolUse",
+			},
+			first,
+			second,
+		];
+	}
+
+	it("keeps a tool batch whole in the kept tail when its results are still being stored", async () => {
+		useModel("openai-codex", "gpt-5.6-sol");
+		const compactSpy = stubCompact(() => ({
+			preserveData: {
+				openaiRemoteCompaction: {
+					version: "v2",
+					provider: model.provider,
+					replacementHistory: [{ type: "compaction_summary", summary: "snapshot" }],
+					usedTokens: 1_000,
+				},
+			},
+		}));
+		const beforeBatch = sessionManager.getBranch().at(-1)?.id;
+		const [batch, first, second] = toolBatch();
+		sessionManager.appendMessage(batch);
+		sessionManager.appendMessage(first);
+		// A turn boundary does not wait for the journal: both tools are done, one result is stored.
+		await arm();
+		sessionManager.appendMessage(second);
+		await runThreshold();
+
+		const [{ messagesToSummarize, turnPrefixMessages, recentMessages }] = compactSpy.mock.calls[0];
+		expect([...messagesToSummarize, ...turnPrefixMessages, ...recentMessages]).not.toContainEqual(batch);
+		// The prepared result was committed, not a blocking retry.
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(lastCompaction()?.providerReplayThroughEntryId).toBe(beforeBatch);
+		expect(sessionManager.buildSessionContext().messages.slice(-3)).toEqual([batch, first, second]);
+	});
+
 	it("routes speculative compaction through the session secret boundary", async () => {
 		model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: CONTEXT_WINDOW };
 		authStorage.keys.setRuntime("openai", "test-key");
@@ -1091,6 +1142,26 @@ describe("async speculative compaction", () => {
 			let call = 0;
 			generateHandoffDocument = vi.fn(async () => `handoff plan ${++call}`);
 			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
+		});
+
+		it.each([
+			{ late: "the journal lacks a result", journal: 2, live: 3 },
+			{ late: "the live messages lack a result and the journal the batch", journal: 0, live: 2 },
+		])("writes the handoff from what precedes a tool batch when $late", async ({ journal, live }) => {
+			const before = sessionManager.buildSessionContext().messages;
+			const batch = toolBatch();
+			for (const message of batch.slice(0, journal)) sessionManager.appendMessage(message);
+			agent.replaceMessages([...before, ...batch.slice(0, live)]);
+
+			await arm();
+			expect(generateHandoffDocument).toHaveBeenCalledWith(
+				expect.any(String),
+				expect.objectContaining({ messages: before }),
+			);
+			for (const message of batch.slice(journal)) sessionManager.appendMessage(message);
+			await runThreshold();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(sessionManager.buildSessionContext().messages.slice(-3)).toEqual(batch);
 		});
 
 		it("discards an armed handoff summary when post-snapshot branch growth prevents recovery headroom", async () => {
