@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer to compare follow-ups before inserting one. With mouse support, you can also click the count.
 ### Fixed
 
 - `lsp` code actions include a linter's fixes (Ruff, ESLint, Biome) when the file also has a language server ([#25360](https://github.com/can1357/oh-my-pi/pull/25360) by [@alphastorm](https://github.com/alphastorm)).
@@ -14,6 +11,7 @@
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer to compare follow-ups before inserting one. With mouse support, you can also click the count.
 
 ### Fixed
 
