@@ -336,22 +336,25 @@ use memchr::memchr_iter;
 const BUF_SIZE: usize = 65536;
 
 struct TakeAllBuffer {
+	/// Always [`BUF_SIZE`] long; the data is `start_index..end_index`.
 	buffer:      Vec<u8>,
 	start_index: usize,
+	end_index:   usize,
 }
 
 impl TakeAllBuffer {
 	fn new() -> Self {
-		Self { buffer: vec![], start_index: 0 }
+		Self { buffer: vec![0; BUF_SIZE], start_index: 0, end_index: 0 }
 	}
 
+	/// Reads once into the free space after the bytes already buffered.
+	/// Callers check [`Self::is_full`] first: without space, `Ok(0)` would not
+	/// mean `EoF`.
 	fn fill_buffer(&mut self, reader: &mut impl Read) -> std::io::Result<usize> {
-		self.buffer.resize(BUF_SIZE, 0);
-		self.start_index = 0;
 		loop {
-			match reader.read(&mut self.buffer[..]) {
+			match reader.read(&mut self.buffer[self.end_index..]) {
 				Ok(n) => {
-					self.buffer.truncate(n);
+					self.end_index += n;
 					return Ok(n);
 				},
 				Err(e) if e.kind() == ErrorKind::Interrupted => (),
@@ -364,7 +367,7 @@ impl TakeAllBuffer {
 		let buffer_to_write = &self.remaining_buffer()[..bytes];
 		writer.write_all(buffer_to_write)?;
 		self.start_index += bytes;
-		assert!(self.start_index <= self.buffer.len());
+		assert!(self.start_index <= self.end_index);
 		Ok(())
 	}
 
@@ -385,7 +388,7 @@ impl TakeAllBuffer {
 	}
 
 	fn remaining_buffer(&self) -> &[u8] {
-		&self.buffer[self.start_index..]
+		&self.buffer[self.start_index..self.end_index]
 	}
 
 	fn remaining_bytes(&self) -> usize {
@@ -393,8 +396,17 @@ impl TakeAllBuffer {
 	}
 
 	fn is_empty(&self) -> bool {
-		assert!(self.start_index <= self.buffer.len());
-		self.start_index == self.buffer.len()
+		assert!(self.start_index <= self.end_index);
+		self.start_index == self.end_index
+	}
+
+	fn is_full(&self) -> bool {
+		self.end_index == BUF_SIZE
+	}
+
+	fn clear(&mut self) {
+		self.start_index = 0;
+		self.end_index = 0;
 	}
 }
 
@@ -405,15 +417,12 @@ impl TakeAllBuffer {
 /// copied.
 ///
 /// Algorithm for this function is as follows...
-/// 1 - Chunks of the input file are read into a queue of [`TakeAllBuffer`]
-/// instances.     Chunks are read until at least we have enough data to write
-/// out the entire contents of the     first [`TakeAllBuffer`] in the queue
-/// whilst still retaining at least `n` bytes in the queue.     If we hit `EoF`
-/// at any point, stop reading. 2 - Assess whether we managed to queue up
-/// greater-than `n` bytes. If not, we must be done, in     which case break and
-/// return. 3 - Write either the full first buffer of data, or just enough bytes
-/// to get back down to having     the required `n` bytes of data queued.
-/// 4 - Go back to (1).
+/// 1 - The input is read into a queue of [`TakeAllBuffer`] instances, filling
+/// the last one before adding another, until more than `n` bytes are queued.
+/// If we hit `EoF` first, we are done.
+/// 2 - Write either the full first buffer of data, or just enough bytes to get
+/// back down to having the required `n` bytes of data queued.
+/// 3 - Go back to (1).
 pub(super) fn copy_all_but_n_bytes(
 	reader: &mut impl Read,
 	writer: &mut impl Write,
@@ -424,27 +433,18 @@ pub(super) fn copy_all_but_n_bytes(
 	let mut buffered_bytes: usize = 0;
 	let mut total_bytes_copied = 0;
 	loop {
-		loop {
-			// Try to buffer at least enough to write the entire first buffer.
-			let front_buffer = buffers.front();
-			if let Some(front_buffer) = front_buffer
-				&& buffered_bytes >= n + front_buffer.remaining_bytes()
-			{
-				break;
+		while buffered_bytes <= n {
+			if buffers.back().is_none_or(TakeAllBuffer::is_full) {
+				buffers.push_back(empty_buffer_pool.pop().unwrap_or_else(TakeAllBuffer::new));
 			}
-			let mut new_buffer = empty_buffer_pool.pop().unwrap_or_else(TakeAllBuffer::new);
-			let filled_bytes = new_buffer.fill_buffer(reader)?;
+			// The read may block: let out what is already written.
+			writer.flush()?;
+			let filled_bytes = buffers.back_mut().unwrap().fill_buffer(reader)?;
 			if filled_bytes == 0 {
 				// filled_bytes==0 => Eof
-				break;
+				return Ok(total_bytes_copied);
 			}
-			buffers.push_back(new_buffer);
 			buffered_bytes += filled_bytes;
-		}
-
-		// If we've got <=n bytes buffered here we have nothing left to do.
-		if buffered_bytes <= n {
-			break;
 		}
 
 		let excess_buffered_bytes = buffered_bytes - n;
@@ -456,11 +456,11 @@ pub(super) fn copy_all_but_n_bytes(
 		total_bytes_copied += bytes_written;
 		// If the front buffer is empty (which it probably is), push it into the
 		// empty-buffer-pool.
-		if let Some(buffer) = buffers.pop_front_if(|buffer| buffer.is_empty()) {
+		if let Some(mut buffer) = buffers.pop_front_if(|buffer| buffer.is_empty()) {
+			buffer.clear();
 			empty_buffer_pool.push(buffer);
 		}
 	}
-	Ok(total_bytes_copied)
 }
 
 struct TakeAllLinesBuffer {
@@ -479,21 +479,20 @@ impl TakeAllLinesBuffer {
 		Self { inner: TakeAllBuffer::new(), terminated_lines: 0, partial_line: false }
 	}
 
+	/// Like [`TakeAllBuffer::fill_buffer`]; returns what the read added.
 	fn fill_buffer(
 		&mut self,
 		reader: &mut impl Read,
 		separator: u8,
 	) -> std::io::Result<BytesAndLines> {
-		self.partial_line = false;
-		let bytes_read = self.inner.fill_buffer(reader)?;
+		let filled = self.inner.remaining_bytes();
+		let bytes = self.inner.fill_buffer(reader)?;
+		let buffer = self.inner.remaining_buffer();
 		// Count the number of lines...
-		self.terminated_lines = memchr_iter(separator, self.inner.remaining_buffer()).count();
-		if let Some(last_char) = self.inner.remaining_buffer().last()
-			&& *last_char != separator
-		{
-			self.partial_line = true;
-		}
-		Ok(BytesAndLines { bytes: bytes_read, terminated_lines: self.terminated_lines })
+		let terminated_lines = memchr_iter(separator, &buffer[filled..]).count();
+		self.terminated_lines += terminated_lines;
+		self.partial_line = buffer.last().is_some_and(|last_char| *last_char != separator);
+		Ok(BytesAndLines { bytes, terminated_lines })
 	}
 
 	fn write_lines(
@@ -511,7 +510,14 @@ impl TakeAllLinesBuffer {
 			};
 			self.terminated_lines = 0;
 		} else {
-			let index = memchr_iter(separator, self.inner.remaining_buffer()).nth(max_lines - 1);
+			let mut separators = memchr_iter(separator, self.inner.remaining_buffer());
+			let lines_to_keep = self.terminated_lines - max_lines;
+			// Search from the nearer end.
+			let index = if lines_to_keep < max_lines {
+				separators.nth_back(lines_to_keep)
+			} else {
+				separators.nth(max_lines - 1)
+			};
 			assert!(
 				index.is_some(),
 				"Somehow we're being asked to write more lines than we have, that's a bug in \
@@ -532,6 +538,11 @@ impl TakeAllLinesBuffer {
 		self.inner.is_empty()
 	}
 
+	fn is_full(&self) -> bool {
+		self.inner.is_full()
+	}
+
+	#[cfg(test)]
 	fn terminated_lines(&self) -> usize {
 		self.terminated_lines
 	}
@@ -550,16 +561,12 @@ impl TakeAllLinesBuffer {
 /// number of bytes copied.
 ///
 /// Algorithm for this function is as follows...
-/// 1 - Chunks of the input file are read into a queue of [`TakeAllLinesBuffer`]
-/// instances.     Chunks are read until at least we have enough lines that we
-/// can write out the entire     contents of the first [`TakeAllLinesBuffer`] in
-/// the queue whilst still retaining at least     `n` lines in the queue.
-///     If we hit `EoF` at any point, stop reading.
-/// 2 - Asses whether we managed to queue up greater-than `n` lines. If not, we
-/// must be done, in     which case break and return.
-/// 3 - Write either the full first buffer of data, or just enough lines to get
-/// back down to     having the required `n` lines of data queued.
-/// 4 - Go back to (1).
+/// 1 - The input is read into a queue of [`TakeAllLinesBuffer`] instances,
+/// filling the last one before adding another, until more than `n` lines are
+/// queued. If we hit `EoF` first, we are done.
+/// 2 - Write either the full first buffer of data, or just enough lines to get
+/// back down to having the required `n` lines of data queued.
+/// 3 - Go back to (1).
 ///
 /// Note that lines will regularly straddle multiple [`TakeAllLinesBuffer`]
 /// instances. The `partial_line` flag on [`TakeAllLinesBuffer`] tracks this,
@@ -578,53 +585,37 @@ pub(super) fn copy_all_but_n_lines<R: Read, W: Write>(
 	let mut empty_buffers = vec![];
 	let mut total_bytes_copied = 0;
 	loop {
-		// Try to buffer enough such that we can write out the entire first buffer.
-		loop {
-			// First check if we have enough lines buffered that we can write out the entire
-			// front buffer. If so, break.
-			let front_buffer = buffers.front();
-			if let Some(front_buffer) = front_buffer
-				&& buffered_terminated_lines > n + front_buffer.terminated_lines()
-			{
-				break;
+		let lines_to_write = loop {
+			// An unterminated line at the end of the buffered data counts as a line.
+			let partial_line = buffers.back().is_some_and(TakeAllLinesBuffer::partial_line);
+			let buffered_lines = buffered_terminated_lines + usize::from(partial_line);
+			if buffered_lines > n {
+				break buffered_lines - n;
 			}
-			// Else we need to try to buffer more data...
-			let mut new_buffer = empty_buffers.pop().unwrap_or_else(TakeAllLinesBuffer::new);
-			let fill_result = new_buffer.fill_buffer(&mut reader, separator)?;
+			if buffers.back().is_none_or(TakeAllLinesBuffer::is_full) {
+				buffers.push_back(empty_buffers.pop().unwrap_or_else(TakeAllLinesBuffer::new));
+			}
+			// The read may block: let out what is already written.
+			writer.flush()?;
+			let fill_result = buffers.back_mut().unwrap().fill_buffer(&mut reader, separator)?;
 			if fill_result.bytes == 0 {
 				// fill_result.bytes == 0 => EoF.
-				break;
+				return Ok(total_bytes_copied);
 			}
 			buffered_terminated_lines += fill_result.terminated_lines;
-			buffers.push_back(new_buffer);
-		}
-
-		// If we've not buffered more lines than we need to hold back we must be done.
-		if buffered_terminated_lines < n
-			|| (buffered_terminated_lines == n && !buffers.back().unwrap().partial_line())
-		{
-			break;
-		}
-
-		let excess_buffered_terminated_lines = buffered_terminated_lines - n;
-		// Since we have some data buffered can assume we have at least 1 buffer, so
-		// safe to unwrap.
-		let lines_to_write = if buffers.back().unwrap().partial_line() {
-			excess_buffered_terminated_lines + 1
-		} else {
-			excess_buffered_terminated_lines
 		};
+		// More than `n` lines are buffered, so there is a front buffer.
 		let front_buffer = buffers.front_mut().unwrap();
 		let write_result = front_buffer.write_lines(writer, lines_to_write, separator)?;
 		buffered_terminated_lines -= write_result.terminated_lines;
 		total_bytes_copied += write_result.bytes;
 		// If the front buffer is empty (which it probably is), push it into the
 		// empty-buffer-pool.
-		if let Some(buffer) = buffers.pop_front_if(|buffer| buffer.is_empty()) {
+		if let Some(mut buffer) = buffers.pop_front_if(|buffer| buffer.is_empty()) {
+			buffer.inner.clear();
 			empty_buffers.push(buffer);
 		}
 	}
-	Ok(total_bytes_copied)
 }
 
 /// Like `std::io::Take`, but for lines instead of bytes.
@@ -1487,7 +1478,9 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::*;
-	use crate::host::run_util;
+	#[cfg(target_os = "linux")]
+	use crate::host::growth_over_small_reads;
+	use crate::host::{run_util, run_util_in_pieces};
 
 	fn options(args: &str) -> Result<HeadOptions, String> {
 		let combined = "head ".to_owned() + args;
@@ -1641,5 +1634,60 @@ mod tests {
 		let mut input = Cursor::new("a\nb");
 		assert_eq!(find_nth_line_from_end(&mut input, 0, b'\n').unwrap(), 3);
 		assert_eq!(find_nth_line_from_end(&mut input, 1, b'\n').unwrap(), 2);
+	}
+
+	// Failure mode: every read took its own 64 KiB buffer, so holding back
+	// 20,000 short lines from a program that writes them one at a time needed
+	// over a gigabyte.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn small_reads_do_not_take_a_buffer_each() {
+		for args in [["-n", "-4000"], ["-c", "-8000"]] {
+			let growth = growth_over_small_reads::<Head>(&args, 4000);
+			assert!(growth < 16 * 1024, "{args:?}: grew {growth} KiB over 8,000 bytes of input");
+		}
+	}
+
+	#[test]
+	fn all_but_the_last_is_the_same_for_any_read_size() {
+		for (args, input, expected) in [
+			(["-n", "-1"], "a\nbb\n\nccc", "a\nbb\n\n"),
+			(["-n", "-1"], "a\nbb\n\nccc\n", "a\nbb\n\n"),
+			(["-n", "-9"], "a\nbb\n\nccc\n", ""),
+			(["-c", "-0"], "a\nbb\n\nccc", "a\nbb\n\nccc"),
+			(["-c", "-4"], "a\nbb\n\nccc", "a\nbb\n"),
+			(["-c", "-9"], "a\nbb\n\nccc", ""),
+		] {
+			for size in [1, 99] {
+				let pieces = input.as_bytes().chunks(size).map(<[u8]>::to_vec).collect();
+				let (code, capture) = run_util_in_pieces::<Head>(&args, pieces, |_| {});
+				assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?} {input:?} by {size}");
+			}
+		}
+		// A record that ends where the buffer does.
+		let record = [b"a".repeat(BUF_SIZE - 1), vec![0]].concat();
+		let pieces = vec![record.clone(), b"b\0".to_vec()];
+		let (_, capture) = run_util_in_pieces::<Head>(&["-z", "-n", "-1"], pieces, |_| {});
+		assert!(capture.stdout() == record, "{} bytes", capture.stdout().len());
+	}
+
+	// A shared buffer, or the buffer stdout writes through, must not hold back
+	// what is already known to be wanted until it is full or the input ends.
+	#[test]
+	fn all_but_the_last_prints_while_the_input_is_still_arriving() {
+		let lines = || vec![b"1\n".to_vec(), b"2\n".to_vec(), b"3\n".to_vec()];
+		for (args, pieces, wanted) in [
+			(&["-n", "-1"][..], lines(), 2),
+			(&["-c", "-2"], lines(), 2),
+			(&["-c", "-1"], vec![vec![b'x'; 16384], b"x".to_vec()], 16384),
+			(&["-z", "-n", "-1"], vec![vec![0; 16384], vec![0; 2]], 16384),
+		] {
+			let last_read = pieces.len();
+			let mut reads = 0;
+			run_util_in_pieces::<Head>(args, pieces, move |printed| {
+				assert!(reads < last_read || printed.len() >= wanted, "{args:?}: {} bytes", printed.len());
+				reads += 1;
+			});
+		}
 	}
 }

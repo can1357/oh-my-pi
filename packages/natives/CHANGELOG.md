@@ -14,6 +14,7 @@
 - Fixed Linux `find({ role })` matching nothing, and `ax()` showing no roles, in apps that use AccessKit, such as the Godot editor and Slint apps ([#24724](https://github.com/can1357/oh-my-pi/pull/24724) by [@will-bogusz](https://github.com/will-bogusz))
 - A shell nested in `Shell.run` (`bash x.sh`, `sh -c …`) runs its own function or alias when one has the name of a host command from `commands` ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
 - Embedded `awk` no longer slows down sharply when a script assigns many fields of one line ([#25091](https://github.com/can1357/oh-my-pi/issues/25091), [#25357](https://github.com/can1357/oh-my-pi/pull/25357) by [@reincarnationet-hue](https://github.com/reincarnationet-hue)).
+- The embedded `head -n -N` and `tail -n N` (and `-c`) no longer use many times the size of the text in memory when a program writes it line by line. `tail -c N` also no longer prints too much when a large write follows several small ones ([#25384](https://github.com/can1357/oh-my-pi/pull/25384) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
 
 ## [19.9.2] - 2027-01-01
 

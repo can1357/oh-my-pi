@@ -840,13 +840,20 @@ mod chunks {
 		/// `Ok(Some(bytes))`, where bytes is the number of bytes read from
 		/// the source.
 		pub fn fill(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
-			let num_bytes = filehandle.read(&mut self.buffer)?;
-			self.bytes = num_bytes;
-			if num_bytes == 0 {
-				return Ok(None);
-			}
-	
-			Ok(Some(self.bytes))
+			self.bytes = 0;
+			self.append(filehandle)
+		}
+
+		/// Like [`BytesChunk::fill`], but reads into the space after the bytes
+		/// already stored. There must be some: see [`BytesChunk::is_full`].
+		fn append(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
+			let num_bytes = filehandle.read(&mut self.buffer[self.bytes..])?;
+			self.bytes += num_bytes;
+			Ok((num_bytes > 0).then_some(num_bytes))
+		}
+
+		fn is_full(&self) -> bool {
+			self.bytes == BUFFER_SIZE
 		}
 	}
 	
@@ -914,23 +921,31 @@ mod chunks {
 		/// chunks.fill(&mut reader).unwrap();
 		/// ```
 		pub fn fill(&mut self, reader: &mut impl BufRead) -> io::Result<()> {
-			let mut chunk = Box::new(BytesChunk::new());
+			let mut spare = None;
 	
 			// fill chunks with all bytes from reader and reuse already instantiated chunks
-			// if possible
-			while chunk.fill(reader)?.is_some() {
-				self.bytes += chunk.bytes as u64;
-				self.chunks.push_back(chunk.clone());
+			// if possible. The last chunk is filled before another one is added, so that
+			// many small reads do not take a whole chunk each.
+			loop {
+				if self.chunks.back().is_none_or(|last| last.is_full()) {
+					self
+						.chunks
+						.push_back(spare.take().unwrap_or_else(|| Box::new(BytesChunk::new())));
+				}
+				let Some(bytes) = self.chunks.back_mut().unwrap().append(reader)? else {
+					break;
+				};
+				self.bytes += bytes as u64;
 	
-				if let Some(first) =
+				if let Some(mut first) =
 					self.chunks.pop_front_if(|first| self.bytes - first.bytes as u64 > self.num_print)
 				{
-					chunk = first;
-					self.bytes -= chunk.bytes as u64;
-				} else {
-					*chunk = BytesChunk::new();
+					self.bytes -= first.bytes as u64;
+					first.bytes = 0;
+					spare = Some(first);
 				}
 			}
+			self.chunks.pop_back_if(|last| !last.has_data());
 	
 			// quit early if there are no chunks for example in case the pipe was empty
 			if self.chunks.is_empty() {
@@ -981,8 +996,8 @@ mod chunks {
 		}
 	
 		/// Count the number of lines delimited with [`Self::delimiter`] contained in
-		/// the buffer. Currently [`memchr`] is used because performance is better
-		/// than using an iterator or for loop.
+		/// the buffer from `offset` on. Currently [`memchr`] is used because
+		/// performance is better than using an iterator or for loop.
 		///
 		/// # Examples
 		///
@@ -990,14 +1005,14 @@ mod chunks {
 		/// let mut chunk = LinesChunk::new(b'\n');
 		/// chunk.buffer[0..12].copy_from_slice("hello\nworld\n".as_bytes());
 		/// chunk.bytes = 12;
-		/// assert_eq!(2, chunk.count_lines());
+		/// assert_eq!(2, chunk.count_lines(0));
 		///
 		/// chunk.buffer[0..14].copy_from_slice("hello\r\nworld\r\n".as_bytes());
 		/// chunk.bytes = 14;
-		/// assert_eq!(2, chunk.count_lines());
+		/// assert_eq!(2, chunk.count_lines(0));
 		/// ```
-		fn count_lines(&self) -> usize {
-			memchr::memchr_iter(self.delimiter, self.get_buffer()).count()
+		fn count_lines(&self, offset: usize) -> usize {
+			memchr::memchr_iter(self.delimiter, self.get_buffer_with(offset)).count()
 		}
 	
 		/// Creates a new [`LinesChunk`] from an existing one with an offset in
@@ -1084,16 +1099,18 @@ mod chunks {
 		/// and stores the number of lines encountered while reading from
 		/// the `filehandle`.
 		pub fn fill(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
-			match self.chunk.fill(filehandle)? {
-				None => {
-					self.lines = 0;
-					Ok(None)
-				},
-				Some(bytes) => {
-					self.lines = self.count_lines();
-					Ok(Some(bytes))
-				},
-			}
+			self.chunk.bytes = 0;
+			self.lines = 0;
+			self.append(filehandle)
+		}
+
+		/// Like [`LinesChunk::fill`], but reads into the space after the bytes
+		/// already stored, as [`BytesChunk::append`] does.
+		fn append(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
+			let filled = self.chunk.bytes;
+			let bytes = self.chunk.append(filehandle)?;
+			self.lines += self.count_lines(filled);
+			Ok(bytes)
 		}
 	
 		/// Calculates the offset in bytes within this buffer from the offset in
@@ -1190,22 +1207,34 @@ mod chunks {
 		/// contained no lines, or `num_print = 0` then `iterator.next` will return
 		/// None.
 		pub fn fill(&mut self, reader: &mut impl BufRead) -> io::Result<()> {
-			let mut chunk = Box::new(LinesChunk::new(self.delimiter));
+			let mut spare = None;
 	
-			while chunk.fill(reader)?.is_some() {
-				self.lines += chunk.lines as u64;
-				self.chunks.push_back(chunk.clone());
+			// as in `BytesChunkBuffer::fill`
+			loop {
+				if self.chunks.back().is_none_or(|last| last.chunk.is_full()) {
+					self.chunks.push_back(
+						spare
+							.take()
+							.unwrap_or_else(|| Box::new(LinesChunk::new(self.delimiter))),
+					);
+				}
+				let last = self.chunks.back_mut().unwrap();
+				let lines_before = last.lines;
+				if last.append(reader)?.is_none() {
+					break;
+				}
+				self.lines += (last.lines - lines_before) as u64;
 	
-				if let Some(first) =
+				if let Some(mut first) =
 					self.chunks.pop_front_if(|first| self.lines - first.lines as u64 > self.num_print)
 				{
-					chunk = first;
-	
-					self.lines -= chunk.lines as u64;
-				} else {
-					*chunk = LinesChunk::new(self.delimiter);
+					self.lines -= first.lines as u64;
+					first.chunk.bytes = 0;
+					first.lines = 0;
+					spare = Some(first);
 				}
 			}
+			self.chunks.pop_back_if(|last| !last.has_data());
 	
 			if self.chunks.is_empty() {
 				// chunks is empty when a file is empty so quitting early here
@@ -3387,7 +3416,9 @@ mod tests {
 	use clap::Parser;
 
 	use super::{Tail, Utility, forwards_thru_file};
-	use crate::host::{Host, run_util};
+	#[cfg(target_os = "linux")]
+	use crate::host::growth_over_small_reads;
+	use crate::host::{Host, run_util, run_util_in_pieces};
 
 	fn rewritten(argv: &[&str]) -> Vec<String> {
 		Tail::rewrite_argv(argv.iter().map(OsString::from).collect())
@@ -3721,5 +3752,50 @@ mod tests {
 
 		cancel.store(true, std::sync::atomic::Ordering::Relaxed);
 		assert_eq!(tail.join().unwrap(), 0);
+	}
+
+	// Failure mode: every read took its own 8 KiB chunk, so keeping 20,000
+	// short lines from a program that writes them one at a time needed over
+	// 200 MB.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn small_reads_do_not_take_a_chunk_each() {
+		for args in [["-n", "4000"], ["-c", "8000"]] {
+			let growth = growth_over_small_reads::<Tail>(&args, 4000);
+			assert!(growth < 16 * 1024, "{args:?}: grew {growth} KiB over 8,000 bytes of input");
+		}
+	}
+
+	#[test]
+	fn the_last_part_is_the_same_for_any_read_size() {
+		for (args, input, expected) in [
+			(["-n", "0"], "a\nbb\n\nccc", ""),
+			(["-n", "1"], "a\nbb\n\nccc", "ccc"),
+			(["-n", "2"], "a\nbb\n\nccc\n", "\nccc\n"),
+			(["-n", "9"], "a\nbb\n\nccc", "a\nbb\n\nccc"),
+			(["-c", "5"], "a\nbb\n\nccc", "\n\nccc"),
+			(["-c", "99"], "a\nbb\n\nccc", "a\nbb\n\nccc"),
+		] {
+			for size in [1, 99] {
+				let pieces = input.as_bytes().chunks(size).map(<[u8]>::to_vec).collect();
+				let (code, capture) = run_util_in_pieces::<Tail>(&args, pieces, |_| {});
+				assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?} {input:?} by {size}");
+			}
+		}
+		// A record that ends where the chunk does.
+		let pieces = vec![[b"a".repeat(8191), vec![0]].concat(), b"b\0".to_vec()];
+		let (_, capture) = run_util_in_pieces::<Tail>(&["-z", "-n", "1"], pieces, |_| {});
+		assert!(capture.stdout() == b"b\0", "{} bytes", capture.stdout().len());
+	}
+
+	// Failure mode: a full chunk after several short ones pushed out only one
+	// of them, and `tail -c 3` printed the others too.
+	#[test]
+	fn a_large_read_after_small_ones_keeps_the_byte_count() {
+		let mut pieces = vec![b"a".to_vec(); 4];
+		pieces.push([b"x".repeat(8190), b"yz".to_vec()].concat());
+		let (code, capture) = run_util_in_pieces::<Tail>(&["-c", "3"], pieces, |_| {});
+		let out = capture.out();
+		assert!(code == 0 && out == "xyz", "status {code}, {} bytes", out.len());
 	}
 }

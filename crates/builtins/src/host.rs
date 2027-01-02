@@ -3423,6 +3423,72 @@ mod testing {
 		(code, capture)
 	}
 
+	/// [`run_util`] with a stdin that hands over one of `pieces` per read, like
+	/// a pipe whose writer flushes each of them. `before_read` runs before
+	/// every read, the one that finds the end included, with the output so far.
+	pub(crate) fn run_util_in_pieces<U: Utility>(
+		argv: &[&str],
+		pieces: Vec<Vec<u8>>,
+		before_read: impl FnMut(&[u8]) + Send + 'static,
+	) -> (i32, Capture) {
+		struct Pieces<F> {
+			pieces:      std::collections::VecDeque<Vec<u8>>,
+			before_read: F,
+			stdout:      Arc<Mutex<Vec<u8>>>,
+		}
+
+		impl<F: FnMut(&[u8])> Read for Pieces<F> {
+			fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+				(self.before_read)(&self.stdout.lock());
+				let Some(piece) = self.pieces.front_mut() else {
+					return Ok(0);
+				};
+				let read = piece.as_slice().read(buf)?;
+				piece.drain(..read);
+				self.pieces.pop_front_if(|piece| piece.is_empty());
+				Ok(read)
+			}
+		}
+
+		impl<F> Write for Pieces<F> {
+			fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+				Err(io::ErrorKind::Unsupported.into())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+
+		impl<F: FnMut(&[u8]) + Send> openfile::Stream for Pieces<F> {}
+
+		let spec = Spec::of_sync::<U>();
+		let (mut host, capture) = test_host(spec, "", "/");
+		host.set_test_stdin(OpenFile::stream(Box::new(Pieces {
+			pieces: pieces.into(),
+			before_read,
+			stdout: capture.stdout_buffer(),
+		})));
+		let parsed = parse_for_test::<U>(spec, argv, &mut host).expect("valid arguments");
+		(run_caught::<U>(parsed, &mut host), capture)
+	}
+
+	/// How much the process's resident memory grows, in KiB, while `U` reads
+	/// `lines` two-byte lines that arrive one per read.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn growth_over_small_reads<U: Utility>(argv: &[&str], lines: usize) -> u64 {
+		let sizes = Arc::new(Mutex::new(Vec::with_capacity(lines + 1)));
+		let seen = Arc::clone(&sizes);
+		run_util_in_pieces::<U>(argv, vec![b"x\n".to_vec(); lines], move |_| {
+			let status = std::fs::read_to_string("/proc/self/status").unwrap();
+			let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+			seen.lock().push(resident.trim().trim_end_matches(" kB").parse::<u64>().unwrap());
+		});
+		let sizes = sizes.lock();
+		assert_eq!(sizes.len(), lines + 1, "one read per line, and the end");
+		sizes[lines].saturating_sub(sizes[0])
+	}
+
 	/// [`run_util`] for an [`AsyncUtility`]: the body is awaited in place and
 	/// its output drained into the [`Capture`] before it returns.
 	pub(crate) async fn run_async_util<U: AsyncUtility>(
@@ -4509,7 +4575,11 @@ mod testing {
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
 	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+	run_util_in_pieces,
 };
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by the head and tail test modules, which are feature-gated")]
+pub(crate) use testing::growth_over_small_reads;
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
 pub(crate) use testing::AsNobody;
