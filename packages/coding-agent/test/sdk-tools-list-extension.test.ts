@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import * as fs from "node:fs";
@@ -97,6 +97,10 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 		// setAgentDir(original) restore would leave getActiveProfile() undefined and wrong env behind.
 		restoreDirs = __saveDirsForTests();
 		setAgentDir(path.join(isolatedHome, ".omp", "agent"));
+	});
+
+	beforeEach(() => {
+		// Per test: afterEach's restoreAllMocks removes a spy installed once in beforeAll.
 		vi.spyOn(os, "homedir").mockReturnValue(isolatedHome);
 	});
 
