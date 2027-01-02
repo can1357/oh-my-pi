@@ -99,6 +99,28 @@ export function writeTerminalSequence(data: string): void {
 	}
 }
 
+/**
+ * Defer `resume` until the active driver's queued output has drained, when it has bytes queued
+ * or in flight; return true when deferred, false when the caller may write now (the driver had no
+ * backlog or ran the callback inline).
+ *
+ * Native calls that write to the same console behind the driver's back (the Windows console
+ * title) use this: under ConPTY they can land between two chunks of an in-flight frame and
+ * terminate an escape sequence early, printing e.g. a SIXEL payload as text.
+ */
+export function deferTerminalOutput(resume: () => void): boolean {
+	const driver = active;
+	if (!driver || driver.outputPending() === 0) return false;
+	let deferred = true;
+	driver.onOutputDrain(() => {
+		deferred = false;
+		resume();
+	});
+	// A driver may complete synchronously (a stream with no outstanding write); report that as
+	// not deferred so the caller does not treat its run of `resume` as still pending.
+	return deferred;
+}
+
 /** Raise a desktop notification through the terminal (see `notify.ts`). */
 export function notifyTerminal(message: string | TerminalNotification): void {
 	if (active) {

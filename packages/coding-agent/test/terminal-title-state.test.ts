@@ -18,6 +18,10 @@ import {
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
+import { createTerminalDriver, type TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
+import { type StreamSink, streamSink, type TtyStream } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
@@ -326,7 +330,249 @@ describe("disposeTerminalTitleState", () => {
 			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
 		}
 	});
+
+	it("holds native Windows title writes while output drains and applies only the latest", async () => {
+		const originalPlatform = process.platform;
+		const controlled = controlledStream();
+		const driver = await startTitleTestDriver(controlled.stream);
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			controlled.clearWrites();
+			controlled.hold();
+			driver.writeRaw("frame");
+			reset();
+
+			setSessionTerminalTitle("queued-session");
+			setTerminalTitleState("working");
+			vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 4);
+			expect(titles()).toEqual([]);
+			expect(writes).toEqual([]);
+
+			setTerminalTitleState("idle");
+			controlled.release();
+			expect(titles()).toEqual(["π > queued-session"]);
+			expect(writes).toEqual([]);
+		} finally {
+			controlled.release();
+			await driver.stop();
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
+	it("restores the initial Windows console title only after queued output drains", async () => {
+		const originalPlatform = process.platform;
+		const controlled = controlledStream();
+		const driver = await startTitleTestDriver(controlled.stream);
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			windowsTitleMock.current = "original-shell-title";
+			initTerminalTitleState();
+			controlled.clearWrites();
+			controlled.hold();
+			driver.writeRaw("frame");
+			reset();
+
+			setSessionTerminalTitle("running-session");
+			expect(titles()).toEqual([]);
+			disposeTerminalTitleState();
+			popTerminalTitle();
+			expect(windowsTitleMock.titles).toEqual([]);
+			// popTerminalTitle's ordered OSC clear stays behind the queued frame; the native
+			// restore follows once that frame has drained and wins over the clear.
+			expect(controlled.writes.at(-1)).toContain("\x1b]0;\x07\x1b[23;2t");
+
+			controlled.release();
+			expect(windowsTitleMock.titles).toEqual(["original-shell-title"]);
+		} finally {
+			controlled.release();
+			await driver.stop();
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
+	it("keeps a latched native failure on ordered OSC even if the native call would succeed again", async () => {
+		const originalPlatform = process.platform;
+		const controlled = controlledStream();
+		const driver = await startTitleTestDriver(controlled.stream);
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			controlled.clearWrites();
+			windowsTitleMock.succeeds = false;
+			reset();
+
+			setSessionTerminalTitle("first-session");
+			expect(windowsTitleMock.titles).toEqual([]);
+			expect(controlled.writes.join("")).toContain("π > first-session");
+
+			controlled.clearWrites();
+			controlled.hold();
+			driver.writeRaw("SIXEL-FRAME");
+			windowsTitleMock.succeeds = true;
+			reset();
+			setSessionTerminalTitle("second-session");
+
+			expect(windowsTitleMock.titles).toEqual([]);
+			expect(controlled.writes).toEqual(["SIXEL-FRAME", "\x1b]0;π > second-session\x07"]);
+			controlled.release();
+			expect(windowsTitleMock.titles).toEqual([]);
+		} finally {
+			controlled.release();
+			await driver.stop();
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
+	it("applies a title once when the driver completes the drain callback inline", async () => {
+		const originalPlatform = process.platform;
+		const sink = inlineDrainSink();
+		const driver = createTitleDriver(sink);
+		await driver.start();
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			reset();
+			expect(driver.outputPending()).toBeGreaterThan(0);
+			setSessionTerminalTitle("inline-session");
+			expect(windowsTitleMock.titles).toEqual(["π > inline-session"]);
+			expect(sink.writes.join("")).not.toContain("π > inline-session");
+		} finally {
+			await driver.stop();
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
 });
+
+/** A real driver over an in-memory stream whose write completions the test holds and releases. */
+async function startTitleTestDriver(stream: TtyStream) {
+	const driver = createTitleDriver(streamSink(stream, { conpty: () => false }));
+	await driver.start();
+	return driver;
+}
+
+/** Build the real driver without the Windows native console probe (the test drives an injected sink). */
+function createTitleDriver(sink: NonNullable<TerminalDriverOptions["sink"]>) {
+	const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+	Object.defineProperty(process.stdout, "isTTY", { value: false, configurable: true });
+	try {
+		return createTerminalDriver({ env: {}, sink, input: port => titleTestInput(port) });
+	} finally {
+		if (descriptor) Object.defineProperty(process.stdout, "isTTY", descriptor);
+		else Reflect.deleteProperty(process.stdout, "isTTY");
+	}
+}
+
+function titleTestInput(port: TerminalPort): TerminalInput {
+	const capabilities: TerminalCapabilities = {
+		truecolor: true,
+		colors: 16_777_216,
+		synchronizedOutput: true,
+		hyperlinks: true,
+		images: null,
+		kittyKeyboard: false,
+		bracketedPaste: true,
+		background: null,
+		dark: true,
+		cell: null,
+		cellAspect: null,
+		multiplexer: null,
+		textSizing: false,
+		tsp: false,
+		emoji: { vs16Wide: false, bareFits: false },
+		styledUnderlines: false,
+		italics: true,
+		glyphs: false,
+	};
+	const identity: TerminalIdentity = {
+		id: "trueColor",
+		multiplexer: null,
+		ssh: false,
+		conpty: false,
+		version: null,
+		notify: "osc99",
+		richNotifications: false,
+	};
+	return {
+		columns: 80,
+		rows: 24,
+		capabilities,
+		identity,
+		rearmsPaste: false,
+		tspExpected: false,
+		async start() {
+			port.write("<modes>");
+		},
+		stop() {
+			port.write("<restore>");
+		},
+		onInput: () => () => {},
+		onResize: () => () => {},
+		onCapabilities: () => () => {},
+		onDisconnect: () => () => {},
+		setTitle() {},
+		setMouse() {},
+		refreshAppearance() {},
+		queryCursor: async () => ({ row: 0, col: 0 }),
+		passthrough: sequence => sequence,
+		switchScreen(alternate): ScreenSwitch {
+			return alternate
+				? { before: "<alt-before>", after: "<alt-after>" }
+				: { before: "<main-before>", after: "<main-after>" };
+		},
+		setProgress() {},
+		setCursorShape() {},
+		onHelloSettled: () => () => {},
+	};
+}
+
+/** A non-fd stream whose write callbacks stay pending until released. */
+function controlledStream() {
+	const writes: string[] = [];
+	const held: ((error?: Error | null) => void)[] = [];
+	let auto = true;
+	const stream: TtyStream = {
+		get writableLength() {
+			return held.length > 0 ? 32 * 1024 : 0;
+		},
+		writableNeedDrain: false,
+		once() {},
+		write(data, callback) {
+			writes.push(data);
+			if (!callback) return true;
+			if (auto) callback();
+			else held.push(callback);
+			return true;
+		},
+	};
+	return {
+		stream,
+		writes,
+		clearWrites() {
+			writes.length = 0;
+		},
+		hold() {
+			auto = false;
+		},
+		release() {
+			auto = true;
+			for (const callback of held.splice(0)) callback();
+		},
+	};
+}
+
+/** A sink that always reports a backlog but invokes drain callbacks synchronously. */
+function inlineDrainSink(): StreamSink & { writes: string[] } {
+	const writes: string[] = [];
+	return {
+		writes,
+		write(data) {
+			writes.push(data);
+		},
+		flush: async () => {},
+		pending: () => 1,
+		onDrain(callback) {
+			callback();
+		},
+	};
+}
 
 // Tern names omp's directory in its composer bar from the OSC 7 omp writes, as
 // it does for a shell's prompt; other terminals must not hear it.

@@ -30,7 +30,7 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { deferTerminalOutput, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatTitleUserMessage } from "../tiny/message-preproc";
@@ -673,6 +673,72 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 	return sanitizeTerminalTitlePart(baseName);
 }
 
+/** Emit a sanitized title to the native console, else through the ordered OSC fallback. */
+function applyTerminalTitle(next: string, recomposeStaticOnFailure: boolean): void {
+	if (!terminalTitleRuntime.nativeTitleFailed && setWindowsConsoleTitle(next)) {
+		lastTerminalTitle = next;
+		return;
+	}
+	// Native path failed on a Windows console (or is already latched): every later frame must
+	// cross the ordered OSC path, never the native call behind the driver's back. Latch static
+	// and stop the interval now. WSL never reaches this branch (the API getter returns null off
+	// win32); the platform guard keeps a mocked win32 in tests from mislatching.
+	if (process.platform === "win32" && !terminalTitleRuntime.nativeTitleFailed) {
+		terminalTitleRuntime.nativeTitleFailed = true;
+		stopTerminalTitleSpinner();
+	}
+	if (process.platform === "win32" && recomposeStaticOnFailure) {
+		const latched =
+			terminalTitleRuntime.extensionOverride ??
+			prefixTerminalTitle(
+				terminalTitleRuntime.prefix,
+				buildTerminalTitleWithState(
+					terminalTitleRuntime.label,
+					terminalTitleRuntime.state,
+					terminalTitleRuntime.frame,
+					titleShowsState(),
+					process.platform,
+					terminalTitleRuntime.style,
+					$env as NodeJS.ProcessEnv,
+					true,
+				),
+			);
+		if (latched === lastTerminalTitle) return;
+		writeTerminalSequence(`\x1b]0;${latched}\x07`);
+		lastTerminalTitle = latched;
+		return;
+	}
+	writeTerminalSequence(`\x1b]0;${next}\x07`);
+	lastTerminalTitle = next;
+}
+
+function applyPendingWindowsTitle(pending: { title: string; recomposeStaticOnFailure: boolean }): void {
+	if (terminalTitleRuntime.disposed) return;
+	if (pending.title === lastTerminalTitle && !windowsConsoleTitleDrifted(pending.title)) return;
+	applyTerminalTitle(pending.title, pending.recomposeStaticOnFailure);
+}
+
+function flushPendingWindowsTitle(): void {
+	const pending = terminalTitleRuntime.pendingWindowsTitle;
+	if (!pending) return;
+	terminalTitleRuntime.pendingWindowsTitle = undefined;
+	if (terminalTitleRuntime.disposed) return;
+	if (!terminalTitleRuntime.flushingWindowsTitle) {
+		terminalTitleRuntime.flushingWindowsTitle = true;
+		try {
+			// If another drain waiter queued output before us, wait for it too; a driver that
+			// completes inline re-enters with `flushingWindowsTitle` set and applies directly.
+			terminalTitleRuntime.pendingWindowsTitle = pending;
+			if (deferTerminalOutput(flushPendingWindowsTitle)) return;
+			if (terminalTitleRuntime.pendingWindowsTitle !== pending) return;
+			terminalTitleRuntime.pendingWindowsTitle = undefined;
+		} finally {
+			terminalTitleRuntime.flushingWindowsTitle = false;
+		}
+	}
+	applyPendingWindowsTitle(pending);
+}
+
 /**
  * The sink every title write funnels through, so the teardown latch lives
  * here: a write firing from a delayed callback after
@@ -692,43 +758,29 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 	if (terminalTitleRuntime.disposed) return;
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const next = sanitizeTerminalTitlePart(title) ?? DEFAULT_TERMINAL_TITLE;
-	if (next === lastTerminalTitle && !windowsConsoleTitleDrifted(next)) return;
-	if (!setWindowsConsoleTitle(next)) {
-		// Native path failed on a Windows console: every later frame would cross
-		// ConPTY as OSC and reintroduce the write-loop CPU cost the static
-		// separator exists to avoid. Latch static and stop the interval now.
-		// WSL never reaches this branch (the API getter returns null off win32);
-		// the platform guard keeps a mocked win32 in tests from mislatching.
-		if (process.platform === "win32") {
-			if (!terminalTitleRuntime.nativeTitleFailed) {
-				terminalTitleRuntime.nativeTitleFailed = true;
-				stopTerminalTitleSpinner();
-			}
-			if (recomposeStaticOnFailure) {
-				const latched =
-					terminalTitleRuntime.extensionOverride ??
-					prefixTerminalTitle(
-						terminalTitleRuntime.prefix,
-						buildTerminalTitleWithState(
-							terminalTitleRuntime.label,
-							terminalTitleRuntime.state,
-							terminalTitleRuntime.frame,
-							titleShowsState(),
-							process.platform,
-							terminalTitleRuntime.style,
-							$env as NodeJS.ProcessEnv,
-							true,
-						),
-					);
-				if (latched === lastTerminalTitle) return;
-				writeTerminalSequence(`\x1b]0;${latched}\x07`);
-				lastTerminalTitle = latched;
-				return;
-			}
+	const pending = terminalTitleRuntime.pendingWindowsTitle;
+	if (!pending && next === lastTerminalTitle && !windowsConsoleTitleDrifted(next)) return;
+	// A native console title bypasses the driver's output queue. Under ConPTY a title change
+	// between two chunks of an in-flight write terminates the sequence there and prints the rest
+	// as text (a cut SIXEL image leaves its payload on screen); keep only the latest title and
+	// apply it once the sink drains.
+	if (
+		process.platform === "win32" &&
+		!terminalTitleRuntime.nativeTitleFailed &&
+		getWindowsConsoleTitleApi() !== null
+	) {
+		if (pending) {
+			pending.title = next;
+			pending.recomposeStaticOnFailure = recomposeStaticOnFailure;
+			return;
 		}
-		writeTerminalSequence(`\x1b]0;${next}\x07`);
+		const staged = { title: next, recomposeStaticOnFailure };
+		terminalTitleRuntime.pendingWindowsTitle = staged;
+		if (deferTerminalOutput(flushPendingWindowsTitle)) return;
+		if (terminalTitleRuntime.pendingWindowsTitle !== staged) return; // drained inline and applied
+		terminalTitleRuntime.pendingWindowsTitle = undefined;
 	}
-	lastTerminalTitle = next;
+	applyTerminalTitle(next, recomposeStaticOnFailure);
 }
 
 /**
@@ -941,6 +993,12 @@ const terminalTitleRuntime: {
 	 *  turns OSC 0 into a console-title set, so `popTerminalTitle()` must then
 	 *  skip its clear or it blanks the title just restored. */
 	nativeTitleRestored: boolean;
+	/** The latest native console title waiting for the terminal sink to drain. */
+	pendingWindowsTitle: { title: string; recomposeStaticOnFailure: boolean } | undefined;
+	/** A drain callback is currently applying `pendingWindowsTitle`; inline re-entry applies directly. */
+	flushingWindowsTitle: boolean;
+	/** Bumped when a session claims or releases the terminal, invalidating its deferred writes. */
+	titleEpoch: number;
 } = {
 	label: undefined,
 	sessionName: undefined,
@@ -960,6 +1018,9 @@ const terminalTitleRuntime: {
 	handoff: false,
 	initialWindowsConsoleTitle: undefined,
 	nativeTitleRestored: false,
+	pendingWindowsTitle: undefined,
+	flushingWindowsTitle: false,
+	titleEpoch: 0,
 };
 
 /** Whether the title's separator shows the run state: `tui.titleState` on, and the terminal not showing it instead. */
@@ -1194,6 +1255,9 @@ export function setTerminalTitleSpinnerInterval(intervalMs: number): void {
  */
 export function initTerminalTitleState(): void {
 	terminalTitleRuntime.disposed = false;
+	terminalTitleRuntime.titleEpoch++;
+	terminalTitleRuntime.pendingWindowsTitle = undefined;
+	terminalTitleRuntime.flushingWindowsTitle = false;
 	// The native-failure latch is claim-scoped like the spinner timer: a fresh
 	// owner gets a re-probed native path, so a transient SetConsoleTitleW
 	// failure in one session must not pin every later session static. The next
@@ -1245,6 +1309,10 @@ export function disposeTerminalTitleState(): void {
 	sessionSource = undefined;
 	reportTernSession();
 	terminalTitleRuntime.disposed = true;
+	terminalTitleRuntime.titleEpoch++;
+	const epoch = terminalTitleRuntime.titleEpoch;
+	terminalTitleRuntime.pendingWindowsTitle = undefined;
+	terminalTitleRuntime.flushingWindowsTitle = false;
 	terminalTitleRuntime.unwatchNative?.();
 	terminalTitleRuntime.unwatchNative = undefined;
 	// `popTerminalTitle()` hands the terminal back to the shell, so the runtime no
@@ -1252,11 +1320,20 @@ export function disposeTerminalTitleState(): void {
 	// cleared below) must not swallow the first write after the latch releases.
 	stopTerminalTitleSpinner();
 	const initialTitle = terminalTitleRuntime.initialWindowsConsoleTitle;
+	terminalTitleRuntime.initialWindowsConsoleTitle = undefined;
 	if (initialTitle !== undefined) {
-		terminalTitleRuntime.nativeTitleRestored = setWindowsConsoleTitle(initialTitle);
-		terminalTitleRuntime.initialWindowsConsoleTitle = undefined;
+		let restored = false;
+		const restore = (): void => {
+			if (restored) return;
+			restored = true;
+			if (terminalTitleRuntime.titleEpoch !== epoch) return;
+			terminalTitleRuntime.nativeTitleRestored = setWindowsConsoleTitle(initialTitle);
+			disposeWindowsConsoleTitleApi();
+		};
+		if (!deferTerminalOutput(restore)) restore();
+	} else {
+		disposeWindowsConsoleTitleApi();
 	}
-	disposeWindowsConsoleTitleApi();
 	lastTerminalTitle = undefined;
 }
 

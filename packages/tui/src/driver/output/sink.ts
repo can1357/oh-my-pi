@@ -4,7 +4,8 @@ import type { OutputSink } from "./writer";
 
 /** The stream surface a sink writes to (process.stdout satisfies it). */
 export interface TtyStream {
-	write(data: string): boolean;
+	/** Write `data`; invoke `callback` once it has been handed to the terminal (may run inline). */
+	write(data: string, callback?: (error?: Error | null) => void): boolean;
 	readonly isTTY?: boolean;
 	readonly fd?: number;
 	readonly writableNeedDrain?: boolean;
@@ -207,28 +208,55 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 	let useAsyncFd = stream.isTTY === true && typeof stream.fd === "number";
 	const fd = stream.fd ?? -1;
 
-	const drained = (callback: () => void): void => {
-		if (!stream.writableNeedDrain) callback();
-		else stream.once("drain", callback);
+	const drainWaiters: (() => void)[] = [];
+	const flushWaiters: (() => void)[] = [];
+	/** Bytes handed to a non-fd stream whose write completion callback has not fired yet. */
+	let streamPendingBytes = 0;
+	const settleStreamWrites = (): void => {
+		if (streamPendingBytes !== 0) return;
+		resolveWaiters(drainWaiters);
+		resolveWaiters(flushWaiters);
+	};
+	/** Write `data` to the stream surface, tracking one completion callback per chunk. */
+	const writeStream = (data: string): void => {
+		const chunks = (data.length > CONPTY_CHUNK_BYTES / 4 && conpty?.() ? chunkForConPTY(data) : [data])
+			.filter(chunk => chunk.length > 0)
+			.map(chunk => ({ chunk, bytes: Buffer.byteLength(chunk, "utf8") }));
+		for (const { bytes } of chunks) streamPendingBytes += bytes;
+		for (const { chunk, bytes } of chunks) {
+			let settled = false;
+			const complete = (): void => {
+				if (settled) return;
+				settled = true;
+				streamPendingBytes -= bytes;
+				settleStreamWrites();
+			};
+			try {
+				stream.write(chunk, complete);
+			} catch (error) {
+				complete();
+				throw error;
+			}
+		}
 	};
 
 	if (!useAsyncFd) {
 		return {
 			write(data) {
-				if (data.length > CONPTY_CHUNK_BYTES / 4 && conpty?.()) {
-					for (const chunk of chunkForConPTY(data)) stream.write(chunk);
-				} else {
-					stream.write(data);
-				}
+				if (data.length > 0) writeStream(data);
 				if (logPath) appendWriteLog(logPath, data);
 			},
 			flush() {
+				if (streamPendingBytes === 0) return Promise.resolve();
 				const { promise, resolve } = Promise.withResolvers<void>();
-				drained(resolve);
+				flushWaiters.push(resolve);
 				return promise;
 			},
-			pending: () => stream.writableLength ?? 0,
-			onDrain: drained,
+			pending: () => streamPendingBytes,
+			onDrain(callback) {
+				if (streamPendingBytes === 0) callback();
+				else drainWaiters.push(callback);
+			},
 		};
 	}
 
@@ -244,8 +272,6 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 	let writeError: unknown;
 	let retryTimer: Timer | undefined;
 	let syncReplayTail = "";
-	const drainWaiters: (() => void)[] = [];
-	const flushWaiters: (() => void)[] = [];
 
 	/** Queued bytes not yet handed to the OS, in order. */
 	const unsent = (): Buffer[] => {
@@ -263,31 +289,17 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		queue.length = 0;
 		headOffset = 0;
 		queuedBytes = 0;
-		let ok = true;
-		if (parts.length > 0) {
-			try {
-				const text = Buffer.concat(parts).toString("utf8");
-				if (text.length > CONPTY_CHUNK_BYTES / 4 && conpty?.()) {
-					for (const piece of chunkForConPTY(text)) ok = stream.write(piece);
-				} else {
-					ok = stream.write(text);
-				}
-			} catch (err) {
-				writeError = err;
-				resolveWaiters(drainWaiters);
-				resolveWaiters(flushWaiters);
-				onError?.(err);
-				return;
-			}
+		if (parts.length === 0) {
+			settleStreamWrites();
+			return;
 		}
-		if (!ok || stream.writableNeedDrain) {
-			stream.once("drain", () => {
-				resolveWaiters(drainWaiters);
-				resolveWaiters(flushWaiters);
-			});
-		} else {
+		try {
+			writeStream(Buffer.concat(parts).toString("utf8"));
+		} catch (err) {
+			writeError = err;
 			resolveWaiters(drainWaiters);
 			resolveWaiters(flushWaiters);
+			onError?.(err);
 		}
 	};
 
@@ -463,8 +475,10 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		queue.length = 0;
 		headOffset = 0;
 		queuedBytes = 0;
-		resolveWaiters(drainWaiters);
-		if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+		if (inFlightBytes === 0) {
+			resolveWaiters(drainWaiters);
+			resolveWaiters(flushWaiters);
+		}
 		return result;
 	};
 	return {
@@ -472,11 +486,11 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			if (writeError !== undefined) throw writeError;
 			if (logPath) appendWriteLog(logPath, data);
 			if (data.length === 0) return;
-			const chunks = data.length > CONPTY_CHUNK_BYTES / 4 && conpty?.() ? chunkForConPTY(data) : [data];
 			if (!useAsyncFd) {
-				for (const chunk of chunks) stream.write(chunk);
+				writeStream(data);
 				return;
 			}
+			const chunks = data.length > CONPTY_CHUNK_BYTES / 4 && conpty?.() ? chunkForConPTY(data) : [data];
 			const takePrefix = (): string => {
 				if (!needsSyncReset) return "";
 				needsSyncReset = false;
@@ -510,8 +524,9 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		},
 		flush() {
 			if (!useAsyncFd) {
+				if (streamPendingBytes === 0) return Promise.resolve();
 				const { promise, resolve } = Promise.withResolvers<void>();
-				drained(resolve);
+				flushWaiters.push(resolve);
 				return promise;
 			}
 			if (queuedBytes === 0 && inFlightBytes === 0) return Promise.resolve();
@@ -519,13 +534,17 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			flushWaiters.push(resolve);
 			return promise;
 		},
-		pending: () => (useAsyncFd ? queuedBytes : (stream.writableLength ?? 0)),
+		pending: () => {
+			if (!useAsyncFd) return streamPendingBytes;
+			return queuedBytes;
+		},
 		onDrain(callback) {
 			if (!useAsyncFd) {
-				drained(callback);
+				if (streamPendingBytes === 0 || writeError !== undefined) callback();
+				else drainWaiters.push(callback);
 				return;
 			}
-			if (queuedBytes === 0 || writeError !== undefined) {
+			if ((queuedBytes === 0 && inFlightBytes === 0) || writeError !== undefined) {
 				callback();
 				return;
 			}
