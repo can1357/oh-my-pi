@@ -19,6 +19,7 @@
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- `omp models --json` reports each model's catalog intelligence score (`int`) and output tokens per second (`tps`); a field is `null` when the catalog has no value ([#10916](https://github.com/can1357/oh-my-pi/pull/10916) by [@enieuwy](https://github.com/enieuwy))
 
 ### Fixed
 
