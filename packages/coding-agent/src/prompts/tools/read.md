@@ -23,7 +23,7 @@ Sources:
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
 {% endif %}
 - Directory: complete root; child listings cap at 12 (`… N more`), read child; page via :N-M/:-N.
-- URLs: reader text/markdown, :raw original HTML; bare host:port needs trailing slash.
+- URLs: reader text/markdown, :raw original HTML; host:N is a port, lines on a bare host are host/:N.
 - PDF/DOCX/PPTX/XLSX/EPUB: extracted text; notebooks: editable cells; images: decoded inline.
 - Also, with selectors in help://read/sources (read it before first use):
   - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, audio, video (whole or a :start-end clip), SVG as image, merge conflicts.

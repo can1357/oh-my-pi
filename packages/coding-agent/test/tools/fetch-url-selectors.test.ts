@@ -43,6 +43,11 @@ it.each<[string, string, ParsedReadUrlTarget["sel"]]>([
 	[`${url}:17:raw`, url, lines([[17, 17]], true)],
 	[portUrl, portUrl, none],
 	[`${portUrl}:raw`, portUrl, raw],
+	["https://example.com:8080", "https://example.com:8080", none],
+	["http:/example.com:8080", "http://example.com:8080", none],
+	["http://localhost:3000:raw", "http://localhost:3000", raw],
+	["http://[::1]:8080", "http://[::1]:8080", none],
+	["https://example.com:443:10-20", "https://example.com:443", lines([[10, 20]])],
 	[`${url}:abc`, `${url}:abc`, none],
 	[
 		`${url}:5-10,:20-30:raw`,
