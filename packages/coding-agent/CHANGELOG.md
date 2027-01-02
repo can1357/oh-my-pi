@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A JavaScript `eval` task left running after its cell can still write files, and tool calls from such a task explain that they must settle inside the cell that started them ([#24971](https://github.com/can1357/oh-my-pi/pull/24971) by [@eggpeat](https://github.com/eggpeat))
+- The `perl` builtin runs loops, array access, sub calls and method calls several times faster
+- The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
+- The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
+- `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
+- `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
