@@ -4264,19 +4264,22 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
+		const experimentalNewContextRequest =
+			this.#canRollOverToNotes() && this.#host.takeExperimentalContextRolloverRequest(context);
 		let coldPassRan = false;
 		if (submission !== undefined && model) {
 			const cold = this.#takeColdCompactionState(model);
-			coldPassRan = await this.#runColdResumePass(model, contextWindow, cold, submission, {
-				activeMessages,
-				context,
-				signal,
-			});
-			if (signal?.aborted) return;
+			// With notes rollover off this pass is a compaction method, and the rollover would find nothing to prepare.
+			if (!experimentalNewContextRequest || this.#compactionSettings.notesRollover) {
+				coldPassRan = await this.#runColdResumePass(model, contextWindow, cold, submission, {
+					activeMessages,
+					context,
+					signal,
+				});
+				if (signal?.aborted) return;
+			}
 		}
 		const compactionSettings = this.#compactionSettings;
-		const experimentalNewContextRequest =
-			this.#canRollOverToNotes() && this.#host.takeExperimentalContextRolloverRequest(context);
 
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle:
 		// `new_context` already acknowledged the request, so silently dropping it
