@@ -9,6 +9,7 @@
 ### Fixed
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
+- `turndown` no longer leaves whitespace-only lines at the start of its output ([#24310](https://github.com/can1357/oh-my-pi/pull/24310) by [@brainage04](https://github.com/brainage04)).
 
 ## [19.9.1] - 2026-12-30
 
