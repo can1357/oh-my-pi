@@ -11,6 +11,7 @@ import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { TranscriptEntryLike } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AgentTranscriptViewer } from "../../../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../../../src/ui/overlays/panels/agent-transcript-viewer-model";
@@ -74,7 +75,7 @@ function transcript(details: unknown): object[] {
 
 const cleanups: (() => void)[] = [];
 
-function mount(view: Parameters<typeof mountLayer>[0]): LayerTerminal {
+function mount(view: () => JSXNode): LayerTerminal {
 	const layer = mountLayer(view, { columns: 100, rows: 40, focusKind: "editor" });
 	cleanups.push(() => layer.dispose());
 	return layer;
