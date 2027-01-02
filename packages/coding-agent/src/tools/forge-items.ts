@@ -91,16 +91,17 @@ async function resolveForge(
 	signal: AbortSignal,
 ): Promise<ResolvedForge> {
 	const urls = await Promise.all(remotes.map(name => repository.remoteUrl(name, signal)));
+	const remotesKey = JSON.stringify([remotes, urls]);
 	const hosts = urls.map(url => (url && REMOTE_HOST.exec(url)?.[1]?.toLowerCase()) || "");
 	// A subdomain is the same forge: `ssh.github.com` and `altssh.gitlab.com` serve SSH over port 443.
 	const isOn = (forge: string) => hosts.some(host => host === forge || host.endsWith(`.${forge}`));
 	const github = async (): Promise<ResolvedForge> => ({
 		forge: "github",
-		repo: await resolveDefaultRepoMemoized(cwd, signal),
+		repo: await resolveDefaultRepoMemoized(cwd, signal, remotesKey),
 	});
 	const gitlab = async (): Promise<ResolvedForge> => ({
 		forge: "gitlab",
-		repo: await resolveDefaultGitlabProjectMemoized(cwd, signal),
+		repo: await resolveDefaultGitlabProjectMemoized(cwd, signal, remotesKey),
 	});
 
 	// On a forge's own host, only its CLI can list the repository or say what is wrong.
