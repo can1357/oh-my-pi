@@ -7,6 +7,7 @@
  * here first.
  */
 import { tryParseJson } from "@oh-my-pi/pi-utils";
+import { decodeEntities } from "@oh-my-pi/pi-utils/dom/parser";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
@@ -112,26 +113,19 @@ function commentTitle(hit: HNHit): string {
 
 /** Convert Hacker News story or comment HTML to Markdown-flavored text. */
 function decodeHNText(html: string): string {
-	return html
-		.replace(/<p>/g, "\n\n")
-		.replace(/<\/p>/g, "")
-		.replace(/<pre><code>/g, "\n```\n")
-		.replace(/<\/code><\/pre>/g, "\n```\n")
-		.replace(/<code>/g, "`")
-		.replace(/<\/code>/g, "`")
-		.replace(/<i>/g, "*")
-		.replace(/<\/i>/g, "*")
-		.replace(/<a href="([^"]+)"[^>]*>([^<]*)<\/a>/g, "[$2]($1)")
-		.replace(/<[^>]+>/g, "")
-		.replace(/&lt;/g, "<")
-		.replace(/&gt;/g, ">")
-		.replace(/&amp;/g, "&")
-		.replace(/&quot;/g, '"')
-		.replace(/&#0?39;/g, "'")
-		.replace(/&#x27;/g, "'")
-		.replace(/&#x2F;/g, "/")
-		.replace(/&nbsp;/g, " ")
-		.trim();
+	return decodeEntities(
+		html
+			.replace(/<p>/g, "\n\n")
+			.replace(/<\/p>/g, "")
+			.replace(/<pre><code>/g, "\n```\n")
+			.replace(/<\/code><\/pre>/g, "\n```\n")
+			.replace(/<code>/g, "`")
+			.replace(/<\/code>/g, "`")
+			.replace(/<i>/g, "*")
+			.replace(/<\/i>/g, "*")
+			.replace(/<a href="([^"]+)"[^>]*>([^<]*)<\/a>/g, "[$2]($1)")
+			.replace(/<[^>]+>/g, ""),
+	).trim();
 }
 
 /**
