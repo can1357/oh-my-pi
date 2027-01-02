@@ -44,6 +44,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
+import { AskBroker } from "../../tools/ask-broker";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -679,6 +680,11 @@ export class ExtensionRunner {
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
 	});
+	/** Interactive asks only. Headless/remote UI contexts never register a form here. */
+	readonly askBroker = new AskBroker(
+		event => this.emit(event),
+		type => this.hasHandlers(type),
+	);
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -2301,6 +2307,8 @@ export class ExtensionRunner {
 			openPlanReview: () => this.#openPlanReviewFn(),
 			resolveToolApproval: (approvalId, answer, input) => this.approvalBroker.resolve(approvalId, answer, input),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
+			getPendingAsks: () => this.askBroker.list(this.sessionId),
+			resolveAsk: (askId, answer) => this.askBroker.resolve(this.sessionId, askId, answer),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			// Main-session controls: an advisor's handlers share this runner but must not drive them.
 			get sessionModes() {

@@ -8,6 +8,8 @@ import { effect, signal, untrack } from "@oh-my-pi/pi-tui";
 export interface IdleCountdown {
 	/** Milliseconds left (reactive, read against `now`); undefined without a timeout and once it ran out. */
 	remaining(): number | undefined;
+	/** Current idle deadline, in milliseconds on the same clock as `now`. */
+	deadline(): number | undefined;
 	/** Start the full `timeout` over: the user is still there. */
 	restart(): void;
 }
@@ -33,6 +35,7 @@ export function idleCountdown(timeout: number | undefined, now: () => number, ex
 	});
 	return {
 		remaining,
+		deadline: () => deadline.peek(),
 		restart: () => {
 			if (timeout !== undefined && !untrack(expired)) deadline.set(untrack(now) + timeout);
 		},

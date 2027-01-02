@@ -499,13 +499,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	// Raw args reach execute() on schema failure, so a bare string or a legacy `questions` list still asks.
 	readonly lenientArgValidation = true;
 
-	// Run alone in its tool batch. The interactive dialog is a single shared UI
-	// surface (`ExtensionUiController` has no queue and overwrites the active
-	// dialog on each call), so two concurrent `ask` calls would clobber each
-	// other: the second steals focus and orphans the first, whose promise then
-	// hangs until the user aborts the whole turn. `execute` therefore waits for
-	// every earlier call of its batch, an earlier `ask` included, so the user
-	// also sees those results before answering.
+	// Wait for earlier calls of the batch, including other asks, so their results are visible
+	// before the operator is asked to answer.
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {}
@@ -573,7 +568,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -677,6 +672,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 						timeout,
 						signal: dialogSignal,
 						acceptImages: true,
+						asAsk: { toolCallId },
 						onAbandon: partial => {
 							given = partial;
 						},

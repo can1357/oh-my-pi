@@ -1986,6 +1986,7 @@ export class TurnRecovery {
 						timeout: undefined,
 						signal: askSignal,
 						acceptImages: true,
+						asAsk: {},
 					}),
 				);
 			} catch (error) {

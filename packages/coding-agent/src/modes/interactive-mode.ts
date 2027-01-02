@@ -6827,7 +6827,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#loginExpiryTimer = undefined;
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
-		this.#extensionUiController.disposeSessionSwitchSubscription();
+		this.#extensionUiController.disposeSessionBindings();
 		this.#extensionUiController.clearExtensionTerminalInputListeners();
 		this.#extensionUiController.clearHookWidgets();
 		this.#extensionUiController.disposeComposerShapes();

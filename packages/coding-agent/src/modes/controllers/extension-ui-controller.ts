@@ -31,6 +31,7 @@ import type {
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
 	ExtensionError,
+	ExtensionFormDialogOptions,
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
 	ExtensionUIContext,
@@ -45,11 +46,12 @@ import type {
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
-import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
+import type { ExtensionHostUIContext, ExtensionRunner } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import { obfuscateToolArguments } from "../../secrets/message-transform";
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -144,6 +146,11 @@ interface MountedAsk {
 /** A collab guest's answer, an explicit guest cancel, or no guest to ask (collab teardown, relay drop, abort). */
 type GuestResult<T> = { kind: "answered"; value: T } | { kind: "cancelled" } | { kind: "unavailable" };
 
+interface LocalAskSettlement {
+	finish(result: ExtensionFormDialogResult | undefined): void;
+	setDeadline(read: () => number | undefined): void;
+}
+
 function linkedSignal(parent: AbortSignal | undefined, controller: AbortController): AbortSignal {
 	return parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
 }
@@ -182,12 +189,14 @@ function focusKind(...kinds: string[]): OverlayOptions {
  * cleanup stops the ticks.
  */
 function askClock(timeout: number | undefined): () => number {
-	const now = signal(Date.now());
-	if (timeout !== undefined) {
-		const ticker = setInterval(() => now.set(Date.now()), Math.min(250, Math.max(1, timeout)));
-		onCleanup(() => clearInterval(ticker));
-	}
-	return now;
+	if (timeout === undefined) return Date.now;
+	const tick = signal(0);
+	const ticker = setInterval(() => tick.set(tick.peek() + 1), Math.min(250, Math.max(1, timeout)));
+	onCleanup(() => clearInterval(ticker));
+	return () => {
+		tick();
+		return Date.now();
+	};
 }
 
 /** What a form held beyond its defaults (changed values, saved notes, pasted images); undefined when nothing was given. */
@@ -213,6 +222,7 @@ export class ExtensionUiController {
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
+	readonly #cancelAsks = new Set<() => void>();
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
@@ -771,7 +781,7 @@ export class ExtensionUiController {
 	 */
 	async showFormDialog(
 		html: string,
-		dialogOptions?: ExtensionUIDialogOptions,
+		dialogOptions?: ExtensionFormDialogOptions,
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const answer = await this.#formDialog(html, dialogOptions, false);
 		return typeof answer === "string" ? undefined : answer;
@@ -787,10 +797,14 @@ export class ExtensionUiController {
 
 	#formDialog(
 		html: string,
-		dialogOptions: ExtensionUIDialogOptions | undefined,
+		dialogOptions: ExtensionFormDialogOptions | undefined,
 		declinable: boolean,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
+		const runner = this.ctx.session.extensionRunner;
+		if (runner && !declinable && dialogOptions?.asAsk && this.#canRelayForm(html, form)) {
+			return this.#answerableForm(runner, html, form, dialogOptions, dialogOptions.asAsk.toolCallId);
+		}
 		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
 			dialogOptions?.signal,
 			signal =>
@@ -799,6 +813,63 @@ export class ExtensionUiController {
 					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
+	}
+
+	#canRelayForm(html: string, form: HtmlForm): boolean {
+		if (form.fields.some(field => field.kind === "text" && field.type === "password")) return false;
+		const obfuscator = this.ctx.session.obfuscator;
+		if (!obfuscator?.hasSecrets()) return true;
+		// A redacted form would not match the live controls. Keep the whole dialog local instead.
+		const payload = { html, form };
+		return obfuscator.withOutputRedaction(() => obfuscateToolArguments(obfuscator, payload) === payload);
+	}
+
+	#answerableForm(
+		runner: ExtensionRunner,
+		html: string,
+		form: HtmlForm,
+		options: ExtensionFormDialogOptions,
+		toolCallId: string | undefined,
+	): Promise<ExtensionFormDialogResult | undefined> {
+		const signal = options.signal;
+		if (signal?.aborted) return Promise.resolve(undefined);
+		const view = new AbortController();
+		const { promise, resolve, reject } = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		const abort = () => pending.finish(undefined, "local");
+		const pending = runner.askBroker.open(
+			{ sessionId: runner.sessionId, toolCallId, html, form, timeoutMs: options.timeout },
+			result => {
+				signal?.removeEventListener("abort", abort);
+				this.#cancelAsks.delete(abort);
+				view.abort();
+				resolve(result);
+			},
+		);
+		this.#cancelAsks.add(abort);
+		signal?.addEventListener("abort", abort, { once: true });
+		const settlement: LocalAskSettlement = {
+			finish: result => pending.finish(result, "local"),
+			setDeadline: read => {
+				pending.deadline = read;
+			},
+		};
+		const local =
+			form.cards.length > 0
+				? this.#showLocalSwipeDeck(form, view.signal, options, settlement)
+				: this.#showLocalFormDialog(form, view.signal, options, false, settlement);
+		const fail = (error: unknown): void => {
+			reject(error);
+			pending.finish(undefined, "local");
+		};
+		void local.catch(fail);
+		const host = this.ctx.collabHost;
+		if (host && !view.signal.aborted) {
+			void this.#runGuestForm(host, form, view.signal).then(result => {
+				if (result.kind !== "unavailable")
+					pending.finish(result.kind === "answered" ? result.value : undefined, "local");
+			}, fail);
+		}
+		return promise;
 	}
 
 	/**
@@ -970,6 +1041,7 @@ export class ExtensionUiController {
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
 		declinable: boolean,
+		ask?: LocalAskSettlement,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
 		const prompt = {
@@ -977,15 +1049,16 @@ export class ExtensionUiController {
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
+			const finish = ask?.finish ?? settle;
 			const model = new HtmlFormModel(
 				form,
 				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
+					onSubmit: finish,
+					onCancel: () => finish(undefined),
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
 					onTimeout: result => {
+						finish({ ...result, timedOut: true });
 						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1014,12 +1087,13 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						onDeadline: ask?.setDeadline,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
 						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
-				() => settle(undefined),
+				() => finish(undefined),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -1048,7 +1122,7 @@ export class ExtensionUiController {
 			return () => {
 				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (signal?.aborted) {
+				if ((ask ? dialogOptions.signal : signal)?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
@@ -1062,20 +1136,22 @@ export class ExtensionUiController {
 		form: HtmlForm,
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
+		ask?: LocalAskSettlement,
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const prompt = {
 			kind: "question",
 			msg: cardQuestion(form.cards[0]!),
 		} as const;
 		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+			const finish = ask?.finish ?? settle;
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
+					onSubmit: finish,
+					onCancel: () => finish(undefined),
 					onTimeout: result => {
+						finish({ ...result, timedOut: true });
 						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1091,16 +1167,17 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						onDeadline: ask?.setDeadline,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 					}),
-				() => settle(undefined),
+				() => finish(undefined),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
-				if (signal?.aborted) {
+				if ((ask ? dialogOptions.signal : signal)?.aborted) {
 					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
@@ -1834,9 +1911,10 @@ export class ExtensionUiController {
 		};
 	}
 
-	disposeSessionSwitchSubscription(): void {
+	disposeSessionBindings(): void {
 		this.#unsubscribeBeforeSessionSwitch?.();
 		this.#unsubscribeBeforeSessionSwitch = undefined;
+		for (const cancel of [...this.#cancelAsks].reverse()) cancel();
 	}
 
 	clearHookWidgets(): void {
@@ -1846,6 +1924,8 @@ export class ExtensionUiController {
 	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
 	#stageSessionSwitchTeardown(): SessionUiTeardown {
 		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
+		// Cancel queued forms first so dismissing the visible one doesn't mount them during the switch.
+		const outgoingAsks = [...this.#cancelAsks].reverse();
 		for (const entry of outgoingListeners) {
 			entry.active = false;
 		}
@@ -1853,6 +1933,7 @@ export class ExtensionUiController {
 		this.ctx.hud.widgets.clear();
 		return {
 			commit: () => {
+				for (const cancel of outgoingAsks) cancel();
 				for (const entry of outgoingListeners) {
 					if (this.#extensionTerminalInputEntries.delete(entry)) {
 						entry.unsubscribe();
@@ -1990,6 +2071,7 @@ export class ExtensionUiController {
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
 		let settled = false;
 		let started = false;
+		let presenting = false;
 		let hide: (() => void) | undefined;
 		let release: (() => void) | undefined;
 
@@ -2004,7 +2086,7 @@ export class ExtensionUiController {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
-			if (started) {
+			if (started && !presenting) {
 				hide?.();
 				handOff();
 			}
@@ -2019,13 +2101,20 @@ export class ExtensionUiController {
 			// Held before `present` so a synchronous settle still releases it.
 			const { kind, msg } = prompt;
 			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
+			presenting = true;
 			try {
 				hide = present(settle);
 			} catch (error) {
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);
-				handOff();
 				reject(error);
+			} finally {
+				presenting = false;
+				// A zero-length countdown can settle while the view is mounting.
+				if (settled) {
+					hide?.();
+					handOff();
+				}
 			}
 		};
 

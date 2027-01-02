@@ -9,8 +9,10 @@ import { batch, type KeyEvent, type Signal, signal, type TextEdit, untrack } fro
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { listKeyId, matchesSelectCancel } from "../../../config/keybindings/matchers";
 import {
+	cardNote,
 	cardQuestion,
 	defaultFormData,
+	formInputText,
 	type HtmlFormData,
 	type HtmlFormResult,
 	type OptionNote,
@@ -235,7 +237,7 @@ export class SwipeDeckModel {
 	paste(text: string): boolean {
 		const line = untrack(this.note);
 		if (!line) return false;
-		const flat = text.replace(/\r?\n/g, " ");
+		const flat = formInputText(text);
 		const { cursor } = line;
 		this.note.set({
 			text: line.text.slice(0, cursor) + flat + line.text.slice(cursor),
@@ -265,15 +267,7 @@ export class SwipeDeckModel {
 			const text = saved.get(index);
 			if (text === undefined) return [];
 			const verdict = verdicts[index] ?? "skip";
-			return [
-				{
-					name: card.name,
-					question: this.questions[index]!,
-					option: this.cardLabel(index, verdict),
-					...(verdict === "skip" ? {} : { value: verdict === "yes" }),
-					text,
-				},
-			];
+			return [cardNote(card, verdict === "skip" ? undefined : verdict === "yes", text)];
 		});
 		return { data: this.data(), ...(notes.length > 0 ? { notes } : {}) };
 	}
