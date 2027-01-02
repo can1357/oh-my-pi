@@ -6,6 +6,12 @@
 //! `messages`. The caller picks the transcripts (project, time window,
 //! subagents); this module reads them in parallel.
 //!
+//! Each transcript is read from its end, one line at a time: queries want the
+//! newest hits, and a call's result follows it, so a call is settled once
+//! reached and a scan stops at its limit. Per file it holds its hits, one
+//! line, and the results whose call it has not reached; one without a call
+//! stays until the scan ends.
+//!
 //! A line is classified from its head before any parse: entries other than
 //! `session` and `message`, and message roles a scan does not need, are never
 //! decoded. Each file is one blocking job on Tokio's pool; the export settles
@@ -14,7 +20,16 @@
 //! keep.
 
 use std::{
-	borrow::Cow, collections::HashMap, fmt, fs, marker::PhantomData, num::NonZero, sync::Arc,
+	borrow::Cow,
+	collections::HashMap,
+	fmt,
+	fs::File,
+	io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+	marker::PhantomData,
+	mem,
+	num::NonZero,
+	ops::ControlFlow,
+	sync::Arc,
 };
 
 use grep_matcher::{Match, Matcher};
@@ -43,6 +58,8 @@ const SNIPPET_CHARS: usize = 100;
 const CUT_MARK: &str = "\n…\n";
 /// Leading bytes of a message line searched for its role before a full parse.
 const ROLE_PROBE_BYTES: usize = 1024;
+/// Bytes read from a transcript at once; a longer line takes larger reads.
+const CHUNK_BYTES: usize = 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // N-API surface
@@ -300,25 +317,51 @@ pub fn transcript_calls<'env>(
 ) -> Result<PromiseRaw<'env, TranscriptCallsResult>> {
 	let TranscriptCallsOptions { files, since, until, filter, flags, limit, signal } = options;
 	let matcher = CallMatcher::new(filter, flags, Window::new(since, until))?;
+	let limit = limit as usize;
 	let ct = task::CancelToken::new(None, signal);
 	task::future(env, "transcript_calls", async move {
 		let (calls, headers) = scan(
 			files,
-			Some(limit as usize),
-			Roles::ALL,
+			Some(limit),
 			ct,
-			move |file, records| {
-				let paired = pair_calls(records);
-				let mut hits = Vec::new();
-				for row in paired.calls.iter().rev() {
-					if hits.len() >= limit as usize {
-						break;
+			move |file, transcript| {
+				let mut hits: Vec<TranscriptCall> = Vec::new();
+				// Hits from here on still wait for the text before them.
+				let mut settled = 0;
+				let mut results = Results::default();
+				transcript.messages_back(Roles::ALL, |message| {
+					let mut texts = Vec::new();
+					let mut from_user = false;
+					for record in message.into_iter().rev() {
+						match record {
+							Record::Text(text) => {
+								from_user = text.role == TextRole::User;
+								texts.push(text.text);
+							},
+							_ if hits.len() >= limit => {},
+							Record::Outcome(outcome) => results.add(outcome),
+							Record::Call(call) => {
+								let outcome = results.take(&call);
+								if matcher.matches(&call, outcome.as_ref()) {
+									hits.push(call_output(file, &call, outcome.as_ref()));
+								}
+							},
+						}
 					}
-					if matcher.matches(row) {
-						hits.push(call_output(file, row, &paired.texts));
+					if !texts.is_empty() {
+						if !from_user && settled < hits.len() {
+							texts.reverse();
+							let text = join(texts, "\n\n");
+							let reasoning = tail(&text, REASONING_CHARS);
+							for hit in &mut hits[settled..] {
+								hit.reasoning = Some(reasoning.to_string());
+							}
+						}
+						settled = hits.len();
 					}
-				}
-				hits
+					continue_if(hits.len() < limit || settled < hits.len())
+				})?;
+				Ok(hits)
 			},
 			|call| call.at,
 		)
@@ -340,6 +383,7 @@ pub fn transcript_grep<'env>(
 		options;
 	let engine = compile(&pattern, flags.as_ref())?;
 	let window = Window::new(since, until);
+	let limit = limit as usize;
 	let wants = |source| sources.contains(&source);
 	let roles = Roles {
 		user:      wants(TranscriptSource::User),
@@ -352,93 +396,95 @@ pub fn transcript_grep<'env>(
 	task::future(env, "transcript_grep", async move {
 		let (hits, headers) = scan(
 			files,
-			Some(limit as usize),
-			roles,
+			Some(limit),
 			ct,
-			move |file, records| {
+			move |file, transcript| {
 				let tool_ok = |tool: &str| {
 					tools
 						.as_ref()
 						.is_none_or(|tools| tools.iter().any(|t| t == tool))
 				};
 				let mut hits = Vec::new();
-				for record in records.iter().rev() {
-					if hits.len() >= limit as usize {
-						break;
+				transcript.messages_back(roles, |message| {
+					for record in message.iter().rev() {
+						if hits.len() >= limit {
+							break;
+						}
+						let hit = match record {
+							Record::Text(text) => {
+								let source = match text.role {
+									TextRole::User => TranscriptSource::User,
+									TextRole::Assistant => TranscriptSource::Assistant,
+									TextRole::Thinking => TranscriptSource::Thinking,
+								};
+								if !sources.contains(&source) || !window.contains(text.at) {
+									continue;
+								}
+								find(&engine, &text.text).map(|found| {
+									grep_hit(
+										file,
+										text.entry.as_deref(),
+										text.at,
+										source,
+										None,
+										None,
+										&text.text,
+										found,
+									)
+								})
+							},
+							Record::Call(call) => {
+								if !sources.contains(&TranscriptSource::Args)
+									|| !window.contains(call.at)
+									|| !tool_ok(&call.tool)
+								{
+									continue;
+								}
+								let Some(args) = call
+									.args
+									.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+								else {
+									continue;
+								};
+								find_in_value(&args, &engine).map(|(text, found)| {
+									grep_hit(
+										file,
+										call.entry.as_deref(),
+										call.at,
+										TranscriptSource::Args,
+										Some(&call.tool),
+										Some(&call.call_id),
+										text,
+										found,
+									)
+								})
+							},
+							Record::Outcome(outcome) => {
+								if !sources.contains(&TranscriptSource::Result)
+									|| !window.contains(outcome.at)
+									|| (tools.is_some() && !outcome.tool.as_deref().is_some_and(tool_ok))
+								{
+									continue;
+								}
+								find(&engine, &outcome.text).map(|found| {
+									grep_hit(
+										file,
+										None,
+										outcome.at,
+										TranscriptSource::Result,
+										outcome.tool.as_deref(),
+										Some(&outcome.call_id),
+										&outcome.text,
+										found,
+									)
+								})
+							},
+						};
+						hits.extend(hit);
 					}
-					let hit = match record {
-						Record::Text(text) => {
-							let source = match text.role {
-								TextRole::User => TranscriptSource::User,
-								TextRole::Assistant => TranscriptSource::Assistant,
-								TextRole::Thinking => TranscriptSource::Thinking,
-							};
-							if !sources.contains(&source) || !window.contains(text.at) {
-								continue;
-							}
-							find(&engine, &text.text).map(|found| {
-								grep_hit(
-									file,
-									text.entry.as_deref(),
-									text.at,
-									source,
-									None,
-									None,
-									&text.text,
-									found,
-								)
-							})
-						},
-						Record::Call(call) => {
-							if !sources.contains(&TranscriptSource::Args)
-								|| !window.contains(call.at)
-								|| !tool_ok(&call.tool)
-							{
-								continue;
-							}
-							let Some(args) = call
-								.args
-								.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-							else {
-								continue;
-							};
-							find_in_value(&args, &engine).map(|(text, found)| {
-								grep_hit(
-									file,
-									call.entry.as_deref(),
-									call.at,
-									TranscriptSource::Args,
-									Some(&call.tool),
-									Some(&call.call_id),
-									text,
-									found,
-								)
-							})
-						},
-						Record::Outcome(outcome) => {
-							if !sources.contains(&TranscriptSource::Result)
-								|| !window.contains(outcome.at)
-								|| (tools.is_some() && !outcome.tool.as_deref().is_some_and(tool_ok))
-							{
-								continue;
-							}
-							find(&engine, &outcome.text).map(|found| {
-								grep_hit(
-									file,
-									None,
-									outcome.at,
-									TranscriptSource::Result,
-									outcome.tool.as_deref(),
-									Some(&outcome.call_id),
-									&outcome.text,
-									found,
-								)
-							})
-						},
-					};
-					hits.extend(hit);
-				}
-				hits
+					continue_if(hits.len() < limit)
+				})?;
+				Ok(hits)
 			},
 			|hit| hit.at,
 		)
@@ -465,32 +511,44 @@ pub fn transcript_stats<'env>(
 		let (stats, headers) = scan(
 			files,
 			None,
-			roles,
 			ct,
-			move |file, records| {
-				let paired = pair_calls(records);
+			move |file, transcript| {
+				let mut results = Results::default();
 				let mut buckets: HashMap<Option<String>, (u32, u32)> = HashMap::new();
-				for row in paired.calls.iter().filter(|row| matcher.matches(row)) {
-					let key = match by {
-						TranscriptStatsKey::Tool => Some(row.call.tool.to_string()),
-						TranscriptStatsKey::Model => row.call.model.as_deref().map(str::to_owned),
-						TranscriptStatsKey::Version => row.call.version.as_deref().map(str::to_owned),
-						TranscriptStatsKey::Day => Timestamp::from_millisecond(row.call.at)
-							.ok()
-							.filter(|_| row.call.at > 0)
-							.map(|at| at.to_zoned(zone.clone()).date().to_string()),
-						TranscriptStatsKey::PerTranscript => None,
-					};
-					let bucket = buckets.entry(key).or_default();
-					bucket.0 += 1;
-					if row.outcome.as_ref().is_some_and(|outcome| outcome.is_error) {
-						bucket.1 += 1;
+				transcript.messages_back(roles, |message| {
+					for record in message.into_iter().rev() {
+						let call = match record {
+							Record::Text(_) => continue,
+							Record::Outcome(outcome) => {
+								results.add(outcome);
+								continue;
+							},
+							Record::Call(call) => call,
+						};
+						let outcome = results.take(&call);
+						if !matcher.matches(&call, outcome.as_ref()) {
+							continue;
+						}
+						let key = match by {
+							TranscriptStatsKey::Tool => Some(call.tool.into_owned()),
+							TranscriptStatsKey::Model => call.model.map(Cow::into_owned),
+							TranscriptStatsKey::Version => call.version.map(Cow::into_owned),
+							TranscriptStatsKey::Day => Timestamp::from_millisecond(call.at)
+								.ok()
+								.filter(|_| call.at > 0)
+								.map(|at| at.to_zoned(zone.clone()).date().to_string()),
+							TranscriptStatsKey::PerTranscript => None,
+						};
+						let bucket = buckets.entry(key).or_default();
+						bucket.0 += 1;
+						bucket.1 += u32::from(outcome.is_some_and(|outcome| outcome.is_error));
 					}
-				}
-				buckets
+					ControlFlow::Continue(())
+				})?;
+				Ok(buckets
 					.into_iter()
 					.map(|(key, (calls, errors))| TranscriptStat { file, key, calls, errors })
-					.collect()
+					.collect())
 			},
 			|_| 0.0,
 		)
@@ -520,17 +578,19 @@ pub fn transcript_messages(
 				|| wants(TranscriptRecordKind::Call),
 			results:   wants(TranscriptRecordKind::Result),
 		};
-		let buf = fs::read(&path).map_err(|err| Error::from_reason(format!("{path}: {err}")))?;
-		ct.heartbeat()?;
-		let transcript = read_transcript(&buf, roles);
-		let mut kept: Vec<TranscriptRecord> = transcript
-			.records
-			.iter()
-			.map(record_output)
-			.filter(|record| wants(record.kind) && window.contains(record.at as i64))
-			.collect();
-		let excess = kept.len().saturating_sub(limit as usize);
-		kept.drain(..excess);
+		let limit = limit as usize;
+		let mut kept = Vec::new();
+		Transcript::open(&path, &ct)?.messages_back(roles, |message| {
+			let wanted = message
+				.iter()
+				.rev()
+				.filter(|record| wants(record.kind()) && window.contains(record.at()))
+				.take(limit - kept.len())
+				.map(record_output);
+			kept.extend(wanted);
+			continue_if(kept.len() < limit)
+		})?;
+		kept.reverse();
 		Ok(kept)
 	}))
 }
@@ -584,14 +644,13 @@ impl Roles {
 async fn scan<H, F, A>(
 	files: Vec<TranscriptFile>,
 	limit: Option<usize>,
-	roles: Roles,
 	ct: task::CancelToken,
 	per_file: F,
 	at: A,
 ) -> Result<(Vec<H>, Vec<TranscriptHeader>)>
 where
 	H: Send + 'static,
-	F: for<'a> Fn(u32, Vec<Record<'a>>) -> Vec<H> + Send + Sync + 'static,
+	F: Fn(u32, &Transcript<'_>) -> Result<Vec<H>> + Send + Sync + 'static,
 	A: Fn(&H) -> f64 + Send,
 {
 	let mut order: Vec<usize> = (0..files.len()).collect();
@@ -614,13 +673,14 @@ where
 			.map(|&index| {
 				let files = Arc::clone(&files);
 				let per_file = Arc::clone(&per_file);
+				let ct = ct.clone();
 				task::spawn_blocking("transcript_scan", move || {
-					read_file(&files[index].path, index, roles, &*per_file)
+					read_file(&files[index].path, index, &ct, &*per_file)
 				})
 			})
 			.collect();
 		for read in reads {
-			let (header, found) = read.await?;
+			let (header, found) = read.await??;
 			headers.extend(header);
 			hits.extend(found);
 		}
@@ -633,24 +693,32 @@ where
 }
 
 /// The header and `per_file`'s hits of transcript `index`; an unreadable file
-/// has neither.
+/// has neither. Fails only when cancelled.
 fn read_file<H>(
 	path: &str,
 	index: usize,
-	roles: Roles,
-	per_file: &impl for<'a> Fn(u32, Vec<Record<'a>>) -> Vec<H>,
-) -> (Option<TranscriptHeader>, Vec<H>) {
-	let Ok(buf) = fs::read(path) else {
-		return (None, Vec::new());
-	};
-	let transcript = read_transcript(&buf, roles);
+	ct: &task::CancelToken,
+	per_file: &impl Fn(u32, &Transcript<'_>) -> Result<Vec<H>>,
+) -> Result<(Option<TranscriptHeader>, Vec<H>)> {
 	let file = clamp_u32(index as u64);
-	let header = transcript.header.map(|(id, cwd)| TranscriptHeader {
-		file,
-		id: id.into_owned(),
-		cwd: cwd.into_owned(),
-	});
-	(header, per_file(file, transcript.records))
+	let read = || {
+		let transcript = Transcript::open(path, ct)?;
+		let header = transcript.header()?;
+		let hits = per_file(file, &transcript)?;
+		Ok((header.map(|(id, cwd)| TranscriptHeader { file, id, cwd }), hits))
+	};
+	read().or_else(|_: Error| {
+		ct.heartbeat()?;
+		Ok((None, Vec::new()))
+	})
+}
+
+const fn continue_if(more: bool) -> ControlFlow<()> {
+	if more {
+		ControlFlow::Continue(())
+	} else {
+		ControlFlow::Break(())
+	}
 }
 
 /// Calls matching a [`TranscriptCallFilter`] within a window.
@@ -679,34 +747,27 @@ impl CallMatcher {
 		})
 	}
 
-	fn matches(&self, row: &CallRow<'_>) -> bool {
-		if !self.window.contains(row.call.at)
+	fn matches(&self, call: &ToolCall<'_>, outcome: Option<&HeldResult>) -> bool {
+		if !self.window.contains(call.at)
 			|| self
 				.tools
 				.as_ref()
-				.is_some_and(|tools| !tools.iter().any(|t| *t == row.call.tool))
+				.is_some_and(|tools| !tools.iter().any(|t| *t == call.tool))
 		{
 			return false;
 		}
 		if let Some(want) = self.error
-			&& row
-				.outcome
-				.as_ref()
-				.is_none_or(|outcome| outcome.is_error != want)
+			&& outcome.is_none_or(|outcome| outcome.is_error != want)
 		{
 			return false;
 		}
 		if let Some(engine) = &self.result
-			&& row
-				.outcome
-				.as_ref()
-				.is_none_or(|outcome| find(engine, &outcome.text).is_none())
+			&& outcome.is_none_or(|outcome| find(engine, &outcome.text).is_none())
 		{
 			return false;
 		}
 		if let Some(engine) = &self.args {
-			let Some(args) = row
-				.call
+			let Some(args) = call
 				.args
 				.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
 			else {
@@ -816,26 +877,56 @@ enum Record<'a> {
 	Outcome(Outcome<'a>),
 }
 
-/// The header and records of one transcript, borrowing its bytes.
+impl Record<'_> {
+	const fn kind(&self) -> TranscriptRecordKind {
+		match self {
+			Self::Text(text) => match text.role {
+				TextRole::User => TranscriptRecordKind::User,
+				TextRole::Assistant => TranscriptRecordKind::Assistant,
+				TextRole::Thinking => TranscriptRecordKind::Thinking,
+			},
+			Self::Call(_) => TranscriptRecordKind::Call,
+			Self::Outcome(_) => TranscriptRecordKind::Result,
+		}
+	}
+
+	const fn at(&self) -> i64 {
+		match self {
+			Self::Text(text) => text.at,
+			Self::Call(call) => call.at,
+			Self::Outcome(outcome) => outcome.at,
+		}
+	}
+}
+
+/// What a call needs of its result.
+struct HeldResult {
+	text:     String,
+	is_error: bool,
+}
+
+/// Results met walking back whose call is still to come, by call id. A result
+/// belongs to the nearest call of its id before it; of several, the last one
+/// counts.
 #[derive(Default)]
-struct Transcript<'a> {
-	/// Session id and working directory.
-	header:  Option<(Cow<'a, str>, Cow<'a, str>)>,
-	records: Vec<Record<'a>>,
-}
+struct Results(HashMap<String, HeldResult>);
 
-/// A call with its result and the index of the newest thinking or reply text
-/// before it.
-struct CallRow<'a> {
-	call:      ToolCall<'a>,
-	reasoning: Option<usize>,
-	outcome:   Option<Outcome<'a>>,
-}
+impl Results {
+	fn add(&mut self, outcome: Outcome<'_>) {
+		self
+			.0
+			.entry(outcome.call_id.into_owned())
+			.or_insert_with(|| HeldResult {
+				text:     outcome.text.into_owned(),
+				is_error: outcome.is_error,
+			});
+	}
 
-/// A transcript's calls, paired with results, and its texts.
-struct PairedCalls<'a> {
-	texts: Vec<Utterance<'a>>,
-	calls: Vec<CallRow<'a>>,
+	/// The result of `call`. Every call must take its own, wanted or not, or an
+	/// older call of the same id would get it.
+	fn take(&mut self, call: &ToolCall<'_>) -> Option<HeldResult> {
+		self.0.remove(call.call_id.as_ref())
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -870,38 +961,127 @@ fn probe_role(line: &[u8]) -> Option<&str> {
 	std::str::from_utf8(&rest[..end]).ok()
 }
 
-/// The header and the records of `roles` among `buf`'s complete lines; an
-/// unparseable line, such as a half-written last one, is skipped.
-fn read_transcript(buf: &[u8], roles: Roles) -> Transcript<'_> {
-	let mut transcript = Transcript::default();
-	for line in buf.split(|&byte| byte == b'\n') {
-		match line_kind(line) {
-			Some(LineKind::Message) => {
-				if probe_role(line).is_some_and(|role| !roles.wants(role)) {
-					continue;
-				}
-				let Ok(text) = std::str::from_utf8(line) else {
-					continue;
-				};
-				let Ok(entry) = serde_json::from_str::<Line<'_>>(text) else {
-					continue;
-				};
-				push_message(entry, roles, &mut transcript.records);
-			},
-			Some(LineKind::Session) if transcript.header.is_none() => {
-				let Ok(text) = std::str::from_utf8(line) else {
-					continue;
-				};
-				if let Ok(Line { id: Str(Some(id)), cwd: Str(Some(cwd)), .. }) =
-					serde_json::from_str(text)
-				{
-					transcript.header = Some((id, cwd));
-				}
-			},
-			_ => {},
+/// An open transcript. Reads fail once `ct` is cancelled.
+struct Transcript<'a> {
+	path: &'a str,
+	file: File,
+	ct:   &'a task::CancelToken,
+}
+
+impl<'a> Transcript<'a> {
+	fn open(path: &'a str, ct: &'a task::CancelToken) -> Result<Self> {
+		let file = File::open(path).map_err(|err| unreadable(path, &err))?;
+		Ok(Self { path, file, ct })
+	}
+
+	/// Session id and working directory, from the first session line.
+	fn header(&self) -> Result<Option<(String, String)>> {
+		let failed = |err| unreadable(self.path, &err);
+		(&self.file).rewind().map_err(failed)?;
+		let mut reader = BufReader::new(&self.file);
+		let mut line = Vec::new();
+		while reader.read_until(b'\n', &mut line).map_err(failed)? > 0 {
+			self.ct.heartbeat()?;
+			if matches!(line_kind(&line), Some(LineKind::Session))
+				&& let Some(Line { id: Str(Some(id)), cwd: Str(Some(cwd)), .. }) = parse_line(&line)
+			{
+				return Ok(Some((id.into_owned(), cwd.into_owned())));
+			}
+			line.clear();
+		}
+		Ok(None)
+	}
+
+	/// Hands `each` the records of every message of `roles`, newest message
+	/// first, until it breaks; within a message they keep their order. An
+	/// unparseable line, such as a half-written last one, is skipped.
+	fn messages_back(
+		&self,
+		roles: Roles,
+		mut each: impl FnMut(Vec<Record<'_>>) -> ControlFlow<()>,
+	) -> Result<()> {
+		let failed = |err| unreadable(self.path, &err);
+		let mut lines = LinesBack::new(&self.file).map_err(failed)?;
+		while let Some(line) = lines.next().map_err(failed)? {
+			self.ct.heartbeat()?;
+			if !matches!(line_kind(line), Some(LineKind::Message))
+				|| probe_role(line).is_some_and(|role| !roles.wants(role))
+			{
+				continue;
+			}
+			let Some(entry) = parse_line(line) else {
+				continue;
+			};
+			let mut records = Vec::new();
+			push_message(entry, roles, &mut records);
+			if !records.is_empty() && each(records).is_break() {
+				break;
+			}
+		}
+		Ok(())
+	}
+}
+
+fn unreadable(path: &str, err: &io::Error) -> Error {
+	Error::from_reason(format!("{path}: {err}"))
+}
+
+fn parse_line(line: &[u8]) -> Option<Line<'_>> {
+	serde_json::from_str(std::str::from_utf8(line).ok()?).ok()
+}
+
+/// The lines a file holds when this is made, last first.
+struct LinesBack<'a> {
+	file:  &'a File,
+	/// File offset of `buf`.
+	start: u64,
+	buf:   Vec<u8>,
+	/// Bytes of `buf` before the lines already returned.
+	end:   usize,
+}
+
+impl<'a> LinesBack<'a> {
+	fn new(mut file: &'a File) -> io::Result<Self> {
+		let start = file.seek(SeekFrom::End(0))?;
+		Ok(Self { file, start, buf: Vec::new(), end: 0 })
+	}
+
+	fn next(&mut self) -> io::Result<Option<&[u8]>> {
+		let mut unsearched = self.end;
+		loop {
+			if let Some(newline) = memchr::memrchr(b'\n', &self.buf[..unsearched]) {
+				let end = mem::replace(&mut self.end, newline);
+				return Ok(Some(&self.buf[newline + 1..end]));
+			}
+			if self.start == 0 {
+				let end = mem::take(&mut self.end);
+				return Ok((end > 0).then(|| &self.buf[..end]));
+			}
+			unsearched = self.read_back()?;
 		}
 	}
-	transcript
+
+	/// Puts the bytes before `buf` in front of its unreturned ones, at least
+	/// doubling those so that a long line is moved a few times only; returns
+	/// how many it read.
+	fn read_back(&mut self) -> io::Result<usize> {
+		let read = usize::try_from(self.start)
+			.unwrap_or(usize::MAX)
+			.min(self.end.max(CHUNK_BYTES));
+		let filled = read + self.end;
+		if self.buf.len() < filled {
+			self.buf.resize(filled, 0);
+		}
+		self.buf.copy_within(..self.end, read);
+		self.buf.truncate(filled);
+		// Gives back what an earlier long line took.
+		self.buf.shrink_to(CHUNK_BYTES * 2);
+		self.start -= read as u64;
+		self.file.seek(SeekFrom::Start(self.start))?;
+		self.file.read_exact(&mut self.buf[..read])?;
+		self.end = filled;
+		Ok(read)
+	}
 }
 
 fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
@@ -986,75 +1166,26 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 	}
 }
 
-/// Pairs calls with their results and links each to the newest thinking or
-/// reply before it; a user message clears that link.
-fn pair_calls(records: Vec<Record<'_>>) -> PairedCalls<'_> {
-	let mut paired = PairedCalls { texts: Vec::new(), calls: Vec::new() };
-	let mut by_id: HashMap<Cow<'_, str>, usize> = HashMap::new();
-	let mut reasoning = None;
-	for record in records {
-		match record {
-			Record::Text(text) => {
-				reasoning = (text.role != TextRole::User).then_some(paired.texts.len());
-				paired.texts.push(text);
-			},
-			Record::Call(call) => {
-				by_id.insert(call.call_id.clone(), paired.calls.len());
-				paired
-					.calls
-					.push(CallRow { call, reasoning, outcome: None });
-			},
-			Record::Outcome(outcome) => {
-				if let Some(&index) = by_id.get(&outcome.call_id) {
-					paired.calls[index].outcome = Some(outcome);
-				}
-			},
-		}
-	}
-	paired
-}
-
-/// The thinking and reply of the message holding text `anchor`, in order.
-fn reasoning_text(texts: &[Utterance<'_>], anchor: usize) -> String {
-	let entry = texts[anchor].entry.as_deref();
-	let mut start = anchor;
-	while start > 0 {
-		let prior = &texts[start - 1];
-		if prior.role == TextRole::User || entry.is_none() || prior.entry.as_deref() != entry {
-			break;
-		}
-		start -= 1;
-	}
-	texts[start..=anchor]
-		.iter()
-		.map(|text| text.text.as_ref())
-		.collect::<Vec<_>>()
-		.join("\n\n")
-}
-
-fn call_output(file: u32, row: &CallRow<'_>, texts: &[Utterance<'_>]) -> TranscriptCall {
-	let mut args = row
-		.call
+/// `call` with its result; its reasoning is filled in once reached.
+fn call_output(file: u32, call: &ToolCall<'_>, outcome: Option<&HeldResult>) -> TranscriptCall {
+	let mut args = call
 		.args
 		.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
 		.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 	cut_strings(&mut args);
-	let outcome = row.outcome.as_ref();
 	TranscriptCall {
 		file,
-		entry: row.call.entry.as_deref().map(str::to_owned),
-		at: row.call.at as f64,
-		call_id: row.call.call_id.to_string(),
-		tool: row.call.tool.to_string(),
+		entry: call.entry.as_deref().map(str::to_owned),
+		at: call.at as f64,
+		call_id: call.call_id.to_string(),
+		tool: call.tool.to_string(),
 		args: args.to_string(),
 		result: outcome.map(|outcome| excerpt(&outcome.text, RESULT_EDGE).into_owned()),
 		result_chars: outcome.map(|outcome| clamp_u32(outcome.text.encode_utf16().count() as u64)),
 		is_error: outcome.map(|outcome| outcome.is_error),
-		reasoning: row
-			.reasoning
-			.map(|anchor| tail(&reasoning_text(texts, anchor), REASONING_CHARS).into_owned()),
-		model: row.call.model.as_deref().map(str::to_owned),
-		version: row.call.version.as_deref().map(str::to_owned),
+		reasoning: None,
+		model: call.model.as_deref().map(str::to_owned),
+		version: call.version.as_deref().map(str::to_owned),
 	}
 }
 
@@ -1063,11 +1194,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Text(text) => TranscriptRecord {
 			entry:    text.entry.as_deref().map(str::to_owned),
 			at:       text.at as f64,
-			kind:     match text.role {
-				TextRole::User => TranscriptRecordKind::User,
-				TextRole::Assistant => TranscriptRecordKind::Assistant,
-				TextRole::Thinking => TranscriptRecordKind::Thinking,
-			},
+			kind:     record.kind(),
 			text:     Some(text.text.to_string()),
 			tool:     None,
 			call_id:  None,
@@ -1077,7 +1204,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Call(call) => TranscriptRecord {
 			entry:    call.entry.as_deref().map(str::to_owned),
 			at:       call.at as f64,
-			kind:     TranscriptRecordKind::Call,
+			kind:     record.kind(),
 			text:     None,
 			tool:     Some(call.tool.to_string()),
 			call_id:  Some(call.call_id.to_string()),
@@ -1091,7 +1218,7 @@ fn record_output(record: &Record<'_>) -> TranscriptRecord {
 		Record::Outcome(outcome) => TranscriptRecord {
 			entry:    None,
 			at:       outcome.at as f64,
-			kind:     TranscriptRecordKind::Result,
+			kind:     record.kind(),
 			text:     Some(outcome.text.to_string()),
 			tool:     outcome.tool.as_deref().map(str::to_owned),
 			call_id:  Some(outcome.call_id.to_string()),
