@@ -292,6 +292,8 @@ class LeakedThinkingProjector {
 			const index = this.#openThinking(earlier);
 			this.#thinkingBlocks.set(earlier, index);
 			this.#pendingThinkingEnds.add(index);
+			// Healed thinking that follows gets its own block.
+			this.#closeThinking();
 		}
 	}
 

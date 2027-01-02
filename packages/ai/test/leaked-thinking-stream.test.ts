@@ -430,6 +430,23 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
+	it("keeps leaked thinking out of a reasoning block still open before a tool call", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
+		const { result } = await run(s =>
+			s
+				.emit("thinking_start", 0)
+				.tool(1, call)
+				.emit("text_delta", 2, "<think>leaked</think>Answer.")
+				.emit("thinking_end", 0, "", { thinkingSignature: "sig-0" })
+				.done(),
+		);
+
+		expect(thinks(result).map(block => [block.thinking, block.thinkingSignature])).toEqual([
+			["", "sig-0"],
+			["leaked", undefined],
+		]);
+	});
+
 	it("streams a reasoning block that ends after later blocks at its source position", async () => {
 		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
 		const { events, result } = await run(s =>
