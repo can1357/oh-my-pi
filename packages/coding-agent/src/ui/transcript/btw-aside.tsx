@@ -10,7 +10,6 @@
  *
  * Terminal look: `omp.btw.aside` (`src/ui/styles/messages/btw-aside.ts`); Tern: `btw-aside.css`.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -59,8 +58,6 @@ export interface SideTurnMeta {
 	readonly handBack?: BtwAsideHandBack;
 	/** True while waiting the brief double-Enter direct-steer window before dispatching the side turn. */
 	readonly staging?: boolean;
-	/** The `btw → main` message queued for this turn, if any. */
-	readonly injected?: AgentMessage;
 	/** True when this turn ran in mid-turn auto-steer (`working`) mode rather than ask-first `/btw` mode. */
 	readonly autoSteer?: boolean;
 }
@@ -325,19 +322,6 @@ export function BtwToAgent(props: {
 			<md key="body" role="omp.btw.aside.answer" {...sideMarkdown(text, props.obfuscator)} />
 		</col>
 	);
-}
-
-/** `btw → main` messages a side card shows, each with whether the transcript has that card or puts it back. */
-const asideCards = new WeakMap<object, () => boolean>();
-
-/** Records that `message` (a queued `btw → main` request) shows in a side card while `shown` holds. */
-export function showInAsideCard(message: object, shown: () => boolean): void {
-	asideCards.set(message, shown);
-}
-
-/** Whether a side card already shows `message`: main's transcript then draws nothing for it. */
-export function shownInAsideCard(message: object): boolean {
-	return asideCards.get(message)?.() ?? false;
 }
 
 /**
