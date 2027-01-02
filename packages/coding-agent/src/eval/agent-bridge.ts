@@ -35,7 +35,7 @@ interface AgentHandleEntry {
 	evictionTimer?: NodeJS.Timeout;
 }
 
-const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
+export const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
 const agentHandles = new WeakMap<AsyncJobManagerApi, Map<string, AgentHandleEntry>>();
 
 function deleteAgentHandleEntry(entries: Map<string, AgentHandleEntry>, id: string, entry: AgentHandleEntry): void {

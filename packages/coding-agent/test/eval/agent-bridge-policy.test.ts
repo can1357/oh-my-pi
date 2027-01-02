@@ -9,7 +9,7 @@ import type {
 	StructuredSubagentOutput,
 } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AsyncJobManager } from "../../src/async";
+import { type AsyncJob, AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import {
@@ -655,6 +655,48 @@ describe("runEvalAgent", () => {
 		}
 	});
 
+	it("reports status when snapshot capture runs after the job row was evicted", async () => {
+		mockAgents();
+		spyRun(options => singleResult(options, { output: "done" }));
+		const captureGate = Promise.withResolvers<void>();
+		// A stalled capture fetch: the registration-time projection stays
+		// "running" and its settle callback runs only after the row is gone,
+		// the way a busy eval worker misses its capture window on main. The
+		// capture then deletes the handle entry, leaving only the evicted
+		// record to answer status/cancel.
+		class DelayedCaptureManager extends AsyncJobManager {
+			captured = false;
+			override getJob(id: string): AsyncJob | undefined {
+				const job = super.getJob(id);
+				if (!job || this.captured) return job;
+				this.captured = true;
+				return { ...job, status: "running", promise: captureGate.promise };
+			}
+		}
+		const manager = new DelayedCaptureManager({ consumedResultEvictionMs: 0 });
+		jobManagers.add(manager);
+		const session: ToolSession = {
+			...makeSession(),
+			asyncJobManager: manager,
+			getAgentId: () => "Main",
+		};
+		const handle = await runEvalAgent({ prompt: "hello" }, { session });
+		await AsyncJobManager.prototype.getJob.call(manager, handle.id)?.promise;
+		manager.consumeJobResults([handle.id]);
+		const deadline = Date.now() + 2_000;
+		while (AsyncJobManager.prototype.getJob.call(manager, handle.id)) {
+			if (Date.now() >= deadline) throw new Error("Timed out waiting for job eviction");
+			await Bun.sleep(2);
+		}
+		captureGate.resolve();
+		await Bun.sleep(10);
+		expect(manager.getEvictedJob(handle.id, { ownerId: "Main" })?.reason).toBe("expired");
+		expect(runEvalStatus({ item: { kind: "agent", id: handle.id } }, { session })).toMatchObject({
+			status: "completed",
+		});
+		expect(runEvalCancel({ item: { kind: "agent", id: handle.id } }, { session })).toEqual({ cancelled: false });
+	});
+
 	it("clears retained agent handles on owning AgentSession reset without affecting other sessions", async () => {
 		mockAgents();
 		spyRun(options => singleResult(options, { output: "done" }));
@@ -976,9 +1018,12 @@ describe("agent() through eval runtimes", () => {
 			});
 			expect(consumedIds).toContain(output.badId);
 			expect(manager.getJob(output.badId)).toBeUndefined();
-			expect(() => runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toThrow(
-				"unknown agent handle",
-			);
+			// The evicted row still answers status with its terminal state, so the
+			// repeated handle.wait() calls above could only throw "boom" from the
+			// failure cached on the handle, not from a fresh result snapshot.
+			expect(runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toMatchObject({
+				status: "failed",
+			});
 		} finally {
 			slowGate.resolve();
 		}
