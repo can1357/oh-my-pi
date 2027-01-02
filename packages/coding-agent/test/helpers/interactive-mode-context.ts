@@ -30,6 +30,8 @@
  * - Display flags (`toolOutputExpanded`, `toolActivity`, `hideThinkingBlock`,
  *   `proseOnlyThinking`, `expandThinkingBlocks`) are signals behind plain
  *   properties ({@link contextDisplay} returns them).
+ * - `presenterHost` supplies the transcript presenter's Spotlight openers (the
+ *   interactive mode's sheet and file picker); none by default.
  *
  * Overrides are partial at every depth. Plain-object overrides merge onto the
  * default (getters preserved), so `session: { isStreaming: true }` keeps the
@@ -53,7 +55,7 @@ import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms"
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import type { MessageFaceEnv } from "../../src/modes/interactive/messages";
-import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
+import { type PresenterHost, TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import {
 	cfgDisplayRequestStatusDelaySeconds,
@@ -91,7 +93,10 @@ export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
 		? { [K in keyof T]?: Deep<T[K]> }
 		: T;
 
-export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
+export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & {
+	viewSession?: Deep<AgentSession>;
+	presenterHost?: Pick<PresenterHost, "openSpotlight" | "openSpotlightGroup">;
+};
 export type SessionOverrides = Deep<AgentSession>;
 export type McpManagerOverrides = Deep<MCPManager>;
 
@@ -265,6 +270,7 @@ const RESOLVED_AHEAD: Record<string, true> = {
 	viewSession: true,
 	sessionManager: true,
 	settings: true,
+	presenterHost: true,
 };
 
 /** Build a controller-ready context; see the module doc for override semantics. */
@@ -534,6 +540,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
+			openSpotlight: overrides.presenterHost?.openSpotlight,
+			openSpotlightGroup: overrides.presenterHost?.openSpotlightGroup,
 			messages: {
 				expanded: () => display.toolOutputExpanded(),
 				activityVisible: () => display.toolActivity() !== "hidden",
