@@ -76,6 +76,8 @@ export class RpcGoalController {
 	#goalToolAddedByMode = false;
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
 	#pendingContinuationTurns = 0;
+	/** Tool activity of the pending continuation turn so far, across every model loop of its run. */
+	#continuationActivity = "";
 	#previousContinuationActivity: string | undefined;
 	/** A continuation turn made no new progress; wait for the host before continuing. */
 	#suppressContinuation = false;
@@ -724,10 +726,16 @@ export class RpcGoalController {
 			}
 			return;
 		}
+		if (event.type === "message_end") {
+			if (this.#pendingContinuationTurns > 0) {
+				this.#continuationActivity += goalContinuationActivity([event.message]);
+			}
+			return;
+		}
 		if (event.type !== "agent_end") return;
 		if (this.#pendingContinuationTurns > 0) {
 			this.#pendingContinuationTurns--;
-			const activity = goalContinuationActivity(event.messages);
+			const activity = this.#continuationActivity;
 			this.#suppressContinuation = activity.length === 0 || activity === this.#previousContinuationActivity;
 			this.#previousContinuationActivity = activity;
 		} else {
@@ -813,6 +821,7 @@ export class RpcGoalController {
 				return;
 			}
 			this.#pendingContinuationTurns++;
+			this.#continuationActivity = "";
 			const unclaim = () => {
 				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
 				// No run follows, so nothing else will end this activity stretch.

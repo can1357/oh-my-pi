@@ -73,7 +73,7 @@ describe("RPC goal command", () => {
 
 	async function start(options: {
 		continuation: boolean;
-		script?: "complete" | "idle" | "slow" | "slow-idle";
+		script?: "complete" | "idle" | "slow" | "slow-idle" | "job-wake";
 		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
@@ -473,6 +473,21 @@ describe("RPC goal command", () => {
 		// A turn nobody prompted re-arms the loop, and one more continuation turn follows.
 		await untilSettled(rpc, "Unprompted turn", () => rpc.promptAndWait("/goaltest-wake"));
 		expect(await continuationCount(rpc)).toBe(2);
+	}, 30_000);
+
+	test("a continuation turn that worked, then only acknowledged its background job, keeps the goal going", async () => {
+		const rpc = await start({ continuation: true, script: "job-wake" });
+		await rpc.promptAndWait("/goaltest-hold-job");
+		{
+			using paused = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+			await rpc.goal("create", { objective: "finish the task" });
+			await withTimeout(paused.promise, 10_000, "Continuation run never paused on the job");
+		}
+		// The job's result wakes the run for one more model loop, and that loop makes no tool call.
+		await untilSettled(rpc, "Job-held continuation run", () => rpc.promptAndWait("/goaltest-release-job"));
+		// The turn's work before the job still counts as progress: a second continuation ran and completed the goal.
+		expect(await continuationCount(rpc)).toBe(2);
+		expect((await rpc.getState()).goal).toBeNull();
 	}, 30_000);
 
 	test("an extension reload detaches the live run and closes its prompt as aborted", async () => {
@@ -1303,20 +1318,28 @@ describe("RpcGoalController continuation gate", () => {
 		expect(admitted).toEqual([C]);
 	});
 
+	/** The messages of a turn that ran one tool. */
+	const toolTurn = [
+		{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a" } }] },
+		{ role: "toolResult", toolName: "read", content: [{ type: "text", text: "x" }], isError: false },
+	].map(message => ({ type: "message_end", message }) as unknown as AgentSessionEvent);
+
+	test("a continuation turn that only repeats the previous one's tool activity stops continuation", async () => {
+		const { admitted, yields } = fakeSession();
+		await yields(agentEnd);
+		await yields(...toolTurn, agentEnd);
+		expect(admitted).toEqual([C, C]);
+		await yields(...toolTurn, agentEnd);
+		expect(admitted).toEqual([C, C]);
+	});
+
 	test("a host abort of a continuation turn that ran a tool admits no further continuation", async () => {
 		const { controller, admitted, yields } = fakeSession();
-		const toolTurnEnd = {
-			type: "agent_end",
-			messages: [
-				{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a" } }] },
-				{ role: "toolResult", toolName: "read", content: [{ type: "text", text: "x" }], isError: false },
-			],
-		} as unknown as AgentSessionEvent;
 		// A yield admits continuation #1; the host aborts that turn after it ran a tool (new activity).
 		await yields(agentEnd);
 		expect(admitted).toEqual([C]);
 		controller.stopForHostAbort();
-		await yields(toolTurnEnd);
+		await yields(...toolTurn, agentEnd);
 		expect(controller.continuationPending).toBe(false);
 		expect(admitted).toEqual([C]);
 	});

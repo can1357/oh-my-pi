@@ -1504,6 +1504,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
+	/** Tool activity of the pending continuation turn so far, across every model loop of its run. */
+	#goalContinuationActivity = "";
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
@@ -3131,6 +3133,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// drop this tick; the next `agent_end` reschedules.
 				if (this.#isShuttingDown || this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 				this.#pendingGoalContinuationTurns++;
+				this.#goalContinuationActivity = "";
 				this.onInputCallback!(
 					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
 				);
@@ -4716,13 +4719,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#updateGoalModeStatus();
 			return;
 		}
+		if (event.type === "message_end") {
+			if (this.#pendingGoalContinuationTurns > 0) {
+				this.#goalContinuationActivity += goalContinuationActivity([event.message]);
+			}
+			return;
+		}
 		if (event.type !== "agent_end") return;
 		if (this.#guidedGoalInterviewActive && event.messages.some(hasAssistantToolCall)) {
 			this.#guidedGoalInterviewActive = false;
 		}
 		if (this.#pendingGoalContinuationTurns > 0) {
 			this.#pendingGoalContinuationTurns--;
-			const activity = goalContinuationActivity(event.messages);
+			const activity = this.#goalContinuationActivity;
 			this.#goalSuppressNextContinuation =
 				activity.length === 0 || activity === this.#previousGoalContinuationActivity;
 			this.#previousGoalContinuationActivity = activity;

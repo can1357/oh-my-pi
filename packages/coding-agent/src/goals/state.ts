@@ -53,14 +53,17 @@ export function goalFromModeData(modeData: Record<string, unknown> | undefined):
 }
 
 /**
- * Digest of a turn's tool calls and results. Two continuation turns with the same
- * (or empty) activity made no progress, so automatic continuation stops.
+ * Digest of the tool calls and results in `messages`, empty when there are none; digests of
+ * consecutive messages concatenate. A continuation turn's activity covers every `message_end`
+ * of its run: the run may span several model loops, and its `agent_end` carries the last
+ * loop's messages alone. Two continuation turns with the same (or empty) activity made no
+ * progress, so automatic continuation stops.
  */
 export function goalContinuationActivity(messages: readonly AgentMessage[]): string {
-	const digests: string[] = [];
+	let activity = "";
 	const record = (value: unknown): void => {
 		const serialized = stableStringifyJson(value);
-		digests.push(`${serialized.length}:${Bun.hash(serialized).toString(16)}`);
+		activity += `${serialized.length}:${Bun.hash(serialized).toString(16)};`;
 	};
 	for (const message of messages) {
 		if (message.role === "assistant") {
@@ -71,5 +74,5 @@ export function goalContinuationActivity(messages: readonly AgentMessage[]): str
 			record(["result", message.toolName, message.content, message.isError === true]);
 		}
 	}
-	return digests.join(":");
+	return activity;
 }

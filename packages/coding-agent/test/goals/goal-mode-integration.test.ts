@@ -4,6 +4,7 @@ import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
@@ -48,6 +49,7 @@ describe("InteractiveMode goal mode integration", () => {
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	let toolSession: ToolSession;
+	let jobs: AsyncJobManager;
 
 	beforeAll(() => {
 		initTheme();
@@ -82,8 +84,11 @@ describe("InteractiveMode goal mode integration", () => {
 		const tools = await createTools(baseToolSession, ["read"]);
 		const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
 		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		jobs = new AsyncJobManager({});
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
+			agentId: "Main",
+			ownedAsyncJobManager: jobs,
 			sessionManager: SessionManager.create(cwd, cwd),
 			settings,
 			modelRegistry,
@@ -519,18 +524,12 @@ describe("InteractiveMode goal mode integration", () => {
 		if (input) mode.finishPendingSubmission(input);
 	});
 
-	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {
-		await initMode();
-		await session.setActiveToolsByName(["todo"]);
-		await startGoal();
-		session.setTodoPhases([
-			{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
-		]);
+	/** Answer each model call in order: a `todo view` tool turn where `isToolTurn` says so, else text only. */
+	function scriptModel(isToolTurn: (call: number) => boolean): void {
 		let providerCall = 0;
-		// Alternate a `todo view` tool turn with a text-only turn.
 		session.agent.streamFn = () => {
 			const index = providerCall++;
-			const toolTurn = index % 2 === 0;
+			const toolTurn = isToolTurn(index);
 			const textTurn = createAssistantMessage("Verification remains complete.");
 			const message: AssistantMessage = toolTurn
 				? {
@@ -546,20 +545,32 @@ describe("InteractiveMode goal mode integration", () => {
 			});
 			return stream;
 		};
-		const runContinuation = async (): Promise<void> => {
-			const waiter = await fireContinuation();
-			vi.useRealTimers();
-			const input = waiter.input();
-			if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
-			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
-			await session.promptCustomMessage({
-				customType: input.customType,
-				content: input.text,
-				display: false,
-				attribution: "agent",
-			});
-			mode.finishPendingSubmission(input);
-		};
+	}
+
+	/** Fire the goal continuation and run its turn until the model loop ends. */
+	async function runContinuation(): Promise<void> {
+		const waiter = await fireContinuation();
+		vi.useRealTimers();
+		const input = waiter.input();
+		if (input?.customType !== "goal-continuation") throw new Error("expected goal continuation");
+		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+		input.dispatched = await session.promptCustomMessage({
+			customType: input.customType,
+			content: input.text,
+			display: false,
+			attribution: "agent",
+		});
+		mode.finishPendingSubmission(input);
+	}
+
+	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {
+		await initMode();
+		await session.setActiveToolsByName(["todo"]);
+		await startGoal();
+		session.setTodoPhases([
+			{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
+		]);
+		scriptModel(call => call % 2 === 0);
 
 		await runContinuation();
 		session.setTodoPhases([
@@ -572,6 +583,26 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(fourth.input()).toBeUndefined();
 		submitInput("cleanup");
 		await fourth.done;
+	});
+
+	// A run that pauses on a background job goes on with one more model loop once the job's result arrives, and its
+	// `agent_end` carries that loop alone. Judging the turn by it left the goal active with nothing driving it.
+	it("keeps going after a continuation turn that worked, then only acknowledged its background job", async () => {
+		await initMode();
+		await session.setActiveToolsByName(["todo"]);
+		await startGoal();
+		scriptModel(call => call === 0);
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "capture", () => job.promise, { ownerId: "Main" });
+
+		await runContinuation();
+		expect(session.isRunActive).toBe(true);
+		job.resolve("captured");
+		await session.waitForRunEnd();
+
+		const next = await fireContinuation();
+		expect(next.input()?.customType).toBe("goal-continuation");
+		await next.done;
 	});
 
 	it("keeps goal and plan modes mutually exclusive, never submitting a blocked startup objective", async () => {
