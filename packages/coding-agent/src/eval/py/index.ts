@@ -11,7 +11,7 @@ import type { BackendProbeOptions } from "../probe";
 import { defaultEvalSessionId } from "../session-id";
 import { executePython, type PythonExecutorOptions } from "./executor";
 import { checkPythonKernelAvailability } from "./kernel";
-import { cfgPythonInterpreter, cfgPythonKernelMode } from "../settings";
+import { cfgPythonInterpreter, cfgPythonKernelIdleTtlMs, cfgPythonKernelMode } from "../settings";
 
 const PYTHON_SESSION_PREFIX = "python:";
 
@@ -29,12 +29,16 @@ export function resolvePythonKernelIdentity(session: ToolSession): {
 	sessionId: string;
 	interpreter: string | undefined;
 	kernelOwnerId: string | undefined;
+	kernelIdleTtlMs: number;
 } {
 	return {
 		cwd: session.cwd,
 		sessionId: namespaceSessionId(session.getEvalSessionId?.() ?? defaultEvalSessionId(session)),
 		interpreter: readInterpreterSetting(session),
 		kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
+		// Same value execute() passes to the executor, so the @tool path carries the
+		// session's idle-TTL setting (0 disables expiry) instead of an absent one.
+		kernelIdleTtlMs: Math.trunc(Number(cfgPythonKernelIdleTtlMs.get(session)) || 0),
 	};
 }
 
@@ -52,6 +56,7 @@ export default {
 
 	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
 		const kernelMode = cfgPythonKernelMode.get(opts.session);
+		const kernelIdleTtlMs = Math.trunc(Number(cfgPythonKernelIdleTtlMs.get(opts.session)) || 0);
 		const identity = resolvePythonKernelIdentity(opts.session);
 		const executorOptions: PythonExecutorOptions = {
 			cwd: identity.cwd,
@@ -60,6 +65,7 @@ export default {
 			signal: opts.signal,
 			sessionId: identity.sessionId,
 			kernelMode,
+			kernelIdleTtlMs,
 			interpreter: identity.interpreter,
 			settings: opts.session.settings,
 			sessionFile: opts.sessionFile,

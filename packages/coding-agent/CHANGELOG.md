@@ -15,9 +15,11 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Fixed idle-expiry races for retained Python kernels: a stale cleanup can no longer delete a newer kernel's idle timer, owner cleanup now sees a kernel whose expiry shutdown is in flight (one shutdown, no restore), and enabling the TTL no longer terminates an in-flight `@tool` call ([#17538](https://github.com/can1357/oh-my-pi/issues/17538), [#22916](https://github.com/can1357/oh-my-pi/pull/22916) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- Opt-in idle expiry for retained Python kernels: `python.kernelIdleTtlMs` shuts down a session kernel after that many idle milliseconds, erasing its state and reporting the loss on the next call; 0 (the default) disables expiry ([#17538](https://github.com/can1357/oh-my-pi/issues/17538), [#22916](https://github.com/can1357/oh-my-pi/pull/22916) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Fixed
 
