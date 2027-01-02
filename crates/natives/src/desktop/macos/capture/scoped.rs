@@ -199,7 +199,7 @@ fn check_window_source(expected: &DesktopWindow) -> CoreResult<(u32, CGRect)> {
 		if number == Some(i64::from(id)) {
 			// SAFETY: Public CoreGraphics key, process-lived.
 			if window_number(d, unsafe { kCGWindowOwnerPID }) != Some(i64::from(owner))
-				|| !shared(d, true)
+				|| !shared(d, || true)
 				|| alpha(d)? == 0.
 				|| Area::of(window_rect(d)?)? != area
 			{

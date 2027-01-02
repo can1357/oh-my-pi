@@ -700,6 +700,13 @@ describe("session secret boundaries", () => {
 			.join("");
 		expect(svcResultText).toContain("persistent shell service");
 
+		// Arguments a tool passes on (a scoring model, an extension) are masked again too.
+		const received = execute.mock.calls[1];
+		expect(received?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(
+			received?.[4]?.toolSecrets?.sanitizeArguments(received[1] as unknown as Record<string, unknown>, "bash"),
+		).toMatchObject({ command: `echo ${ephemeral.placeholder}` });
+
 		// Calls without placeholder substitution must not force-redact output once secrets.enabled is "off".
 		const plainResultText = toolResults[3]?.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -764,10 +771,9 @@ describe("session secret boundaries", () => {
 		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
 
 		// Also verify branchFromBtw() preserves ephemeral grants
-		const leafId = target.sessionManager.getLeafId()!;
-		const sessionId = target.sessionManager.getSessionId();
-		const lastAssistant = [...target.messages].reverse().find(m => m.role === "assistant")!;
-		await target.branchFromBtw("Side question", lastAssistant, leafId, sessionId);
+		await target.branchFromBtw(target.sessionManager.getLeafId()!, [
+			{ question: "Side question", answer: "Side answer", status: "complete", createdAt: 1, updatedAt: 1 },
+		]);
 		expect(target.obfuscator?.getNamedSecrets().some(s => s.id === EPHEMERAL_ATOM.id && s.ephemeral)).toBe(true);
 
 		model.push(() => ({

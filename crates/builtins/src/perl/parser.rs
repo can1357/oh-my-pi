@@ -396,7 +396,7 @@ impl<'s, 'h> Parser<'s, 'h> {
 			Kind::Eof => None,
 			_ => return Err(self.error_at(&token)),
 		};
-		Ok(Program { file: self.file.clone(), package, body: Block { location, stmts }, data })
+		Ok(Program { file: self.file.clone(), package, body: Block { location, stmts, scope: ScopeFacts::default() }, data })
 	}
 
 	fn depth_error(&self) -> ParseError {
@@ -877,7 +877,7 @@ impl<'s, 'h> Parser<'s, 'h> {
 					return Err(error);
 				}
 				p.expect(b"}")?;
-				Ok(Block { location: open.location, stmts })
+				Ok(Block { location: open.location, stmts, scope: ScopeFacts::default() })
 			})).await
 		})).await
 	}

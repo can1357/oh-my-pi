@@ -346,6 +346,7 @@ export async function invokeBrowser(
 					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
 					timeoutMs,
 					context.signal,
+					context.print && (text => context.print?.(`${text}\n`)),
 				);
 				details.value = verdict.pass;
 				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();
@@ -566,6 +567,8 @@ async function installWebKitForOpen(
 ): Promise<string | undefined> {
 	// The relay is the only browser: nothing omp runs itself needs installing (an explicit app throws at resolve).
 	if (isRelayOnly()) return undefined;
+	// `argv` launches the executable in `app`, or is refused when the browser is resolved.
+	if (params.argv?.length) return undefined;
 	const explicit = params.app === "webkit";
 	const pending = await webKitEngineToInstall({
 		settingEnabled: explicit || cfgBrowserWebKit.get(session.settings),

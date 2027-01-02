@@ -598,4 +598,55 @@ describe("automatic soft-compaction summary recovery", () => {
 		expect(branchAfter.slice(0, branchBefore.length)).toEqual(branchBefore);
 		expect(branchAfter.slice(branchBefore.length).some(entry => entry.type === "compaction")).toBe(false);
 	});
+
+	it("falls back to the next candidate when the first returns a blank summary", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const fallback = bundled("openai", "gpt-5");
+		await createSession(
+			current,
+			makeSettings(
+				{
+					...SOFT,
+					"compaction.keepRecentTokens": 50,
+					"compaction.autoContinue": false,
+					"compaction.midTurnEnabled": false,
+					"contextPromotion.enabled": false,
+				},
+				{ smol: fallback },
+			),
+			{ [current.provider]: "anthropic-token", [fallback.provider]: "openai-token" },
+		);
+		// Add enough prior history so the valid summary genuinely reduces context tokens.
+		const priorUser = userMsg(`Summarize this work: ${"details ".repeat(200)}`);
+		const priorAssistant = assistantMsg(`Progress notes: ${"status ".repeat(200)}`);
+		for (const msg of [priorUser, priorAssistant, userMsg("latest question"), assistantMsg("latest answer")]) {
+			session!.agent.appendMessage(msg);
+			session!.sessionManager.appendMessage(msg);
+		}
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current, fallback]);
+		const attemptedModels: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context) => {
+			attemptedModels.push(key(model));
+			if (key(model) === key(current)) {
+				const promptText = JSON.stringify(context.messages);
+				if (promptText.includes("Summarize this work:")) {
+					return assistantMsg("Turn prefix from first candidate.");
+				}
+				return {
+					...assistantMsg(""),
+					content: [{ type: "thinking", thinking: "Internal reasoning only" }],
+				};
+			}
+			return assistantMsg("Fallback candidate preserved the task.");
+		});
+
+		const errorMessage = await triggerAutoCompaction();
+
+		expect(errorMessage).toBeUndefined();
+		expect([...new Set(attemptedModels)]).toEqual([key(current), key(fallback)]);
+		const compactions = session!.sessionManager.getBranch().filter(entry => entry.type === "compaction");
+		expect(compactions).toHaveLength(1);
+		expect(compactions[0]?.summary).toContain("Fallback candidate preserved the task.");
+		expect(compactions[0]?.summary).not.toContain("Turn prefix from first candidate.");
+	});
 });

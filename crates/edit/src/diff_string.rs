@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use omp_ast::block::{EnclosingBoundaryOptions, LineRange, enclosing_block_boundaries};
-use omp_diff::HunkLine;
+use stencil_diff::HunkLine;
 
 use crate::{
 	error::EditError,
@@ -253,7 +253,7 @@ pub struct LineDiff<'a> {
 	new:        &'a str,
 	old_tokens: Vec<&'a str>,
 	new_tokens: Vec<&'a str>,
-	runs:       Vec<omp_diff::Run>,
+	runs:       Vec<stencil_diff::Run>,
 }
 
 impl<'a> LineDiff<'a> {
@@ -266,10 +266,9 @@ impl<'a> LineDiff<'a> {
 	/// Skip a preview whose diff needs more than `max_edits` added or removed
 	/// lines.
 	pub fn within(old: &'a str, new: &'a str, max_edits: usize) -> Option<Self> {
-		let old_tokens = omp_diff::line_tokens_str(old);
-		let new_tokens = omp_diff::line_tokens_str(new);
-		let (old_ids, new_ids) = omp_diff::intern(&old_tokens, &new_tokens);
-		let runs = omp_diff::myers_diff_within(&old_ids, &new_ids, max_edits)?;
+		let old_tokens = stencil_diff::line_tokens(old);
+		let new_tokens = stencil_diff::line_tokens(new);
+		let runs = stencil_diff::diff_line_tokens_bounded(&old_tokens, &new_tokens, max_edits)?;
 		Some(Self { old, new, old_tokens, new_tokens, runs })
 	}
 
@@ -393,7 +392,7 @@ impl<'a> LineDiff<'a> {
 		source: &BlockContextSource<'_>,
 	) -> DiffOutput {
 		let context_lines = context_lines.unwrap_or(3);
-		let hunks = omp_diff::structured_patch_hunk_rows(
+		let hunks = stencil_diff::structured_patch_hunk_rows(
 			Some(u32::try_from(context_lines).unwrap_or(u32::MAX)),
 			&self.old_tokens,
 			&self.new_tokens,
@@ -810,8 +809,21 @@ pub struct DiffHunk {
 	pub old_lines:         Vec<String>,
 	/// Replacement new-file lines.
 	pub new_lines:         Vec<String>,
+	/// Each unchanged row's index in `old_lines` and in `new_lines`.
+	pub context_rows:      Vec<(usize, usize)>,
 	/// Whether the hunk carries an end-of-file marker.
 	pub is_end_of_file:    bool,
+}
+
+impl DiffHunk {
+	fn push_context(&mut self, line: &str) {
+		self.has_context_lines = true;
+		self
+			.context_rows
+			.push((self.old_lines.len(), self.new_lines.len()));
+		self.old_lines.push(line.to_owned());
+		self.new_lines.push(line.to_owned());
+	}
 }
 
 fn is_diff_content_line(line: &str) -> bool {
@@ -1205,23 +1217,11 @@ fn parse_one_hunk(
 			continue;
 		}
 		match line.as_bytes().first().copied() {
-			None => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(String::new());
-				hunk.new_lines.push(String::new());
-			},
-			Some(b' ') => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line[1..].to_owned());
-				hunk.new_lines.push(line[1..].to_owned());
-			},
+			None => hunk.push_context(""),
+			Some(b' ') => hunk.push_context(&line[1..]),
 			Some(b'+') => hunk.new_lines.push(line[1..].to_owned()),
 			Some(b'-') => hunk.old_lines.push(line[1..].to_owned()),
-			_ if !line.starts_with("@@") => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line.to_owned());
-				hunk.new_lines.push(line.to_owned());
-			},
+			_ if !line.starts_with("@@") => hunk.push_context(line),
 			_ if parsed_lines == 0 => {
 				return Err(parse_error(
 					format!(

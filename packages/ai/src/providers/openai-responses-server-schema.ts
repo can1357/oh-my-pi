@@ -390,7 +390,7 @@ export const openaiResponsesRequestSchema = type({
 	"include?": "string[] | null",
 	"prompt?": "unknown",
 	"safety_identifier?": "unknown",
-	"text?": "unknown",
+	"text?": type({ "format?": "unknown" }).or("null"),
 	"top_logprobs?": "unknown",
 	"truncation?": "unknown",
 });

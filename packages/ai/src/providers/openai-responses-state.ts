@@ -65,10 +65,7 @@ export function storesResponsesServerSide(
 
 /** Forget server-side append baselines while preserving the chain's failure history. */
 export function resetOpenAIResponsesChainState(state: OpenAIResponsesChainState): void {
-	state.canAppend = false;
-	state.lastParams = undefined;
-	state.lastResponseId = undefined;
-	state.lastResponseItems = undefined;
+	state.baseline = undefined;
 	state.lastPromptCacheBreakpointPolicy = undefined;
 }
 

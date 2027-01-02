@@ -15,6 +15,7 @@ import {
 	FileChangeType,
 	type LinterClient,
 	type LspClient,
+	type OpenFile,
 	type ServerConfig,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { EquivalentUriMap, fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
@@ -76,8 +77,19 @@ function publishDiagnostics(client: LspClient, uri: string, diagnostics: Diagnos
 	client.diagnosticsVersion += 1;
 }
 
-function openFile(client: LspClient, uri: string): void {
-	client.openFiles.set(uri, { version: 1, languageId: "typescript", lastUsedAt: Date.now() });
+function openFile(client: LspClient, uri: string): OpenFile {
+	const document = { version: 1, languageId: "typescript", lastUsedAt: Date.now() };
+	client.openFiles.set(uri, document);
+	return document;
+}
+
+function syncTestDocument(client: LspClient, filePath: string, { bump = false } = {}): lspClient.SyncedDocument {
+	const uri = fileToUri(filePath);
+	const open = bump ? client.openFiles.get(uri) : undefined;
+	if (bump) client.diagnostics.delete(uri);
+	if (open) open.version += 1;
+	const document = open ?? openFile(client, uri);
+	return { client, uri, document, version: document.version };
 }
 
 /**
@@ -137,13 +149,9 @@ function mockLspServer(cwd: string, onSave: (client: LspClient, uri: string) => 
 	const client = createClient(cwd, TEST_SERVER);
 	mockServers([["test-lsp", TEST_SERVER]]);
 	vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
-	vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, filePath) => {
-		const uri = fileToUri(filePath);
-		const open = mockClient.openFiles.get(uri);
-		if (bump) mockClient.diagnostics.delete(uri);
-		if (bump && open) open.version += 1;
-		else openFile(mockClient, uri);
-	});
+	vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, filePath) =>
+		syncTestDocument(mockClient, filePath, { bump }),
+	);
 	vi.spyOn(lspClient, "notifySaved").mockImplementation(async (mockClient, filePath) => {
 		onSave(mockClient, fileToUri(filePath));
 	});
@@ -211,7 +219,7 @@ describe("LSP diagnostics freshness", () => {
 			.spyOn(lspClient, "getOrCreateClient")
 			.mockRejectedValue(new Error("format-only writes must not cold-start an LSP server"));
 		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(undefined);
-		const sync = vi.spyOn(lspClient, "syncContent").mockResolvedValue();
+		const sync = vi.spyOn(lspClient, "syncContent");
 		const notifySaved = vi.spyOn(lspClient, "notifySaved").mockResolvedValue();
 		const result = await writethroughOf(true, false)(file("formatted.ts"), UNFORMATTED);
 		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
@@ -241,6 +249,9 @@ describe("LSP diagnostics freshness", () => {
 		unsupportedClient.serverCapabilities = {};
 		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async config =>
 			config.command === "capable" ? failedClient : unsupportedClient,
+		);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) =>
+			syncTestDocument(client, filePath),
 		);
 		const sendRequest = vi.spyOn(lspClient, "sendRequest").mockRejectedValue(new Error("formatter crashed"));
 		const failed = await formatContent(file("failed.ts"), UNFORMATTED, cwd, [
@@ -275,6 +286,9 @@ describe("LSP diagnostics freshness", () => {
 		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async config =>
 			config.command === "efm-prettier" ? formatter : tsserver,
 		);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) =>
+			syncTestDocument(client, filePath),
+		);
 		const sendRequest = vi.spyOn(lspClient, "sendRequest").mockImplementation((async (client: LspClient) => {
 			const newText = client === formatter ? "const a = 'x'\n" : 'const a = "x";\n';
 			return [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText }];
@@ -308,7 +322,9 @@ describe("LSP diagnostics freshness", () => {
 			const getActiveOrPending = vi
 				.spyOn(lspClient, "getActiveOrPendingClient")
 				.mockImplementation(async () => starting.promise);
-			const sync = vi.spyOn(lspClient, "syncContent").mockResolvedValue();
+			const sync = vi
+				.spyOn(lspClient, "syncContent")
+				.mockImplementation(async (client, filePath) => syncTestDocument(client, filePath));
 			const notifySaved = vi.spyOn(lspClient, "notifySaved").mockResolvedValue();
 
 			const writing = writethroughOf(true, false)(filePath, UNFORMATTED);
@@ -350,8 +366,8 @@ describe("LSP diagnostics freshness", () => {
 			initStarted = true;
 			return init.promise;
 		});
-		vi.spyOn(lspClient, "syncContent").mockImplementation(async mockClient =>
-			openFile(mockClient, fileToUri(filePath)),
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) =>
+			syncTestDocument(client, filePath),
 		);
 		vi.spyOn(lspClient, "notifySaved").mockImplementation(async mockClient => {
 			publishDiagnostics(mockClient, fileToUri(filePath), [], 1);
@@ -392,7 +408,7 @@ describe("LSP diagnostics freshness", () => {
 		});
 		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) => {
 			events.push(`sync:${path.basename(filePath)}`);
-			openFile(client, fileToUri(filePath));
+			return syncTestDocument(client, filePath);
 		});
 
 		const writethrough = writethroughOf(false, true);

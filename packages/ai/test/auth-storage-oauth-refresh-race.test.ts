@@ -11,6 +11,7 @@ import {
 	SqliteAuthCredentialStore,
 	type StoredOAuthRefreshOptions,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { removeWithRetries } from "../../utils/src/temp";
 import { withEnv } from "./helpers";
@@ -211,6 +212,77 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(rows).toMatchObject([{ refresh: "refresh-a-rotated" }, { refresh: "refresh-b-rotated" }]);
 	});
 
+	/** Run `request` while another process holds the database's write lock. */
+	async function whileLocked<T>(request: () => Promise<T>): Promise<T> {
+		const writer = new Database(dbPath);
+		writer.run("BEGIN IMMEDIATE");
+		try {
+			return await request();
+		} finally {
+			writer.run("ROLLBACK");
+			writer.close();
+		}
+	}
+
+	test("serves a stored fresh token while another process holds the write lock", async () => {
+		registerProvider(rejectGrant);
+		const [id] = await seed(fresh("access-0", "refresh-0"));
+
+		expect(await whileLocked(() => authStorage.keys.get(PROVIDER, "locked"))).toBe("access-0");
+		expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-0");
+		expect(store.listCredentialBlocks([id!])).toEqual([]);
+	});
+
+	test("a refresh stopped by a locked store is retryable and does not block the account", async () => {
+		const provider = registerSingleUseProvider();
+		await seed(expired("access-0", "refresh-0"));
+		const blocked = vi.spyOn(store, "upsertCredentialBlock");
+
+		const error = await whileLocked(() =>
+			authStorage.keys.getWithCredential(PROVIDER, "locked").catch((caught: unknown) => caught),
+		);
+		expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
+		expect(provider.exchanges()).toBe(0);
+		expect(blocked).not.toHaveBeenCalled();
+		expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-1");
+	});
+
+	test("serves the token in hand when a locked store stops the save", async () => {
+		registerProvider(rejectGrant);
+		const [id] = await seed(fresh("access-0", "refresh-0"));
+		const save = vi.spyOn(store, "tryUpdateAuthCredentialIfMatches").mockImplementation(() => {
+			throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+		});
+
+		expect(await authStorage.keys.get(PROVIDER, "locked")).toBe("access-0");
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(store.listCredentialBlocks([id!])).toEqual([]);
+	});
+
+	// These providers take the expiry from the token itself, so a stale stored one is corrected without an exchange.
+	test.each(["perplexity", "muse-code"])(
+		"serves a valid %s token whose expiry fix a locked store stops",
+		async provider => {
+			const claims = Buffer.from(JSON.stringify({ exp: Math.floor((Date.now() + 2 * HOUR) / 1000) }));
+			const access = `header.${claims.toString("base64url")}.signature`;
+			const [id] = await seedAs(provider, expired(access, "refresh-0"));
+
+			const served = await whileLocked(() => authStorage.keys.getWithCredential(provider, "locked"));
+			expect(served).toMatchObject({ apiKey: access, credentialId: id });
+			expect(store.listCredentialBlocks([id!])).toEqual([]);
+		},
+	);
+
+	test("a provider failure during refresh still blocks the account", async () => {
+		registerProvider(async () => {
+			throw new Error("HTTP 503 service unavailable");
+		});
+		const [id] = await seed(expired("access-0", "refresh-0"));
+
+		await settle(authStorage.keys.get(PROVIDER, "outage"));
+		expect(store.listCredentialBlocks([id!]).map(block => block.blockScope)).toEqual(["oauth-refresh-failure"]);
+	});
+
 	test("preflight retries a peer-rotated credential instead of stranding it", async () => {
 		// Without durable leases the definitive failure reaches the preflight catch itself
 		// instead of being absorbed by the lease-wrapped refresh.
@@ -343,6 +415,19 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe("access-a");
 		expect(await authStorage.limits.invalidateMatching(PROVIDER, "access-a", { sessionId })).toBe(true);
 		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe("access-b");
+	});
+
+	test("keeps the request on its account when an earlier login turns out to be revoked", async () => {
+		registerProvider(rejectGrant);
+		const [, pinned] = await seed(
+			expired("access-revoked", "refresh-revoked"),
+			fresh("access-pinned", "refresh-pinned"),
+			fresh("access-other", "refresh-other"),
+		);
+		authStorage.sessions.pin(PROVIDER, "session-revoked-sibling", pinned!);
+
+		expect(await authStorage.keys.get(PROVIDER, "session-revoked-sibling")).toBe("access-pinned");
+		expect(events).toHaveLength(1);
 	});
 
 	test("persists a refreshed token by id when a concurrent disable shifts indices", async () => {

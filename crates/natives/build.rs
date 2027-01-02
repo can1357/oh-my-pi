@@ -6,10 +6,17 @@ use std::{
 };
 
 fn main() {
+	// wasm builds have no host helper binaries.
+	let is_wasm = env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("wasm");
+	if is_wasm {
+		ensure_emnapi_link_dir();
+	}
+	// `napi-build` supports wasm/emnapi (it emits the wasm linking setup).
 	napi_build::setup();
-	build_syntax_set();
-	build_oauth_callback_helper();
-	name_cursor_art_files();
+	if !is_wasm {
+		build_oauth_callback_helper();
+		name_cursor_art_files();
+	}
 	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
 		// Bind references to the addon's own exports (src/bundled_libc.rs, the
 		// wasm C API) within it. Bazel builds hide those exports instead
@@ -67,8 +74,49 @@ fn main() {
 	}
 }
 
-#[path = "src/syntaxes/builder.rs"]
-mod syntax_set_builder;
+/// Locates the emnapi WASI archive when `EMNAPI_LINK_DIR` was not passed by the
+/// caller (the napi-rs CLI normally sets it). The root and package-local
+/// `node_modules/emnapi` installs are probed before `napi_build::setup()` reads
+/// the variable.
+fn ensure_emnapi_link_dir() {
+	if env::var_os("EMNAPI_LINK_DIR").is_some() {
+		return;
+	}
+	let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+	let target = env::var("TARGET").expect("TARGET should be set");
+	let archive = if target.ends_with("-threads") {
+		"libemnapi-napi-rs-mt.a"
+	} else {
+		"libemnapi-basic-napi-rs.a"
+	};
+	let mut candidates = Vec::with_capacity(4);
+	for node_modules in ["../../node_modules", "../../packages/natives/node_modules"] {
+		candidates.push(
+			manifest
+				.join(node_modules)
+				.join("emnapi")
+				.join("lib")
+				.join(&target),
+		);
+		if target != "wasm32-wasip1" {
+			candidates.push(
+				manifest
+					.join(node_modules)
+					.join("emnapi")
+					.join("lib")
+					.join("wasm32-wasip1"),
+			);
+		}
+	}
+	for candidate in candidates {
+		if candidate.join(archive).is_file() {
+			// SAFETY: build scripts run single-threaded before napi_build reads
+			// the variable synchronously.
+			unsafe { env::set_var("EMNAPI_LINK_DIR", &candidate) };
+			return;
+		}
+	}
+}
 
 /// The generated agent cursor files `desktop::cursor::art`'s tests compare with
 /// the renderer.
@@ -94,15 +142,6 @@ fn name_cursor_art_files() {
 		println!("cargo:rerun-if-changed={}", path.display());
 		println!("cargo:rustc-env={var}={}", path.display());
 	}
-}
-
-fn build_syntax_set() {
-	println!("cargo:rerun-if-changed=src/syntaxes");
-	let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"))
-		.join("syntaxes.packdump");
-	syntect::dumps::dump_to_uncompressed_file(&syntax_set_builder::build_syntax_set(), &output)
-		.unwrap_or_else(|error| panic!("failed to write {}: {error}", output.display()));
-	println!("cargo:rustc-env=OMP_SYNTAX_SET={}", output.display());
 }
 
 /// Builds the Apple Foundation Models bridge dylib through
