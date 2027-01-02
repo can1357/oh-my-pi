@@ -410,6 +410,9 @@ export type QueuedMessageQueue = "steering" | "followUp";
 
 export type CacheWarmingMode = "off" | "streaming" | "idle";
 
+/** Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it. */
+export type SleepPreventionMode = "off" | "idle" | "display" | "system";
+
 /** `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches. */
 export type MessageUpdates = "full" | "delta";
 
@@ -558,12 +561,14 @@ export interface AdvisorModel {
 	id: string;
 }
 
-/** One configured advisor: its name, runtime status, and resolved model. */
+/** One configured advisor: its name, runtime status, resolved model, and whether it is reviewing. */
 export interface AdvisorInfo {
 	name: string;
 	status: AdvisorStatus;
 	/** The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached. */
 	model?: AdvisorModel;
+	/** A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change. */
+	reviewing?: boolean;
 }
 
 /** Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own. */
@@ -602,6 +607,8 @@ export interface SessionState {
 	computerActive?: boolean;
 	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
 	dictationAvailable?: boolean;
+	/** Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it. */
+	sleepPrevention?: SleepPreventionMode;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -635,6 +642,8 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */
 	loop?: LoopState | null;
+	/** The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end. */
+	paused?: boolean;
 }
 
 export interface PublishedShellJob {
@@ -868,6 +877,39 @@ export interface SessionStats {
 	contextUsage?: ContextUsage;
 }
 
+export type ForgeItemFilter = "open" | "all";
+
+/** `pr` on GitHub, `mr` on GitLab, `issue` on both. */
+export type ForgeItemKind = "pr" | "mr" | "issue";
+
+export type ForgeItemState = "open" | "closed" | "merged";
+
+export type Forge = "github" | "gitlab";
+
+/** One issue, pull request or merge request. */
+export interface ForgeItem {
+	kind: ForgeItemKind;
+	number: number;
+	title: string;
+	state: ForgeItemState;
+	isDraft: boolean;
+	/** ISO 8601 time of the last update. */
+	updatedAt: string;
+	/** Web page of the item. */
+	url: string;
+	/** Login of the author; absent when the forge names none. */
+	author?: string;
+}
+
+/** Issues and pull (or merge) requests of the session's repository. */
+export interface ForgeItemList {
+	forge: Forge;
+	/** `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take. */
+	repo: string;
+	/** Newest update first. */
+	items: ForgeItem[];
+}
+
 export type ContextCategory = "system-prompt" | "instruction-files" | "skills" | "built-in-tools" | "custom-tools" | "user-messages" | "assistant-messages" | "assistant-thinking" | "tool-calls" | "tool-output";
 
 export interface ContextCategoryUsage {
@@ -888,6 +930,18 @@ export interface ContextCategoryBreakdown {
 	categories: ContextCategoryUsage[];
 	/** The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover. */
 	thresholdTokens?: number;
+}
+
+/** A file in the session's `local://` folder. */
+export interface LocalFile {
+	/** Path inside the session's `local://` folder, separated by `/`. */
+	name: string;
+	/** Its `local://` address, encoded for `resolve_local_file`. */
+	url: string;
+	/** Bytes. */
+	size: number;
+	/** Last change, in epoch milliseconds. */
+	mtimeMs: number;
 }
 
 export interface MessagesPage {
@@ -920,6 +974,10 @@ export interface AvailableSlashCommand {
 export interface SessionEntries {
 	entries: Record<string, unknown>[];
 	leafId: string | null;
+	/** Older entries remain before this page; set only on paged reads. */
+	hasMore?: boolean;
+	/** The page's only entry was too large for one response, so its content was cut. */
+	truncated?: boolean;
 }
 
 /** Raw session tree roots. */
@@ -1232,6 +1290,14 @@ export interface AdvisorYieldedEvent {
 	type: "advisor_yielded";
 }
 
+/** An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped. */
+export interface AdvisorReviewingChangedEvent {
+	type: "advisor_reviewing_changed";
+	/** The advisor's name, as listed in the session state's `advisors`. */
+	name: string;
+	reviewing: boolean;
+}
+
 /** The primary loop is parked at a turn boundary until its advisors catch up on review. */
 export interface AdvisorCatchupStartEvent {
 	type: "advisor_catchup_start";
@@ -1306,7 +1372,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -1500,6 +1566,12 @@ export interface CommandOutputEvent {
 export interface LoopUpdatedEvent {
 	type: "loop_updated";
 	loop: LoopState | null;
+}
+
+/** The user pause went on or off; the new value of `paused` in the session state. */
+export interface PausedChangedEvent {
+	type: "paused_changed";
+	paused: boolean;
 }
 
 /** A builtin slash command changed the session title. */
@@ -1836,7 +1908,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | PausedChangedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1915,6 +1987,14 @@ export interface SetSlowModeResult {
 	enabled: boolean;
 }
 
+export interface SetPausedParams {
+	paused: boolean;
+}
+
+export interface SetPausedResult {
+	paused: boolean;
+}
+
 export interface GoalParams {
 	op: GoalOp;
 	objective?: string;
@@ -1935,6 +2015,8 @@ export interface GetAvailableCommandsResult {
 
 export interface GetEntriesParams {
 	since?: string;
+	before?: string;
+	limit?: number;
 }
 
 export interface SetTodosParams {
@@ -2095,6 +2177,14 @@ export interface SetCacheWarmingResult {
 	mode: CacheWarmingMode;
 }
 
+export interface SetSleepPreventionParams {
+	mode: SleepPreventionMode;
+}
+
+export interface SetSleepPreventionResult {
+	mode: SleepPreventionMode;
+}
+
 export interface SetAutoRetryParams {
 	enabled: boolean;
 }
@@ -2104,6 +2194,15 @@ export interface BashParams {
 	excludeFromContext?: boolean;
 }
 
+export interface GetForgeItemsParams {
+	/** Search text in the forge's own syntax; blank lists without searching. */
+	query?: string;
+	/** Default `open`. */
+	state?: ForgeItemFilter;
+	/** Most items of each kind, 1 to 1000; default 50. */
+	limit?: number;
+}
+
 export interface GetSessionLeaseParams {
 	sessionIds: string[];
 }
@@ -2111,6 +2210,19 @@ export interface GetSessionLeaseParams {
 export interface GetSessionLeaseResult {
 	held: string[];
 	unknown: string[];
+}
+
+export interface GetLocalFilesResult {
+	files: LocalFile[];
+}
+
+export interface ResolveLocalFileParams {
+	/** A `local://` address, or a file name as the user typed it. */
+	target: string;
+}
+
+export interface ResolveLocalFileResult {
+	path: string;
 }
 
 export interface ExportHtmlParams {
@@ -2263,6 +2375,7 @@ export interface RpcWireCommands {
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
+	set_paused: { params: SetPausedParams; result: SetPausedResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };
@@ -2296,13 +2409,17 @@ export interface RpcWireCommands {
 	compact: { params: CompactParams; result: CompactionResult };
 	set_auto_compaction: { params: SetAutoCompactionParams; result: undefined };
 	set_cache_warming: { params: SetCacheWarmingParams; result: SetCacheWarmingResult };
+	set_sleep_prevention: { params: SetSleepPreventionParams; result: SetSleepPreventionResult };
 	set_auto_retry: { params: SetAutoRetryParams; result: undefined };
 	abort_retry: { params: undefined; result: undefined };
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
 	get_context_breakdown: { params: undefined; result: ContextCategoryBreakdown };
+	get_forge_items: { params: GetForgeItemsParams; result: ForgeItemList };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
+	get_local_files: { params: undefined; result: GetLocalFilesResult };
+	resolve_local_file: { params: ResolveLocalFileParams; result: ResolveLocalFileResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };
 	branch: { params: BranchParams; result: BranchResult };

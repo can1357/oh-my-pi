@@ -377,9 +377,14 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 								hadOutput: firstTokenTime !== undefined,
 							});
 							const error = new AIError.ValidationError(trailerError.formatted);
-							if (
+							const trailerCode = trailerError.code.toLowerCase();
+							if (trailerCode === "unavailable") {
+								// Connect's `unavailable` is the trailer counterpart to HTTP 503;
+								// replay safety is enforced downstream in turn recovery.
+								AIError.attach(error, AIError.create(AIError.Flag.Transient));
+							} else if (
 								firstTokenTime === undefined &&
-								trailerError.code.toLowerCase() === "invalid_argument" &&
+								trailerCode === "invalid_argument" &&
 								/\binternal error\b/i.test(trailerError.message)
 							) {
 								// The full protobuf also contains the system prompt and tool
