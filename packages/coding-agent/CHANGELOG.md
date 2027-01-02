@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A multi-file magic edit now keeps successful diffs when another file times out during a provider retry ([#25042](https://github.com/can1357/oh-my-pi/pull/25042) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents

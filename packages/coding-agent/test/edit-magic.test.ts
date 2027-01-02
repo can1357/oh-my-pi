@@ -18,6 +18,7 @@ import { EditTool, magicEditSchema } from "@oh-my-pi/pi-coding-agent/edit";
 import { applyDescribedChange, parseMagicInput } from "@oh-my-pi/pi-coding-agent/edit/magic";
 import { applyReplace, readBufferLines } from "@oh-my-pi/pi-coding-agent/edit/magic-tools";
 import { fileViews } from "@oh-my-pi/pi-coding-agent/edit/magic-view";
+import { CostCapError, type CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -456,12 +457,17 @@ describe("edit tool in magic mode", () => {
 	/** A session in `magic` mode whose apply model answers each completion turn through `respond`. */
 	function magicTool(
 		cwd: string,
-		respond: (messages: Message[], model: Model<Api>, options?: SimpleStreamOptions) => AssistantMessage,
+		respond: (
+			messages: Message[],
+			model: Model<Api>,
+			options?: SimpleStreamOptions,
+		) => AssistantMessage | Promise<AssistantMessage>,
 		options: {
 			settings?: Record<string, string>;
 			roles?: Record<string, string>;
 			models?: Model<Api>[];
 			sessionManager?: SessionManager;
+			costGate?: CostGateApi;
 		} = {},
 	) {
 		const settings = Settings.isolated({ "edit.mode": "magic", ...options.settings });
@@ -469,6 +475,7 @@ describe("edit tool in magic mode", () => {
 		for (const role in roles) settings.setModelRole(role, roles[role]);
 		const session = makeSession(cwd, settings, {
 			sessionManager: options.sessionManager,
+			costGate: options.costGate,
 			modelRegistry: {
 				getAvailable: () => options.models ?? [APPLY_MODEL],
 				getApiKey: async () => "test-key",
@@ -662,6 +669,103 @@ describe("edit tool in magic mode", () => {
 		expect(journaled.map(entry => entry.usage.cost.total)).toEqual([0.25, 0.15]);
 		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
 		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.4, 10);
+	});
+
+	/** Mirrors APPLY_TIMEOUT_MS in edit/magic.ts: the budget whose deadline these tests fire by hand. */
+	const APPLY_TIMEOUT_MS = 120_000;
+
+	/** A retryable provider failure: the apply turn waits to retry instead of surfacing it. */
+	const unavailable = (): AssistantMessage => ({
+		...createAssistantMessage(""),
+		stopReason: "error",
+		errorStatus: 503,
+		errorMessage: "503 Service Unavailable",
+	});
+
+	/** Hand the apply deadline to the test instead of the wall clock. */
+	function applyDeadline() {
+		const deadline = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+			ms === APPLY_TIMEOUT_MS ? deadline.signal : realTimeout(ms),
+		);
+		return {
+			signal: deadline.signal,
+			fire: () => deadline.abort(new DOMException("timed out", "TimeoutError")),
+		};
+	}
+
+	/** Resolves once `file` no longer holds `before`: that section's commit is on disk. */
+	async function committed(file: string, before: string): Promise<void> {
+		while ((await Bun.file(file).text()) === before) await Bun.sleep(1);
+	}
+
+	it("keeps the applied diff when a sibling file's retry wait hits the apply deadline", async () => {
+		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": "export const limit = 1;\n" });
+		const deadline = applyDeadline();
+		const { tool } = magicTool(cwd, async messages => {
+			if (textOf(messages[0]!.content).includes("first.ts"))
+				return messages.length === 1 ? toolMsg([replace("return sum;", "return sum + 1;")]) : DONE;
+			// The sibling has committed; the deadline then lands while this file waits to retry.
+			await committed(path.join(cwd, "first.ts"), SOURCE);
+			setTimeout(deadline.fire, 0);
+			return unavailable();
+		});
+		const result = await tool.execute("call", {
+			input: "# first.ts\n- Make total return sum + 1.\n# second.ts\n- Set limit to 2.",
+		});
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.diff).toContain("return sum + 1;");
+		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE.replace("return sum;", "return sum + 1;"));
+		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 1;\n");
+		expect(result.details?.perFileResults?.find(file => file.path === "second.ts")?.errorText).toContain("timed out");
+	});
+
+	it("rejects with the caller's reason when the caller cancels during a retry wait", async () => {
+		const cwd = await dirWith({ "sample.ts": SOURCE });
+		const caller = new AbortController();
+		const cancelled = new Error("the caller cancelled the edit");
+		const { tool } = magicTool(cwd, () => {
+			setTimeout(() => caller.abort(cancelled), 0);
+			return unavailable();
+		});
+		const error = await rejectionOf(
+			tool.execute("call", { input: "# sample.ts\n- Make total return sum + 1." }, caller.signal),
+		);
+		expect(error).toBe(cancelled);
+		expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(SOURCE);
+	});
+
+	it("propagates a cost-cap refusal raised after the apply deadline instead of reporting a timeout", async () => {
+		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": "export const limit = 1;\n" });
+		const deadline = applyDeadline();
+		const { tool } = magicTool(
+			cwd,
+			async messages => {
+				if (textOf(messages[0]!.content).includes("first.ts"))
+					return messages.length === 1 ? toolMsg([replace("return sum;", "return sum + 1;")]) : DONE;
+				// The sibling has committed and the deadline has fired; this file's next turn meets the cap.
+				await committed(path.join(cwd, "first.ts"), SOURCE);
+				deadline.fire();
+				return toolMsg([{ name: "read", arguments: { start_line: 1, end_line: 1 } }]);
+			},
+			{
+				costGate: {
+					admit: () => {
+						if (deadline.signal.aborted)
+							throw new CostCapError({ spent: 12, cap: 10, message: "Session cost cap reached" });
+					},
+					record: () => {},
+				} as unknown as CostGateApi,
+			},
+		);
+		const error = await rejectionOf(
+			tool.execute("call", {
+				input: "# first.ts\n- Make total return sum + 1.\n# second.ts\n- Set limit to 2.",
+			}),
+		);
+		expect(error).toBeInstanceOf(CostCapError);
+		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 1;\n");
 	});
 });
 
