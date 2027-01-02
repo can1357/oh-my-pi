@@ -479,6 +479,28 @@ describe("experimental context management", () => {
 		);
 	});
 
+	it("honors new_context when notes rollover is off and no compaction method is configured", async () => {
+		let calls = 0;
+		const { session, manager } = setup({
+			overrides: {
+				"compaction.notesRollover": false,
+				"compaction.methodOrder": [],
+				"compaction.keepRecentTokens": 512,
+			},
+			convertToLlm,
+			streamFn: () =>
+				++calls === 1
+					? response([{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }], "toolUse")
+					: response([{ type: "text", text: "Rollover acknowledged." }], "stop"),
+		});
+		await session.prompt("Ship the audit; keep the interface stable.");
+		await session.waitForIdle();
+		expect(calls).toBe(2);
+		expect(boundaries(manager).map(entry => entry.details)).toEqual([
+			{ kind: "experimental-context-rollover", version: 1 },
+		]);
+	});
+
 	it("retains a user-invoked skill prompt across rollover instead of an older ordinary request", async () => {
 		const seed = [
 			user("plain earlier request"),

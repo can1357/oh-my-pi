@@ -178,6 +178,13 @@ This opt-in mode replaces automatic summary recompression with local context-win
 boundaries. It also applies to `/compact` without an explicit mode or focus text.
 Explicit compaction modes and focused instructions retain their existing behavior.
 
+To keep the notebook, `new_context` and `history://current/full` while
+`compaction.methodOrder` and `compaction.idleMethodOrder` decide how context
+shrinks, also set `compaction.notesRollover: false`. Then only an explicit
+`new_context` request starts a new window. After one, threshold and idle passes
+and plain `/compact` keep starting new windows until the session has your next
+request, because only a rollover carries the earlier one over.
+
 - `context_notes` reads the current notebook when `text` is omitted, replaces it
   when `text` is supplied, and clears it with `text: ""`.
 - Notebook revisions are journal entries on the active branch. Only the latest
@@ -574,6 +581,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 
 - `compaction.enabled` = `true`
 - `compaction.experimentalContextManagement` = `false`. Opt-in persistent notes, branch-bound raw-history retrieval, and local context-window rollover; toggling it adds or removes `context_notes`/`new_context` in the running session.
+- `compaction.notesRollover` = `true`. With notes-backed context windows on, start a new window at the threshold. `false` keeps the notebook and lets `compaction.methodOrder` decide.
 - `compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including Bedrock Converse's Runtime side request) when available; unavailable or failed methods advance to the next preference.
 - `compaction.asyncEnabled` = `true`. Async (speculative) compaction: when context enters the pre-threshold band `[threshold − lead, threshold)` (lead = `clamp(threshold × 0.125, 8192, 32000)`), maintenance starts a background summarization for the first configured LLM-backed method (`remote`, `handoff`, or `soft`) off a branch snapshot, isolated from the live turn by a side session id. The armed result is committed instantly when the threshold is actually crossed, hiding summarization latency; post-snapshot turns are appended after the summary unchanged. Armed results are discarded when the branch prefix changes (new compaction, reset boundary, `/tree` navigation), when a provider-native replay payload is no longer readable by the active model, or when context grows past `keepRecentTokens` since compute (a fresh speculation replaces it). Speculation is skipped while an extension registers `session_before_compact`. The status line pulses the auto-compact icon while a speculation runs and holds it in accent when a result is armed.
 - `compaction.reserveTokens` is unset by default. The effective reserve is `max(floor(contextWindow × 0.15), configuredReserve ?? 16384)`. Budget checks use the proportional reserve when the unset default is impractical on a small window, or when the effective reserve reaches/exceeds the whole window. Explicit reserves otherwise retain the 15% floor.

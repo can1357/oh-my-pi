@@ -13,6 +13,7 @@ import {
 	HandoffTimeoutError,
 	resolveSpeculationMethod,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -93,6 +94,7 @@ describe("async speculative compaction", () => {
 		prePromptTokens?: number;
 		methodOrder?: CompactionMethod[];
 		experimental?: boolean;
+		notesRollover?: boolean;
 		recoveryTools?: boolean;
 	} & Partial<
 		Pick<
@@ -104,6 +106,7 @@ describe("async speculative compaction", () => {
 			| "extensionRunner"
 			| "nonMessageTokenSource"
 			| "printMode"
+			| "shake"
 		>
 	>;
 
@@ -112,6 +115,7 @@ describe("async speculative compaction", () => {
 		prePromptTokens,
 		methodOrder = ["soft"],
 		experimental = false,
+		notesRollover = true,
 		recoveryTools = true,
 		...overrides
 	}: HostOptions = {}): SessionMaintenance {
@@ -124,6 +128,7 @@ describe("async speculative compaction", () => {
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": experimental,
+			"compaction.notesRollover": notesRollover,
 		});
 		const fields: Record<string, unknown> = {
 			agent,
@@ -281,6 +286,68 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(reminders()).toBe(3);
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	it("keeps the notebook through the configured summary when notes rollover is off", async () => {
+		sessionManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "Ship after the backup." });
+		sessionManager.appendMessage(userMessage("next request"));
+		sessionManager.appendMessage(assistantMessage("next response", model));
+		maintenance = createMaintenance({ experimental: true, notesRollover: false });
+		stubCompact();
+		await arm();
+		expect(events).toContain("notes-reminder");
+		await runThreshold();
+		expect(lastCompaction()).toMatchObject({ summary: "summary 1", details: {} });
+		expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("Ship after the backup.");
+	});
+
+	it("keeps the running request after new_context and returns to the methods with the next one", async () => {
+		maintenance = createMaintenance({ experimental: true, notesRollover: false });
+		const compact = stubCompact();
+		sessionManager.appendMessage(userMessage("Ship the audit."));
+		sessionManager.appendMessage(assistantMessage("first step", model));
+		sessionManager.appendMessage(assistantMessage("second step", model));
+		await maintenance.runAutoCompaction("threshold", false, { explicitNewContextRequest: true });
+		sessionManager.appendMessage({ ...userMessage("Do not deploy."), steering: true });
+		sessionManager.appendMessage(assistantMessage("third step", model));
+		sessionManager.appendMessage(assistantMessage("fourth step", model));
+		await runThreshold();
+		expect(compactions()).toHaveLength(2);
+		expect(compact).not.toHaveBeenCalled();
+		const context = JSON.stringify(sessionManager.buildSessionContext().messages);
+		for (const text of ["Ship the audit.", "Do not deploy."]) expect(context).toContain(text);
+
+		sessionManager.appendMessage(userMessage("Next task."));
+		sessionManager.appendMessage(assistantMessage("next response", model));
+		await runThreshold();
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it("reminds again after a shake when notes rollover is off", async () => {
+		const call = { type: "toolCall" as const, id: "big", name: "bash", arguments: { command: "cat log" } };
+		sessionManager.appendMessage({ ...assistantMessage("", model), content: [call], stopReason: "toolUse" });
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "big",
+			toolName: "bash",
+			content: [{ type: "text", text: "log line\n".repeat(20_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		sessionManager.appendMessage(assistantMessage("read it ".repeat(40_000), model));
+		maintenance = createMaintenance({
+			experimental: true,
+			notesRollover: false,
+			methodOrder: ["shake"],
+			shake: (mode, opts) => maintenance.shake(mode, opts),
+		});
+		const reminders = () => events.filter(event => event === "notes-reminder").length;
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(reminders()).toBe(1);
+		await runThreshold();
+		expect(compactions()).toHaveLength(0);
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(reminders()).toBe(2);
 	});
 
 	it.each([

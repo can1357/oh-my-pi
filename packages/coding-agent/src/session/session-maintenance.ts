@@ -173,6 +173,7 @@ import {
 	isTranscriptEntry,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
+	rolledOverRunningRequest,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -1013,10 +1014,21 @@ export class SessionMaintenance {
 	}
 
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
-	#usesExperimentalContextManagement(): boolean {
+	#canRollOverToNotes(): boolean {
 		return (
 			this.#compactionSettings.experimentalContextManagement === true &&
 			this.#host.hasExperimentalContextRolloverTools()
+		);
+	}
+
+	/**
+	 * Whether rollover replaces the compaction methods; an explicit `new_context` needs only {@link #canRollOverToNotes}.
+	 * After one, rollovers go on until the next request: the other methods would drop the running one.
+	 */
+	#usesExperimentalContextManagement(): boolean {
+		return (
+			this.#canRollOverToNotes() &&
+			(this.#compactionSettings.notesRollover || rolledOverRunningRequest(this.#host.sessionManager.getBranchView()))
 		);
 	}
 
@@ -1026,7 +1038,7 @@ export class SessionMaintenance {
 	 * a completed provider turn.
 	 */
 	#maybeQueueExperimentalNotesReminder(contextTokens: number, contextWindow: number): void {
-		if (!this.#usesExperimentalContextManagement()) return;
+		if (!this.#canRollOverToNotes()) return;
 		const settings = this.#compactionSettings;
 		if (!settings.enabled || this.isCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
@@ -1250,6 +1262,8 @@ export class SessionMaintenance {
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
+		// A shake leaves no compaction entry, so the next approach to the threshold would not remind again.
+		if (!this.#compactionSettings.notesRollover) this.#experimentalNotesReminderBoundaryId = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
@@ -2639,7 +2653,7 @@ export class SessionMaintenance {
 					fromExtension = true;
 				}
 			}
-			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
+			if (controller.signal.aborted || !this.#canRollOverToNotes()) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
@@ -2658,7 +2672,7 @@ export class SessionMaintenance {
 			const branchRewritten = this.#branchRewrittenSince(sourceLeafId);
 			if (
 				controller.signal.aborted ||
-				!this.#usesExperimentalContextManagement() ||
+				!this.#canRollOverToNotes() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				branchRewritten ||
 				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
@@ -2679,7 +2693,7 @@ export class SessionMaintenance {
 				// "New context window requested." (#20063).
 				if (
 					!controller.signal.aborted &&
-					this.#usesExperimentalContextManagement() &&
+					this.#canRollOverToNotes() &&
 					this.#host.sessionId() === sourceSessionId &&
 					branchRewritten &&
 					options.explicitNewContextRequest === true
@@ -3034,10 +3048,8 @@ export class SessionMaintenance {
 			if (contextTokens > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(contextWindow, settings)) return;
 			this.clearCompactionFailure();
 		}
-		if (this.#usesExperimentalContextManagement()) {
-			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
-			return;
-		}
+		this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
+		if (this.#usesExperimentalContextManagement()) return;
 		if (options?.startIfIdle === false || !this.#allowsSpeculation(settings)) return;
 		if (this.isCompacting || this.isBackgroundCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
@@ -4264,16 +4276,17 @@ export class SessionMaintenance {
 		}
 		const compactionSettings = this.#compactionSettings;
 		const experimentalNewContextRequest =
-			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);
+			this.#canRollOverToNotes() && this.#host.takeExperimentalContextRolloverRequest(context);
 
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle:
 		// `new_context` already acknowledged the request, so silently dropping it
 		// here would leave the model believing a boundary landed. Automatic
 		// threshold rollover remains gated by `compaction.enabled`.
 		if (
-			(!compactionSettings.enabled && !experimentalNewContextRequest) ||
-			(!this.#usesExperimentalContextManagement() && !hasConfiguredCompactionMethod(compactionSettings)) ||
-			(!experimentalNewContextRequest && compactionSettings.midTurnEnabled === false)
+			!experimentalNewContextRequest &&
+			(!compactionSettings.enabled ||
+				(!this.#usesExperimentalContextManagement() && !hasConfiguredCompactionMethod(compactionSettings)) ||
+				compactionSettings.midTurnEnabled === false)
 		) {
 			return;
 		}
@@ -7202,7 +7215,7 @@ export class SessionMaintenance {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
 			if (deadEnd) return deadEnd;
 		}
-		if (this.#usesExperimentalContextManagement()) {
+		if (explicitNewContextRequest ? this.#canRollOverToNotes() : this.#usesExperimentalContextManagement()) {
 			return await this.#runExperimentalContextRollover(reason, willRetry, options);
 		}
 		// The explicit request is valid only on the notes-backed rollover path.
