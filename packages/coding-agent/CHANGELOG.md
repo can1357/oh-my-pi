@@ -86,6 +86,7 @@
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
 - Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
+- The LSP docs now correctly describe how omp watches files for language servers and when `lsp reload` restarts a server ([#25318](https://github.com/can1357/oh-my-pi/pull/25318) by [@sjawhar](https://github.com/sjawhar)).
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))
