@@ -26,12 +26,13 @@ import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycl
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
-import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { reviveEvalTools } from "./eval-tools";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
@@ -100,6 +101,8 @@ export interface PersistedReviveSpec {
 	readonly sessionFile: string;
 	/** Backend that supplied the child's persisted session contract. */
 	readonly sessionStorage?: SessionStorage;
+	/** The child was spawned with eval tools. It then revives on its spawner's thread, which holds their kernel. */
+	readonly evalTools?: boolean;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
@@ -221,6 +224,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
+		const hasEvalTools = Boolean(peek.init.evalTools?.length);
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
@@ -232,6 +236,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				evalTools: hasEvalTools,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -324,6 +329,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
+	// Eval tools run in the spawner's kernel, which only a session on this thread can reach.
+	const evalTools = reviveEvalTools(
+		parentSession && isLocalAgentSession(parentSession) ? parentSession.evalToolSession : undefined,
+		init.evalTools ?? [],
+	);
 	let perCallModel: Model | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
@@ -473,11 +483,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
-		? followMCPTools(scopeMCPManager(mcpManager, mcpServers), {
-				scope: reopened.getSessionId(),
-				grants: expectedRef.history?.mcpToolGrants,
-				onClose: recordMCPToolGrants(ref.id),
-			})
+		? followMCPTools(
+				scopeMCPManager(mcpManager, mcpServers),
+				{
+					scope: reopened.getSessionId(),
+					grants: expectedRef.history?.mcpToolGrants,
+					onClose: recordMCPToolGrants(ref.id),
+				},
+				new Set(evalTools.map(tool => tool.name)),
+			)
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
@@ -582,6 +596,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpToolScope: mcpFollower?.scope,
 						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
+			// Listed even when unavailable, or a same-named built-in or MCP tool would take the name.
+			customTools: evalTools.length > 0 ? evalTools : undefined,
 		}));
 	} catch (error) {
 		mcpFollower?.dispose();

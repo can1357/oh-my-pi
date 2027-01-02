@@ -6472,6 +6472,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				systemPrompt: session.agent.state.systemPrompt,
 				task,
 				context: sessionSpec.prompt.context || undefined,
+				evalTools: options.customTools?.flatMap(tool => tool.evalSource ?? []),
 				tools: persistedSubagentTools,
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,

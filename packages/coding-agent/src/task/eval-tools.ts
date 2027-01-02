@@ -6,7 +6,8 @@ import { invokeJsTool } from "../eval/js/context-manager";
 import { resolveJsKernelIdentity } from "../eval/js";
 import { callPythonTool, describePythonTools } from "../eval/py/executor";
 import { resolvePythonKernelIdentity } from "../eval/py";
-import type { EvalToolDescriptor, EvalToolInvokeResult } from "../eval/types";
+import { defaultEvalSessionId } from "../eval/session-id";
+import type { EvalToolDescriptor, EvalToolInvokeResult, EvalToolSource } from "../eval/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -154,19 +155,32 @@ export function createEvalCustomTools(session: ToolSession, descriptors: EvalToo
 		throw new ToolError("Eval-defined tools are disabled; set eval.tools.enabled=true to expose them to subagents.");
 	}
 	const owner = new WeakRef(session);
-	return descriptors.map(descriptor => evalCustomTool(owner, descriptor));
+	const evalSessionId = session.getEvalSessionId?.() ?? defaultEvalSessionId(session);
+	return descriptors.map(descriptor => evalCustomTool(owner, { ...descriptor, evalSessionId }));
 }
 
-/** One kernel-defined tool. Module-level so its closure holds nothing but `owner` and `descriptor`. */
-function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescriptor): CustomTool {
+/**
+ * Rebuild the eval tools a revived subagent was spawned with. `session` is its spawner. A tool whose kernel
+ * `session` does not use, because it moved on (`/new`) or is gone, stays listed and reports itself
+ * unavailable. No built-in or MCP tool can then take its name.
+ */
+export function reviveEvalTools(session: ToolSession | undefined, sources: readonly EvalToolSource[]): CustomTool[] {
+	const owner = session && evalToolsEnabled(session) ? new WeakRef(session) : undefined;
+	const evalSessionId = session && (session.getEvalSessionId?.() ?? defaultEvalSessionId(session));
+	return sources.map(source => evalCustomTool(source.evalSessionId === evalSessionId ? owner : undefined, source));
+}
+
+/** One kernel-defined tool, unavailable without an `owner`. Module-level so its closure holds only its arguments. */
+function evalCustomTool(owner: WeakRef<ToolSession> | undefined, descriptor: EvalToolSource): CustomTool {
 	return {
 		name: descriptor.name,
 		label: descriptor.name,
 		description: descriptor.description,
 		parameters: descriptor.parameters,
 		loadMode: "essential",
+		evalSource: descriptor,
 		async execute(toolCallId, rawParams, _onUpdate, _ctx, signal) {
-			const session = owner.deref();
+			const session = owner?.deref();
 			if (!session) {
 				return errorResult(
 					descriptor.name,

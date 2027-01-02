@@ -29,6 +29,10 @@ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "..
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
+import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
+import { createEvalCustomTools, describeEvalTools } from "../../src/task/eval-tools";
+import type { ToolSession } from "../../src/tools";
+import { EvalTool } from "../../src/tools/eval";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
@@ -45,6 +49,8 @@ setDefaultTimeout(120_000);
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+/** Answered with a call of the eval tool `rawslice`. */
+const EVAL_TOOL_TASK = `omp-test-scripted-eval-tool-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 
@@ -167,6 +173,8 @@ class FakeModelServer {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
+		} else if (runTurn && userText.includes(EVAL_TOOL_TASK)) {
+			reply = { tool: "rawslice", args: { n: 3 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -307,7 +315,7 @@ function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = 
 }
 
 /** A real main-thread root session, as main.ts hands the persisted reviver factory. */
-function rootSession(): AgentSession {
+function rootSession(evalToolSession?: ToolSession): AgentSession {
 	const model = modelRegistry.find("fake", "fake-model");
 	if (!model) throw new Error("fake model missing from the main registry");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
@@ -317,9 +325,24 @@ function rootSession(): AgentSession {
 		settings,
 		modelRegistry,
 		agentId: MAIN_AGENT_ID,
+		evalToolSession,
 	});
 	cleanups.push(() => session.dispose());
 	return session;
+}
+
+function installPersistedReviver(evalToolSession?: ToolSession): void {
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+		createPersistedSubagentReviverFactory({
+			session: rootSession(evalToolSession),
+			authStorage,
+			modelRegistry,
+			settings,
+			enableLsp: false,
+			eventBus,
+		}),
+		() => 0,
+	);
 }
 
 describe("subagent runs routed into pooled workers", () => {
@@ -502,18 +525,8 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(ref?.session).toBeNull();
 
 		// The warm reviver died with its worker; the persisted factory revives into the pool.
+		installPersistedReviver();
 		const lifecycle = AgentLifecycleManager.global();
-		lifecycle.setPersistedSubagentReviverFactory(
-			createPersistedSubagentReviverFactory({
-				session: rootSession(),
-				authStorage,
-				modelRegistry,
-				settings,
-				enableLsp: false,
-				eventBus,
-			}),
-			() => 0,
-		);
 		const revived = mirrorOf(await lifecycle.ensureLive("Crash"));
 		expect(revived.home).not.toBe(home);
 		expect(pool.forThread(revived.home)?.alive).toBe(true);
@@ -524,5 +537,36 @@ describe("subagent runs routed into pooled workers", () => {
 			message: "again",
 		});
 		expect(again.output).toBe("pong");
+	});
+
+	it("cold-revives a child with its spawner's eval tools after its idle worker exits", async () => {
+		const spawner: ToolSession = {
+			cwd,
+			hasUI: false,
+			settings: Settings.isolated({ "eval.tools.enabled": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalSessionId: () => "routing-eval-tools",
+		};
+		cleanups.push(disposeAllVmContexts);
+		await new EvalTool(spawner).execute("define", {
+			language: "js",
+			code: 'tool(({ n }) => `row ${n}`, { name: "rawslice", description: "Read a row" });',
+			timeout: 60,
+		});
+		const first = await runSubprocess(
+			runOptions("Slicer", EVAL_TOOL_TASK, {
+				customTools: createEvalCustomTools(spawner, await describeEvalTools(spawner, ["rawslice"])),
+				parentAgentId: MAIN_AGENT_ID,
+			}),
+		);
+		expect(first.output).toBe("tool said: row 3");
+
+		const { home } = mirrorOf(AgentRegistry.global().get("Slicer")?.session);
+		pool.forThread(home)?.terminate("idle");
+		await waitFor(() => AgentRegistry.global().get("Slicer")?.session === null);
+		installPersistedReviver(spawner);
+		const again = await runSubagentFollowUpTurn({ id: "Slicer", agent: AGENT, message: EVAL_TOOL_TASK });
+		expect(again.output).toBe("tool said: row 3");
 	});
 });

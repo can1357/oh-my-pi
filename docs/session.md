@@ -547,6 +547,9 @@ Anonymized exports replace both with placeholders.
 tools; cold revival mounts them again, so the revived session sends the same tool list and tool
 inventory. Files without it revive every name in `tools` top-level. Anonymized exports treat it like
 `tools`.
+`evalTools` holds the name, description, parameters, language and eval session of each
+kernel-defined tool the subagent was given. Cold revival rebuilds them against the spawner's
+kernel. Anonymized exports redact the value.
 `systemPrompt` holds the base prompt blocks a model call was built from (never a per-turn
 `before_agent_start` override), and revival replays them unchanged. A session appends a newer
 `session_init` when a model call runs on a different base prompt or work-pool yield items

@@ -225,6 +225,10 @@
 - `/git` no longer fails or hangs on very large files or diffs and explains when a file cannot be shown. Diffs with more than 5,120 added and removed lines combined may mark more lines as changed when blocks are moved or repeated ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix), [#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 - Diffs no longer mistake an embedded `diff --git` string after a carriage return or Unicode line separator for a new file in reviews, PR diffs, `omp git`, or merged changes from isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Subagents revived from their transcript keep the `@tool`/`tool()` tools they were spawned with, for as long as the session that defined them stays open ([#24906](https://github.com/can1357/oh-my-pi/pull/24906) by [@nick-maderight](https://github.com/nick-maderight)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

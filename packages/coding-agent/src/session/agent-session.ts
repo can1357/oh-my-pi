@@ -11031,6 +11031,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getEvalSessionId(): string {
 		return this.#eval.getSessionId();
 	}
+	/** The tool session whose eval kernels back the `@tool`/`tool()` tools this session gives its subagents. */
+	get evalToolSession(): ToolSession | undefined {
+		return this.#evalToolSession;
+	}
 	getEvalKernelOwnerId(): string {
 		return this.#eval.getKernelOwnerId();
 	}

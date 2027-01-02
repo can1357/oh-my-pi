@@ -16,6 +16,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { EvalToolSource } from "../eval/types";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -491,6 +492,8 @@ export interface PersistedSessionInit {
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
+	/** Eval-defined tools the spawner gave it. A cold revive binds them to the spawner's kernel again. */
+	evalTools?: EvalToolSource[];
 	/** Agent definition name (for example `scout` or `reviewer`). */
 	agent?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */

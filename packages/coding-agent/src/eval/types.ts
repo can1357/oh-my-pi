@@ -11,6 +11,11 @@ export interface EvalToolDescriptor {
 	language: EvalLanguage;
 }
 
+/** A kernel-defined tool and the eval session whose kernel defined it. A cold revive rebuilds the tool from this. */
+export interface EvalToolSource extends EvalToolDescriptor {
+	evalSessionId: string;
+}
+
 /** Valid tool descriptors and missing names from a kernel's `describe` reply; shared by the JS and Python kernels. */
 export function parseEvalToolDescriptors(
 	envelope: Record<string, unknown>,

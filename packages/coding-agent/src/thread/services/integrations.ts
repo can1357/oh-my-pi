@@ -105,6 +105,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
 	if (tool.mcpToolName !== undefined) view.mcpToolName = tool.mcpToolName;
 	if (tool.mcpReadOnlyHint !== undefined) view.mcpReadOnlyHint = tool.mcpReadOnlyHint;
 	if (tool.legacyName !== undefined) view.legacyName = tool.legacyName;
+	if (tool.evalSource !== undefined) view.evalSource = tool.evalSource;
 	if (tool.approval !== undefined) view.approval = tool.approval;
 	const onSession = tool.onSession;
 	if (onSession) view.onSession = (event, ctx) => onSession.call(tool, event, ctx);

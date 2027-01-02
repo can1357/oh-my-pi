@@ -34,6 +34,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { SubagentWorkerPool } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import { revivePersistedPlaced } from "@oh-my-pi/pi-coding-agent/thread/executor-routing";
+import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import {
 	findRetryFallbackCandidates,
 	getRetryFallbackChains,
@@ -49,6 +53,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import type { PersistedReviveSpec } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -205,6 +210,8 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	/** The parent's eval tool session, whose kernels define the `@tool`/`tool()` tools it gave its child. */
+	evalToolSession?: ToolSession;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -223,6 +230,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
+		evalToolSession: owner.evalToolSession,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
@@ -518,6 +526,59 @@ describe("persisted subagent revival", () => {
 		expect([options?.mcpManager, options?.customTools, options?.mcpTools]).toEqual([undefined, undefined, undefined]);
 		expect(hostileMcpGetTools).not.toHaveBeenCalled();
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
+	});
+
+	it("reports an eval tool unavailable after its spawner moved to another session, and never runs a same-named built-in", async () => {
+		const cwd = makeTempDir();
+		MCPManager.setInstance(new MCPManager(cwd));
+		const evalToolSession: ToolSession = {
+			cwd,
+			hasUI: false,
+			settings: Settings.isolated({ "eval.tools.enabled": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalSessionId: () => "eval-session-after-new",
+		};
+		const read = {
+			name: "read",
+			description: "Read a row",
+			parameters: { type: "object" },
+			language: "python" as const,
+			evalSessionId: "eval-session-before-new",
+		};
+		const { blockedPath, revive } = await realReviver(
+			cwd,
+			{ modelRole: "default", evalTools: [read] },
+			{ evalToolSession },
+		);
+
+		const result = await (await revive()).getToolByName("read")?.execute("call", { path: blockedPath });
+		expect(result?.isError).toBe(true);
+		expect(JSON.stringify(result?.content)).toContain("has ended");
+		expect(JSON.stringify(result?.content)).not.toContain("private fixture");
+	});
+
+	it("revives a child with eval tools on the worker its spawner lives on", async () => {
+		registerAgent("Spawner", { session: RemoteAgentSession.gone("spawner", "w1", "test") });
+		const call = vi.fn(async () => ({}));
+		const release = vi.fn();
+		const pool = {
+			acquire: vi.fn(),
+			forThread: (id: string) => (id === "w1" ? { link: { call }, beginRun: () => release } : undefined),
+		};
+		const reviveHere = vi.fn();
+
+		await revivePersistedPlaced(
+			pool as unknown as SubagentWorkerPool,
+			{ evalTools: true, parentId: "Spawner" } as unknown as PersistedReviveSpec,
+			createRef("child.jsonl"),
+			reviveHere,
+		);
+
+		expect(pool.acquire).not.toHaveBeenCalled();
+		expect(reviveHere).not.toHaveBeenCalled();
+		expect(call).toHaveBeenCalledTimes(1);
+		expect(release).toHaveBeenCalledTimes(1);
 	});
 
 	it("preserves explicitly writable cold-revival contracts", async () => {

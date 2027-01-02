@@ -42,7 +42,9 @@ import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlig
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
+import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { __saveDirsForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -203,6 +205,42 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: persisted }));
+	});
+
+	it("persists the eval tools a child was spawned with, and not its other custom tools", async () => {
+		const fake = yieldingSession();
+		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
+		const spawner: ToolSession = {
+			cwd: "/tmp",
+			hasUI: false,
+			settings: Settings.isolated({ "eval.tools.enabled": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalSessionId: () => "spawner-eval",
+		};
+		const descriptor = {
+			name: "rawslice",
+			description: "Read a row",
+			parameters: { type: "object" },
+			language: "python" as const,
+		};
+		const other: CustomTool = {
+			name: "other",
+			label: "other",
+			description: "",
+			parameters: { type: "object" },
+			execute: async () => ({ content: [] }),
+		};
+
+		const { result } = await spawnWith(
+			{ customTools: [...createEvalCustomTools(spawner, [descriptor]), other] },
+			fake,
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(appendSessionInit).toHaveBeenCalledWith(
+			expect.objectContaining({ evalTools: [{ ...descriptor, evalSessionId: "spawner-eval" }] }),
+		);
 	});
 
 	it("persists @advisor expanded against the spawning owner's roles so cold revival keeps its model", async () => {
