@@ -74,8 +74,8 @@ pub mod units;
 pub mod windows;
 
 pub use approval::{
-	ApprovalAndClause, ApprovalDialect, ApprovalSimpleCommand, BashApprovalAnalysis,
-	analyze_approval,
+	ApprovalAndClause, ApprovalDialect, ApprovalSimpleCommand, BashApprovalAnalysis, LeadingCdHoist,
+	analyze_approval, classify_leading_cd_hoist,
 };
 pub use child_session::{ChildSessionAction, child_session_action};
 pub use commands::{

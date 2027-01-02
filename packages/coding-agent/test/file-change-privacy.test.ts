@@ -37,6 +37,9 @@ it.skipIf(process.platform === "win32")(
 		await using workspace = await TempDir.create(trackedFilesPrefix("omp-touch-alias-"));
 		const privacy = getFileChangePrivacy();
 		for (const root of ["/tmp", "/var/tmp"]) {
+			expect(privacy.privatePaths).toContain(root);
+			// Minimal container sandboxes may omit /var/tmp entirely.
+			if (!(await fs.stat(root).catch(() => null))?.isDirectory()) continue;
 			await using temp = await TempDir.create(path.join(root, "omp-touch-"));
 			const physical = await fs.realpath(temp.path());
 			await initRepo(physical);

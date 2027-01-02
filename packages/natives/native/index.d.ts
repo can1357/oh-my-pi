@@ -1130,6 +1130,13 @@ export declare class Shell {
    */
   heldProcesses(): Array<HeldProcess>
   /**
+   * Whether hoisting a leading `cd <target>` matches this shell's current
+   * state (`OLDPWD`/`PWD` writable, `cd` not shadowed or disabled, and no
+   * `CDPATH` lookup for a relative target). Never blocks on a running
+   * command.
+   */
+  canHoistCd(target: string): boolean
+  /**
    * Receives every tracked unit's settle and (when watched) output events,
    * from any run of this shell and later sessions. The callback never keeps
    * the process alive. `null` removes it.
@@ -2240,6 +2247,13 @@ export interface ChromiumProcess {
  * rather than its launcher, and those whose command line names `executable`.
  */
 export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
+
+/**
+ * Classifies a command starting with `cd <path> &&` using the native shell
+ * parser so working-directory hoisting preserves list and background
+ * semantics.
+ */
+export declare function classifyLeadingCdHoist(command: string, dialect?: 'bash' | 'zsh'): 'and-chain' | 'list' | 'do-not-hoist'
 
 /** Encoded clipboard picture and the MIME type of its bytes. */
 export interface ClipboardImage {
