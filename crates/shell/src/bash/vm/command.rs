@@ -488,6 +488,7 @@ fn assignment_statement(
 			return Some(Flow::Discard(1));
 		}
 	}
+	bash_last_arg(k, vp, cx, None);
 	vp.status = 0;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(0);
@@ -625,6 +626,7 @@ fn plain_statement(
 	};
 	if let (Ok(outcome), Ok(())) = (&res, written) {
 		state::drop_scope(&mut k.root, cx.store, vp);
+		bash_last_arg(k, vp, cx, argv.pop());
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
@@ -1405,6 +1407,17 @@ fn zsh_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 	);
 }
 
+/// bash `bind_lastarg`: a simple command that ends leaves its last word in
+/// `$_` (empty without one), an unexported variable. A readonly `_` stays.
+fn bash_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, last: Option<BString>) {
+	let bound = state::binding(&k.root, cx.store, vp, b"_", Level::Dynamic);
+	if matches!(bound, Ok(Some(v)) if v.attrs.contains(Attrs::READONLY)) {
+		return;
+	}
+	let var = Var::scalar(last.unwrap_or_default(), Attrs::NONE);
+	state::store_var(&mut k.root, cx.store, vp, b"_", Some(var), Level::Dynamic);
+}
+
 /// zsh's `noglob` precommand modifier among the leading precommand words
 /// (`BINF_NOGLOB`): the command's words skip filename generation.
 fn zsh_noglob(argv: &[BString]) -> bool {
@@ -1904,7 +1917,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			if via == Via::Plain
 				&& (!has_slash || !posix)
 				&& !special
-				&& (has_slash || !cx.host.preempts_functions(BStr::new(name)))
+				&& (has_slash || !super::nested::host_preempts(cx, vp, BStr::new(name)))
 			{
 				let found = match state::record(cx.store, vp, Key::Func(BStr::new(name))) {
 					Ok(Some(Record::Func { .. })) => true,
@@ -4824,12 +4837,16 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		let data = EventData::CmdEnd { status, dur_ns, pipestatus: &[] };
 		k.emit_op_at(cx, vp, op.node, data, end);
 	}
-	let sc = vp
+	let mut sc = vp
 		.frames
 		.last_mut()
 		.and_then(|f| f.scratch.take())
 		.expect("exec scratch");
+	let last = sc.exec.as_mut().and_then(|e| e.argv.pop());
 	exec::drop_scratch(&mut k.root, cx.store, vp, sc);
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		bash_last_arg(k, vp, cx, last);
+	}
 	if k.mask.bits() != 0 {
 		vp.fds.set_command_tag(None);
 	}
