@@ -203,10 +203,12 @@ function renderBlocks(r: Renderer, tokens: readonly Token[], width: number, ctx:
 function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContext): Row[] {
 	switch (token.type) {
 		case "paragraph":
-			return wrap(renderInline(r.inline, (token as Tokens.Paragraph).tokens, ctx), width);
+			return wrap(renderInline({ ...r.inline, mathWidth: width }, (token as Tokens.Paragraph).tokens, ctx), width);
 		case "text": {
 			const text = token as Tokens.Text;
-			const inline = text.tokens ? renderInline(r.inline, text.tokens, ctx) : ctx.text(text.text);
+			const inline = text.tokens
+				? renderInline({ ...r.inline, mathWidth: width }, text.tokens, ctx)
+				: ctx.text(text.text);
 			return wrap(inline, width);
 		}
 		case "heading":

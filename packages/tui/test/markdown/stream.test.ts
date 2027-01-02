@@ -37,6 +37,8 @@ const DOCUMENTS = [
 	"Report follows.\n\n```\n## Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |",
 	// Rich blocks: an opener interrupting a paragraph, a colon line in a fence in the body, a tab group growing.
 	"Intro paragraph.\n:::note Heads up\nBody with `code`.\n\n```sh\n:::\n```\n:::\n\n:::tab One\nfirst\n:::\n\n:::tab Two\nsecond\n:::\n\nAfter the tabs.",
+	// Display math on a line of its own inside a list item and a paragraph, closed after its first rows drew.
+	"Intro.\n\n1. Let:\n   $$\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}$$\n   in the item.\n\nSo\n$$\\frac{1}{2}$$ is a half.\n\nDone.",
 ];
 
 describe("stable prefix", () => {

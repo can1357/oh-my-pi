@@ -37,7 +37,8 @@ it("typesets all delimiter forms as MathML and marks display mode", () => {
 
 it("preserves rows in display blocks with or without preceding prose", () => {
 	const matrix = "$$\n\\begin{pmatrix}a & b \\\\ c & d\\end{pmatrix}\n$$";
-	for (const input of [matrix, `prose\n${matrix}\ntail`]) {
+	const line = matrix.replaceAll("\n", "");
+	for (const input of [matrix, `prose\n${matrix}\ntail`, `1. item\n   ${line}`, `> quote\n> ${line}\n> tail`]) {
 		const html = render(input);
 		expect(html).toContain('display="block"');
 		expect(html).toContain("\\begin{pmatrix}a &amp; b \\\\ c &amp; d\\end{pmatrix}");
