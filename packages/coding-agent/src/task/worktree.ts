@@ -9,7 +9,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
-import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
+import { patchSectionPaths, patchTouchedFiles, splitPatchSections } from "../utils/git-diff-paths";
 import { parseGitBool } from "../utils/git-config";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
@@ -447,14 +447,6 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 	]);
 
 	return diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
-}
-
-function patchTouchedFiles(patch: string): string[] {
-	const files = new Set<string>();
-	for (const section of splitPatchSections(patch)) {
-		for (const file of patchSectionPaths(section)) files.add(file);
-	}
-	return [...files];
 }
 
 export interface DeltaPatchResult {
