@@ -254,6 +254,8 @@ interface SelectedClient {
 	client: LspClient;
 	/** Why each better-ranked candidate was passed over. */
 	skipped: string[];
+	/** Those of `skipped` that failed to start, so whether they serve the action is unknown. */
+	failed: string[];
 }
 
 /**
@@ -274,21 +276,24 @@ async function selectClientForAction(
 ): Promise<SelectedClient | { unsupported: string[] }> {
 	const provider = ACTION_PROVIDERS[action];
 	const notes: string[] = [];
-	let fallback: Omit<SelectedClient, "skipped"> | undefined;
+	const failed: string[] = [];
+	let fallback: Omit<SelectedClient, "skipped" | "failed"> | undefined;
 	for (const [name, config] of candidates) {
 		let client: LspClient;
 		try {
 			client = await getClientForFile(config, cwd, filePath, signal);
 		} catch (err) {
 			if (candidates.length === 1 || err instanceof ToolAbortError || signal?.aborted) throw err;
-			notes.push(`${name}: failed to start (${err instanceof Error ? err.message : String(err)})`);
+			const note = `${name}: failed to start (${err instanceof Error ? err.message : String(err)})`;
+			notes.push(note);
+			failed.push(note);
 			continue;
 		}
-		if (clientServes(client, provider)) return { name, config, client, skipped: notes };
+		if (clientServes(client, provider)) return { name, config, client, skipped: notes, failed };
 		fallback ??= { name, config, client };
 		notes.push(`${name}: does not implement ${provider!.method}`);
 	}
-	return fallback ? { ...fallback, skipped: notes } : { unsupported: notes };
+	return fallback ? { ...fallback, skipped: notes, failed } : { unsupported: notes };
 }
 
 /**
@@ -1812,14 +1817,18 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				case "code_actions": {
 					// Diagnostics come from every server of the file, a fix only from the server that reported it (Ruff
 					// beside ty, ESLint beside tsserver). So each one is asked, and applies what it offered.
+					const others = candidates.slice(candidates.findIndex(([name]) => name === serverName) + 1);
+					// With several servers, one that hangs leaves time to use what the others offer.
+					const expired = AbortSignal.timeout(
+						Math.max(0, callDeadline - Date.now() - CODE_ACTION_REQUEST_RESERVE_MS),
+					);
+					const limit = others.length > 0 ? AbortSignal.any([signal, expired]) : signal;
 					const ask = async (
 						serverName: string,
 						serverConfig: ServerConfig,
 						client: LspClient,
 						uri: string,
 						reconciledFromDisk: boolean,
-						signal: AbortSignal,
-						deadline: number,
 					) => {
 						const openVersion = client.openFiles.get(uri)?.version;
 						const cachedDiagnostics = client.diagnostics.get(uri);
@@ -1838,7 +1847,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						// Non-diagnostic actions (refactors, source actions) still return if the
 						// wait cannot complete, so leave part of the call deadline for codeAction.
 						if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
-							const remainingCallMs = deadline - Date.now();
+							const remainingCallMs = callDeadline - Date.now();
 							const diagnosticsWaitMs = Math.min(
 								isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 								remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
@@ -1848,13 +1857,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								try {
 									const reported = await waitForDiagnostics(client, uri, {
 										timeoutMs: diagnosticsWaitMs,
-										signal,
+										signal: limit,
 										expectedDocumentVersion: client.openFiles.get(uri)?.version,
 									});
 									// No fresh report: the cached one belongs to an older document version.
 									diagnostics = reported ?? [];
 								} catch (err) {
-									if (err instanceof ToolAbortError || signal?.aborted) throw err;
+									if (err instanceof ToolAbortError || limit.aborted) throw err;
 									const fallback = client.diagnostics.get(uri);
 									diagnostics = isStaleDiagnosticsVersion(
 										fallback?.version,
@@ -1879,7 +1888,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									range: { start: position, end: position },
 									context,
 								},
-								signal,
+								limit,
 							)) as (CodeAction | Command)[] | null;
 						};
 						// Servers like typescript-language-server return source actions (organize
@@ -1894,52 +1903,38 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									);
 						return { serverName, client, actions };
 					};
-					const others = candidates.slice(candidates.findIndex(([name]) => name === serverName) + 1);
-					// `query` with a limit of its own, which also bounds joining a start that another call waits for.
-					const within = async <T>(ms: number, query: (limit: AbortSignal, deadline: number) => Promise<T>) => {
-						const wait = AbortSignal.timeout(Math.max(0, ms));
-						const limit = AbortSignal.any([signal, wait]);
-						try {
-							return await untilAborted(limit, query(limit, Date.now() + ms));
-						} catch (err) {
-							throw wait.aborted ? new Error("timed out") : err;
-						}
-					};
-					const first = ask(serverName, serverConfig, client, uri, reconciledFromDisk, signal, callDeadline);
-					const whole = Promise.allSettled([first]);
-					const half = (callDeadline - Date.now()) / 2;
-					const later = await Promise.allSettled(
-						others.map(([name, config]) =>
-							within(half, async (limit, deadline) => {
+					const replies = await Promise.allSettled([
+						untilAborted(limit, () => ask(serverName, serverConfig, client, uri, reconciledFromDisk)),
+						...others.map(([name, config]) =>
+							untilAborted(limit, async () => {
 								const other = await getClientForFile(config, this.session.cwd, resolvedFile!, limit);
 								if (!clientServes(other, ACTION_PROVIDERS[action])) return undefined;
 								const document = await workspaceDocumentPath(other.cwd, resolvedFile!);
 								const reconciled = await reconcileFileFromDisk(other, document, limit);
 								await reconcileOpenFilesFromDisk(other, limit, undefined, apply === true ? "throw" : "close");
-								return ask(name, config, other, fileToUri(document), reconciled, limit, deadline);
+								return ask(name, config, other, fileToUri(document), reconciled);
 							}),
 						),
-					);
-					// The first server has the whole call, unless that would cost another's answer: then one that hangs
-					// leaves the time to apply it.
-					const answered = later.some(reply => reply.status === "fulfilled" && reply.value);
-					const [primary] = answered
-						? await Promise.allSettled([
-								within(callDeadline - Date.now() - CODE_ACTION_REQUEST_RESERVE_MS, () => first),
-							])
-						: await whole;
-					const replies = [primary, ...later];
+					]);
+					throwIfAborted(signal);
 					const answers = replies.flatMap(reply =>
 						reply.status === "fulfilled" && reply.value ? [reply.value] : [],
 					);
-					const lost = replies.find(reply => reply.status === "rejected");
-					if (lost && (signal.aborted || answers.length === 0)) throw lost.reason;
-					unanswered = replies.flatMap((reply, index) => {
-						if (reply.status === "fulfilled") return [];
+					unanswered = selected.failed.map(note => `  ${replaceTabs(note)}`);
+					for (const [index, reply] of replies.entries()) {
+						if (reply.status === "fulfilled") continue;
 						const { reason } = reply;
+						const timedOut = expired.aborted && reason instanceof Error && reason.cause === expired.reason;
+						if (answers.length === 0 && !timedOut) throw reason;
 						const name = index === 0 ? serverName : others[index - 1]![0];
-						return [`  ${name}: ${replaceTabs(reason instanceof Error ? reason.message : String(reason))}`];
-					});
+						const message = timedOut ? "timed out" : reason instanceof Error ? reason.message : String(reason);
+						unanswered.push(`  ${name}: ${replaceTabs(message)}`);
+					}
+					if (answers.length === 0) {
+						throw new ToolError(
+							`No server answered ${action}; try again or pass timeout=<larger>.\n${unanswered.join("\n")}`,
+						);
+					}
 					const result = answers.flatMap(answer => answer.actions);
 
 					if (result.length === 0) {

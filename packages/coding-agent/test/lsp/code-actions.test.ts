@@ -86,35 +86,34 @@ async function execute(params: Pick<LspParams, "apply" | "query"> = {}, signal?:
 	return { isError: result.isError, text: content?.type === "text" ? content.text : "" };
 }
 
-/** Never let `server` answer `textDocument/codeAction`; resolves once it was asked. */
-function hang(server: "analysis" | "lint"): Promise<void> {
+/** Never let `server` answer `textDocument/codeAction`. */
+function hang(server: "analysis" | "lint") {
 	const asked = Promise.withResolvers<void>();
+	const othersAnswered = Promise.withResolvers<void>();
+	let answers = 0;
 	const send = lsp.sendRequest;
-	vi.spyOn(lsp, "sendRequest").mockImplementation((client, method, params, signal, timeoutMs) => {
-		if (method !== "textDocument/codeAction" || client.config.isLinter !== (server === "lint")) {
-			return send(client, method, params, signal, timeoutMs);
+	vi.spyOn(lsp, "sendRequest").mockImplementation(async (client, method, params, signal, timeoutMs) => {
+		if (method !== "textDocument/codeAction") return send(client, method, params, signal, timeoutMs);
+		if (client.config.isLinter === (server === "lint")) {
+			asked.resolve();
+			return untilAborted(signal, Promise.withResolvers<unknown>().promise);
 		}
-		asked.resolve();
-		return untilAborted(signal, Promise.withResolvers<unknown>().promise);
+		const answer = await send(client, method, params, signal, timeoutMs);
+		// One request for the default kinds, one for source actions.
+		if (++answers === 2) setImmediate(othersAnswered.resolve);
+		return answer;
 	});
-	return asked.promise;
+	return { asked: asked.promise, othersAnswered: othersAnswered.promise };
 }
 
-/** The limit a query gets in a 20 s call: a linter's is half of it, the first server's all but a second. */
-const LIMITS = { lint: [0, 10_000], analysis: [10_001, 19_000] } as const;
-
-/** Keep the limit of `server`'s query from expiring; resolves with its controller once it is set. */
-function holdLimit(server: keyof typeof LIMITS): Promise<AbortController> {
-	const [min, max] = LIMITS[server];
-	const held = Promise.withResolvers<AbortController>();
+/** Put the limit that several servers share in a 20 s call under the test's control. */
+function holdLimit(): AbortController {
+	const limit = new AbortController();
 	const timeout = AbortSignal.timeout.bind(AbortSignal);
-	vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
-		if (ms < min || ms > max) return timeout(ms);
-		const limit = new AbortController();
-		held.resolve(limit);
-		return limit.signal;
-	});
-	return held.promise;
+	vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+		ms > 10_000 && ms <= 19_000 ? limit.signal : timeout(ms),
+	);
+	return limit;
 }
 
 it("lists the actions of every server of the file, the first server's first", async () => {
@@ -141,8 +140,13 @@ it("keeps a server's actions when the one before it fails, and names that one", 
 	);
 });
 
-it("applies by title, not by index, while a server's actions are missing", async () => {
+it.each(["answer", "start"])("applies by title, not by index, while a server fails to %s", async failure => {
 	await configure({ analysis: { capabilities }, lint: lintOffers("Remove unused binding") });
+	if (failure === "start") {
+		const config = await Bun.file(dir.join("lsp.json")).json();
+		config.servers.analysis.args = ["-e", "process.exit(3)"];
+		await Bun.write(dir.join("lsp.json"), JSON.stringify(config));
+	}
 	for (const query of ["0", undefined]) {
 		const refused = await execute({ apply: true, query });
 		expect(refused.isError).toBe(true);
@@ -161,11 +165,11 @@ it.each([
 	["lint", "Extract variable"],
 ] as const)("keeps the other server's actions when %s never answers", async (hanging, listed) => {
 	await configure({ analysis: offers("Extract variable"), lint: offers("Remove unused binding") });
-	const limit = holdLimit(hanging);
-	const asked = hang(hanging);
+	const limit = holdLimit();
+	const { asked, othersAnswered } = hang(hanging);
 	const result = execute();
-	await asked;
-	(await limit).abort(new DOMException("limit", "TimeoutError"));
+	await Promise.all([asked, othersAnswered]);
+	limit.abort(new DOMException("limit", "TimeoutError"));
 	expect((await result).text).toBe(
 		`1 code action(s):\n  0: [quickfix] ${listed}\nServer failures:\n  ${hanging}: timed out`,
 	);
@@ -173,7 +177,8 @@ it.each([
 
 it("does not wait for a later server whose start ignores the limit", async () => {
 	await configure({ analysis: offers("Extract variable"), lint: offers("Remove unused binding") });
-	const limit = holdLimit("lint");
+	const limit = holdLimit();
+	const { othersAnswered } = hang("lint");
 	const joined = Promise.withResolvers<void>();
 	const acquire = lsp.getClientForFile;
 	vi.spyOn(lsp, "getClientForFile").mockImplementation((config, ...rest) => {
@@ -182,32 +187,26 @@ it("does not wait for a later server whose start ignores the limit", async () =>
 		return Promise.withResolvers<LspClient>().promise;
 	});
 	const result = execute();
-	await joined.promise;
-	(await limit).abort(new DOMException("limit", "TimeoutError"));
+	await Promise.all([joined.promise, othersAnswered]);
+	limit.abort(new DOMException("limit", "TimeoutError"));
 	expect((await result).text).toBe(
 		"1 code action(s):\n  0: [quickfix] Extract variable\nServer failures:\n  lint: timed out",
 	);
 });
 
-it("gives the only server with code actions the whole call", async () => {
+it("reports a timeout, not a cancelled call, when no server answers in time", async () => {
 	await configure({ analysis: offers("Extract variable"), lint: { capabilities: {} } });
-	const call = new AbortController();
-	const timeout = AbortSignal.timeout.bind(AbortSignal);
-	const limits = vi
-		.spyOn(AbortSignal, "timeout")
-		.mockImplementation(ms => (ms > LIMITS.analysis[1] ? call.signal : timeout(ms)));
-	const asked = hang("analysis");
+	const limit = holdLimit();
+	const { asked } = hang("analysis");
 	const result = execute();
 	await asked;
-	call.abort(new DOMException("deadline", "TimeoutError"));
-	await expect(result).rejects.toThrow("LSP code_actions timed out after 20s on analysis.");
-	const [min, max] = LIMITS.analysis;
-	expect(limits.mock.calls.filter(([ms]) => ms >= min && ms <= max)).toEqual([]);
+	limit.abort(new DOMException("limit", "TimeoutError"));
+	await expect(result).rejects.toThrow(/^No server answered code_actions; .*\n {2}analysis: timed out/);
 });
 
 it("still aborts the whole call when the caller does", async () => {
 	await configure({ analysis: offers("Extract variable"), lint: lintOffers("Remove unused binding") });
-	const asked = hang("analysis");
+	const { asked } = hang("analysis");
 	const caller = new AbortController();
 	const result = execute({ apply: true, query: "remove unused" }, caller.signal);
 	await asked;
