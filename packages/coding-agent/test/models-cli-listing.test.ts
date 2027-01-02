@@ -119,6 +119,23 @@ describe("omp models image support column", () => {
 	});
 });
 
+describe("omp models --json catalog metrics", () => {
+	type Metrics = Pick<ModelSpec, "int" | "tps">;
+	const rows: [name: string, metrics: Metrics, listed: { int: number | null; tps: number | null }][] = [
+		["a scored model", { int: 65.7, tps: 66.2 }, { int: 65.7, tps: 66.2 }],
+		// A missing key and a zero score are different facts to a script, so the keys stay.
+		["an unscored model", {}, { int: null, tps: null }],
+		["a model with no measured speed", { int: 65.7, tps: 0 }, { int: 65.7, tps: null }],
+	];
+	it.each(rows)("prints int and tps of %s", async (_name, metrics, listed) => {
+		const source: ModelsListingSource = {
+			getAvailable: () => [proxyModel({ id: "chat-model", ...metrics })],
+			getError: () => undefined,
+		};
+		expect(JSON.parse(await render(source, undefined, true)).models).toMatchObject([{ id: "chat-model", ...listed }]);
+	});
+});
+
 /**
  * `runModelsListing` loads extensions (CLI `-e` paths and configured `settings.extensions`)
  * before listing, so extension-registered models appear, while ambient hooks never execute.

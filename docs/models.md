@@ -1195,7 +1195,8 @@ Both surfaces keep provider-prefixed concrete models visible and selectable.
 - Other flags: `--json`, `-e <path>` / `--extension <path>` (repeatable), `--no-extensions` (skip ambient discovery; explicit `-e` still loads), and `--config <overlay>` (repeatable).
 
 JSON includes `provider`, `kind`, `id`, `selector`, `name`, limits, reasoning/thinking metadata,
-declared `input`, and `cost`; it does not expose the model's transport `api`.
+declared `input`, `cost`, and the catalog's intelligence score (`int`) and output tokens per second
+(`tps`), each `null` when the catalog has no value; it does not expose the model's transport `api`.
 
 Selecting a provider row stores its explicit `provider/modelId`.
 
