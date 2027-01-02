@@ -269,8 +269,13 @@ defineRoleWidget("col", "omp.ask.card", {
 	},
 });
 
-// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
-defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
+// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves,
+// after the HUDs have given up theirs.
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({
+	...paintAskCard(node, cx),
+	fittable: true,
+	claims: true,
+}));
 
 function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	// No free row in the dock: every look (the html form and swipe deck too) draws nothing.

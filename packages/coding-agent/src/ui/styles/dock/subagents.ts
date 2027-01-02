@@ -204,7 +204,9 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 		});
 		rows.push(`${pad}${truncate(` ${dim(label)}`, content, "")}`);
 	}
-	return { rows, hits };
+	// All or nothing: a waiting ask takes the HUD's rows when the dock would outgrow the screen.
+	if (cx.height !== undefined && rows.length > cx.height) return { rows: [], yields: true };
+	return { rows, hits, yields: true };
 }
 
 defineRolePainter("col", "omp.hud.subagents", paintSubagents);

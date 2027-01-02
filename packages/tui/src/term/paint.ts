@@ -66,6 +66,14 @@ export interface Block {
 	 * dock leaves when the dock would outgrow the screen (a waiting ask).
 	 */
 	readonly fittable?: boolean;
+	/** A top-level dock block that, while in the dock, makes the `yields` blocks fittable. */
+	readonly claims?: boolean;
+	/**
+	 * A top-level dock block that is `fittable` only while some dock block
+	 * `claims` (a HUD that gives its rows to a waiting ask). Its painter keeps
+	 * the flag on the empty block it returns when `cx.height` is too small.
+	 */
+	readonly yields?: boolean;
 	/**
 	 * Leading rows that name the block (a title that may wrap): a container
 	 * that shows only part of the block keeps them. Containers add their
@@ -82,6 +90,8 @@ function sameBlock(a: Block, b: Block): boolean {
 		a.stable !== b.stable ||
 		a.covering !== b.covering ||
 		a.fittable !== b.fittable ||
+		a.claims !== b.claims ||
+		a.yields !== b.yields ||
 		a.heading !== b.heading ||
 		a.cursor?.row !== b.cursor?.row ||
 		a.cursor?.col !== b.cursor?.col

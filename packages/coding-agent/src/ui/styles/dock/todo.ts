@@ -149,7 +149,9 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	const model = termOf<{ todo: TodoHudModel }>(node).todo;
 	const view = model?.window();
 	if (!model || !view || model.compact()) return EMPTY_BLOCK;
-	return { rows: todoHudRows(cx.theme, view, cx.width) };
+	const rows = todoHudRows(cx.theme, view, cx.width);
+	// All or nothing: a waiting ask takes the HUD's rows when the dock would outgrow the screen.
+	return { rows: cx.height !== undefined && rows.length > cx.height ? [] : rows, yields: true };
 }
 
 defineRolePainter("col", "omp.hud.todo", paintTodoHud);
