@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	type CredentialCipher,
+	CredentialVaultLockedError,
 	credentialVaultAvailable,
 	loadCredentialCipher,
 } from "@oh-my-pi/pi-ai/auth/credential-cipher";
@@ -60,14 +61,17 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
  */
 export class UserSecretStore {
 	readonly #db: Database;
-	readonly #cipher: CredentialCipher | undefined;
+	readonly #cipher: CredentialCipher | CredentialVaultLockedError | undefined;
 
-	private constructor(db: Database, cipher: CredentialCipher | undefined) {
+	private constructor(db: Database, cipher: CredentialCipher | CredentialVaultLockedError | undefined) {
 		this.#db = db;
 		this.#cipher = cipher;
 	}
 
-	/** Whether new writes are sealed with the OS keychain (or injected) AES-256-GCM cipher. */
+	/**
+	 * Whether new writes are sealed with the OS keychain (or injected) AES-256-GCM cipher.
+	 * While the keyring is locked, {@link set} throws instead of writing plaintext.
+	 */
 	get encrypted(): boolean {
 		return this.#cipher !== undefined;
 	}
@@ -84,7 +88,10 @@ export class UserSecretStore {
 					// Ignore chmod failures (e.g., Windows)
 				}
 				db.run(SCHEMA);
-				const cipher = await resolveCipher(db, options.cipher);
+				const cipher = await resolveCipher(db, options.cipher).catch(error => {
+					if (error instanceof CredentialVaultLockedError) return error;
+					throw error;
+				});
 				return new UserSecretStore(db, cipher);
 			},
 			{ recoverCorruption: true },
@@ -120,6 +127,7 @@ export class UserSecretStore {
 		const id = normalizeSecretId(name);
 		if (!id) throw new SecretStoreError("invalid_id");
 		if (value.length === 0) throw new Error("A secret value cannot be empty.");
+		if (this.#cipher instanceof CredentialVaultLockedError) throw this.#cipher;
 		const sealed = this.#cipher?.seal(value);
 		const data = sealed ? sealed.data : value;
 		const salt = sealed ? sealed.salt : null;
@@ -156,7 +164,7 @@ export class UserSecretStore {
 
 	#openRow(row: SecretRow, id: string): string | undefined {
 		if (row.salt === null) return row.data;
-		if (!this.#cipher) {
+		if (!this.#cipher || this.#cipher instanceof CredentialVaultLockedError) {
 			logger.warn("Could not decrypt stored named secret (OS keychain unavailable)", { id });
 			return undefined;
 		}

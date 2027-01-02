@@ -369,3 +369,5 @@ Location: `packages/*/CHANGELOG.md` (per package).
 2. Run `bun run release`.
 
 The script handles version bump, CHANGELOG finalization, commit, tag, publish, and adding new `[Unreleased]` sections.
+
+It then watches CI for up to an hour or more, so run it in the background. Exit code 75 means publishing waits for the `release` environment's approval, not that it failed: tell the user at once with the jobs and the link, then run the `watch` command it printed. NEVER approve it yourself unless the user told you to for that release.

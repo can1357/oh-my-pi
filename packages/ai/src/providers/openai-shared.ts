@@ -131,7 +131,7 @@ import { getNativeFinishReasonError } from "./native-finish-reason";
 import { customToolInput } from "./grammar";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { ChatCompletionCreateParamsStreaming } from "./openai-chat-wire";
-import { type InputItem, sanitizeCodexCallId } from "./openai-codex/request-transformer";
+import { sanitizeCodexCallId } from "./openai-codex/request-transformer";
 import type {
 	Response as OpenAIResponse,
 	ResponseClientVideoReference,
@@ -145,7 +145,6 @@ import type {
 	ResponseInputAudioURL,
 	ResponseInputContent,
 	ResponseInputImage,
-	ResponseInputItem,
 	ResponseInputText,
 	ResponseOutputItem,
 	ResponseOutputMessage,
@@ -5228,114 +5227,6 @@ export function populateResponsesUsageFromResponse(
 	if (premiumRequests !== undefined) {
 		output.usage.premiumRequests = premiumRequests;
 	}
-}
-
-/**
- * Structural equality for the chain prefix/option check, equivalent to the
- * default {@link Bun.deepEquals} (own enumerable keys, `absent ≡ own-undefined`)
- * except for two deliberate exclusions:
- *  - **symbol-keyed properties are ignored** — `for…in` walks enumerable
- *    *string* keys only (never symbols); these are plain wire items whose
- *    prototype contributes no enumerable keys, so iteration is effectively
- *    own-string-keyed. That is how the transient streaming symbols
- *    (`block-symbols.ts`) stamped onto live request items are excluded (the
- *    deep-cloned baseline never carries them). Do NOT add an
- *    `Object.getOwnPropertySymbols` pass, or those symbols resurface and break
- *    chaining.
- *  - keys listed in `omitKeys` are skipped (the option compare omits `input`
- *    and the per-turn `client_metadata`).
- * A defined value differing across sides IS a difference; a key undefined or
- * absent on both stays equal. Nested values use full {@link Bun.deepEquals}.
- */
-function deepEqualsWithout(
-	a: unknown,
-	b: unknown,
-	omitKeys?: Readonly<Record<string, boolean>>,
-	additionalOmitKeys?: Readonly<Record<string, boolean>>,
-): boolean {
-	if (!a || !b || typeof a !== "object" || typeof b !== "object") return Bun.deepEquals(a, b);
-	const ao = a as Record<string, unknown>;
-	const bo = b as Record<string, unknown>;
-	for (const key in ao) {
-		if (omitKeys?.[key] || additionalOmitKeys?.[key]) continue;
-		const av = ao[key];
-		const bv = bo[key];
-		if (av !== bv && !Bun.deepEquals(av, bv)) return false;
-	}
-	for (const key in bo) {
-		if (omitKeys?.[key] || additionalOmitKeys?.[key]) continue;
-		if (bo[key] !== undefined && !(key in ao)) return false;
-	}
-	return true;
-}
-
-const TOP_LEVEL_EXCLUDE_MAP = {
-	input: true,
-	client_metadata: true,
-};
-
-/**
- * Output-only lifecycle metadata excluded from per-item prefix identity:
- * replay sanitization strips `status` from message/function_call/custom
- * tool items (they reject output lifecycle fields), so raw response items
- * must not be distinguished from their sanitized replay form.
- */
-const ITEM_LIFECYCLE_EXCLUDE_MAP = {
-	status: true,
-};
-
-/**
- * Replay sanitization strips output item IDs from message/function/custom
- * assistant items. A live transcript rebuilt from the corresponding agent
- * message may still retain that ID; it is output-only identity, while call_id
- * remains the semantic tool/result pairing key.
- */
-const REPLAY_SANITIZED_ITEM_EXCLUDE_MAP = {
-	status: true,
-	id: true,
-};
-
-/**
- * Strict-prefix delta for stateful `previous_response_id` chaining, shared by
- * standard Responses HTTP/WS and Codex WS:
- * returns the input items the current request appends beyond the previous
- * request's input plus the previous response's output items, or null when the
- * request options differ or history mutated (the chain must break). Per-turn
- * `client_metadata` (e.g. rotating turn ids) is excluded from the option
- * comparison; codex-rs excludes it from the same check.
- */
-export function buildResponsesDeltaInput<TItem extends ResponseInputItem | InputItem>(
-	previous: { input?: string | TItem[] | null } | undefined,
-	previousResponseItems: readonly TItem[] | undefined,
-	current: { input?: string | TItem[] | null },
-	additionalTopLevelExcludeMap?: Readonly<Record<string, boolean>>,
-): TItem[] | null {
-	if (!previous) return null;
-	if (!Array.isArray(previous.input) || !Array.isArray(current.input)) return null;
-	if (!deepEqualsWithout(previous, current, TOP_LEVEL_EXCLUDE_MAP, additionalTopLevelExcludeMap)) {
-		return null;
-	}
-
-	const baselineLen = (previous.input?.length ?? 0) + (previousResponseItems?.length ?? 0);
-	if (current.input.length <= baselineLen) return null;
-
-	let index = 0;
-	for (const series of [previous.input, previousResponseItems]) {
-		if (!series) continue;
-		for (const item of series) {
-			const type = item.type;
-			const omitKeys =
-				type === "message" || type === "function_call" || type === "custom_tool_call"
-					? REPLAY_SANITIZED_ITEM_EXCLUDE_MAP
-					: ITEM_LIFECYCLE_EXCLUDE_MAP;
-			if (deepEqualsWithout(item, current.input[index], omitKeys)) {
-				index++;
-			} else {
-				return null;
-			}
-		}
-	}
-	return current.input.slice(index) as TItem[];
 }
 
 /** Stored HTTP responses and socket-local WS anchors use the same rejection vocabulary. */
