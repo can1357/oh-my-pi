@@ -712,6 +712,10 @@ export class ExtensionUiController {
 										...(grants.length > 0 ? { grants } : {}),
 										draft: {
 											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+											hasMessage: () => composer.hasMessage(),
+											queue: key => void this.ctx.handleFollowUp(key),
+											resting: composer.queueKeyRest.key,
+											endRest: () => composer.queueKeyRest.end(),
 											handleInput: key => {
 												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
 												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
