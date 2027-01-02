@@ -455,6 +455,8 @@ export class InputTokenizer {
 		/** An Enter was delivered in this pass: the next key waits a turn (see {@link #pause}). */
 		let entered = false;
 		while (i < n) {
+			// The resume point belongs to the head just consumed: kept, it would skip a shorter string's terminator.
+			if (i > 0) this.#hint = 0;
 			// The terminal's own messages (frame acks) are no keys: they pass, the wait starts at the next key.
 			if (entered && !TSP_OPENERS.some(opener => buf.startsWith(opener, i))) {
 				if (this.#pause()) break;
