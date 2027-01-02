@@ -3,7 +3,9 @@ import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 
+import { getProjectDiscoveryCeilings } from "../discovery/helpers";
 import type { ActiveRepoContext } from "../modes/view-model/status-line/host";
 
 function buildContext(cwd: string, repoRoot: string): ActiveRepoContext {
@@ -150,14 +152,18 @@ export async function listDirectChildRepos(cwd: string): Promise<string[]> {
 	return repos.sort();
 }
 
+// A transient checkout in a shared root must not change the prompt or redirect git://.
+// Explicit checkout selection (listDirectChildRepos) still sees those children.
+function canAdoptChild(cwd: string): boolean {
+	return !insideRepository(cwd) && !getProjectDiscoveryCeilings().has(normalizePathForComparison(cwd));
+}
+
 export async function resolveActiveRepoContext(cwd: string): Promise<ActiveRepoContext | null> {
 	const resolvedCwd = path.resolve(cwd);
-	if (insideRepository(resolvedCwd)) return null;
-	return findSingleDirectChildRepo(resolvedCwd);
+	return canAdoptChild(resolvedCwd) ? findSingleDirectChildRepo(resolvedCwd) : null;
 }
 
 export function resolveActiveRepoContextSync(cwd: string): ActiveRepoContext | null {
 	const resolvedCwd = path.resolve(cwd);
-	if (insideRepository(resolvedCwd)) return null;
-	return findSingleDirectChildRepoSync(resolvedCwd);
+	return canAdoptChild(resolvedCwd) ? findSingleDirectChildRepoSync(resolvedCwd) : null;
 }

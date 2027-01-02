@@ -68,7 +68,7 @@ export const cfgGitChildRepoDiscovery = register({
 		group: "Git",
 		label: "Discover Child Repository",
 		description:
-			"Outside a repository, scan direct child directories and adopt a single child checkout for the status line, git/PR lookup, and prompt context.",
+			"Outside a repository, scan direct child directories and adopt a single child checkout for the status line, git/PR lookup, and prompt context. Never applies in your home directory or a temp root.",
 	},
 });
 
