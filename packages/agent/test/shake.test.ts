@@ -402,7 +402,7 @@ describe("planProgressiveShake", () => {
 		expect(changed.has(entries[3])).toBe(true);
 	});
 
-	test("keeps a parent agent's newest message whole, unlike peer messages, broadcasts and progress notes", () => {
+	test("keeps a parent agent's text whole, older or newest, unlike peer messages, broadcasts and progress notes", () => {
 		const incoming = (id: string, details: Record<string, unknown>): CustomMessageEntry => ({
 			type: "custom_message",
 			id,
@@ -415,6 +415,7 @@ describe("planProgressiveShake", () => {
 		});
 		const entries = [
 			messageEntry({ role: "user", content: "List the sensors.", timestamp: Date.now() }),
+			incoming("older parent", { from: "Main", fromParent: true }),
 			incoming("parent", { from: "Main", fromParent: true }),
 			incoming("broadcast", { from: "Main", fromParent: true, broadcast: true }),
 			incoming("progress", { from: "Main", fromParent: true, progress: true }),
@@ -425,9 +426,9 @@ describe("planProgressiveShake", () => {
 		const regions = collectAllShakeRegions(entries, tokenizer, cfg());
 
 		expect(regions.map(region => [region.entry.id, region.turnIndex])).toEqual([
-			["broadcast", 2],
-			["progress", 2],
-			["peer", 2],
+			["broadcast", 3],
+			["progress", 3],
+			["peer", 3],
 		]);
 	});
 
@@ -474,6 +475,26 @@ describe("planProgressiveShake", () => {
 		const rewritten = ((entries[0].message as AssistantMessage).content[0] as TextContent).text;
 		expect(matchesShakenText(original, rewritten)).toBe(true);
 		expect(matchesShakenText(original, rewritten.replace("intro line", "tampered line"))).toBe(false);
+	});
+
+	test("matchesShakenText accepts a dropped block inside a parent agent's message and rejects edits around it", () => {
+		const original = `<irc>\nFind the error:\n${fencedBlock(700)}\nThen report.\n</irc>`;
+		const entry: CustomMessageEntry = {
+			type: "custom_message",
+			id: "parent",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			customType: "irc:incoming",
+			content: original,
+			display: true,
+			details: { from: "Main", fromParent: true },
+		};
+		const plan = planProgressiveShake([entry], tokenizer, RESCUE_SHAKE_CONFIG, { artifactId: "5" });
+		applyShakeRegions(plan.items);
+		const rewritten = entry.content as string;
+		expect(rewritten).toMatch(/^<irc>\nFind the error:\n\[shaken ~[^\n]+\]\nThen report\.\n<\/irc>$/);
+		expect(matchesShakenText(original, rewritten)).toBe(true);
+		expect(matchesShakenText(original, rewritten.replace("Then report", "Then stop"))).toBe(false);
 	});
 
 	test("collapses an oversized tool input with its exchange and never rewrites call arguments", () => {

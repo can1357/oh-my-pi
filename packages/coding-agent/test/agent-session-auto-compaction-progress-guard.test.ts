@@ -737,6 +737,14 @@ describe("AgentSession auto-compaction progress guard", () => {
 			keeps: "history",
 		},
 		{
+			name: "drops only the paste from a parent agent's message when a summary would lose it too",
+			fromParent: true,
+			historyLines: 24_000,
+			pasteLines: 10_000,
+			reads: 3,
+			keeps: "history",
+		},
+		{
 			name: "keeps the paste when a summary alone makes room",
 			historyLines: 30_000,
 			pasteLines: 10_000,
@@ -816,11 +824,13 @@ describe("AgentSession auto-compaction progress guard", () => {
 		const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
 		expect({
 			history: kept.includes("earlier answer line"),
+			request: kept.includes("Find the error:"),
 			paste: kept.includes("pasted log line"),
 			reads: kept.split(`source of file ${reads - 1}`).length - 1,
 			summarized: lastCompaction() !== undefined,
 		}).toEqual({
 			history: keeps === "history",
+			request: true,
 			paste: keeps === "paste",
 			reads: reads > 0 ? 1_800 : 0,
 			summarized: keeps === "paste",
