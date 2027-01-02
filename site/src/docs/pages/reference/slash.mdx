@@ -89,6 +89,7 @@ See [Context & compaction](/docs/context) and [Memory](/docs/memory).
 | `/ultrafast [on\|off]` | Toggle Ultrafast service on supported OpenAI-family models. |
 | `/slow [on\|off\|status]` | Toggle slow mode: the flex tier on OpenAI and Google models; on Anthropic, keep working at low priority after the session limit. |
 | `/usage` | Show provider usage and limits. |
+| `/usage continue` | Use the rest of a quota that agents wait for under `retry.usageReservePolicy: wait`. |
 | `/usage reset [target]` | Spend a saved rate-limit reset. With no target, pick an account. |
 | `/login [provider]` | Sign in to a provider. During a manual sign-in, paste the redirect URL as the argument. |
 | `/logout [provider]` | Sign out of a provider. |

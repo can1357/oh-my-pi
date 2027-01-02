@@ -1057,6 +1057,7 @@ Common event types:
 - `auto_compaction_start`, `auto_compaction_end`, `manual_compaction_start`, `manual_compaction_end`
 - `auto_retry_start`, `auto_retry_end`
 - `cache_warming_start`, `cache_warming_end`
+- `usage_wait_start` (`provider`, `window?`, `remainingPercent?`, `depleted`, `resetsAt`, `resumesAt`: the next request waits for its quota), `usage_wait_end`
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`

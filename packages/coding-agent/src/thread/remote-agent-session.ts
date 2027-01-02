@@ -89,6 +89,7 @@ import type {
 	SessionStats,
 	SteerOptions,
 	HeadReload,
+	HeldUsageWait,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -150,6 +151,7 @@ export function emptyMirrorState(): SessionMirrorState {
 	return {
 		isStreaming: false,
 		runStartedAt: undefined,
+		usageWait: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
 		ircQueuedFrom: [],
@@ -447,6 +449,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get runStartedAt(): number | undefined {
 		return this.#state.runStartedAt;
+	}
+
+	get usageWait(): HeldUsageWait | undefined {
+		return this.#state.usageWait;
 	}
 
 	get ircWakesPending(): boolean {
@@ -1164,6 +1170,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			...this.#state,
 			isStreaming: false,
 			runStartedAt: undefined,
+			usageWait: undefined,
 			pendingWake: false,
 			streamMessage: null,
 		};

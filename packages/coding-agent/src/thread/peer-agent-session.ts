@@ -30,6 +30,7 @@ import type {
 	PromptOptions,
 	SessionStats,
 	SteerOptions,
+	HeldUsageWait,
 } from "../session/agent-session-types";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
@@ -121,6 +122,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get runStartedAt(): number | undefined {
 		return this.#field("runStartedAt");
+	}
+
+	get usageWait(): HeldUsageWait | undefined {
+		return this.#field("usageWait");
 	}
 
 	get ircWakesPending(): boolean {

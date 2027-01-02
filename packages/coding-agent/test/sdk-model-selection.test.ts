@@ -883,6 +883,36 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain("not found");
 	});
 
+	test("judges a startup model by the accounts its own session may use", async () => {
+		const open = mockUsage("healthy");
+		open.mockImplementation(async (_provider, { modelId, sessionId }) =>
+			usage(sessionId !== undefined && modelId === "runtime-model" ? "reserve" : "healthy"),
+		);
+		const { session } = await deferred("task", {
+			settings: usageSettings("auto", `${RUNTIME},${RUNTIME_FALLBACK}`),
+			hasUI: false,
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(open.mock.calls.map(([, { sessionId }]) => sessionId)).toContain(session.sessionId);
+	});
+
+	test.each(["reserve", "depleted"] as const)(
+		"starts on the first model when all are at %s and requests wait for their quota",
+		async state => {
+			mockUsage(state, state);
+			const role = "subagent:usage-aware-wait";
+			const { session, modelFallbackMessage } = await deferred("task", {
+				settings: usageSettings("wait", `${RUNTIME},${RUNTIME_FALLBACK}`),
+				modelPatternFallbackRole: role,
+				hasUI: false,
+			});
+			expect(modelKey(session.model)).toBe(RUNTIME);
+			expect(modelFallbackMessage).toBeUndefined();
+			// The waiting request still finds the other model once that is back.
+			expect(cfgRetryFallbackChains.get(session.settings)[role]).toEqual([RUNTIME_FALLBACK]);
+		},
+	);
+
 	test("defers ACP reserve fallback until prompt-time capabilities are configured", async () => {
 		mockUsage("reserve");
 		const { session } = await deferred("task", {

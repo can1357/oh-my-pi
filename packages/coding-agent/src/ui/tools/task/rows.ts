@@ -20,6 +20,8 @@ import type {
 	TaskParams,
 	TaskToolDetails,
 } from "../../../task/task-details";
+import { usageWaitPrompt } from "../../../session/retry-fallback-reason";
+import { formatMoment, sameLocalDay } from "../../../utils/local-date";
 import { formatTaskId, isTaskToolDetails } from "../../../task/task-details";
 import {
 	FEED_MODEL_BADGE_WIDTH,
@@ -758,6 +760,7 @@ export function progressRows(
 	const description = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: Seg[] = [];
 	if (progress.retryState && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
+	else if (progress.usageWait && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "waiting"), "warning")];
 	else if (progress.retryFailure && (status === "failed" || status === "aborted"))
 		statusBadge = [seg(" "), seg(bracket(cx, "rate-limited"), "error")];
 	else if (status === "failed" || status === "aborted") statusBadge = [seg(" "), seg(bracket(cx, status), "error")];
@@ -826,6 +829,12 @@ export function progressRows(
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";
 		const summary = `retrying ${retry.attempt}/${retry.maxAttempts} ${wait}: ${previewLine(sanitizeText(retry.errorMessage), 60)}`;
+		lines.push([...cp, hook, seg(" "), seg(summary, "warning")]);
+	} else if (progress.usageWait && running && !frozen) {
+		// A moment, not a countdown: nothing repaints the card while the agent waits.
+		const { resumesAt } = progress.usageWait;
+		const moment = `${sameLocalDay(resumesAt, cx.nowMs) ? "at " : ""}${formatMoment(resumesAt, cx.nowMs)}`;
+		const summary = `${usageWaitPrompt(progress.usageWait)}: resumes ${moment}`;
 		lines.push([...cp, hook, seg(" "), seg(summary, "warning")]);
 	} else if (progress.retryFailure && !running) {
 		const failure = progress.retryFailure;

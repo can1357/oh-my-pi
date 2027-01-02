@@ -3,6 +3,7 @@ import {
 	AgentBusyError,
 	type AgentContinueOptions,
 	type AgentMessage,
+	agentPauseGate,
 	isExcludedFromContext,
 	isSyntheticToolResultMessage,
 	lastContextIndex,
@@ -44,6 +45,7 @@ import {
 	sleepUntil,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { combine } from "../config/registry";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -78,6 +80,7 @@ import type {
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
+	HeldUsageWait,
 } from "./agent-session-types";
 import {
 	COMPOSER_PREDICTION_MAX_TOKENS,
@@ -120,6 +123,7 @@ import {
 import {
 	describeFallbackCause,
 	describeUsageFallback,
+	earliestUsageRecovery,
 	earliestUsageReset,
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
@@ -152,6 +156,9 @@ import {
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
+	cfgRetryUsageReserveReleases,
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -171,6 +178,29 @@ const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
 const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
+/** How often a request held for its quota checks the usage and the fallbacks again. */
+const USAGE_WAIT_POLL_MS = 15_000;
+/** When the first low model a waiting request could move to is back (epoch ms), if one reports it. */
+interface ChainRecovery {
+	at?: number;
+}
+/** A model is back once its quota is and its cooldown after a failure is over. */
+function noteRecovery(recovery: ChainRecovery, health: ModelUsageHealth | undefined, cooldownUntil = 0): void {
+	const low = health !== undefined && (health.state === "reserve" || health.state === "depleted");
+	const quotaAt = low ? earliestUsageRecovery(health, Date.now()) : 0;
+	const at = quotaAt === undefined ? 0 : Math.max(quotaAt, cooldownUntil);
+	if (at > 0) recovery.at = Math.min(at, recovery.at ?? at);
+}
+/** The settings that decide whether a request is held for its quota, and where it could go; a change is checked at once. */
+const usageWaitSettings = combine({
+	enabled: cfgRetryUsageAwareFallback,
+	reserve: cfgRetryUsageReservePct,
+	policy: cfgRetryUsageReservePolicy,
+	releases: cfgRetryUsageReserveReleases,
+	modelFallback: cfgRetryModelFallback,
+	chains: cfgRetryFallbackChains,
+	revert: cfgRetryFallbackRevertPolicy,
+});
 const STREAM_STALL_ERROR_RE = /stream stall/i;
 const HTTP2_STREAM_RESET_ERROR_RE =
 	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)/i;
@@ -553,6 +583,8 @@ export class TurnRecovery {
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
+	#usageWait: HeldUsageWait | undefined;
+	#wakeUsageWait: (() => void) | undefined;
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
 	#activeFallbackCreditRedemption?: {
@@ -725,6 +757,7 @@ export class TurnRecovery {
 			sessionId: this.#host.sessionManager.getSessionId(),
 		};
 		this.#pickedCache = undefined;
+		this.#wakeUsageWait?.();
 	}
 
 	/**
@@ -2811,11 +2844,68 @@ export class TurnRecovery {
 			sessionId: this.#host.sessionId(),
 			baseUrl: model.baseUrl,
 			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			releases: cfgRetryUsageReserveReleases.get(this.#host.settings),
 			signal,
 		});
 	}
 
+	/**
+	 * Runs the usage preflight until the request may go out. While it says to wait, every check starts over, so a
+	 * changed setting, a fallback that recovers, a new login or quota that returns early ends the wait as well.
+	 */
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+		// Renewed before each check, so that a change during the check or its event is not slept through.
+		let woken = new AbortController();
+		const wake = () => woken.abort();
+		this.#wakeUsageWait = wake;
+		const stopPause = agentPauseGate.onChange(wake);
+		const stopSettings = usageWaitSettings.listen(this.#host.settings, wake);
+		try {
+			while (true) {
+				const outcome = await this.#usagePreflight(signal, confirmer);
+				if (typeof outcome === "boolean") return outcome;
+				const shown = this.#usageWait;
+				this.#usageWait = outcome;
+				// Also when only `reserves` changed: the event carries the state of a session on a worker thread across.
+				if (!Bun.deepEquals(shown, outcome)) {
+					const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = outcome;
+					await this.#host.emitSessionEvent({
+						type: "usage_wait_start",
+						provider,
+						window,
+						remainingPercent,
+						depleted,
+						resetsAt,
+						resumesAt,
+					});
+				}
+				if (!agentPauseGate.paused) {
+					const deadlineMs = Math.min(outcome.resumesAt, Date.now() + USAGE_WAIT_POLL_MS);
+					// Woken early: `signal` and the usage are checked again below.
+					await sleepUntil(deadlineMs, AbortSignal.any([signal, woken.signal])).catch(() => {});
+				}
+				// A `/pause` parks the agent here until it is resumed.
+				await this.#host.agent.parkWhilePaused(signal);
+				if (signal.aborted) return false;
+				woken = new AbortController();
+				// Another omp process may have signed in an account or lifted a block meanwhile.
+				await this.#host.modelRegistry.authStorage.credentials.poll().catch(error => {
+					logger.debug("Login check during a usage wait failed", { error: String(error) });
+				});
+			}
+		} finally {
+			stopPause();
+			stopSettings();
+			this.#wakeUsageWait = undefined;
+			if (this.#usageWait) {
+				this.#usageWait = undefined;
+				await this.#host.emitSessionEvent({ type: "usage_wait_end" });
+			}
+		}
+	}
+
+	/** One check of the live usage: whether it switched the model, or the wait the next request needs first. */
+	async #usagePreflight(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean | HeldUsageWait> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2866,12 +2956,57 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const chainRecovery: ChainRecovery | undefined = reservePolicy === "wait" ? {} : undefined;
+		const active = this.#activeRetryFallback;
+		// A primary left in this retry saga for another failure would only fail again, after every cooldown.
+		const mayReturn =
+			active &&
+			this.#canRestorePrimary(active) &&
+			(!this.isRetrying || active.usageResetAt !== undefined || active.leftForQuota === true);
+		if (chainRecovery && mayReturn) {
+			const primary = this.retryFallbackPrimary();
+			if (primary && this.#host.contextFitsModel(primary)) {
+				// The caller checks a changed model again.
+				if (await this.#maybeRestoreRetryFallbackPrimary(signal)) return false;
+				const primaryHealth = await this.#modelUsageHealth(primary, signal).catch(() => undefined);
+				const cooldownUntil = this.#host.modelRegistry.selectorSuppressedUntil(active.originalSelector);
+				noteRecovery(chainRecovery, primaryHealth, cooldownUntil);
+			}
+		}
+		const fallback =
+			cfgRetryModelFallback.get(this.#host.settings) && !this.#host.modelFallbackDisabled?.()
+				? await this.#findKeyedRetryFallback(currentSelector, currentModel, signal, chainRecovery)
+				: undefined;
+		if (!fallback) {
+			if (!chainRecovery || signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) {
+				return false;
+			}
+			// An account whose windows were all released has quota to use, also beside one that is used up.
+			const low = health.accounts.filter(account => account.state === "reserve");
+			if (low.length > 0 && low.every(account => account.heldBy?.length === 0)) return false;
+			// Without a reported reset there is nothing to wait for: the provider decides, as under the other policies.
+			const resetsAt = earliestUsageRecovery(health, Date.now());
+			if (resetsAt === undefined) return false;
+			const resumesAt = Math.min(resetsAt, chainRecovery.at ?? resetsAt);
+			const { provider } = currentModel;
+			const depleted = health.state === "depleted";
+			// The request may go to any of these accounts, so each window that holds one of them has to be released.
+			const reserves: Record<string, number> = {};
+			for (const { credentialId, heldBy = [] } of health.accounts) {
+				for (const { id, exhausted, resetsAt: reset = 0 } of heldBy) {
+					if (exhausted) continue;
+					// A low window without a reset of its own is released until the one waited for.
+					reserves[`${provider}/${credentialId}/${id}`] = reset > Date.now() ? reset : resetsAt;
+				}
+			}
+			const hold = health.accounts
+				.find(account => account.state === health.state && account.recoversAt === resetsAt)
+				?.heldBy?.find(hold => hold.resetsAt === resetsAt);
+			const remainingPercent = hold && hold.remainingFraction * 100;
+			return { provider, window: hold?.label, remainingPercent, depleted, resetsAt, resumesAt, reserves };
+		}
 
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
-		if (!fallback) return false;
-
-		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
+		let shouldFallback = health.state === "depleted" || reservePolicy !== "confirm" || !confirmer;
 		if (!shouldFallback && health.state === "reserve" && confirmer) {
 			const remainingFraction =
 				selectedAccount?.remainingFraction ??
@@ -2934,16 +3069,21 @@ export class TurnRecovery {
 		});
 	}
 
-	/** First keyed, eligible fallback candidate; undefined when none or when the walk went stale. */
+	/**
+	 * First keyed, eligible fallback candidate; undefined when none or when the walk went stale. With `recovery`, for
+	 * a request that would otherwise wait, it notes there when the first low candidate is back.
+	 */
 	async #findKeyedRetryFallback(
 		currentSelector: string,
 		currentModel: Model,
 		signal: AbortSignal,
+		recovery?: ChainRecovery,
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
+				const cooldownUntil = this.#host.modelRegistry.selectorSuppressedUntil(candidate.raw);
+				if (cooldownUntil !== undefined && !recovery) continue;
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
@@ -2956,7 +3096,14 @@ export class TurnRecovery {
 				try {
 					const candidateHealth = await this.#modelUsageHealth(candidateModel, signal);
 					if (stale()) return undefined;
-					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
+					if (
+						cooldownUntil !== undefined ||
+						candidateHealth.state === "depleted" ||
+						candidateHealth.state === "reserve"
+					) {
+						if (recovery) noteRecovery(recovery, candidateHealth, cooldownUntil);
+						continue;
+					}
 					if (candidateHealth.state === "healthy") {
 						const selected = candidateHealth.accounts.find(account => account.selected);
 						if (
@@ -2972,6 +3119,7 @@ export class TurnRecovery {
 					}
 				} catch {
 					if (stale()) return undefined;
+					if (cooldownUntil !== undefined) continue;
 					// Unknown usage fails open for an otherwise valid fallback.
 				}
 				if (stale()) return undefined;
@@ -3035,6 +3183,7 @@ export class TurnRecovery {
 		options: {
 			pinFallback?: boolean;
 			usageResetAt?: number | null;
+			leftForQuota?: boolean;
 			apiKey?: string;
 			signal?: AbortSignal;
 			cause: RetryFallbackCause;
@@ -3111,6 +3260,7 @@ export class TurnRecovery {
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
 				usageResetAt: options.usageResetAt,
+				leftForQuota: options.leftForQuota,
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
@@ -3134,6 +3284,8 @@ export class TurnRecovery {
 			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
 			exhaustedQuotaProvider?: string;
 			pinFallback?: boolean;
+			/** The failed model was refused for its quota, not for its credit. */
+			leftForQuota?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
 			/** This hop is a classifier-refusal walk, which visits each model at most once per turn. */
@@ -3981,14 +4133,16 @@ export class TurnRecovery {
 		// permanent error (402 balance, dead spend cap) would hold the session
 		// through repeated heuristic sleeps instead of surfacing it. Bounded
 		// by the stated wait so an unrelated large backoff cannot sneak
-		// through.
+		// through. The reserve policy `wait` does the same when other requests used up
+		// the reserve before the usage report showed it, but only once the fallback chain
+		// has been consulted: it waits when no fallback can answer.
 		const maxDelayMs = retrySettings.maxDelayMs;
 		// An out-of-credit account has no reset to wait for. Even when the
 		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
 		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
-		const exceedsDelayCap = (waitMs: number): boolean => {
+		const exceedsDelayCap = (waitMs: number, waitForReset = retrySettings.waitForUsageReset): boolean => {
 			const waitForUsageReset =
-				retrySettings.waitForUsageReset === true &&
+				waitForReset &&
 				recordedUsageLimitOutcome !== undefined &&
 				(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined) &&
 				effectiveUsageLimitWaitMs !== undefined &&
@@ -4091,6 +4245,7 @@ export class TurnRecovery {
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
+					leftForQuota: recordedUsageLimitOutcome !== undefined && !billingCap,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 					wrapAround: longUsageLimitFallback,
@@ -4261,7 +4416,10 @@ export class TurnRecovery {
 		}
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
-		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
+		const waitForReset =
+			retrySettings.waitForUsageReset ||
+			(retrySettings.usageAwareFallback && retrySettings.usageReservePolicy === "wait");
+		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs, waitForReset))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(
@@ -4522,6 +4680,11 @@ export class TurnRecovery {
 	/** Whether auto-retry is currently in progress */
 	get isRetrying(): boolean {
 		return this.#retryPromise !== undefined;
+	}
+
+	/** The quota the next request is held for, while it is. */
+	get usageWait(): HeldUsageWait | undefined {
+		return this.#usageWait;
 	}
 
 	/** Whether auto-retry is enabled */

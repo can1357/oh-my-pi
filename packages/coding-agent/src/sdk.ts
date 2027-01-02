@@ -4015,6 +4015,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				health: ModelUsageHealth;
 			};
 			let usageSkips: Map<string, UsageSkip> | undefined;
+			// Under the reserve policy `wait`, when every model is low: start on the first, and let its request wait.
+			let firstSkipped: number | undefined;
+			let startLow = false;
 			const noteUsageFallback = (
 				pattern: string,
 				model: Model,
@@ -4050,7 +4053,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
+				const skipForUsage = (model: Model, health: ModelUsageHealth): void => {
+					firstSkipped ??= patternIndex;
+					if (usageReservePolicy === "wait" && !hasUsageFallbackCandidate) {
+						startLow = true;
+						usageSkips = undefined;
+						patternIndex = firstSkipped - 1;
+						return;
+					}
+					noteUsageFallback(pattern, model, primary.thinkingLevel, health);
+				};
 				if (
+					!startLow &&
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkips)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
@@ -4059,6 +4073,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					try {
 						usageHealth = await modelRegistry.authStorage.health.model(primary.model.provider, {
 							modelId: primary.model.id,
+							sessionId: providerSessionId,
 							baseUrl: primary.model.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(settings) / 100,
 						});
@@ -4076,7 +4091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
+							skipForUsage(primary.model, usageHealth);
 							continue;
 						}
 					}
@@ -4088,9 +4103,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 						if (
 							modelFallbackEnabled &&
-							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
+							(usageReservePolicy === "auto" ||
+								usageReservePolicy === "wait" ||
+								(!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
+							skipForUsage(primary.model, usageHealth);
 							continue;
 						}
 					}

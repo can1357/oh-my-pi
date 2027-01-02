@@ -14,6 +14,7 @@
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspAgentProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { describeUsageWait } from "../../session/retry-fallback-reason";
 import { repairDoubleEncodedJsonString } from "../../task/repair-args";
 import {
 	type AgentProgress,
@@ -156,7 +157,11 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 				}
 			: null;
 	const summary = taskSummary(progress.description || progress.assignment || progress.task);
-	const stage = running && progress.stage ? sanitizeText(progress.stage) : "";
+	const stage = !running
+		? ""
+		: progress.usageWait
+			? describeUsageWait(progress.usageWait)
+			: sanitizeText(progress.stage ?? "");
 	const task: TspAgentProps["task"] = stage
 		? summary
 			? [{ t: summary }, { s: "muted", t: ` · ${stage}` }]

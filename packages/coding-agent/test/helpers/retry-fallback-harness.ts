@@ -298,7 +298,7 @@ export function lastAssistant(session: AgentSession): AssistantMessage {
 export function account(
 	credentialId: number,
 	state: ModelUsageHealth["state"],
-	extra: { remainingFraction?: number; selected?: true; resetsAt?: number } = {},
+	extra: Partial<ModelUsageHealth["accounts"][number]> = {},
 ): ModelUsageHealth["accounts"][number] {
 	return { credentialId, credentialType: "oauth", state, ...extra };
 }

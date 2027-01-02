@@ -41,7 +41,7 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 	switch: anyArgs,
 	usage: args => {
 		const { verb, rest } = parseSubcommand(args);
-		return !verb || (verb === "show" && !rest);
+		return !verb || ((verb === "show" || verb === "continue") && !rest);
 	},
 	advisor: args => {
 		const { verb, rest } = parseSubcommand(args);

@@ -249,6 +249,8 @@ export type WorkingKind =
 	| "compaction"
 	/** A retry countdown after a failed request. */
 	| "retry"
+	/** A request held until its quota resets (`retry.usageReservePolicy: wait`). */
+	| "usage-wait"
 	/** A user-started maintenance run (`/compact`, branch summary, handoff). */
 	| "maintenance";
 

@@ -227,7 +227,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | `retry.waitForUsageReset` | `false` | When `true`, wait past `retry.maxDelayMs` for reported quota reset times (leave off for unattended runs). |
 | `retry.usageAwareFallback` | `false` | Proactively switch accounts or fallback models when a coding plan nears its limit. |
 | `retry.usageReservePct` | `10` | Remaining plan percentage treated as reserve margin when `usageAwareFallback` is on. |
-| `retry.usageReservePolicy` | `confirm` | Action inside the reserve margin: `confirm`, `auto`, or `fail-closed`. |
+| `retry.usageReservePolicy` | `confirm` | Action inside the reserve margin: `confirm`, `auto`, `wait`, or `fail-closed`. |
 | `providers.anthropic.serverSideFallback` | `false` | Opt in to Anthropic's server-side fallback for supported Claude models. |
 
 ## Troubleshooting

@@ -184,6 +184,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	auto_retry_end: true,
 	cache_warming_start: true,
 	cache_warming_end: true,
+	usage_wait_start: true,
+	usage_wait_end: true,
 	retry_fallback_applied: true,
 	retry_fallback_succeeded: true,
 	model_changed: true,

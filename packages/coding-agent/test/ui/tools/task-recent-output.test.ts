@@ -53,3 +53,29 @@ test("recent output keeps real bracketed assistant lines", () => {
 	expect(text).toContain("[exit code 0]");
 	expect(text).toContain("[Showing lines 1-4 of 9. Use offset=5 to continue.]");
 });
+
+test("a held subagent says at what time it goes on, with the day when that is not today", () => {
+	const nowMs = new Date(2026, 9, 16, 23, 30).getTime();
+	const text = (resumesAt: number) =>
+		cardText(
+			progressRows(
+				{ ...cx, nowMs },
+				{
+					...progress([]),
+					usageWait: {
+						provider: "anthropic",
+						window: "7 Day",
+						remainingPercent: 5,
+						depleted: false,
+						resetsAt: resumesAt,
+						resumesAt,
+					},
+				},
+				[],
+				[],
+				120,
+			),
+		);
+	expect(text(new Date(2026, 9, 16, 23, 52).getTime())).toMatch(/quota \(7 Day, 5% left\).*resumes at [^\n]*52/);
+	expect(text(new Date(2026, 9, 17, 3, 10).getTime())).toMatch(/resumes (?!at)[^\n]*17[^\n]*10/);
+});

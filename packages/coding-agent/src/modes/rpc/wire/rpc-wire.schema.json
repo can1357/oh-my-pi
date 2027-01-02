@@ -5106,6 +5106,57 @@
 			],
 			"description": "Outcome of the refresh announced by the matching `cache_warming_start`."
 		},
+		"UsageWaitStartEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "usage_wait_start"
+				},
+				"provider": {
+					"type": "string"
+				},
+				"depleted": {
+					"type": "boolean",
+					"description": "Nothing is left, so `/usage continue` does not end the wait."
+				},
+				"resetsAt": {
+					"type": "number",
+					"description": "Epoch ms this quota should be back."
+				},
+				"resumesAt": {
+					"type": "number",
+					"description": "Epoch ms the request should go out at the latest: when the first model it can use is back."
+				},
+				"window": {
+					"type": "string",
+					"description": "The window waited for, as the provider calls it."
+				},
+				"remainingPercent": {
+					"type": "number",
+					"description": "Quota left in that window, 0 to 100."
+				}
+			},
+			"required": [
+				"type",
+				"provider",
+				"depleted",
+				"resetsAt",
+				"resumesAt"
+			],
+			"description": "`retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes."
+		},
+		"UsageWaitEndEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "usage_wait_end"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled."
+		},
 		"RetryFallbackAppliedEvent": {
 			"type": "object",
 			"properties": {
@@ -5500,6 +5551,12 @@
 				},
 				{
 					"$ref": "#/$defs/CacheWarmingEndEvent"
+				},
+				{
+					"$ref": "#/$defs/UsageWaitStartEvent"
+				},
+				{
+					"$ref": "#/$defs/UsageWaitEndEvent"
 				},
 				{
 					"$ref": "#/$defs/RetryFallbackAppliedEvent"

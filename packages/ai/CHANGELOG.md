@@ -10,6 +10,10 @@
 - OpenCode Go HTTP 402 errors stating the Go limit is used up and the workspace balance is empty now trigger credential rotation and usage-limit fallback instead of stopping as unclassified errors ([#25320](https://github.com/can1357/oh-my-pi/pull/25320) by [@eggpeat](https://github.com/eggpeat))
 - Resumed Antigravity CLI turns with no new input now fail immediately instead of hanging until the stream timeout ([#25302](https://github.com/can1357/oh-my-pi/pull/25302) by [@eggpeat](https://github.com/eggpeat))
 - Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
+- The usage check before a request counts only the accounts an agent may use (`task.agentAccountPools`). Until now a healthy account outside its pool hid that its own were low ([#25391](https://github.com/can1357/oh-my-pi/pull/25391) by [@BarryTheShen](https://github.com/BarryTheShen)).
+### Added
+
+- `ModelUsageAccountHealth.recoversAt` says when an account in its reserve or depleted should have quota again, and `heldBy` which windows keep it there. With `ModelUsageHealthOptions.releases`, a window's reserve may be used up until its next reset ([#25391](https://github.com/can1357/oh-my-pi/pull/25391) by [@BarryTheShen](https://github.com/BarryTheShen)).
 
 ## [19.9.2] - 2027-01-01
 

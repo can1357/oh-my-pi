@@ -5173,6 +5173,70 @@ func (v CacheWarmingEndEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"cache_warming_end"`, nil)
 }
 
+// `retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes.
+type UsageWaitStartEvent struct {
+	Provider string `json:"provider"`
+	// Nothing is left, so `/usage continue` does not end the wait.
+	Depleted bool `json:"depleted"`
+	// Epoch ms this quota should be back.
+	ResetsAt float64 `json:"resetsAt"`
+	// Epoch ms the request should go out at the latest: when the first model it can use is back.
+	ResumesAt float64 `json:"resumesAt"`
+	// The window waited for, as the provider calls it.
+	Window *string `json:"window,omitempty"`
+	// Quota left in that window, 0 to 100.
+	RemainingPercent *float64 `json:"remainingPercent,omitempty"`
+}
+
+func (v *UsageWaitStartEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "UsageWaitStartEvent", v.decodeFrom)
+}
+
+func (v *UsageWaitStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out UsageWaitStartEvent
+	d := fieldDecoder{raw: raw, owner: "UsageWaitStartEvent"}
+	d.constant("type", "usage_wait_start")
+	d.required("provider", &out.Provider)
+	d.required("depleted", &out.Depleted)
+	d.required("resetsAt", &out.ResetsAt)
+	d.required("resumesAt", &out.ResumesAt)
+	d.optional("window", &out.Window)
+	d.optional("remainingPercent", &out.RemainingPercent)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v UsageWaitStartEvent) MarshalJSON() ([]byte, error) {
+	type plain UsageWaitStartEvent
+	return encodeObject(plain(v), `"type":"usage_wait_start"`, nil)
+}
+
+// The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled.
+type UsageWaitEndEvent struct{}
+
+func (v *UsageWaitEndEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "UsageWaitEndEvent", v.decodeFrom)
+}
+
+func (v *UsageWaitEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out UsageWaitEndEvent
+	d := fieldDecoder{raw: raw, owner: "UsageWaitEndEvent"}
+	d.constant("type", "usage_wait_end")
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v UsageWaitEndEvent) MarshalJSON() ([]byte, error) {
+	type plain UsageWaitEndEvent
+	return encodeObject(plain(v), `"type":"usage_wait_end"`, nil)
+}
+
 type RetryFallbackAppliedEvent struct {
 	From   string  `json:"from"`
 	To     string  `json:"to"`
@@ -5677,6 +5741,8 @@ func (AutoRetryStartEvent) isRpcAgentEvent()          {}
 func (AutoRetryEndEvent) isRpcAgentEvent()            {}
 func (CacheWarmingStartEvent) isRpcAgentEvent()       {}
 func (CacheWarmingEndEvent) isRpcAgentEvent()         {}
+func (UsageWaitStartEvent) isRpcAgentEvent()          {}
+func (UsageWaitEndEvent) isRpcAgentEvent()            {}
 func (RetryFallbackAppliedEvent) isRpcAgentEvent()    {}
 func (RetryFallbackSucceededEvent) isRpcAgentEvent()  {}
 func (ModelChangedEvent) isRpcAgentEvent()            {}
@@ -5754,6 +5820,10 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[CacheWarmingStartEvent](raw)
 	case "cache_warming_end":
 		value, err = decodeVariant[CacheWarmingEndEvent](raw)
+	case "usage_wait_start":
+		value, err = decodeVariant[UsageWaitStartEvent](raw)
+	case "usage_wait_end":
+		value, err = decodeVariant[UsageWaitEndEvent](raw)
 	case "retry_fallback_applied":
 		value, err = decodeVariant[RetryFallbackAppliedEvent](raw)
 	case "retry_fallback_succeeded":
@@ -8068,6 +8138,8 @@ func (AutoRetryStartEvent) isRpcNotification()          {}
 func (AutoRetryEndEvent) isRpcNotification()            {}
 func (CacheWarmingStartEvent) isRpcNotification()       {}
 func (CacheWarmingEndEvent) isRpcNotification()         {}
+func (UsageWaitStartEvent) isRpcNotification()          {}
+func (UsageWaitEndEvent) isRpcNotification()            {}
 func (RetryFallbackAppliedEvent) isRpcNotification()    {}
 func (RetryFallbackSucceededEvent) isRpcNotification()  {}
 func (ModelChangedEvent) isRpcNotification()            {}
@@ -8188,6 +8260,10 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[CacheWarmingStartEvent](raw)
 	case "cache_warming_end":
 		value, err = decodeVariant[CacheWarmingEndEvent](raw)
+	case "usage_wait_start":
+		value, err = decodeVariant[UsageWaitStartEvent](raw)
+	case "usage_wait_end":
+		value, err = decodeVariant[UsageWaitEndEvent](raw)
 	case "retry_fallback_applied":
 		value, err = decodeVariant[RetryFallbackAppliedEvent](raw)
 	case "retry_fallback_succeeded":
@@ -8294,6 +8370,8 @@ func (AutoRetryStartEvent) isRpcServerFrame()          {}
 func (AutoRetryEndEvent) isRpcServerFrame()            {}
 func (CacheWarmingStartEvent) isRpcServerFrame()       {}
 func (CacheWarmingEndEvent) isRpcServerFrame()         {}
+func (UsageWaitStartEvent) isRpcServerFrame()          {}
+func (UsageWaitEndEvent) isRpcServerFrame()            {}
 func (RetryFallbackAppliedEvent) isRpcServerFrame()    {}
 func (RetryFallbackSucceededEvent) isRpcServerFrame()  {}
 func (ModelChangedEvent) isRpcServerFrame()            {}
@@ -8424,6 +8502,10 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[CacheWarmingStartEvent](raw)
 	case "cache_warming_end":
 		value, err = decodeVariant[CacheWarmingEndEvent](raw)
+	case "usage_wait_start":
+		value, err = decodeVariant[UsageWaitStartEvent](raw)
+	case "usage_wait_end":
+		value, err = decodeVariant[UsageWaitEndEvent](raw)
 	case "retry_fallback_applied":
 		value, err = decodeVariant[RetryFallbackAppliedEvent](raw)
 	case "retry_fallback_succeeded":

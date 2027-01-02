@@ -423,7 +423,13 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 }
 
 type AcpLifetimeNotification = {
-	method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
+	method:
+		| "_omp/compaction/start"
+		| "_omp/compaction/end"
+		| "_omp/retry/start"
+		| "_omp/retry/end"
+		| "_omp/usage_wait/start"
+		| "_omp/usage_wait/end";
 	params: Record<string, unknown>;
 };
 
@@ -2323,6 +2329,14 @@ export class AcpAgent implements Agent {
 						event.finalError === undefined ? undefined : stripRawHttpRequestDiagnostics(event.finalError),
 				},
 			};
+		} else if (event.type === "usage_wait_start") {
+			const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = event;
+			notification = {
+				method: "_omp/usage_wait/start",
+				params: { sessionId, provider, window, remainingPercent, depleted, resetsAt, resumesAt },
+			};
+		} else if (event.type === "usage_wait_end") {
+			notification = { method: "_omp/usage_wait/end", params: { sessionId } };
 		} else {
 			if (
 				record.lifetimeUpdatesReady &&

@@ -4588,6 +4588,30 @@ pub struct CacheWarmingEndEvent {
 	pub warming_stop_reason: Option<String>,
 }
 
+/// `retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWaitStartEvent {
+	pub provider: String,
+	/// Nothing is left, so `/usage continue` does not end the wait.
+	pub depleted: bool,
+	/// Epoch ms this quota should be back.
+	#[serde(rename = "resetsAt")]
+	pub resets_at: f64,
+	/// Epoch ms the request should go out at the latest: when the first model it can use is back.
+	#[serde(rename = "resumesAt")]
+	pub resumes_at: f64,
+	/// The window waited for, as the provider calls it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub window: Option<String>,
+	/// Quota left in that window, 0 to 100.
+	#[serde(rename = "remainingPercent", default, skip_serializing_if = "Option::is_none")]
+	pub remaining_percent: Option<f64>,
+}
+
+/// The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWaitEndEvent {}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryFallbackAppliedEvent {
 	pub from: String,
@@ -4729,6 +4753,10 @@ pub enum RpcAgentEvent {
 	CacheWarmingStart(CacheWarmingStartEvent),
 	/// Outcome of the refresh announced by the matching `cache_warming_start`.
 	CacheWarmingEnd(CacheWarmingEndEvent),
+	/// `retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes.
+	UsageWaitStart(UsageWaitStartEvent),
+	/// The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled.
+	UsageWaitEnd(UsageWaitEndEvent),
 	RetryFallbackApplied(RetryFallbackAppliedEvent),
 	RetryFallbackSucceeded(RetryFallbackSucceededEvent),
 	ModelChanged(ModelChangedEvent),
@@ -4780,6 +4808,8 @@ impl RpcAgentEvent {
 			Some("auto_retry_end") => |value| serde_json::from_value(value).map(Self::AutoRetryEnd),
 			Some("cache_warming_start") => |value| serde_json::from_value(value).map(Self::CacheWarmingStart),
 			Some("cache_warming_end") => |value| serde_json::from_value(value).map(Self::CacheWarmingEnd),
+			Some("usage_wait_start") => |value| serde_json::from_value(value).map(Self::UsageWaitStart),
+			Some("usage_wait_end") => |value| serde_json::from_value(value).map(Self::UsageWaitEnd),
 			Some("retry_fallback_applied") => |value| serde_json::from_value(value).map(Self::RetryFallbackApplied),
 			Some("retry_fallback_succeeded") => |value| serde_json::from_value(value).map(Self::RetryFallbackSucceeded),
 			Some("model_changed") => |value| serde_json::from_value(value).map(Self::ModelChanged),
@@ -4828,6 +4858,8 @@ impl Serialize for RpcAgentEvent {
 			Self::AutoRetryEnd(member) => serialize_tagged(member, &[("type", "auto_retry_end")], serializer),
 			Self::CacheWarmingStart(member) => serialize_tagged(member, &[("type", "cache_warming_start")], serializer),
 			Self::CacheWarmingEnd(member) => serialize_tagged(member, &[("type", "cache_warming_end")], serializer),
+			Self::UsageWaitStart(member) => serialize_tagged(member, &[("type", "usage_wait_start")], serializer),
+			Self::UsageWaitEnd(member) => serialize_tagged(member, &[("type", "usage_wait_end")], serializer),
 			Self::RetryFallbackApplied(member) => serialize_tagged(member, &[("type", "retry_fallback_applied")], serializer),
 			Self::RetryFallbackSucceeded(member) => serialize_tagged(member, &[("type", "retry_fallback_succeeded")], serializer),
 			Self::ModelChanged(member) => serialize_tagged(member, &[("type", "model_changed")], serializer),
@@ -5943,7 +5975,7 @@ impl RpcNotification {
 			Some("loop_updated") => |value| serde_json::from_value(value).map(Self::LoopUpdated),
 			Some("paused_changed") => |value| serde_json::from_value(value).map(Self::PausedChanged),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "usage_wait_start" | "usage_wait_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6009,7 +6041,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "paused_changed" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "paused_changed" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "usage_wait_start" | "usage_wait_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)

@@ -1494,6 +1494,29 @@ class CacheWarmingEndEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class UsageWaitStartEvent:
+    """`retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes."""
+    type: Literal["usage_wait_start"] = "usage_wait_start"
+    provider: str
+    depleted: bool
+    """Nothing is left, so `/usage continue` does not end the wait."""
+    resets_at: float
+    """Epoch ms this quota should be back."""
+    resumes_at: float
+    """Epoch ms the request should go out at the latest: when the first model it can use is back."""
+    window: str | None = None
+    """The window waited for, as the provider calls it."""
+    remaining_percent: float | None = None
+    """Quota left in that window, 0 to 100."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class UsageWaitEndEvent:
+    """The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled."""
+    type: Literal["usage_wait_end"] = "usage_wait_end"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class RetryFallbackAppliedEvent:
     type: Literal["retry_fallback_applied"] = "retry_fallback_applied"
     from_model: str
@@ -2153,7 +2176,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | UsageWaitStartEvent | UsageWaitEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewingChangedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -3274,6 +3297,26 @@ def parse_cache_warming_end_event(value: object, path: str = "CacheWarmingEndEve
     )
 
 
+def parse_usage_wait_start_event(value: object, path: str = "UsageWaitStartEvent") -> UsageWaitStartEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["usage_wait_start"]]', literal(frozenset({"usage_wait_start"}))), path)
+    return UsageWaitStartEvent(
+        provider=required(payload, "provider", decode_str, path),
+        depleted=required(payload, "depleted", decode_bool, path),
+        resets_at=required(payload, "resetsAt", decode_float, path),
+        resumes_at=required(payload, "resumesAt", decode_float, path),
+        window=optional(payload, "window", decode_str, path),
+        remaining_percent=optional(payload, "remainingPercent", decode_float, path),
+    )
+
+
+def parse_usage_wait_end_event(value: object, path: str = "UsageWaitEndEvent") -> UsageWaitEndEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["usage_wait_end"]]', literal(frozenset({"usage_wait_end"}))), path)
+    return UsageWaitEndEvent(
+    )
+
+
 def parse_retry_fallback_applied_event(value: object, path: str = "RetryFallbackAppliedEvent") -> RetryFallbackAppliedEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["retry_fallback_applied"]]', literal(frozenset({"retry_fallback_applied"}))), path)
@@ -4038,6 +4081,8 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "auto_retry_end": parse_auto_retry_end_event,
         "cache_warming_start": parse_cache_warming_start_event,
         "cache_warming_end": parse_cache_warming_end_event,
+        "usage_wait_start": parse_usage_wait_start_event,
+        "usage_wait_end": parse_usage_wait_end_event,
         "retry_fallback_applied": parse_retry_fallback_applied_event,
         "retry_fallback_succeeded": parse_retry_fallback_succeeded_event,
         "model_changed": parse_model_changed_event,
@@ -4104,6 +4149,8 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "auto_retry_end": parse_rpc_agent_event,
         "cache_warming_start": parse_rpc_agent_event,
         "cache_warming_end": parse_rpc_agent_event,
+        "usage_wait_start": parse_rpc_agent_event,
+        "usage_wait_end": parse_rpc_agent_event,
         "retry_fallback_applied": parse_rpc_agent_event,
         "retry_fallback_succeeded": parse_rpc_agent_event,
         "model_changed": parse_rpc_agent_event,
@@ -4837,6 +4884,14 @@ class WireClient:
         """Subscribe to `cache_warming_end`: Outcome of the refresh announced by the matching `cache_warming_start`."""
         return self._listen("cache_warming_end", listener)
 
+    def on_usage_wait_start(self, listener: Callable[[UsageWaitStartEvent], None]) -> Callable[[], None]:
+        """Subscribe to `usage_wait_start`: `retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes."""
+        return self._listen("usage_wait_start", listener)
+
+    def on_usage_wait_end(self, listener: Callable[[UsageWaitEndEvent], None]) -> Callable[[], None]:
+        """Subscribe to `usage_wait_end`: The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled."""
+        return self._listen("usage_wait_end", listener)
+
     def on_retry_fallback_applied(self, listener: Callable[[RetryFallbackAppliedEvent], None]) -> Callable[[], None]:
         """Subscribe to `retry_fallback_applied` frames."""
         return self._listen("retry_fallback_applied", listener)
@@ -5151,6 +5206,8 @@ __all__ = [
     "UsageLimitLowPriority",
     "UsageLimitState",
     "UsageLimitWrapUp",
+    "UsageWaitEndEvent",
+    "UsageWaitStartEvent",
     "UserContent",
     "UserMessage",
     "WidgetPlacement",
@@ -5354,6 +5411,8 @@ __all__ = [
     "parse_usage_limit_low_priority",
     "parse_usage_limit_state",
     "parse_usage_limit_wrap_up",
+    "parse_usage_wait_end_event",
+    "parse_usage_wait_start_event",
     "parse_user_content",
     "parse_user_message",
 ]

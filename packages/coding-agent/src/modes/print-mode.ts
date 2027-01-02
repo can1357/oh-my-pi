@@ -8,7 +8,16 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import {
+	$flag,
+	formatDuration,
+	isRecord,
+	logger,
+	postmortem,
+	sanitizeText,
+	stringifyJsonLine,
+} from "@oh-my-pi/pi-utils";
+import { describeUsageWait } from "../session/retry-fallback-reason";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -511,6 +520,9 @@ async function runPrintModeCore(
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer.
 			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+		} else if (event.type === "usage_wait_start") {
+			const left = formatDuration(Math.max(0, event.resumesAt - Date.now()));
+			writeStderrLine(`Held by retry.usageReservePolicy, ${describeUsageWait(event)}: resumes in ${left}`);
 		}
 	});
 

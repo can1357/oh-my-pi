@@ -17,8 +17,9 @@ import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
-import { describeFallbackApplied } from "../../session/retry-fallback-reason";
+import { describeFallbackApplied, usageWaitPrompt } from "../../session/retry-fallback-reason";
 import type { WakeSources } from "../../session/agent-session-events";
+import type { UsageWait } from "../../session/agent-session-types";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -356,6 +357,11 @@ function usageLimitSubject(provider?: string): string {
 	return `${subject} usage limit reached`;
 }
 
+function usageWaitLabel(wait: UsageWait): string {
+	const label = usageWaitPrompt(wait);
+	return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
 export class EventController {
 	#lastReadGroup: PendingTool | undefined = undefined;
 	/** Read groups closed to new reads whose block settles once their last pending read lands. */
@@ -661,6 +667,8 @@ export class EventController {
 			},
 			auto_retry_start: e => this.#handleAutoRetryStart(e),
 			auto_retry_end: e => this.#handleAutoRetryEnd(e),
+			usage_wait_start: async e => this.#showUsageWait(e),
+			usage_wait_end: async () => this.#handleUsageWaitEnd(),
 			// The cache details show a refresh in flight; its hit moves the entry's expiry, a miss turns it cold.
 			cache_warming_start: async () => {
 				this.ctx.statusLine.refresh();
@@ -1369,6 +1377,14 @@ export class EventController {
 				this.#publishMainActivity();
 				return;
 			case "advisor_catchup_end":
+				this.#mainWait = undefined;
+				this.#publishMainActivity();
+				return;
+			case "usage_wait_start":
+				this.#mainWait = usageWaitLabel(event);
+				this.#publishMainActivity();
+				return;
+			case "usage_wait_end":
 				this.#mainWait = undefined;
 				this.#publishMainActivity();
 				return;
@@ -3462,6 +3478,26 @@ export class EventController {
 		this.#showAdvisorWait(advisors);
 	}
 
+	/** A request is held for its quota: the countdown takes the turn's row. */
+	#showUsageWait(wait: UsageWait): void {
+		this.ctx.showWorking("usage-wait", {
+			label: usageWaitLabel(wait),
+			startedAt: Date.now(),
+			variant: { kind: "usage-wait", resumesAt: wait.resumesAt },
+			interruptKey: this.ctx.viewInterruptKey(),
+		});
+	}
+
+	#handleUsageWaitEnd(): void {
+		if (this.ctx.clearWorking("usage-wait")) this.#ensureWorkingLoaderWhileStreaming();
+	}
+
+	/** Show the quota wait of a session the view opens mid-wait: its start event is not replayed. */
+	restoreUsageWait(): void {
+		const wait = this.ctx.viewSession.usageWait;
+		if (wait) this.#showUsageWait(wait);
+	}
+
 	/** The review wait ended: the row names the last work again, or `Working…` after a final reply. */
 	#handleAdvisorCatchupEnd(): void {
 		if (this.#waitPhase !== "advisor") return;
@@ -3582,7 +3618,8 @@ export class EventController {
 	 */
 	#ensureWorkingLoaderWhileStreaming(): void {
 		if (!this.ctx.viewSession.isStreaming) return;
-		if (this.ctx.working === "compaction" || this.ctx.working === "retry") return;
+		const working = this.ctx.working;
+		if (working === "compaction" || working === "retry" || working === "usage-wait") return;
 		this.ctx.ensureWorkingRow();
 	}
 

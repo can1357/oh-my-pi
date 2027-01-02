@@ -2908,6 +2908,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			emitSubagentEvent(event);
 			publishAdvisorState(session);
 			publishServingModel();
+			if (event.type === "usage_wait_start" || event.type === "usage_wait_end") {
+				if (event.type === "usage_wait_end") progress.usageWait = undefined;
+				else {
+					const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = event;
+					progress.usageWait = { provider, window, remainingPercent, depleted, resetsAt, resumesAt };
+				}
+				scheduleProgress(true);
+				return;
+			}
 			if (event.type === "auto_retry_start") {
 				progress.retryState = {
 					attempt: event.attempt,

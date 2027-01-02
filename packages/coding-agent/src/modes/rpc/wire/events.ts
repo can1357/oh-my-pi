@@ -148,6 +148,25 @@ export const eventDefs = {
 		},
 		"Outcome of the refresh announced by the matching `cache_warming_start`.",
 	),
+	UsageWaitStartEvent: doc(
+		{
+			type: "'usage_wait_start'",
+			provider: "string",
+			"window?": doc("string", "The window waited for, as the provider calls it."),
+			"remainingPercent?": doc("number", "Quota left in that window, 0 to 100."),
+			depleted: doc("boolean", "Nothing is left, so `/usage continue` does not end the wait."),
+			resetsAt: doc("number", "Epoch ms this quota should be back."),
+			resumesAt: doc(
+				"number",
+				"Epoch ms the request should go out at the latest: when the first model it can use is back.",
+			),
+		},
+		"`retry.usageReservePolicy: wait` holds the next request until the quota is back. Sent again when a field changes.",
+	),
+	UsageWaitEndEvent: doc(
+		{ type: "'usage_wait_end'" },
+		"The wait announced by `usage_wait_start` ended: the request goes out, moves to another model, or was cancelled.",
+	),
 	RetryFallbackAppliedEvent: {
 		type: "'retry_fallback_applied'",
 		from: "string",
@@ -246,6 +265,8 @@ export const eventDefs = {
 			"AutoRetryEndEvent",
 			"CacheWarmingStartEvent",
 			"CacheWarmingEndEvent",
+			"UsageWaitStartEvent",
+			"UsageWaitEndEvent",
 			"RetryFallbackAppliedEvent",
 			"RetryFallbackSucceededEvent",
 			"ModelChangedEvent",

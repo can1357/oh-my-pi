@@ -459,6 +459,7 @@ import type {
 	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
+	HeldUsageWait,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
@@ -779,6 +780,7 @@ import {
 	configuredCacheRetention,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
+	cfgRetryUsageReserveReleases,
 	cfgSampling,
 	cfgSkillful,
 	cfgTextVerbosity,
@@ -8669,16 +8671,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/**
-	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
-	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
-	 * Parents go first, so each child takes the rules, skills and context files its parent has now.
-	 * Parked subagents are skipped: a revive rereads the prompt files, but keeps what it was handed last.
-	 */
-	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
-		const registry = this.#agentRegistry;
-		const result = { reloaded: 0, changed: 0, failed: [] as string[] };
-		if (!registry || !this.#agentId) return result;
+	/** The agents below this one, parents first. */
+	#descendants(registry: AgentRegistryApi): AgentRef[] {
 		const refs = registry.list();
 		const byId = new Map(refs.map(ref => [ref.id, ref]));
 		// Levels below this session, 0 for an agent outside its tree. The registry does not enforce a
@@ -8691,11 +8685,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return 0;
 		};
-		const descendants = refs
+		return refs
 			.map(ref => ({ ref, depth: depthBelow(ref) }))
 			.filter(({ depth }) => depth > 0)
-			.sort((a, b) => a.depth - b.depth);
-		for (const { ref } of descendants) {
+			.sort((a, b) => a.depth - b.depth)
+			.map(({ ref }) => ref);
+	}
+
+	/**
+	 * `/usage continue`: this agent and those below it may use up the reserves they wait for, each window of an
+	 * account until its own reset. Held in a runtime override, which subagents read live, on worker threads too.
+	 * Returns one wait per provider. A used-up window cannot be released, but a low one beside it can, for afterwards.
+	 */
+	releaseUsageReserve(): HeldUsageWait[] {
+		const waits = new Map<string, HeldUsageWait>();
+		const now = Date.now();
+		const releases = Object.fromEntries(
+			Object.entries(cfgRetryUsageReserveReleases.get(this.settings)).filter(([, until]) => until > now),
+		);
+		const below = this.#agentRegistry && this.#agentId ? this.#descendants(this.#agentRegistry) : [];
+		for (const wait of [this.usageWait, ...below.map(ref => ref.session?.usageWait)]) {
+			if (!wait) continue;
+			Object.assign(releases, wait.reserves);
+			const known = waits.get(wait.provider);
+			// One model of a provider can be used up while another is only in its reserve: name the one to release.
+			const replaces =
+				!known || (wait.depleted === known.depleted ? wait.resetsAt > known.resetsAt : known.depleted);
+			if (replaces) waits.set(wait.provider, wait);
+		}
+		cfgRetryUsageReserveReleases.override(this.settings, releases);
+		return [...waits.values()];
+	}
+
+	/**
+	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
+	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
+	 * Parents go first, so each child takes the rules, skills and context files its parent has now.
+	 * Parked subagents are skipped: a revive rereads the prompt files, but keeps what it was handed last.
+	 */
+	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
+		const registry = this.#agentRegistry;
+		const result = { reloaded: 0, changed: 0, failed: [] as string[] };
+		if (!registry || !this.#agentId) return result;
+		for (const ref of this.#descendants(registry)) {
 			const session = ref.session;
 			if (!session || ref.runsElsewhere) continue;
 			try {
@@ -9214,6 +9246,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
+		// A request held for its quota would otherwise wait on, for hours.
+		for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
@@ -17658,6 +17692,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
+	}
+
+	/** The quota the next request is held for, while it is (`retry.usageReservePolicy: wait`). */
+	get usageWait(): HeldUsageWait | undefined {
+		return this.#recovery.usageWait;
 	}
 
 	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
