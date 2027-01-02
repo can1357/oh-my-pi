@@ -8,6 +8,7 @@ import type { TspText } from "@oh-my-pi/pi-wire";
 import { isOsJunkName } from "./os-junk";
 
 import {
+	buildCompletionValue,
 	extractAtFilePrefix,
 	extractPathPrefix,
 	findLeadingSlashCommandStart,
@@ -78,22 +79,6 @@ function parsePathPrefix(prefix: string): { rawPrefix: string; isAtPrefix: boole
 		return { rawPrefix: prefix.slice(1), isAtPrefix: true, isQuotedPrefix: false };
 	}
 	return { rawPrefix: prefix, isAtPrefix: false, isQuotedPrefix: false };
-}
-
-function buildCompletionValue(
-	path: string,
-	options: { isDirectory: boolean; isAtPrefix: boolean; isQuotedPrefix: boolean },
-): string {
-	const needsQuotes = options.isQuotedPrefix || path.includes(" ");
-	const prefix = options.isAtPrefix ? "@" : "";
-
-	if (!needsQuotes) {
-		return `${prefix}${path}`;
-	}
-
-	const openQuote = `${prefix}"`;
-	const closeQuote = options.isDirectory ? "" : '"';
-	return `${openQuote}${path}${closeQuote}`;
 }
 
 /** Ranked-tier subsequence score (100/80/60/40−gaps·5); higher is better, 0 is no match. */

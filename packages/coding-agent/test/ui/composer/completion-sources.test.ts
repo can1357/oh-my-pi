@@ -18,6 +18,7 @@ import { Settings } from "../../../src/config/settings";
 import { buildArgumentCompletions } from "../../../src/slash-commands/builtin-completions";
 import { BUILTIN_SLASH_COMMANDS } from "../../../src/slash-commands/builtin-registry";
 import { Composer, inCompletionContext } from "../../../src/ui/composer";
+import { extractFileMentions } from "../../../src/utils/file-mentions";
 import { getTestModel } from "../../helpers/model-fixtures";
 import { typeKeys as type } from "../../helpers/tcodingagen30-composer";
 import { key, sendKey, sendPaste, settle } from "./harness";
@@ -295,6 +296,27 @@ describe("composer completion sources", () => {
 		expect(composer.completing()).toBe(false);
 		type(composer, "\t");
 		await offered(composer, "beta.txt");
+	});
+
+	test("picking a file with punctuation before @ keeps its whole path when sent", async () => {
+		using dir = TempDir.createSync("omp-composer-files-");
+		const name = "logo(1)@2x.txt";
+		await Bun.write(path.join(dir.path(), name), "retina");
+		const composer = new Composer({ autocomplete: new PromptActionAutocompleteProvider([], dir.path(), []) });
+		type(composer, "read @logo");
+		await offered(composer, `@"${name}"`);
+		type(composer, "\t");
+		expect(extractFileMentions(composer.text())).toEqual([name]);
+	});
+
+	test("picking a folder whose name starts with @ keeps the @ when sent", async () => {
+		using dir = TempDir.createSync("omp-composer-files-");
+		await fs.mkdir(path.join(dir.path(), "@types"));
+		const composer = new Composer({ autocomplete: new PromptActionAutocompleteProvider([], dir.path(), []) });
+		type(composer, "read @@typ");
+		await offered(composer, "@@types/");
+		type(composer, "\t");
+		expect(extractFileMentions(composer.text())).toEqual(["@types/"]);
 	});
 
 	test("keeps /prewalk restart model roles out of file completion without changing ordinary @ prompts", async () => {
