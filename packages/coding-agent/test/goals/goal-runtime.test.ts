@@ -328,7 +328,8 @@ describe("goal runtime", () => {
 			switched = true;
 			await expect(pending).rejects.toThrow("session changed");
 			// Only the flush of the old goal's usage was written.
-			expect(h.persists.map(p => p.state?.goal.objective)).toEqual(["Existing"]);
+			expect(h.persists).toEqual([]);
+			expect(h.usagePersists.map(goal => goal.objective)).toEqual(["Existing"]);
 			expect(h.getState()?.goal).toMatchObject({ objective: "Existing", tokenBudget: 100 });
 		}
 	});

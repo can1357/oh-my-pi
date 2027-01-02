@@ -8,6 +8,7 @@
 - The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
 - While a goal is active, omp no longer stops to ask you questions: `ask` takes the agent's recommended answers at once, and the transcript marks them as not your choice. Pause the goal to be asked again.
+- `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 
@@ -884,12 +885,6 @@
 
 - Replace `/reload-plugins` with `/reload keep` to reload the same sources without invalidating the prompt cache.
 - Import `splitBtwInject` and `BtwInjectParts` from `@oh-my-pi/pi-coding-agent/session/btw-inject` instead of `@oh-my-pi/pi-coding-agent/session/btw-history-model`. RPC hosts can bundle the new module without native or Bun-only dependencies ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95)).
-- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
-
-### Changed
-
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Added
 
