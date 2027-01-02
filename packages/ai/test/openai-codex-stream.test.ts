@@ -1972,6 +1972,32 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it("retries the websocket once the fallback cooldown has passed", async () => {
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-cooldown-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const streamOnce = async () => {
+			const result = await runCodex(model, createCodexTestContext(), options);
+			expect(result.stopReason).toBe("stop");
+		};
+
+		await streamOnce();
+		const attemptsAfterFallback = ws.sockets.length;
+		expect(attemptsAfterFallback).toBeGreaterThan(0);
+		expect(getOpenAICodexTransportDetails(model, options).websocketDisabled).toBe(true);
+
+		now += 1_000;
+		await streamOnce();
+		expect(ws.sockets).toHaveLength(attemptsAfterFallback);
+
+		now += 10 * 60_000;
+		await streamOnce();
+		expect(ws.sockets.length).toBeGreaterThan(attemptsAfterFallback);
+	});
+
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
@@ -2057,6 +2083,27 @@ describe("openai-codex streaming", () => {
 			websocketDisabled: true,
 			fallbackCount: 1,
 		});
+	});
+
+	it("keeps an isolated compaction inside the fallback cooldown on SSE", async () => {
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-isolated-cooldown-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		await runCodex(model, createCodexTestContext(), options);
+		expect(ws.sockets).toHaveLength(1);
+
+		const events = await openCodexCompactionEventStream(
+			model,
+			{ model: model.id, input: [{ type: "compaction_trigger" }] },
+			{ ...options, isolateCompactionTransport: true, responsesLite: false },
+		);
+		for await (const _event of events) {
+			// drain the compaction stream
+		}
+
+		expect(ws.sockets).toHaveLength(1);
+		expect(fetchMock.requests).toHaveLength(2);
 	});
 
 	const midTurnCompaction = (operationId: string): CodexCompactionRequestContext => ({
