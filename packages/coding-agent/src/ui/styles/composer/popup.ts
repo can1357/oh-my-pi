@@ -34,8 +34,11 @@ export type PopupTerm = {
 	readonly columns?: readonly [min: number, max: number];
 	/** Wrap descriptions to this many rows (one cut row otherwise). */
 	readonly descriptionRows?: number;
-	/** Wrap whole messages instead of laying out command and path columns. */
-	readonly predictions?: boolean;
+	/**
+	 * Wrap whole messages instead of laying out command and path columns. The selected one starts at its
+	 * line `scroll`; painting sets `overflow.max` to the furthest it scrolls (0 while it fits).
+	 */
+	readonly predictions?: { readonly scroll: number; readonly overflow: { max: number } };
 };
 
 /** Kept apart from the native label, which may already include the fallback glyph. */
@@ -157,17 +160,30 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 		const hint = chrome.find(child => child.key() === "hint");
 		const rows = title && room >= 3 ? [...cx.paint(title, cx.width).rows] : [];
 		const footer = hint && room >= 2 ? cx.paint(hint, cx.width).rows : [];
-		const blocks = entries.map((entry, i) =>
-			wrap(entry.label, Math.max(1, cx.width - cursorWidth - 1)).map((line, j) => {
-				const prefix = i === selected && j === 0 ? cx.theme.fg("accent", marker) : cursor.blank;
-				const row = truncate(prefix + line, cx.width);
-				return i === selected ? cx.theme.bg("selectedBg", padTo(row, cx.width)) : row;
-			}),
+		const messages = entries.map(entry => wrap(entry.label, Math.max(1, cx.width - cursorWidth - 1)));
+		const selectedRow = (line: string, j: number, bar = "") => {
+			const width = cx.width - visibleWidth(bar);
+			const prefix = j === 0 ? cx.theme.fg("accent", marker) : cursor.blank;
+			return cx.theme.bg("selectedBg", padTo(truncate(prefix + line, width), width) + bar);
+		};
+		const blocks = messages.map((message, i) =>
+			message.map((line, j) => (i === selected ? selectedRow(line, j) : truncate(cursor.blank + line, cx.width))),
 		);
 		// Keep the highlighted message together, even when it exceeds the usual list height.
 		let first = selected;
 		let used = blocks[selected]!.length;
 		const limit = Math.min(room - rows.length - footer.length, Math.max(visible, used));
+		// One taller than the room scrolls, with a scrollbar in the column its text leaves free.
+		const { scroll, overflow } = term.predictions;
+		overflow.max = Math.max(0, used - limit);
+		if (overflow.max > 0) {
+			const from = Math.min(scroll, overflow.max);
+			const thumb = Math.max(1, Math.floor((limit * limit) / used));
+			const at = Math.round((from / overflow.max) * (limit - thumb));
+			blocks[selected] = messages[selected]!.slice(from, from + limit).map((line, j) =>
+				selectedRow(line, j, j >= at && j < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│")),
+			);
+		}
 		while (first > 0 && used + blocks[first - 1]!.length <= limit) used += blocks[--first]!.length;
 		const hits: Hit[] = [];
 		const end = rows.length + limit;

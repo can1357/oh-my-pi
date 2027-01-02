@@ -378,7 +378,20 @@ export interface ComposerOptions {
 }
 
 const NATIVE_PLACEHOLDER = "What are we cooking?";
+/** The keys an open list of predictions handles. */
+const PICKER_KEYS = [
+	"tui.input.submit",
+	"tui.input.tab",
+	"tui.editor.cursorRight",
+	"tui.select.cancel",
+	"tui.select.up",
+	"tui.select.down",
+	"tui.select.pageUp",
+	"tui.select.pageDown",
+] as const;
 const HISTORY_LIMIT = 100;
+/** How long a list of predictions that closed by itself still takes its keys: they were pressed at what it showed. */
+const RETIRED_PICKER_MS = 500;
 type EditKind = "type" | "edit" | "history" | "vim" | "relabel";
 type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
 
@@ -568,6 +581,10 @@ export class Composer {
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
 	#completionRequest: AbortController | undefined;
+	/** When the keys of a list of predictions that closed by itself reach the draft again ({@link #retirePicker}). */
+	#pickerKeysUntil = 0;
+	/** How far the highlighted prediction scrolls, set as the terminal paints it (0 while it fits). */
+	readonly #predictionOverflow = { max: 0 };
 	#forceFiles = false;
 	/** Offset of the `@` scoped to Files, the scope without a token: that mention lists files until it ends. */
 	#filesAt: number | undefined;
@@ -2099,7 +2116,28 @@ export class Composer {
 		this.#completionRequest = undefined;
 		this.#forceFiles = false;
 		this.#filesAt = undefined;
+		this.#predictionOverflow.max = 0;
 		if (this.#completion() !== null) this.#completion.set(null);
+	}
+
+	/** Close a list whose predictions are gone. Keys already on their way to it must not act on the draft instead. */
+	#retirePicker(): void {
+		this.#closeCompletion();
+		this.#pickerKeysUntil = Date.now() + RETIRED_PICKER_MS;
+	}
+
+	/** Whether `key` was meant for a list that just retired. Any other key shows the user moved on. */
+	#takesRetiredKey(key: KeyEvent): boolean {
+		if (this.#pickerKeysUntil === 0) return false;
+		const bindings = getKeybindings();
+		if (
+			!this.completing() &&
+			Date.now() < this.#pickerKeysUntil &&
+			(key.raw === "\n" || PICKER_KEYS.some(action => bindings.matches(key, action)))
+		)
+			return true;
+		this.#pickerKeysUntil = 0;
+		return false;
 	}
 
 	/** Ask the provider about the token before the caret; a request the text moved past is dropped. */
@@ -2344,7 +2382,7 @@ export class Composer {
 		if (this.#completion() !== open || !item) return;
 		const value = item.value;
 		if ((open.acceptPreview || this.#predictionPopup) && this.#predictions.peek()?.choices()?.[index] !== value) {
-			this.#closeCompletion();
+			this.#retirePicker();
 			return;
 		}
 		const acceptPreview = open.acceptPreview;
@@ -2667,6 +2705,8 @@ export class Composer {
 				return true;
 			}
 		}
+		// Ahead of the app's handlers too: Escape pressed at a retired list must not interrupt the turn.
+		if (this.#takesRetiredKey(key)) return true;
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
@@ -2679,6 +2719,7 @@ export class Composer {
 	/** Editor-local keys, without the app shortcuts that can replace a dialog owning the draft. */
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
+		if (this.#takesRetiredKey(key)) return true;
 		if (this.#finishJump(key)) return true;
 		const bindings = getKeybindings();
 		const open = this.#completion();
@@ -2760,6 +2801,15 @@ export class Composer {
 					return true;
 				}
 			}
+			// A prediction too tall to show whole scrolls to its end before the next one is highlighted.
+			const overflow = this.#predictionOverflow;
+			if (overflow.max > 0 && (completionNav === "prev" || completionNav === "next")) {
+				const scroll = Math.min(open.scroll ?? 0, overflow.max) + (completionNav === "next" ? 1 : -1);
+				if (scroll >= 0 && scroll <= overflow.max) {
+					this.#completion.set({ ...open, scroll });
+					return true;
+				}
+			}
 			const count = open.items.length;
 			let selected: number;
 			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
@@ -2783,7 +2833,8 @@ export class Composer {
 				return false;
 			}
 			const effortOverride = selected === open.selected ? open.effortOverride : undefined;
-			this.#completion.set({ ...open, selected, chosen: true, effortOverride });
+			overflow.max = 0;
+			this.#completion.set({ ...open, selected, chosen: true, effortOverride, scroll: 0 });
 			return true;
 		}
 		if (submit && key.raw !== "\n") {
@@ -3136,7 +3187,7 @@ export class Composer {
 			if (!open || !(open.acceptPreview || this.#predictionPopup)) return;
 			const choices = this.#predictions()?.choices();
 			if (choices?.length !== open.items.length || open.items.some((item, i) => item.value !== choices[i]))
-				this.#closeCompletion();
+				this.#retirePicker();
 		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
@@ -3543,7 +3594,7 @@ export class Composer {
 					: this.#completionMark(open.prefix);
 			const predictions = open.acceptPreview || this.#predictionPopup;
 			const popupTerm: PopupTerm = predictions
-				? { predictions: true }
+				? { predictions: { scroll: open.scroll ?? 0, overflow: this.#predictionOverflow } }
 				: open.prefix.startsWith("/")
 					? { columns: [12, 32], descriptionRows: 2 }
 					: { columns: [32, 32] };

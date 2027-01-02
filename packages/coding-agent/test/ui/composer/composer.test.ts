@@ -182,6 +182,92 @@ describe("browsing predicted follow-ups", () => {
 		expect(sent).toEqual([]);
 	});
 
+	test("keys pressed at a list that just retired never reach the draft, the app or the new offers", () => {
+		const { composer, type, sent } = make({ history: ["earlier request"] });
+		const offers = signal<readonly string[]>(choices);
+		const leaked: string[] = [];
+		const accepted: number[] = [];
+		composer.addKeyHandler(key => {
+			leaked.push(key.id);
+			return false;
+		});
+		composer.setPredictions({ choices: offers, shown() {}, accepted: rank => accepted.push(rank) });
+		const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+		try {
+			for (const key of ["\t", "\r", "\x1b[C", "\x1b", UP, down]) {
+				offers.set(choices);
+				type("x", "\x7f", down, down);
+				expect(composer.completing()).toBe(true);
+				leaked.length = 0;
+				offers.set(["deploy to production", "other request"]);
+				type(key, key);
+				expect(composer.completing()).toBe(false);
+				expect(composer.text()).toBe("");
+				expect(leaked).toEqual([]);
+			}
+			expect(accepted).toEqual([]);
+
+			// The list over an inserted draft: Enter must not send that draft.
+			offers.set(choices);
+			type("x", "\x7f", "\t", "\t");
+			expect(composer.completing()).toBe(true);
+			offers.set(["deploy to production", "other request"]);
+			type("\r");
+			expect(composer.text()).toBe(choices[0]!);
+			expect(sent).toEqual([]);
+			// Typing shows the user moved on; so does time.
+			type("!", "\r");
+			expect(sent).toEqual([`${choices[0]}!`]);
+			offers.set(choices);
+			type(down);
+			offers.set(["deploy to production", "other request"]);
+			now.mockReturnValue(1_000_500);
+			type("\t");
+			expect(composer.text()).toBe("deploy to production");
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	test("a suggestion taller than the screen scrolls to its ending before the next one is highlighted", () => {
+		const { composer, sent } = make();
+		const prefix =
+			"check the latest database migration against the restored backup and then report every row that differs on";
+		const offers = [`${prefix} STAGING`, `${prefix} PRODUCTION`];
+		composer.setPredictions({ choices: () => offers, shown() {}, accepted() {} });
+		const term = createTestTerminal(() => ({ dock: composer.node }), { columns: 30, rows: 7 });
+		const screen = () => term.screen().join("\n");
+		const scrollTo = (text: string) => {
+			for (let i = 0; i < 10 && !screen().includes(text); i++) term.press("down");
+			expect(screen()).toContain(text);
+		};
+		try {
+			term.focus(composer.field);
+			term.press("down");
+			expect(screen()).toContain("1 of 2");
+			expect(screen()).not.toContain("STAGING");
+			scrollTo("STAGING");
+			expect(screen()).toContain("1 of 2");
+			term.press("down");
+			expect(screen()).toContain("2 of 2");
+			expect(screen()).toContain("check the latest");
+			scrollTo("PRODUCTION");
+			expect(screen()).toContain("2 of 2");
+			term.press("up");
+			expect(screen()).not.toContain("PRODUCTION");
+			expect(screen()).toContain("2 of 2");
+			// With room for all of it, nothing is left to scroll.
+			term.resize(80, 20);
+			term.press("up");
+			expect(screen()).toContain("1 of 2");
+			term.press("enter");
+			expect(composer.text()).toBe(offers[0]!);
+			expect(sent).toEqual([]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	test("a narrow picker keeps the selected ending visible when suggestions share a prefix", () => {
 		const { composer, type, sent } = make();
 		const offers = ["staging", "production", "development", "the backup"].map(
@@ -245,7 +331,7 @@ describe("browsing predicted follow-ups", () => {
 			expect(composer.completing()).toBe(false);
 			bubbleEvent(path, { type: "activate", key: "list", item: choices[1]! });
 			expect(composer.text()).toBe("");
-			typeKeys(composer, down);
+			typeKeys(composer, "x", "\x7f", down);
 			bubbleEvent(pathTo([composer.node], list()), { type: "activate", key: "list", item: "other request" });
 			expect(composer.text()).toBe("other request");
 			expect(sent).toEqual([]);
