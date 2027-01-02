@@ -190,6 +190,27 @@ describe("GitlabTool approval matrix & host trust", () => {
 	});
 });
 
+describe("GitlabTool search_code", () => {
+	it.each([0.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])("rejects limit %s before searching", async limit => {
+		const spy = spyEndpoints(() => []);
+		await expect(run(createTool(), { op: "search_code", query: "foo", limit })).rejects.toThrow(
+			/limit.*greater than or equal to 1/,
+		);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		[undefined, 10],
+		[1, 1],
+		[1.9, 1],
+		[51, 50],
+	] as const)("sends the normalized page size for limit %s", async (limit, expected) => {
+		const spy = spyEndpoints(() => []);
+		await run(createTool(), { op: "search_code", query: "foo", limit });
+		expect(spy.mock.calls[0]![1]).toContain(`per_page=${expected}`);
+	});
+});
+
 describe("GitlabTool file_read", () => {
 	it("decodes UTF-8 files, detects binary files, falls back to directory tree on 404, and rejects leading /", async () => {
 		const tool = createTool();
