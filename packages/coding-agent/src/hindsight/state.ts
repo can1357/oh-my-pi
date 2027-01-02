@@ -18,8 +18,11 @@ import {
 	truncateRecallQuery,
 } from "./content";
 import {
+	buildMentalModelsBlockFromItems,
 	ensureMentalModels,
+	listMentalModelItems,
 	MENTAL_MODEL_FIRST_TURN_DEADLINE_MS,
+	type MentalModelsBlockLoadResult,
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
@@ -987,14 +990,35 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// read-only: we surface whatever models the operator has curated on the
 			// bank, but we do NOT POST to create new ones unless they explicitly
 			// asked. `/memory mm seed` remains the explicit-write entry point.
+			//
+			// The seed check and the rendered block share ONE `detail=content`
+			// listing (`seedAlreadyExists` only reads `id`/`tags`, both present on
+			// content items), so the metadata round trip is off the first-turn
+			// deadline's critical path (#22544). Seeds created during this pass
+			// have empty content until reflect finishes, so they would not appear
+			// in this load's block either way.
+			let preloadRequest: number | undefined;
+			let preloaded: MentalModelsBlockLoadResult | undefined;
 			if (this.config.mentalModelAutoSeed) {
 				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
 				if (seeds.length > 0) {
-					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
+					// Single fetch site for the first turn: the content listing serves
+					// both the seed check and the rendered block. On failure we publish
+					// the failure directly instead of falling back to a second (most
+					// expensive) content listing (#22544 deadline budget).
+					preloadRequest = ++this.#mentalModelsListRequest;
+					this.#failedMentalModels = [];
+					const items = await listMentalModelItems(this.client, this.bankId);
+					if (items) {
+						await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug, items);
+					}
+					preloaded = items
+						? buildMentalModelsBlockFromItems(items, this.config.mentalModelMaxRenderChars, this.recallTags)
+						: { ok: false };
 				}
 			}
 
-			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load");
+			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load", preloaded, preloadRequest);
 		})();
 		await this.#settleMentalModelsLoadWithinDeadline(bootstrap, generation, previousSnippet);
 	}
@@ -1046,16 +1070,20 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		generation: number,
 		previousSnippet: string | undefined,
 		reason: "MM load" | "MM reload" | "MM transcript reload",
+		preloaded?: MentalModelsBlockLoadResult,
+		preloadRequest?: number,
 	): Promise<void> {
-		const request = ++this.#mentalModelsListRequest;
+		const request = preloadRequest ?? ++this.#mentalModelsListRequest;
 		// An unshown older list may name a model that has been refreshed since.
-		this.#failedMentalModels = [];
-		const result = await tryLoadMentalModelsBlock(
-			this.client,
-			this.bankId,
-			this.config.mentalModelMaxRenderChars,
-			this.recallTags,
-		);
+		if (preloadRequest === undefined) this.#failedMentalModels = [];
+		const result =
+			preloaded ??
+			(await tryLoadMentalModelsBlock(
+				this.client,
+				this.bankId,
+				this.config.mentalModelMaxRenderChars,
+				this.recallTags,
+			));
 		// Kept even when the load missed the first-turn deadline: the warning never touches the prompt.
 		if (result.ok && request === this.#mentalModelsListRequest) this.#failedMentalModels = result.failed;
 		if (generation !== this.#mentalModelsLoadGeneration) return;
