@@ -1011,6 +1011,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	async markCredentialSuspect(credentialId: number, opts: { signal?: AbortSignal } = {}): Promise<void> {
 		this.#noteActivity();
+		// The broker can only refresh OAuth. Asking it to refresh a static key
+		// throws before rotation can try a sibling. Leave unknown ids to the broker.
+		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		if (entry?.credential.type === "api_key") {
+			if (opts.signal?.aborted) {
+				throw new AIError.AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
+			}
+			return;
+		}
 		await this.#refreshThroughBroker(credentialId, opts.signal, "auth-recovery");
 		this.#maybeRefreshSnapshot("suspect credential refresh");
 	}
@@ -1329,11 +1338,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#cache.delete(key);
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		for (const key of this.#cache.keys()) {
-			if (key.startsWith(prefix)) this.#deleteCache(key);
+			if (key.startsWith(prefix) && !except?.some(spared => key.startsWith(spared))) this.#deleteCache(key);
 		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		const now = Date.now();
+		const keys: string[] = [];
+		for (const [key, entry] of this.#cache) {
+			if (key.startsWith(prefix) && entry.expiresAtSec * 1000 > now) keys.push(key);
+		}
+		return keys;
 	}
 
 	cleanExpiredCache(): void {

@@ -430,6 +430,21 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("a replacement mirror gets pending registrations once, in its initial snapshot", async () => {
+		const delivered: string[] = [];
+		const first = registry.subscribeMirror(() => delivered.push("stale"));
+		register("temporary", runtime({ models: [baseModel] }));
+		first.unsubscribe();
+		const replacement = registry.subscribeMirror(batch => {
+			for (const change of batch.changes) delivered.push(change.kind);
+		});
+		expect(replacement.snapshot.changes.map(change => change.kind)).toEqual(["register"]);
+		registry.invalidateCommandConfigs("temporary");
+		await Promise.resolve();
+		expect(delivered).toEqual(["invalidateCommands"]);
+		replacement.unsubscribe();
+	});
+
 	test("a mirror resolves the same catalog metrics when one id names two models", async () => {
 		// Live discovery classifies DeepSeek's own `deepseek-v4-flash` as V4.1 and Aimlapi's as V4; both carry V4's baked speed.
 		for (const provider of ["deepseek", "aimlapi"])

@@ -117,6 +117,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 			extensionRunner?: ExtensionRunner;
 			configureAgent?: (agent: Agent) => void;
 			toolResultDetails?: unknown;
+			contextTokensSource?: "server" | "estimate";
 			tool?: AgentTool;
 			/** Derive the session's settings from the resolved parent settings (subagent chains). */
 			wrapSettings?: (parent: Settings) => Settings;
@@ -137,6 +138,18 @@ describe("AgentSession mid-run threshold compaction", () => {
 			...settingsOverride,
 		});
 		const sessionManager = SessionManager.inMemory(tempDir.path());
+		if (options.contextTokensSource) {
+			// Both rows start with a trustworthy low settled anchor above a large
+			// local transcript. The mid-run decision must use the new tool turn.
+			sessionManager.appendMessage({ role: "user", content: "old work ".repeat(1_000), timestamp: 1 });
+			const previous = createAssistantMessage("settled");
+			sessionManager.appendMessage({
+				...previous,
+				model: model.id,
+				timestamp: 2,
+				usage: { ...previous.usage, contextTokens: 200, contextTokensSource: "server" },
+			});
+		}
 		const tool: AgentTool = options.tool ?? {
 			name: "bash",
 			label: "Bash",
@@ -157,14 +170,36 @@ describe("AgentSession mid-run threshold compaction", () => {
 				return observedContexts.length === 1
 					? {
 							content: [{ type: "toolCall", id: "tc-0", name: tool.name, arguments: { cmd: "pwd" } }],
-							usage: { input: 50_000, output: 100 },
+							usage: {
+								input: 50_000,
+								output: 100,
+								...(options.contextTokensSource && {
+									contextTokens: 200,
+									contextTokensSource: options.contextTokensSource,
+								}),
+							},
 						}
-					: { content: ["All done."], usage: { input: 200, output: 100 } };
+					: {
+							content: ["All done."],
+							usage: {
+								input: 200,
+								output: 100,
+								...(options.contextTokensSource && {
+									contextTokens: 200,
+									contextTokensSource: "server",
+								}),
+							},
+						};
 			},
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [tool], messages: [] },
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [tool],
+				messages: sessionManager.buildSessionContext().messages,
+			},
 			convertToLlm,
 			streamFn: mock.stream,
 		});
@@ -213,6 +248,72 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		expect(compactSpy).toHaveBeenCalledTimes(compacts ? 1 : 0);
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
+	});
+
+	// Mode rules are never persisted, so the history a compaction rebuilds lacks them (#24610).
+	it.each([
+		[
+			"plan",
+			"Plan mode active.",
+			(session: AgentSession) => session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" }),
+		],
+		["vibe", "Vibe mode ON.", (session: AgentSession) => session.setVibeModeState({ enabled: true })],
+	] as const)("keeps %s-mode rules in the request that follows a compaction", async (_mode, rules, enter) => {
+		const { session, observedContexts, nextContext } = createHarness();
+		enter(session);
+		const compactSpy = mockCompaction();
+
+		await session.prompt("work on the release");
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(nextContext()).toContain(SUMMARY);
+		for (const context of observedContexts.slice(0, 2)) {
+			expect(context.filter(message => message.includes(rules))).toHaveLength(1);
+		}
+	});
+
+	// A queued follow-up starts its turn without assembling a prompt, which would bring the rules along.
+	it("sends plan-mode rules ahead of a follow-up that comes after a compaction", async () => {
+		const { session, observedContexts } = createHarness({
+			"compaction.thresholdTokens": 100_000,
+			"compaction.keepRecentTokens": 1,
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		mockCompaction();
+		await session.prompt("plan the release");
+		await session.compact();
+		await session.followUp("one more thing");
+		await session.waitForIdle();
+
+		// The stored history must keep the order that was sent, or the next request diverges from the cached prefix.
+		const sent = observedContexts.find(messages => messages.some(message => message.includes("one more thing")))!;
+		const stored = session.messages.map(message => JSON.stringify(message));
+		for (const messages of [sent, stored]) {
+			const order = messages.flatMap(
+				message => [SUMMARY, "Plan mode active.", "one more thing"].find(text => message.includes(text)) ?? [],
+			);
+			expect(order.slice(0, 3)).toEqual([SUMMARY, "Plan mode active.", "one more thing"]);
+		}
+	});
+
+	it.each([
+		["server", false],
+		["estimate", true],
+	] as const)("uses live %s occupancy before journaling a tool boundary", async (contextTokensSource, compacts) => {
+		const { session, nextContext, observedContexts } = createHarness(
+			{ "compaction.asyncEnabled": false },
+			{ contextTokensSource },
+		);
+		session.providerSessionState.set("test-remote", {
+			close() {},
+			managesServerContext: () => true,
+		});
+		mockCompaction();
+
+		await session.prompt("work on the release");
+
+		expect(observedContexts[0].join("\n")).not.toContain(SUMMARY);
+		expect(nextContext().includes(SUMMARY)).toBe(compacts);
 	});
 
 	it("continues below the mid-run threshold while message_end notifications remain pending", async () => {

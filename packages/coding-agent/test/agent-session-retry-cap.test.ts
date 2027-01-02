@@ -830,6 +830,71 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
+	it.each([
+		{ name: "resumes an hours-long usage wait on", exhausted: false },
+		{ name: "keeps waiting out a usage limit past an already exhausted", exhausted: true },
+	])("$name account another process signs in", async ({ exhausted }) => {
+		const provider = "openai-codex";
+		const sessionId = "codex-cross-process-login";
+		const resetInMs = 4 * 3_600_000;
+		const dbPath = path.join(tempDir.path(), `cross-process-login-${exhausted}.db`);
+		const oauth = (name: string) => ({
+			type: "oauth" as const,
+			access: `access-${name}`,
+			refresh: `refresh-${name}`,
+			expires: Date.now() + 30 * DAY,
+			accountId: name,
+		});
+		const options: AuthStorageOptions = { usageProviderResolver: () => undefined };
+		const storage = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+		await storage.credentials.set(provider, [oauth("spent")]);
+		// A second connection to the same database, as another omp process holds.
+		const otherProcess = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+
+		const keys: string[] = [];
+		const { session, times, events } = retrySession({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: ({ options: request }) => {
+				keys.push(keyOf(request));
+				return keys.at(-1) === "access-spent"
+					? { throw: `429 Usage limit reached. retry-after-ms=${resetInMs}` }
+					: { content: ["continued"] };
+			},
+		});
+		const waitSpy = mockSchedulerWaitWithClock();
+		const advanceClock = waitSpy.getMockImplementation()!;
+		let loginAtMs: number | undefined;
+		const waitStartMs = Date.now();
+		waitSpy.mockImplementation(async (delayMs, waitOptions) => {
+			await advanceClock(delayMs, waitOptions);
+			if (loginAtMs === undefined && session.isRetrying && Date.now() - waitStartMs > 60_000) {
+				loginAtMs = Date.now();
+				await otherProcess.credentials.set(provider, [oauth("spent"), oauth("fresh")]);
+				if (exhausted) {
+					await otherProcess.limits.markReached(provider, undefined, {
+						apiKey: "access-fresh",
+						retryAfterMs: 2 * resetInMs,
+						providerTimed: true,
+					});
+				}
+			}
+		});
+
+		await turn(session, "Go");
+		if (exhausted) {
+			expect(times[1] - times[0]).toBeGreaterThanOrEqual(resetInMs);
+			return;
+		}
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(keys).toEqual(["access-spent", "access-fresh"]);
+		expect(times[1] - loginAtMs!).toBeLessThan(60_000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
+	});
+
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {
 		// Returning on the 30-minute heuristic would hit a still-exhausted primary and switch models twice.
 		const startMs = Date.now();
@@ -1059,6 +1124,84 @@ describe("AgentSession retry delay cap", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after sibling unblock" }],
 		});
+	});
+
+	it.each([5_000, 0])("keeps the sibling account wait with retry.maxDelayMs=%d", async maxDelayMs => {
+		authStorage.keys.removeRuntime("anthropic");
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("anthropic", apiKeys(["anthropic-key-1", "anthropic-key-2"]));
+		// Another session holds one credential and parks it for 2s; the test session lands on the sibling.
+		await modelRegistry.getApiKeyForProvider("anthropic", "other-session");
+		const blocked = await authStorage.limits.markReached("anthropic", "other-session", { retryAfterMs: 2_000 });
+		expect(blocked.switched).toBe(true);
+
+		const keys: string[] = [];
+		const { session, requested, events, waits } = await run({
+			pool: true,
+			replies: ({ options }) => {
+				keys.push(keyOf(options));
+				return keys.length === 1
+					? { throw: "429 Usage limit reached. retry-after-ms=60000" }
+					: { content: ["recovered after sibling unblock"] };
+			},
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": maxDelayMs,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { default: [GPT55] },
+			},
+		});
+
+		expect(requested).toEqual([SONNET, SONNET]);
+		expect(new Set(keys)).toEqual(new Set(["anthropic-key-1", "anthropic-key-2"]));
+		expect(events("retry_fallback_applied")).toEqual([]);
+		const [start, ...moreStarts] = events("auto_retry_start");
+		expect(moreStarts).toEqual([]);
+		expect(start.delayMs).toBeGreaterThanOrEqual(1_000);
+		expect(start.delayMs).toBeLessThanOrEqual(3_000);
+		expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "recovered after sibling unblock" }],
+		});
+	});
+
+	it.each([
+		{ name: "takes the fallback model", chain: [GPT55], expected: [SONNET, GPT55], waited: false },
+		{ name: "waits it out without a fallback model", chain: [], expected: [SONNET, SONNET], waited: true },
+	])("with the delay cap off and every account blocked for hours, $name", async ({ chain, expected, waited }) => {
+		const siblingBlockMs = 5 * 60 * 60 * 1000;
+		authStorage.keys.removeRuntime("anthropic");
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("anthropic", apiKeys(["anthropic-key-1", "anthropic-key-2"]));
+		await modelRegistry.getApiKeyForProvider("anthropic", "other-session");
+		await authStorage.limits.markReached("anthropic", "other-session", { retryAfterMs: siblingBlockMs });
+
+		let calls = 0;
+		const { session, requested, waits } = await run({
+			pool: true,
+			replies: () =>
+				++calls === 1
+					? { throw: `429 Usage limit reached. retry-after-ms=${siblingBlockMs + 3_600_000}` }
+					: { content: ["recovered"] },
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 0,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { default: chain },
+			},
+		});
+
+		expect(requested).toEqual([...expected]);
+		const waitedMs = waits().reduce((total, ms) => total + ms, 0);
+		if (waited) expect(waitedMs).toBeGreaterThan(siblingBlockMs - 60_000);
+		else expect(waitedMs).toBeLessThan(1_000);
+		expect(lastAssistant(session)).toMatchObject({ stopReason: "stop" });
 	});
 
 	const TRANSIENT_FAILURES: Array<{ name: string; model?: string; failure: MockResponse; settings?: object }> = [

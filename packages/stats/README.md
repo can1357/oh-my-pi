@@ -7,7 +7,7 @@ Local observability dashboard for AI usage statistics.
 - **Session log parsing**: Reads JSONL session logs from `~/.omp/agent/sessions/`
 - **SQLite aggregation**: Stats storage in `bun:sqlite`, with hourly rollups so any range queries in milliseconds
 - **Live web dashboard**: Opens instantly, ingests sessions in the background (newest first) and streams progress and updates to the page
-- **Incremental sync**: Only processes new/modified log entries; a watcher re-syncs transcripts as they are written
+- **Incremental sync**: Only processes new/modified log entries; a watcher, and a poll of recent transcripts, re-sync them as they are written
 
 ## Metrics Tracked
 
@@ -20,6 +20,8 @@ Local observability dashboard for AI usage statistics.
 | API-equivalent estimate | Sum of token usage priced with the matching public API rate card           |
 | Avg Latency             | Mean of `duration`                                                         |
 | TTFT                    | Mean of `ttft` (time to first token)                                       |
+
+Cache Rate leaves cache writes out of the denominator, so it is not the share of all prompt tokens served from cache. For that, compute `cache_read / (input + cache_read + cache_write)` from the token totals in `omp stats --json`. The status line's `cache_hit` segment uses the formula with writes, over the main agent's turns since the last compaction or reset.
 
 Subscription-backed models use matching public API prices when an exact public model exists; these values estimate API-equivalent usage rather than the user's bill. Subscription-only models without a public price are reported as N/A and excluded from dollar totals.
 

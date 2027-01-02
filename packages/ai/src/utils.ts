@@ -2,7 +2,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
 export { normalizeToolCallId } from "./providers/transform-messages";
-import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload, StreamOptions } from "./types";
 import { invalidToolCallArguments } from "./utils/tool-call-arguments";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
@@ -846,15 +846,13 @@ export function resolveCacheRetention(
 }
 
 /**
- * Session a side request routes under so it reaches the worker holding its
- * parent conversation's prompt cache. Undefined when the request routes under
- * its own session: no parent, or caching disabled (nothing to reuse, so the
- * request stays isolated from the parent's route).
+ * Session whose prompt cache a fork or side request routes to. With caching
+ * disabled the request keeps its own route.
  */
 export function resolveCacheAffinitySessionId(
-	options: { parentSessionId?: string; cacheRetention?: CacheRetention } | undefined,
+	options: Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention"> | undefined,
 ): string | undefined {
-	const parentSessionId = options?.parentSessionId;
-	if (!parentSessionId || resolveCacheRetention(options.cacheRetention) === "none") return undefined;
-	return parentSessionId;
+	const route = options?.cacheAffinitySessionId ?? options?.parentSessionId;
+	if (!route || resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
+	return route;
 }

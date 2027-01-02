@@ -39,6 +39,7 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -91,6 +92,8 @@ export interface CompactionV2Request {
 	retainedMessageBudget: number;
 	sessionId?: string;
 	promptCacheKey?: string;
+	/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
+	cacheAffinitySessionId?: string;
 }
 
 /** Response collected from the V2 stream and converted into replacement history. */
@@ -296,6 +299,7 @@ export function buildCompactionV2RequestFromBody(
 	options?: {
 		sessionId?: string;
 		promptCacheKey?: string;
+		cacheAffinitySessionId?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 		responsesLite?: boolean;
@@ -311,6 +315,7 @@ export function buildCompactionV2RequestFromBody(
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
 	};
 }
 
@@ -366,6 +371,7 @@ export async function requestCompactionV2Streaming(
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 		codexMetadata = createOpenAICodexCompatibilityMetadata({
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			requestKind: "compaction",
 			compaction: createOpenAICodexCompactionRequestContext({
@@ -447,6 +453,7 @@ async function attemptCompactionV2Streaming(
 			signal,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
@@ -964,9 +971,15 @@ function truncateTextToTokenBudget(text: string, maxTokens: number): string {
 	if (text.length <= maxChars) return text;
 	const omittedTokens = Math.max(1, approxTokenCount(text) - maxTokens);
 	const marker = `…${omittedTokens} tokens truncated…`;
-	if (maxChars <= marker.length + 2) return text.slice(0, maxChars);
+	if (maxChars <= marker.length + 2) {
+		return text.slice(0, insideSurrogatePair(text, maxChars) ? maxChars - 1 : maxChars);
+	}
 	const sideChars = Math.max(1, Math.floor((maxChars - marker.length) / 2));
-	return `${text.slice(0, sideChars)}${marker}${text.slice(-sideChars)}`;
+	// Half a surrogate pair is rejected by providers on every replay.
+	const headEnd = insideSurrogatePair(text, sideChars) ? sideChars - 1 : sideChars;
+	const tailCut = text.length - sideChars;
+	const tailStart = insideSurrogatePair(text, tailCut) ? tailCut + 1 : tailCut;
+	return `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
 }
 
 function approxTokenCount(text: string): number {

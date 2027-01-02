@@ -284,9 +284,11 @@ async function oauthTarget(
 			sessionOwned: true,
 		};
 	}
-	return findMcpServerForAuth(name, session.cwd, manager instanceof MCPManager ? manager : undefined, {
+	const found = await findMcpServerForAuth(name, session.cwd, manager instanceof MCPManager ? manager : undefined, {
 		enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
 	});
+	// Mounting by name connects a server the config turns off, so that must not refuse its login.
+	return found && { ...found, disabled: false };
 }
 
 /** Show an authorization page: a Tern browser block beside omp's pane, else the system browser. */

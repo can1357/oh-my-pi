@@ -2,6 +2,7 @@
 
 provider "moonshot" {
 	default-model "kimi-k2.7-code"
+	native-tool-calls #true
 	// MOONSHOT_API_KEY only: the Open Platform key does not authenticate the
 	// Kimi Code endpoints, so KIMI_API_KEY is owned exclusively by the
 	// `kimi-code` / `kimi-code-global` providers and is no longer accepted

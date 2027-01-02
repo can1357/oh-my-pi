@@ -76,6 +76,15 @@ describe("isProviderRetryableError", () => {
 		const bad = Object.assign(new Error("400 invalid_request_error: unknown field 'temperaturee'"), { status: 400 });
 		expect(isProviderRetryableError(bad)).toBe(false);
 	});
+
+	it("does not retry the Aliyun gateway text on a 401 whose message names a 400", () => {
+		const err = Object.assign(new Error("HTTP 400 Download multimodal file timed out"), { status: 401 });
+		expect(isProviderRetryableError(err)).toBe(false);
+	});
+
+	it("does not retry the Aliyun gateway text on a 413 read from the message", () => {
+		expect(isProviderRetryableError(new Error("HTTP 413 Download multimodal file timed out"))).toBe(false);
+	});
 });
 
 describe("anthropic provider retry reporting", () => {

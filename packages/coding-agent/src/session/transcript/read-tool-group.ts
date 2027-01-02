@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { canonicalizeMessage } from "./thinking-display";
 
 /**

@@ -1,8 +1,8 @@
 /**
  * Background OAuth refresh loop for the auth-broker server.
  *
- * Iterates active OAuth credentials at `refreshIntervalMs` cadence, refreshing
- * any whose `expires - Date.now() < refreshSkewMs`. Refresh single-flight
+ * Refreshes active OAuth credentials with a refresh token once their expiry is
+ * within `refreshSkewMs`, sweeping every `refreshIntervalMs`. Refresh single-flight
  * lives in {@link AuthStorage} so manual and background refreshes share the
  * same upstream attempt.
  * Definitively-failed credentials (invalid_grant / bare 401, not a network
@@ -87,16 +87,13 @@ export class AuthBrokerRefresher {
 		this.#nextSweepAt = this.#now();
 		try {
 			await this.#storage.credentials.reload();
-			const snapshot = this.#storage.credentials.snapshot();
-			const now = this.#now();
-			const deadline = now + this.#refreshSkewMs;
+			const deadline = this.#now() + this.#refreshSkewMs;
 			const targets: number[] = [];
-			for (const entry of snapshot.credentials) {
-				if (entry.credential.type !== "oauth") continue;
-				const expires = entry.credential.expires;
-				if (typeof expires !== "number" || !Number.isFinite(expires)) continue;
-				if (expires > deadline) continue;
-				targets.push(entry.id);
+			for (const { id, credential } of this.#storage.credentials.list()) {
+				if (credential.type !== "oauth" || !credential.refresh) continue;
+				const expires = credential.expires;
+				if (!Number.isFinite(expires) || expires > deadline) continue;
+				targets.push(id);
 			}
 			await Promise.all(targets.map(id => this.#refreshOne(id)));
 		} catch (error) {

@@ -15,7 +15,7 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedEfforts, resolveServedEffortForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
@@ -49,6 +49,7 @@ import {
 	type ThinkingSlider,
 	thinkingSlider,
 } from "../../../modes/view-model/overlays/model-picker";
+import { describePreferredModel } from "../../../session/retry-fallback-reason";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import "../../styles/pickers/model-picker";
 import { segmentPalette } from "../../styles/pickers/model-browser";
@@ -289,7 +290,11 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		if (!levelFor || mode() !== "session") return undefined;
 		const model = browser.selected()?.model;
 		if (!model) return undefined;
-		const typed = options.agentTargets ? agentSearch(browser.query.trim()).thinkingLevel : undefined;
+		const typedEffort = options.agentTargets ? agentSearch(browser.query.trim()).thinkingLevel : undefined;
+		const typed =
+			typedEffort === undefined || typedEffort === AUTO_THINKING
+				? typedEffort
+				: resolveServedEffortForModel(model, typedEffort);
 		return thinkingSlider(model, typed ?? pendingLevel(model) ?? levelFor(model));
 	};
 
@@ -427,10 +432,14 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			pickError.set("Complete or remove the model suffix.");
 			return;
 		}
-		const { speed, thinkingLevel: effort } = typed ?? {};
+		const { speed, thinkingLevel: typedEffort } = typed ?? {};
+		const effort =
+			typedEffort === undefined || typedEffort === AUTO_THINKING
+				? typedEffort
+				: resolveServedEffortForModel(item.model, typedEffort);
 		const error =
-			(effort && effort !== AUTO_THINKING && !getSupportedEfforts(item.model).includes(effort)
-				? `${item.model.name} does not support ${effort} effort.`
+			(typedEffort && typedEffort !== AUTO_THINKING && effort === undefined
+				? `${item.model.name} does not support ${typedEffort} effort.`
 				: undefined) ??
 			(speed && modelSpeedError(item.model, speed));
 		if (error) {
@@ -571,8 +580,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		return hint;
 	};
 
+	/** The session-mode head while a usage fallback stands in for another model. */
+	const standIn = (): string | undefined =>
+		options.preferred && mode() === "session" ? describePreferredModel(options.preferred, Date.now()) : undefined;
+
 	const term = (): ModelPickerLookTerm => {
 		const error = pickError() ?? configError();
+		const note = standIn();
 		const shown = slider();
 		const theme = currentTheme();
 		return {
@@ -590,7 +604,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				? { text: error, tone: "error" }
 				: taskMode()
 					? { text: TASK_HINT, tone: "error" }
-					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
+					: roleMode()
+						? { text: QUICK_ROLE_HINT, tone: "muted" }
+						: { text: note ?? STATUS_HINT, tone: note ? "warning" : "muted" },
 			...(shown
 				? {
 						thinking: shown.disabled
@@ -630,10 +646,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (pickError() || configError() ? "Switch model" : undefined)}
+			title={() => (pickError() || configError() || standIn() ? "Switch model" : undefined)}
 			subtitle={() => {
 				const error = pickError() ?? configError();
-				return error ? [{ s: "error", t: error }] : undefined;
+				if (error) return [{ s: "error", t: error }];
+				const note = standIn();
+				return note ? [{ s: "warning", t: note }] : undefined;
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
 			actions={() =>
