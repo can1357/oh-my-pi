@@ -91,11 +91,15 @@ const IN_BAND_TERMINATOR_GRACE_MS = 150;
 const PARTIAL: Match = { kind: "partial" };
 const LONE: Match = { kind: "lone" };
 
+function isTspHead(head: string): boolean {
+	return TSP_OPENERS.some(opener => head.startsWith(opener));
+}
+
 /** How sure we are that a string head is a terminal reply (vs. an Alt chord plus typing). */
 function replyLike(head: string): "yes" | "maybe" | "no" {
 	const intro = head[1];
 	const body = head.slice(2);
-	if (TSP_OPENERS.some(opener => head.startsWith(opener))) return "yes";
+	if (isTspHead(head)) return "yes";
 	if (TSP_OPENERS.some(opener => opener.startsWith(head))) return "maybe";
 	if (intro === "]") {
 		if (/^\d+;/.test(body)) return "yes";
@@ -115,7 +119,7 @@ function replyLike(head: string): "yes" | "maybe" | "no" {
 
 /** A late TSP tail can contain spaces and end in the same read as real typing. */
 function closesTspString(data: string, head: string): boolean {
-	if (!TSP_OPENERS.some(opener => head.startsWith(opener))) return false;
+	if (!isTspHead(head)) return false;
 	if (head.endsWith(ESC)) return data.startsWith("\\");
 	return /^[^\x00-\x1f\x7f]*(?:\x1b\\|\x07)/.test(data);
 }
@@ -124,13 +128,15 @@ function closesTspString(data: string, head: string): boolean {
  * A read that cannot continue a pending string payload: a key arrived instead.
  * A new escape sequence always interrupts; a control key does too (DCS
  * replies may carry CR/LF format effectors, so those only after a stall); a
- * space only after a stall, since replies (XTVERSION, TSP JSON) contain spaces.
+ * space only after a stall, since replies (XTVERSION) contain spaces, and never
+ * in a TSP message: its JSON is full of them, so a late one is held like any
+ * other character and replayed if the message is abandoned.
  */
 function interruptsString(data: string, head: string, stalled: boolean): boolean {
 	const code = data.charCodeAt(0);
 	if (code === 0x1b) return data.length > 1 && data[1] !== "\\";
 	if (code === 0x07) return false;
-	if (code === 0x20) return stalled && !closesTspString(data, head);
+	if (code === 0x20) return stalled && !isTspHead(head);
 	if (code === 0x0d || code === 0x0a) return stalled || head[1] !== "P";
 	return code < 0x20 || code === 0x7f;
 }
@@ -449,6 +455,8 @@ export class InputTokenizer {
 		/** An Enter was delivered in this pass: the next key waits a turn (see {@link #pause}). */
 		let entered = false;
 		while (i < n) {
+			// The resume point belongs to the head just consumed: kept, it would skip a shorter string's terminator.
+			if (i > 0) this.#hint = 0;
 			// The terminal's own messages (frame acks) are no keys: they pass, the wait starts at the next key.
 			if (entered && !TSP_OPENERS.some(opener => buf.startsWith(opener, i))) {
 				if (this.#pause()) break;
