@@ -37,6 +37,7 @@ import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
+import { remoteAudioEndpoints, type RemoteAudioState } from "../../live/remote-audio";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
@@ -1864,6 +1865,8 @@ export class InputController {
 
 			const runner = this.ctx.session.extensionRunner;
 			let hasInputImages = Boolean(inputImages?.length);
+			// Read before any await: a command must see the viewer that sent it, even one that leaves meanwhile.
+			const viewers = remoteAudioEndpoints.state();
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1902,6 +1905,7 @@ export class InputController {
 					richText: stripDraftPrefix(richText, 2),
 					images: inputImages,
 					imageLinks: inputImageLinks,
+					viewers,
 				});
 				return;
 			}
@@ -1924,7 +1928,7 @@ export class InputController {
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
 				let slashResult: string | boolean;
 				try {
-					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached, viewers });
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -2058,7 +2062,7 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+				this.ctx.queueCompactionMessage(text, "steer", images, { richText, ...this.#heldViewers(text, viewers) });
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -2308,6 +2312,14 @@ export class InputController {
 		if (!parsed) return false;
 		const builtin = lookupBuiltinSlashCommand(parsed.name);
 		return builtin !== undefined && (builtin.allowArgs === true || !parsed.args);
+	}
+
+	/**
+	 * The remote `viewers` a queued `text` holds for its delivery, as options to spread. Only a builtin
+	 * runs with them (`/live`); any other message queues without.
+	 */
+	#heldViewers(text: string, viewers: RemoteAudioState | undefined): { viewers: RemoteAudioState } | undefined {
+		return viewers && this.#matchesBuiltinSlashCommand(text) ? { viewers } : undefined;
 	}
 
 	/** Whether `text` invokes a registered extension command, which runs locally instead of prompting the model. */
@@ -2879,11 +2891,13 @@ export class InputController {
 	 * Queue `/queue` input behind an active turn, or start it immediately when idle.
 	 * `detached` is a submission whose draft already left the editor: its
 	 * attachments are queued and its text is restored if queueing fails. Without
-	 * it, the live editor draft is the submission.
+	 * it, the live editor draft is the submission. `viewers`: the remote viewers
+	 * when the user asked, held by a builtin command queued behind a compaction.
 	 */
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		viewers?: RemoteAudioState,
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = detached?.richText ?? (detached ? undefined : composer.richText());
@@ -2896,6 +2910,7 @@ export class InputController {
 			images: source.images?.length ? source.images : undefined,
 			imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
 			original: detached ? { text: detached.text, richText: original } : undefined,
+			viewers,
 		});
 	}
 
@@ -2907,6 +2922,7 @@ export class InputController {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			original?: { text: string; richText?: readonly RichTextPart[] };
+			viewers?: RemoteAudioState;
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
@@ -2948,7 +2964,10 @@ export class InputController {
 
 		this.releaseStaleYieldCompaction();
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
-			for (const message of messages) this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp" });
+			for (const message of messages) {
+				const held = this.#heldViewers(message.text, options.viewers);
+				this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp", ...held });
+			}
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus(
 				messages.length === 1
@@ -3061,6 +3080,8 @@ export class InputController {
 		this.#clearDraft();
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
+		// Read before any await, as for Enter.
+		const viewers = remoteAudioEndpoints.state();
 		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
 		// locally, the session cannot see it; a queued `/compact` waits for it (`waitForSubmissionDispatches`).
 		const dispatch = Promise.withResolvers<void>();
@@ -3092,7 +3113,7 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, audios);
+			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, viewers, audios);
 		} finally {
 			admitted();
 		}
@@ -3106,6 +3127,7 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
+		viewers: RemoteAudioState,
 		audios?: AudioContent[],
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
@@ -3136,7 +3158,8 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
+			const held = this.#heldViewers(text, viewers);
+			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText, ...held });
 			return;
 		}
 
@@ -3148,6 +3171,7 @@ export class InputController {
 					input,
 					draftDetached: true,
 					followUp: origin,
+					viewers,
 				});
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
 				if (remaining === undefined) return;

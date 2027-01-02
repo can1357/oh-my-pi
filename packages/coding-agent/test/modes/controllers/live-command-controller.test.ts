@@ -2,18 +2,28 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { PowerAssertion } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension, ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import * as liveDevices from "@oh-my-pi/pi-coding-agent/live/devices";
 import { LIVE_MODEL, type LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { remoteAudioEndpoints, type RemoteAudioState } from "@oh-my-pi/pi-coding-agent/live/remote-audio";
 import { cfgLiveModel, cfgLiveProvider } from "@oh-my-pi/pi-coding-agent/live/settings";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { StatusHud } from "@oh-my-pi/pi-coding-agent/ui/dock/index";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
+import { renderRows, transcriptText } from "../../helpers/mode-terminal";
+import { type Gate, gate } from "../../helpers/tcodingagen16";
+import { useModeHarness } from "../../helpers/tcodingagen19";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
 function createContext(settings: Record<string, unknown> = {}) {
@@ -56,6 +66,54 @@ function stubbed(ctx: InteractiveModeContext, behave: (index: number) => StubBeh
 		return session;
 	});
 	return { controller, created };
+}
+
+/** {@link createContext} whose session is the least a real `LiveSessionController` starts a Codex call on. */
+function createCallContext() {
+	const { ctx } = createContext({ "live.provider": "codex" });
+	const session = {
+		settings: ctx.settings,
+		modelRegistry: { authStorage: {} },
+		sessionId: "s1",
+		messages: [],
+		sessionManager: { appendCustomEntry: () => "" },
+		subscribe: () => () => {},
+	};
+	Object.assign(ctx, { session });
+	return ctx;
+}
+
+const VIEWER = { id: "viewer-a", label: "Laptop" };
+
+/**
+ * A host with a microphone in a pane with the remote `viewers`; the terminal refuses an offer, as it does one
+ * to a viewer that left. `used()` is what calls asked for: viewers for an offer, and starts on the host.
+ */
+function pane(viewers: RemoteAudioState) {
+	const asked: string[] = [];
+	vi.spyOn(remoteAudioEndpoints, "state").mockImplementation(() => viewers);
+	vi.spyOn(remoteAudioEndpoints, "offer").mockImplementation(async (_call, endpoint) => {
+		asked.push(endpoint);
+		throw new Error("no such audio endpoint");
+	});
+	vi.spyOn(liveDevices, "listHostAudioDevices").mockReturnValue({
+		inputs: [{ id: "mic-1", name: "Host Microphone", isDefault: true }],
+		outputs: [{ id: "spk-1", name: "Host Speakers", isDefault: true }],
+	});
+	// An offer is refused before a transport exists, so only a start on the host connects one.
+	const connect = vi.spyOn(liveTransport.LiveTransport.prototype, "connect").mockResolvedValue();
+	return {
+		used: () => ({ asked, hostStarts: connect.mock.calls.length }),
+		show: (next: RemoteAudioState) => {
+			viewers = next;
+		},
+	};
+}
+
+/** A {@link pane} whose remote viewer typed last; once it `leave`s, the terminal lists no viewer. */
+function typingViewer() {
+	const { used, show } = pane({ endpoints: [VIEWER], active: VIEWER.id });
+	return { id: VIEWER.id, used, leave: () => show({ endpoints: [] }) };
 }
 
 /** Drains microtasks until `done` holds (bounded), instead of sleeping. */
@@ -198,6 +256,71 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(true);
 	});
 
+	it("asks the viewer that typed `/live` when it leaves while the previous call is still closing", async () => {
+		const ctx = createCallContext();
+		const viewer = typingViewer();
+		const closing = Promise.withResolvers<void>();
+		const created: LiveSessionControllerOptions[] = [];
+		// Only the first call is a stand-in: the one started behind it picks its route for real.
+		const controller = new LiveCommandController(ctx, options => {
+			const call = new LiveSessionController(options);
+			if (created.push(options) === 1) {
+				vi.spyOn(call, "start").mockResolvedValue();
+				vi.spyOn(call, "stop").mockReturnValue(closing.promise);
+			}
+			return call;
+		});
+		try {
+			await controller.handleCommand();
+			created[0]!.callbacks.onTerminal(new Error("sideband closed"));
+
+			const typed = controller.handleCommand();
+			viewer.leave();
+			closing.resolve();
+			await typed;
+
+			expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
+			expect(ctx.showError).toHaveBeenLastCalledWith("no such audio endpoint", expect.anything());
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it("asks the viewer that typed `/live` when it leaves while the call resolves its endpoint", async () => {
+		const ctx = createCallContext();
+		const viewer = typingViewer();
+		vi.spyOn(liveTransport, "resolveLiveEndpoint").mockImplementation(async () => {
+			viewer.leave();
+			return undefined;
+		});
+		const controller = new LiveCommandController(ctx);
+		try {
+			await controller.handleCommand();
+
+			expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
+			expect(ctx.showError).toHaveBeenLastCalledWith("no such audio endpoint", expect.anything());
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it.each([
+		["no remote viewer", { endpoints: [] }],
+		["a remote viewer that did not type last", { endpoints: [VIEWER] }],
+	])("starts `/live` on the host's devices with %s", async (_label, viewers) => {
+		const ctx = createCallContext();
+		const host = pane(viewers);
+		const controller = new LiveCommandController(ctx);
+		try {
+			await controller.handleCommand();
+
+			expect(host.used()).toEqual({ asked: [], hostStarts: 1 });
+			expect(ctx.showError).not.toHaveBeenCalled();
+		} finally {
+			await controller.stop();
+		}
+	});
+
 	it("settles the finished spoken reply with its complete text", async () => {
 		const { ctx } = createContext();
 		const view = { message: signal(undefined), transient: signal(false), finalized: signal(false) };
@@ -295,6 +418,95 @@ describe("LiveCommandController", () => {
 		expect(dialogs.every(dialog => dialog.closed)).toBe(true);
 		expect(shell.overlays.open()).toBe(false);
 		expect(controller.active).toBe(false);
+	});
+});
+
+describe("a live call beside a text request", () => {
+	const h = useModeHarness();
+
+	it("shows the error it ends with and leaves the request going", async () => {
+		const workingRow = () => renderRows(() => StatusHud({ model: h.mode.hud.status })).join("\n");
+		const { controller, created } = stubbed(h.mode);
+		try {
+			await controller.handleCommand();
+			h.mode.startPendingSubmission({ text: "explain the build" });
+			expect(workingRow()).toContain("Working");
+
+			created[0]!.callbacks.onTerminal(new Error("The live call's audio on Laptop ended."));
+
+			expect(transcriptText(h.mode.shell)).toContain("The live call's audio on Laptop ended.");
+			expect(workingRow()).toContain("Working");
+			// Withdrawing the request, as Esc does before it starts, still hands its text back.
+			expect(h.mode.cancelPendingSubmission()).toBe(true);
+			expect(h.mode.composer.text()).toBe("explain the build");
+		} finally {
+			await controller.stop();
+		}
+	});
+});
+
+describe("`/live` held by an input hook", () => {
+	let hook: Gate;
+	let runtime: ExtensionRuntime;
+	let extension: Extension;
+	const h = useModeHarness({
+		setup: async ({ dir }) => {
+			hook = gate();
+			runtime = new ExtensionRuntime();
+			extension = await loadExtensionFromFactory(
+				pi => pi.on("input", () => hook.hold()),
+				dir,
+				new EventBus(),
+				runtime,
+				"input-hold",
+			);
+		},
+		session: ({ dir, modelRegistry, sessionManager }) => ({
+			settings: Settings.isolated({ "live.provider": "codex" }),
+			extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+		}),
+	});
+
+	it.each(["Enter", "Ctrl+Enter"])("asks the viewer that sent it with %s when it leaves meanwhile", async key => {
+		const viewer = typingViewer();
+		const showError = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+		const input = new InputController(h.mode);
+		input.setupEditorSubmitHandler();
+		h.mode.composer.setText("/live");
+
+		const sent = key === "Enter" ? h.mode.composer.onSubmit?.("/live", ["/live"]) : input.handleFollowUp();
+		await hook.entered;
+		viewer.leave();
+		hook.release();
+		await sent;
+
+		expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
+		expect(showError).toHaveBeenCalledWith("no such audio endpoint", expect.anything());
+	});
+});
+
+describe("`/live` queued during a compaction", () => {
+	const h = useModeHarness({ session: () => ({ settings: Settings.isolated({ "live.provider": "codex" }) }) });
+
+	it.each(["Ctrl+Enter", "`/queue`"])("asks the viewer that sent it with %s when it leaves meanwhile", async via => {
+		const viewer = typingViewer();
+		const showError = vi.spyOn(h.mode, "showError").mockImplementation(() => {});
+		const compacting = vi.spyOn(h.session, "isCompacting", "get").mockReturnValue(true);
+		const input = new InputController(h.mode);
+		input.setupEditorSubmitHandler();
+
+		if (via === "Ctrl+Enter") {
+			h.mode.composer.setText("/live");
+			await input.handleFollowUp();
+		} else {
+			await h.mode.composer.onSubmit?.("/queue /live", ["/queue /live"]);
+		}
+		viewer.leave();
+		compacting.mockReturnValue(false);
+		await h.mode.flushCompactionQueue();
+
+		expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
+		expect(showError).toHaveBeenCalledWith("no such audio endpoint", expect.anything());
 	});
 });
 

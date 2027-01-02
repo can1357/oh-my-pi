@@ -143,6 +143,7 @@ describe("live device picker", () => {
 function fakeLink(features = ["live-audio"]) {
 	const queries: TspQuery[] = [];
 	const firstQuery = Promise.withResolvers<void>();
+	const firstAnswer = Promise.withResolvers<void>();
 	const events = new Set<(event: TspEvent) => void>();
 	const replies = new Set<(reply: TspReply) => void>();
 	const link: RemoteAudioLink = {
@@ -151,6 +152,7 @@ function fakeLink(features = ["live-audio"]) {
 		sendJson: (_verb, value) => {
 			queries.push(value);
 			firstQuery.resolve();
+			if (value.q === "live-answer") firstAnswer.resolve();
 		},
 		onEvent: listener => {
 			events.add(listener);
@@ -166,6 +168,8 @@ function fakeLink(features = ["live-audio"]) {
 		queries,
 		/** Resolves once a query was sent. */
 		queried: firstQuery.promise,
+		/** Resolves once a `live-answer` was sent. */
+		answering: firstAnswer.promise,
 		reply: (reply: TspReply) => {
 			for (const listener of replies) listener(reply);
 		},
@@ -320,13 +324,13 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			voice: undefined,
 		};
 	});
-	const remoteCalls: { call: string; handlers: RemoteAudioHandlers }[] = [];
+	const remoteCalls: { call: string }[] = [];
 	const closed: string[] = [];
 	const answered: string[] = [];
 	const remote: RemoteAudioEndpoints = {
 		state: () => ({ endpoints: [LAPTOP], active: LAPTOP.id }),
-		offer: async (call, _endpoint, handlers) => {
-			remoteCalls.push({ call, handlers });
+		offer: async call => {
+			remoteCalls.push({ call });
 			return `offer from ${call}`;
 		},
 		answer: async (_call, sdp) => {
@@ -339,7 +343,6 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	};
 	let emit: ((event: AgentSessionEvent) => void) | undefined;
 	const routes: LiveRoute[] = [];
-	const hostRoute = Promise.withResolvers<void>();
 	let terminal: Error | undefined;
 	const controller = new LiveSessionController({
 		session: {
@@ -372,7 +375,6 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			},
 			onRoute: route => {
 				routes.push(route);
-				if (route.kind === "host") hostRoute.resolve();
 			},
 		},
 	});
@@ -384,8 +386,6 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 		closed,
 		answered,
 		routes,
-		/** Resolves once the call runs on the host. */
-		onHost: hostRoute.promise,
 		terminal: () => terminal,
 		emit: (event: AgentSessionEvent) => emit!(event),
 	};
@@ -472,17 +472,90 @@ describe("live media routes", () => {
 		await call.controller.stop();
 	});
 
-	test("a remote viewer's media ending moves the call to the host", async () => {
-		const call = await startRoutedCall(HOST);
-		call.remoteCalls[0]?.handlers.onEnded("viewer left");
-		await call.onHost;
+	describe("losing the viewer ends the call and never opens the host's microphone", () => {
+		/**
+		 * A starting call whose viewer has been asked for its offer; the host has microphones.
+		 * `whileStarting` runs at the start's first await, before the call picks its route.
+		 */
+		async function viewerCall(whileStarting?: (link: RemoteAudioLink) => void) {
+			const tsp = fakeLink();
+			const call = routedCall(HOST, [], new TspRemoteAudio(() => tsp.link));
+			const starting = call.controller.start();
+			whileStarting?.(tsp.link);
+			// A call that took the host's devices never asks the viewer: its start finishes instead.
+			await Promise.race([tsp.queried, starting]);
+			expect(call.transports.map(({ options }) => options.hostAudio)).toEqual([]);
+			const [offer] = tsp.queries;
+			if (offer?.q !== "live-offer") throw new Error("no live-offer sent");
+			/** Waits out the call's end; every media connection it made must have been the viewer's. */
+			const expectNoHostCapture = async (connections: number) => {
+				await call.controller.stop();
+				expect(call.transports.map(({ options }) => [options.hostAudio, typeof options.sdpOffer])).toEqual(
+					Array.from({ length: connections }, () => [undefined, "string"]),
+				);
+				expect(call.routes.filter(route => route.kind === "host")).toEqual([]);
+			};
+			return { tsp, call, starting, id: offer.call, expectNoHostCapture };
+		}
 
-		expect(call.transports).toHaveLength(2);
-		expect(call.transports[1]?.options.sdpOffer).toBeUndefined();
-		// The viewer is gone: nothing is closed on it.
-		expect(call.closed).toEqual([]);
-		expect(call.terminal()).toBeUndefined();
-		await call.controller.stop();
+		test.each([
+			["with a reason", "the viewer hosting the call disconnected"],
+			["without a reason", undefined],
+		])("lost during the call, %s", async (_reported, error) => {
+			const { tsp, call, starting, id, expectNoHostCapture } = await viewerCall();
+			tsp.reply({ r: "live-offer", call: id, sdp: "offer" });
+			await tsp.answering;
+			tsp.reply({ r: "live-answer", call: id });
+			await starting;
+			tsp.event({ ev: "live-ended", call: id, ...(error ? { error } : {}) });
+
+			expect(call.terminal()?.message).toContain(error ?? LAPTOP.label);
+			await expectNoHostCapture(1);
+		});
+
+		test("lost before the call picks its route", async () => {
+			const { tsp, call, starting, id, expectNoHostCapture } = await viewerCall(link => {
+				link.audioEndpoints = () => ({ endpoints: [] });
+			});
+			expect(tsp.queries).toEqual([{ q: "live-offer", call: id, endpoint: LAPTOP.id }]);
+			tsp.reply({ r: "live-offer", call: id, error: "no such audio endpoint" });
+
+			await expect(starting).rejects.toThrow("no such audio endpoint");
+			expect(call.terminal()?.message).toContain("no such audio endpoint");
+			await expectNoHostCapture(0);
+		});
+
+		test("lost before its offer", async () => {
+			const { tsp, call, starting, id, expectNoHostCapture } = await viewerCall();
+			tsp.reply({ r: "live-offer", call: id, error: "the viewer hosting the call disconnected" });
+
+			await expect(starting).rejects.toThrow("disconnected");
+			expect(call.terminal()?.message).toContain("disconnected");
+			await expectNoHostCapture(0);
+		});
+
+		test("lost right after its offer, before the call takes it", async () => {
+			const { tsp, call, starting, id, expectNoHostCapture } = await viewerCall();
+			// One terminal read can deliver both, with no await continuing in between.
+			tsp.reply({ r: "live-offer", call: id, sdp: "offer" });
+			tsp.event({ ev: "live-ended", call: id, error: "the viewer hosting the call disconnected" });
+
+			expect(call.terminal()?.message).toContain("disconnected");
+			await expect(starting).rejects.toThrow("disconnected");
+			await expectNoHostCapture(0);
+		});
+
+		test("lost between its offer and the answer", async () => {
+			const { tsp, call, starting, id, expectNoHostCapture } = await viewerCall();
+			tsp.reply({ r: "live-offer", call: id, sdp: "offer" });
+			await tsp.answering;
+			tsp.event({ ev: "live-ended", call: id, error: "the viewer hosting the call disconnected" });
+			tsp.reply({ r: "live-answer", call: id, error: "no such call" });
+
+			await expect(starting).rejects.toThrow();
+			expect(call.terminal()?.message).toContain("disconnected");
+			await expectNoHostCapture(1);
+		});
 	});
 
 	test("stopping while the viewer has not answered its offer ends at once and closes a late offer", async () => {
@@ -500,15 +573,5 @@ describe("live media routes", () => {
 		if (offer?.q !== "live-offer") throw new Error("no live-offer sent");
 		tsp.reply({ r: "live-offer", call: offer.call, sdp: "late offer" });
 		expect(tsp.queries.at(-1)).toEqual({ q: "live-close", call: offer.call });
-	});
-
-	test("without a host microphone the call ends with the reason", async () => {
-		const call = await startRoutedCall(HEADLESS);
-		call.remoteCalls[0]?.handlers.onEnded("viewer left");
-
-		expect(call.terminal()?.message).toBe(
-			"The live call's audio on can@macbook ended: viewer left, and this machine has no microphone.",
-		);
-		await call.controller.stop();
 	});
 });

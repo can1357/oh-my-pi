@@ -37,6 +37,7 @@ import type {
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
+import type { RemoteAudioState } from "../live/remote-audio";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
@@ -111,6 +112,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** Held by a builtin command: the remote viewers when the user asked, which its delivery runs it with. */
+	viewers?: RemoteAudioState;
 };
 
 /**
@@ -865,7 +868,8 @@ export interface InteractiveModeContext {
 	showStatus(message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
-	showError(message: string): void;
+	/** Show an error line and reset the text turn's pending state; `keepTurn`: the error is not that turn's, which goes on. */
+	showError(message: string, options?: { keepTurn?: boolean }): void;
 	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void;
 	clearPinnedError(): void;
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
@@ -880,7 +884,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; viewers?: RemoteAudioState },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -1097,8 +1101,8 @@ export interface InteractiveModeContext {
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the realtime voice session. */
-	handleLiveCommand(): Promise<void>;
+	/** Start or stop the realtime voice session. `viewers`: the remote viewers when the user asked (default: now). */
+	handleLiveCommand(viewers?: RemoteAudioState): Promise<void>;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
 	/** Start a `/record` screen capture, or stop the running one. */
@@ -1167,11 +1171,13 @@ export interface InteractiveModeContext {
 	/**
 	 * Queue a message for delivery only after the active agent turn would stop.
 	 * `detached` is a submission whose draft already left the editor: its attachments
-	 * are queued and its text is restored if queueing fails.
+	 * are queued and its text is restored if queueing fails. `viewers`: the remote
+	 * viewers when the user asked, held by a builtin command queued behind a compaction.
 	 */
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		viewers?: RemoteAudioState,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;

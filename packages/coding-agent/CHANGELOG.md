@@ -10,6 +10,10 @@
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
+### Changed
+
+- When a remote Tern viewer hosting a `/live` call disconnects or its audio ends, the call now ends with the reason instead of continuing on this machine’s microphone ([#24681](https://github.com/can1357/oh-my-pi/pull/24681) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
+
 ### Fixed
 
 - Branching a `/btw` answer works again, with `b` in the `/btw` history instead of under the answer, where it also caught the first letter of a new message. It now also works after the main chat has moved on, includes follow-ups, and works for saved topics. While the agent works, the branch waits for the turn to end.
@@ -18,6 +22,7 @@
 - Wrappers written for Claude Code now work with `CLAUDE_CODE_SHELL_PREFIX`: they get the whole command line as one argument in `$1`, instead of only the first command split into words. `PI_SHELL_PREFIX` works as before ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
 - Zsh completions for `--model` and `--models` now keep model ID suffixes such as `:free` ([#24049](https://github.com/can1357/oh-my-pi/pull/24049) by [@wufei-png](https://github.com/wufei-png)).
 - Refresh in `/usage` now requests fresh reports even when automatic polling is enabled ([#25334](https://github.com/can1357/oh-my-pi/pull/25334) by [@Eurekaimer](https://github.com/Eurekaimer)).
+- A `/live` call that ends with an error no longer hides the working row of a request still running beside it ([#24681](https://github.com/can1357/oh-my-pi/pull/24681) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
 - From WSL, the browser tool now finds your Windows Chrome in sessions started by a service, such as Tern's, instead of reporting that no omp browser relay was found ([#25305](https://github.com/can1357/oh-my-pi/pull/25305) by [@camjac251](https://github.com/camjac251)).
 - Fixed RPC listeners missing events when an earlier listener unsubscribed, which could cause concurrent `waitForIdle()` and `collectEvents()` calls to time out ([#24047](https://github.com/can1357/oh-my-pi/pull/24047) by [@wufei-png](https://github.com/wufei-png)).
 - Python `eval` cells no longer rewrite `%` or `!` operators on continuation lines as magic or shell commands; command forms inside brackets or after a backslash continuation (such as `cwd = %pwd` inside a call) now raise `SyntaxError`, so assign them to a variable first (for example, `cwd = %pwd` before the call) ([#25290](https://github.com/can1357/oh-my-pi/pull/25290) by [@eggpeat](https://github.com/eggpeat))

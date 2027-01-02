@@ -30,7 +30,7 @@ import {
 } from "./protocol";
 import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
-import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
+import { type RemoteAudioEndpoints, remoteAudioEndpoints, type RemoteAudioState } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { LIVE_VOICE_MODELS, type LiveVoiceModel } from "./models";
 import {
@@ -122,7 +122,7 @@ export interface LiveSessionCallbacks {
 	onTranscript(transcript: LiveTranscript | undefined): void;
 	/** Reports one terminal stop, optionally carrying its cause. */
 	onTerminal(error?: Error): void;
-	/** Reports the media route once the call connects and after each switch or fallback. */
+	/** Reports the media route once the call connects and after each switch. */
 	onRoute?(route: LiveRoute): void;
 	/** Reports the voice model the call connects on, at its start and on each switch; never for a custom endpoint. */
 	onVoiceModel?(model: LiveVoiceModel): void;
@@ -154,6 +154,8 @@ export interface LiveSessionControllerOptions {
 	sdpOffer?: string;
 	/** Media route the call starts on; unset picks {@link defaultLiveRoute}. Ignored with `sdpOffer`. */
 	route?: LiveRoute;
+	/** The remote viewers {@link defaultLiveRoute} picks from, as they were when the user asked; unset: at `start()`. */
+	viewers?: RemoteAudioState;
 	/** Remote Tern viewers that can host the call's audio (default: the native host's TSP connection). */
 	remoteAudio?: RemoteAudioEndpoints;
 	/** This machine's audio devices (default: the native audio backend's). */
@@ -252,6 +254,7 @@ export class LiveSessionController {
 	readonly #remoteAudio: RemoteAudioEndpoints;
 	readonly #hostDevices: () => HostAudioDevices;
 	readonly #requestedRoute: LiveRoute | undefined;
+	readonly #viewers: RemoteAudioState | undefined;
 	/** Route of the current media; undefined with a caller-owned `sdpOffer` peer. */
 	#route: LiveRoute | undefined;
 	/** The remote viewer's media connection token while the route is remote. */
@@ -336,6 +339,7 @@ export class LiveSessionController {
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
 		this.#requestedRoute = options.route;
+		this.#viewers = options.viewers;
 		this.#remoteAudio = options.remoteAudio ?? remoteAudioEndpoints;
 		this.#hostDevices = options.hostDevices ?? listHostAudioDevices;
 	}
@@ -389,6 +393,8 @@ export class LiveSessionController {
 		}
 
 		try {
+			// Read before any await: a viewer leaving meanwhile must fail the start, not open the host's microphone.
+			const viewers = this.#viewers ?? this.#remoteAudio.state();
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
 			if (!this.#endpoint) this.#voiceModel = await this.#resolveVoiceModel();
 			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
@@ -408,7 +414,7 @@ export class LiveSessionController {
 				this.#sdpOffer === undefined
 					? (this.#requestedRoute ??
 						defaultLiveRoute(
-							this.#socketAudio ? { endpoints: [], active: undefined } : this.#remoteAudio.state(),
+							this.#socketAudio ? { endpoints: [], active: undefined } : viewers,
 							this.#hostDevices(),
 							liveHostDeviceChoice(this.#session.settings),
 						))
@@ -456,7 +462,7 @@ export class LiveSessionController {
 		const remoteCall = this.#remoteCall;
 		if (remoteCall) {
 			void this.#remoteAudio.mute(remoteCall, this.#muted).catch(cause => {
-				// A viewer that left reports `live-ended`, which falls back; a live one that cannot mute is a failure.
+				// A viewer that left reports `live-ended`, which ends the call; a live one that cannot mute is a failure.
 				if (this.#remoteCall === remoteCall) this.#reportFailure(toError(cause));
 			});
 			return;
@@ -473,7 +479,7 @@ export class LiveSessionController {
 	 * Rejects, the call going on, when the call's model cannot use `route`; a failed reconnect ends the call.
 	 */
 	switchRoute(route: LiveRoute): Promise<void> {
-		return this.#reconnect({ route }, "switch");
+		return this.#reconnect({ route });
 	}
 
 	/**
@@ -483,7 +489,7 @@ export class LiveSessionController {
 	 * use the call's route or offline mode does not reach it; a failed reconnect ends the call.
 	 */
 	switchModel(model: LiveVoiceModel): Promise<void> {
-		return this.#reconnect({ model }, "switch");
+		return this.#reconnect({ model });
 	}
 
 	/**
@@ -491,7 +497,7 @@ export class LiveSessionController {
 	 * this call's voice turns; requests still pending on the old call are retired, their answers reaching the
 	 * voice as updates.
 	 */
-	async #reconnect(to: { route?: LiveRoute; model?: LiveVoiceModel }, reason: "switch" | "fallback"): Promise<void> {
+	async #reconnect(to: { route?: LiveRoute; model?: LiveVoiceModel }): Promise<void> {
 		if (this.#stopped) return;
 		if (!this.#started || this.#sdpOffer !== undefined) {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
@@ -521,7 +527,6 @@ export class LiveSessionController {
 				to: describeLiveRoute(route),
 				fromModel: this.#voiceModel,
 				toModel: model,
-				reason,
 				retiredDelegations: retired,
 			});
 			const closeError = await this.#closeMedia(true);
@@ -539,7 +544,7 @@ export class LiveSessionController {
 			}
 			await this.#connectMedia(route, buildLiveInitialItems(turns));
 			this.#voiceInUse = this.#transport?.voice ?? "default";
-			this.#recordRoute(route, reason);
+			this.#recordRoute(route, "switch");
 		})();
 		this.#sendChain = switching.catch(() => {});
 		try {
@@ -565,6 +570,8 @@ export class LiveSessionController {
 		if (route?.kind === "remote") {
 			const call = crypto.randomUUID();
 			remoteCall = call;
+			// The viewer's end can be dispatched right after its offer, before the await below continues.
+			let offering = true;
 			sdpOffer = await this.#remoteAudio
 				.offer(
 					call,
@@ -574,7 +581,10 @@ export class LiveSessionController {
 							this.#guardEvent(() => {
 								if (this.#remoteCall === call) this.#handleLevels(input, output);
 							}),
-						onEnded: error => this.#guardEvent(() => this.#handleRemoteEnded(call, route, error)),
+						onEnded: error =>
+							this.#guardEvent(() => {
+								if (offering || this.#remoteCall === call) this.#handleRemoteEnded(route, error);
+							}),
 					},
 					this.#connectAbort.signal,
 				)
@@ -590,6 +600,7 @@ export class LiveSessionController {
 			}
 			// The call owns the viewer's peer only once it has an offer: stop never waits on a pending one.
 			this.#remoteCall = call;
+			offering = false;
 		}
 		const options: VoiceTransportOptions = {
 			authStorage: this.#session.modelRegistry.authStorage,
@@ -684,7 +695,7 @@ export class LiveSessionController {
 		return failure;
 	}
 
-	#recordRoute(route: LiveRoute, reason: "default" | "switch" | "fallback"): void {
+	#recordRoute(route: LiveRoute, reason: "default" | "switch"): void {
 		const description = describeLiveRoute(route);
 		logger.info("Live route", { route: description, reason });
 		this.#persist(LIVE_CALL_ENTRY_TYPE, {
@@ -712,22 +723,15 @@ export class LiveSessionController {
 		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
 	}
 
-	/** The remote viewer's media ended: continue on the host's devices, or end the call when it has none. */
-	#handleRemoteEnded(call: string, route: Extract<LiveRoute, { kind: "remote" }>, error: string | undefined): void {
-		if (this.#remoteCall !== call) return;
+	/**
+	 * The remote viewer's media ended: end the call. Its user may be nowhere near this machine, so the
+	 * call never moves to the host's microphone by itself.
+	 */
+	#handleRemoteEnded(route: Extract<LiveRoute, { kind: "remote" }>, error: string | undefined): void {
 		// Its owner is gone: there is nothing left to close on the viewer.
 		this.#remoteCall = undefined;
 		logger.warn("Live remote audio ended", { endpoint: route.label, error });
-		const cause = error ? `: ${error}` : "";
-		if (this.#hostDevices().inputs.length === 0) {
-			this.#reportFailure(
-				new Error(`The live call's audio on ${route.label} ended${cause}, and this machine has no microphone.`),
-			);
-			return;
-		}
-		// A failed fallback already ended the call with its error.
-		const host: LiveRoute = { kind: "host", ...liveHostDeviceChoice(this.#session.settings) };
-		void this.#reconnect({ route: host }, "fallback").catch(() => {});
+		this.#reportFailure(new Error(`The live call's audio on ${route.label} ended${error ? `: ${error}` : ""}.`));
 	}
 
 	/** Stops recording, closes the live session, and emits one terminal callback. */

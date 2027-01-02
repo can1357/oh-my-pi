@@ -11,6 +11,7 @@ import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "..
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import type { RemoteAudioState } from "../../live/remote-audio";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
@@ -1611,15 +1612,17 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; viewers?: RemoteAudioState },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
+		const viewers = options?.viewers;
 		this.ctx.compactionQueuedMessages.push({
 			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
+			...(viewers === undefined ? {} : { viewers }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
@@ -1648,6 +1651,7 @@ export class UiHelpers {
 			ctx: this.ctx,
 			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
 			draftDetached: true,
+			viewers: message.viewers,
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);

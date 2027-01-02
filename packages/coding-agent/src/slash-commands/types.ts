@@ -5,6 +5,7 @@ import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
+import type { RemoteAudioState } from "../live/remote-audio";
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
@@ -141,6 +142,8 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
+	/** The remote viewers when the user asked: at submission, before input hooks ran or a queue held the command. */
+	viewers?: RemoteAudioState;
 }
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare

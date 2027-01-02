@@ -21,7 +21,7 @@ import {
 import { listHostAudioDevices } from "../../live/devices";
 import { LIVE_VOICE_MODELS, liveModelPickerItems, type LiveVoiceModel } from "../../live/models";
 import { LIVE_MODEL } from "../../live/protocol";
-import { remoteAudioEndpoints } from "../../live/remote-audio";
+import { remoteAudioEndpoints, type RemoteAudioState } from "../../live/remote-audio";
 import {
 	type HostAudioDevices,
 	type LiveDeviceKind,
@@ -89,8 +89,11 @@ export class LiveCommandController {
 		return this.#session !== undefined || this.#settling !== undefined;
 	}
 
-	/** Start live mode, or stop the currently active session. */
-	async handleCommand(): Promise<void> {
+	/**
+	 * Start live mode, or stop the currently active session. `viewers` are the remote viewers when the user asked:
+	 * one that leaves before the call starts must fail it, not hand it to the host's microphone.
+	 */
+	async handleCommand(viewers: RemoteAudioState = remoteAudioEndpoints.state()): Promise<void> {
 		if (this.#session) {
 			await this.stop();
 			return;
@@ -99,7 +102,7 @@ export class LiveCommandController {
 		// Another start may have claimed the slot while the previous session finished closing.
 		if (this.#session) return;
 		// A connect failure was already shown; anything else (factory, mounting) propagates.
-		await this.#start(resolveLiveVoice(this.#ctx.settings));
+		await this.#start(resolveLiveVoice(this.#ctx.settings), undefined, viewers);
 	}
 
 	/**
@@ -161,7 +164,11 @@ export class LiveCommandController {
 	 * Starts a session. A connect failure is shown, cleaned up and returned; the slot check and
 	 * claim (`#session = session`) run synchronously, so concurrent starts cannot both win.
 	 */
-	async #start(voice: string | undefined, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
+	async #start(
+		voice: string | undefined,
+		remote?: ExtensionLiveStartOptions,
+		viewers?: RemoteAudioState,
+	): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
@@ -175,6 +182,7 @@ export class LiveCommandController {
 			voice,
 			instructions: remote?.instructions,
 			sdpOffer: remote?.sdpOffer,
+			viewers,
 			callbacks: {
 				onPhase: phase => {
 					notifyRemote(() => remote?.onPhase?.(phase));
@@ -413,7 +421,8 @@ export class LiveCommandController {
 		this.#releasePowerAssertion();
 		this.#restoreEditor();
 		if (error) {
-			this.#ctx.showError(error.message);
+			// A text request can run beside the call and goes on after it.
+			this.#ctx.showError(error.message, { keepTurn: true });
 		} else if (session.endedIdleAfterMinutes !== undefined) {
 			const minutes = session.endedIdleAfterMinutes;
 			this.#ctx.showStatus(

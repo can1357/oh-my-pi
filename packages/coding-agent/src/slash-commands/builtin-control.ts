@@ -147,7 +147,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Start realtime voice mode (Codex or Stencil Cloud)",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
-			await runtime.ctx.handleLiveCommand();
+			await runtime.ctx.handleLiveCommand(runtime.viewers);
 		},
 	},
 	{

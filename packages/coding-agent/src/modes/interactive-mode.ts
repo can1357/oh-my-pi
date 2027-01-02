@@ -87,6 +87,7 @@ import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
+import type { RemoteAudioState } from "../live/remote-audio";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "../lsp/startup-events";
 import type { MCPManager } from "../mcp";
 import {
@@ -7512,10 +7513,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.showStatus(message, options);
 	}
 
-	showError(message: string): void {
-		this.#pendingSubmittedInput = undefined;
-		this.clearOptimisticUserMessage();
-		this.#clearSubmissionRow();
+	showError(message: string, options?: { keepTurn?: boolean }): void {
+		if (!options?.keepTurn) {
+			this.#pendingSubmittedInput = undefined;
+			this.clearOptimisticUserMessage();
+			this.#clearSubmissionRow();
+		}
 		this.#uiHelpers.showError(message);
 	}
 
@@ -7648,7 +7651,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; viewers?: RemoteAudioState },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -8052,13 +8055,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Start or stop the realtime voice surface. */
-	async handleLiveCommand(): Promise<void> {
+	async handleLiveCommand(viewers?: RemoteAudioState): Promise<void> {
 		const blocker = this.#liveStartBlocker();
 		if (blocker) {
 			this.showWarning(blocker);
 			return;
 		}
-		await this.#liveCommandController.handleCommand();
+		await this.#liveCommandController.handleCommand(viewers);
 	}
 
 	/** Start a live session whose audio runs on an extension's own WebRTC peer. */
@@ -8271,8 +8274,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		viewers?: RemoteAudioState,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, viewers);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
