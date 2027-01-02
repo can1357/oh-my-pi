@@ -62,6 +62,7 @@ import {
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { fuzzyMatch } from "../../../utils/fuzzy";
 import { shortenPath } from "../../../utils/render-utils";
+import { fileHref } from "../../tools/file-common";
 import { clearHubHover, hubPaintedSplit } from "../../styles/pickers/agent-hub";
 import type {
 	HubActivityLine,
@@ -1039,7 +1040,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		if (artifacts?.outputPath)
 			facts.push({
 				k: "Output",
-				v: [{ t: shortenPath(artifacts.outputPath), s: "path", href: `file://${artifacts.outputPath}` }],
+				v: [{ t: shortenPath(artifacts.outputPath), s: "path", href: fileHref(artifacts.outputPath) }],
 			});
 		if (artifacts?.patchPath) facts.push({ k: "Patch", v: [span(shortenPath(artifacts.patchPath), "path")] });
 		for (const nested of artifacts?.nestedPatchPaths ?? [])

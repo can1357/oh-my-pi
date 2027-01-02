@@ -1,5 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import { pathToFileURL } from "node:url";
+import { applyFileLinkSetting } from "../../../../src/utils/file-links";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
@@ -109,6 +111,29 @@ async function showHub(host: AgentsHubDeps) {
 	await hub.reload();
 	return { ui, reload: () => hub.reload(), [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 }
+
+test("agent files encode reserved characters but embedded definitions have no link", async () => {
+	const host = deps("normal");
+	const agents = await host.loadAgents();
+	const filePath = "/tmp/C#/intro%20text/what now?.md";
+	host.loadAgents = async () => [
+		{ ...agents[0]!, filePath },
+		{ ...agents[1]!, filePath: "embedded:scout" },
+	];
+	applyFileLinkSetting({});
+	try {
+		await using shown = await showHub(host);
+		const { ui } = shown;
+		expect(ui.node("kv", "facts").p.items).toContainEqual({
+			k: "File",
+			v: [{ t: filePath, s: "path", href: pathToFileURL(filePath).href }],
+		});
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: "agent:bundled:scout" });
+		expect(ui.node("kv", "facts").p.items).toContainEqual({ k: "File", v: [{ t: "embedded:scout", s: "path" }] });
+	} finally {
+		applyFileLinkSetting();
+	}
+});
 
 test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
 	const changed: string[] = [];
