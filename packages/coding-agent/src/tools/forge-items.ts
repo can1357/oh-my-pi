@@ -6,10 +6,10 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { ForgeCliError } from "../utils/forge-cli";
 import { github } from "../utils/github";
-import { resolveDefaultRepoFresh } from "./gh-common";
+import { resolveDefaultRepoMemoized } from "./gh-common";
 import { encodeProjectPath, glabApiPaginated, parseCanonicalGitlabProject } from "./gl-common";
 import type { GlIssueApi, GlMrApi } from "./gl-types";
-import { resolveDefaultGitlabProjectFresh } from "./glab-mr";
+import { resolveDefaultGitlabProjectMemoized } from "./glab-mr";
 import { ToolError } from "./tool-errors";
 
 export type ForgeItemFilter = "open" | "all";
@@ -91,16 +91,17 @@ async function resolveForge(
 	signal: AbortSignal,
 ): Promise<ResolvedForge> {
 	const urls = await Promise.all(remotes.map(name => repository.remoteUrl(name, signal)));
+	const remotesKey = JSON.stringify([remotes, urls]);
 	const hosts = urls.map(url => (url && REMOTE_HOST.exec(url)?.[1]?.toLowerCase()) || "");
 	// A subdomain is the same forge: `ssh.github.com` and `altssh.gitlab.com` serve SSH over port 443.
 	const isOn = (forge: string) => hosts.some(host => host === forge || host.endsWith(`.${forge}`));
 	const github = async (): Promise<ResolvedForge> => ({
 		forge: "github",
-		repo: await resolveDefaultRepoFresh(cwd, signal),
+		repo: await resolveDefaultRepoMemoized(cwd, signal, remotesKey),
 	});
 	const gitlab = async (): Promise<ResolvedForge> => ({
 		forge: "gitlab",
-		repo: await resolveDefaultGitlabProjectFresh(cwd, signal),
+		repo: await resolveDefaultGitlabProjectMemoized(cwd, signal, remotesKey),
 	});
 
 	// On a forge's own host, only its CLI can list the repository or say what is wrong.

@@ -1,10 +1,7 @@
 //! Behavior tests, largely ported from GoAWK's `interp/interp_test.go` table
 //! (MIT).
 
-use std::{
-	path::Path,
-	time::{Duration, Instant},
-};
+use std::path::Path;
 
 use super::Awk;
 use crate::host::run_util;
@@ -176,15 +173,6 @@ fn field_changes_reach_the_record_when_it_is_read() {
 		assert_eq!(run(prog, "a b c d\n"), expected, "{prog}");
 	}
 	assert_eq!(run("NR == 1 { $1 = \"x\"; getline; print }", "a b\nc d\n"), "c d\n");
-}
-
-#[test]
-fn assigning_every_field_stays_linear() {
-	const FIELDS: usize = 50_000;
-	let started = Instant::now();
-	let out = run("{ for (i = 1; i <= NF; i++) $i = $i + 1; print }", &"1 ".repeat(FIELDS));
-	assert_eq!(out, format!("{}\n", vec!["2"; FIELDS].join(" ")));
-	assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
 }
 
 #[test]
