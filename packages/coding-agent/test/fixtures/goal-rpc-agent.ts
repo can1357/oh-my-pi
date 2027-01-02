@@ -26,6 +26,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // GOAL_RPC_CONTINUATION="1" opts into `goal.continuationModes: ["rpc"]`.
 // GOAL_RPC_SCRIPT="complete" (default): the first goal turn does some work and ends; only
 // the next (continuation) turn completes the goal with the goal tool.
+// GOAL_RPC_SCRIPT="job-wake": as "complete", but the first goal turn also answers the result of a job it waited on
+// (/goaltest-hold-job) with text only.
 // GOAL_RPC_SCRIPT="idle": every turn replies with text only (no progress).
 // GOAL_RPC_SCRIPT="slow": the first model call stalls until the host aborts it or runs /goaltest-release.
 // GOAL_RPC_SCRIPT="slow-idle": as "slow", but the released call replies with text only (no progress).
@@ -238,11 +240,13 @@ const { session } = await createAgentSession({
 		},
 	],
 });
+const script = Bun.env.GOAL_RPC_SCRIPT ?? "complete";
 const turns: MockResponse[] =
-	Bun.env.GOAL_RPC_SCRIPT === "complete" || Bun.env.GOAL_RPC_SCRIPT === undefined
+	script === "complete" || script === "job-wake"
 		? [
 				{ content: [{ type: "toolCall", id: "t1", name: "goal", arguments: { op: "get" } }] },
 				{ content: ["Step one done."] },
+				...(script === "job-wake" ? [{ content: ["The job finished, as expected."] }] : []),
 				{ content: [{ type: "toolCall", id: "t2", name: "goal", arguments: { op: "complete" } }] },
 				{ content: ["Goal complete."] },
 			]
