@@ -341,7 +341,9 @@ than a byte-for-byte native provider transcript.
   panel is restored rather than leaving it hidden in the background.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
-- `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `app.btw.copy` (`Alt+C` by default) copies the completed inline answer while the main editor is empty and focused;
+  selected transcript text is copied instead when there is any. In history, `c` copies
+  the selected topic's latest nonempty answer.
 - `/btw` and mid-turn asides may look things up with `read`, `grep`, `glob`, `find`, `ast_grep`,
   `web_search` and read-only `lsp` where the session has them, and inside Tern with `tern ls`,
   `capture` and `docs`. Calls above the `read` approval tier are refused.
@@ -376,7 +378,7 @@ than a byte-for-byte native provider transcript.
   turn's block shows pending, sent turns keep their marks, and blocks from earlier turns or
   runs read as plain text. Side answers about a focused subagent, and collab guests, get
   neither the instruction nor the block.
-- After an inline BTW answer completes, `f` opens that topic's follow-up input
+- After an inline BTW answer completes, `app.btw.followUp` (`Alt+Q` by default) opens that topic's follow-up input
   directly, without requiring `/btw` first. The main editor must be empty and focused.
 - In history, `f` or `Enter` opens a native follow-up input for the selected topic.
   Inside the input, `Enter` sends a nonempty question and `Esc` cancels the draft

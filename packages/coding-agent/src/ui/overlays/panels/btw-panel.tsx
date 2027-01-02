@@ -12,9 +12,11 @@ import { type SideFigureOptions, SideFigures } from "./btw-figures";
 import { BtwImages } from "./btw-question";
 import { SideThinking, type SideThinkingDisplay, SideThinkingView } from "./btw-thinking";
 import { Hints, type KeyHint } from "./common";
+import type { Keybinding } from "../../../config/keybindings/app-keybindings";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
-import { interruptKbd } from "../../keys/hints";
+import { interruptKbd, kbdOf } from "../../keys/hints";
 import { providerDisplayText } from "../../transcript/provider-text";
 
 export type BtwPanelStatus = "streaming" | "complete" | "aborted" | "error";
@@ -87,11 +89,11 @@ interface Footer {
 }
 
 /** Keys that act on a complete answer. */
-const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onFollowUp" | "onInject">> = {
-	c: "onCopy",
-	f: "onFollowUp",
-	"alt+i": "onInject",
-};
+const COMPLETE_ACTIONS = [
+	["app.btw.followUp", "onFollowUp"],
+	["app.btw.copy", "onCopy"],
+	["app.btw.inject", "onInject"],
+] as const satisfies readonly (readonly [Keybinding, keyof BtwPanelProps])[];
 
 function footerOf(props: BtwPanelProps): Footer {
 	const { state } = props;
@@ -111,9 +113,15 @@ function footerOf(props: BtwPanelProps): Footer {
 		}
 		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
-		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to steer" });
-		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
-		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
+		const keybindings = getKeybindings();
+		// An unbound action has no key to hint.
+		const hint = (action: Keybinding, label: string): void => {
+			const [key] = keybindings.keysFor(action);
+			if (key !== undefined) hints.push({ keys: kbdOf(key), label });
+		};
+		if (props.canInject?.()) hint("app.btw.inject", "to steer");
+		hint("app.btw.copy", copied ? "to copy again" : "to copy");
+		if (props.canFollowUp()) hint("app.btw.followUp", "to follow up");
 		hints.push(close);
 		return copied ? { status: { s: "success", t: "✓ Copied to clipboard" }, hints } : { hints };
 	});
@@ -192,9 +200,11 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 					else props.onClose?.();
 					return true;
 				}
-				const hook = COMPLETE_KEYS[key.id];
-				if (!hook || status !== "complete") return false;
-				props[hook]?.();
+				if (status !== "complete") return false;
+				const keybindings = getKeybindings();
+				const bound = COMPLETE_ACTIONS.find(([action]) => keybindings.matches(key, action));
+				if (!bound) return false;
+				props[bound[1]]?.();
 				return true;
 			}}
 		>
