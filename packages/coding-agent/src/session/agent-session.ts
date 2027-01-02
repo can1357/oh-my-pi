@@ -237,6 +237,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import type { SessionBranchReason } from "../extensibility/shared-events";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -261,7 +262,12 @@ import {
 	type SkillRediscoveryHost,
 	type SkillWarning,
 } from "../extensibility/skills";
-import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import {
+	expandSlashCommand,
+	type FileSlashCommand,
+	loadSlashCommands,
+	parseFileSlashInvocation,
+} from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
@@ -654,6 +660,9 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
+import type { BtwHistoryTurn } from "./btw-history-model";
+import { btwAnswerMessage } from "./btw-turn";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
@@ -759,6 +768,7 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
+	type SleepPreventionMode,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
 	cfgPrewalkFrom,
@@ -1239,13 +1249,15 @@ const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
+/** How long an exit waits for a project move: one whose coordinator is gone never lets go of the session. */
+export const PROJECT_MOVE_EXIT_LIMIT_MS = 60_000;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
 /**
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
  * or `undefined` when the mode asks for no assertion at all.
  */
-export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system"): PowerAssertionOptions | undefined {
+export function powerAssertionOptions(mode: SleepPreventionMode): PowerAssertionOptions | undefined {
 	if (mode === "off") return undefined;
 	return {
 		reason: "omp agent session",
@@ -1522,6 +1534,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	/** Aborted by {@link abandonReloadWaits}. */
+	readonly #reloadWaitAbort = new AbortController();
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -1587,6 +1601,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
 	#turnSettledSinceUserInterrupt = false;
+	/** Background wakes compacting before their turn: an interrupt then stops the wake, not a settled turn. */
+	#wakeColdPasses = 0;
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
@@ -2037,6 +2053,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
 	/**
+	 * Keyed side conversations with turns in flight, by side session id. `ended` once a turn failed or was
+	 * cancelled: follow-ups use another key, so the last turn to finish releases its provider state.
+	 */
+	readonly #runningSideConversations = new Map<string, { turns: number; ended: boolean }>();
+	/**
 	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
 	 * is committed by the next model call: switching back before it puts them back untouched, the call
 	 * closes the rest once its run ends.
@@ -2483,6 +2504,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		delivery.commit();
 	}
 
+	/**
+	 * The cold-resume pass a background wake owes before its turn, or undefined when none is due. A failed
+	 * pass leaves the wake to go out uncompacted.
+	 */
+	#runWakeColdPass(): Promise<void> | undefined {
+		const generation = this.#promptGeneration;
+		const pass = this.#maintenance.runWakeColdResumeIfNeeded(() => this.#promptGeneration !== generation);
+		if (!pass) return undefined;
+		this.#wakeColdPasses++;
+		return pass
+			.then(
+				() => {},
+				error => logger.warn("Compaction before a background wake failed", { error: String(error) }),
+			)
+			.finally(() => {
+				this.#wakeColdPasses--;
+			});
+	}
+
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
 	#withPreludeGuide(delivered: AgentMessage[]): AgentMessage[] {
 		const guide = this.#tools.takeEvalPreludeGuide();
@@ -2584,15 +2624,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		const coldPass =
+			this.#workPoolYieldItems.length === 0 && !this.agent.state.isStreaming ? this.#runWakeColdPass() : undefined;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
-		void this.whenWorkPoolYieldSettled()
-			.then(() => {
+		void (coldPass ? coldPass.then(() => this.whenWorkPoolYieldSettled()) : this.whenWorkPoolYieldSettled())
+			.then(async () => {
+				if (coldPass) {
+					if (this.isSessionTransitioning) await this.waitForSessionTransition();
+					// The transcript these records were sent to was replaced: drop them with it.
+					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+					if (this.#promptGeneration !== generation) {
+						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						this.#irc.queueAside(records);
+						return;
+					}
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -3434,13 +3487,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
-				const observation =
-					this.#ircWakeTurnObserver && !this.#openTurnObservation
-						? this.#startTurnObservation(messages)
-						: undefined;
+				let observation: TurnObservation | undefined;
 				let turnError: unknown;
+				const promptGeneration = this.#promptGeneration;
+				const sessionGeneration = this.#sessionGeneration;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
+					const coldPass = this.#runWakeColdPass();
+					if (coldPass) {
+						await coldPass;
+						// Never wait for a transition here: its abort waits for this very flush. Disconnected
+						// (`/compact` is rewriting history), a fold would be neither saved nor drawn. Rejecting
+						// makes the job manager deliver again.
+						if (
+							this.#isDisposed ||
+							this.#unsubscribeAgent === undefined ||
+							this.isSessionTransitioning ||
+							this.#sessionGeneration !== sessionGeneration
+						) {
+							throw new Error("Session changed before the background delivery started its turn");
+						}
+						if (this.#promptGeneration !== promptGeneration) {
+							// Interrupted during the pass: keep the results for the next prompt.
+							this.#recordWithoutTurn(messages);
+							return;
+						}
+					}
+					if (this.#ircWakeTurnObserver && !this.#openTurnObservation) {
+						observation = this.#startTurnObservation(messages);
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -4038,7 +4113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
-				this.#planReferenceSent = false;
+				this.resetPlanReferenceSent();
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
@@ -8511,12 +8586,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether {@link reloadAll} would wait before it starts, rather than run at once. */
 	get reloadWouldWait(): boolean {
+		return this.#queuedReload !== undefined || this.#reloadMustWait;
+	}
+
+	/** Whether the session is in no state for a reload to start: a turn, its aftermath, or another reload runs. */
+	get #reloadMustWait(): boolean {
 		return (
 			this.isStreaming ||
 			this.hasAdmittedSubmission ||
-			this.#postPromptTasks.size > 0 ||
 			this.#reloadGate !== undefined ||
-			this.#queuedReload !== undefined
+			this.#recovery.retryPromise !== undefined ||
+			this.#hasUnsettledWork
 		);
 	}
 
@@ -8538,6 +8618,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return promise;
 	}
 
+	/**
+	 * From now on, fails every {@link reloadAll} that would have to wait for the agent. For a host about to
+	 * exit: only its dispose ends the turn, so awaiting the reload first would run that turn to its end.
+	 * A reload that already started, or finds the agent idle, finishes.
+	 */
+	abandonReloadWaits(): void {
+		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
+	}
+
 	async #runQueuedReload(
 		queued: { keepCache: boolean },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
@@ -8546,11 +8635,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
+			const dropped = this.#reloadWaitAbort.signal;
 			do {
-				await this.#reloadGate;
-				await this.waitForAdmittedSubmissions();
-				await this.waitForIdle();
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				// Dropping a reload cancels its wait, not one that can start right now.
+				if (dropped.aborted && !this.#reloadMustWait) break;
+				await untilAborted(dropped, async () => {
+					await this.#reloadGate;
+					await this.waitForAdmittedSubmissions();
+					await this.waitForIdle();
+				});
+			} while (this.#reloadMustWait);
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;
@@ -9948,16 +10042,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainInFlightEventHandlers();
 			await this.#waitForPostPromptRecovery();
 			// An abort can finish (and schedule its drain) after the waits above returned.
-			if (
-				!this.agent.state.isStreaming &&
-				this.#inFlightEventHandlers.size === 0 &&
-				this.#abortUnwinds.size === 0 &&
-				this.#preparingSteers.size === 0 &&
-				this.#postPromptTasks.size === 0
-			) {
-				return;
-			}
+			if (!this.#hasUnsettledWork) return;
 		}
+	}
+
+	/** Whether {@link waitForIdle} still has a turn, or work a turn left behind, to wait for. */
+	get #hasUnsettledWork(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.#inFlightEventHandlers.size > 0 ||
+			this.#abortUnwinds.size > 0 ||
+			this.#preparingSteers.size > 0 ||
+			this.#postPromptTasks.size > 0
+		);
 	}
 	/** Stop todo reminders from starting extra turns in a single-shot print run. */
 	disableStopTimeTodoReminders(): void {
@@ -11116,6 +11213,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferenceSent = true;
 	}
 
+	/** Makes the approved plan due again: the next prompt carries it. */
+	resetPlanReferenceSent(): void {
+		this.#planReferenceSent = false;
+	}
+
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
@@ -11300,6 +11402,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get customCommands(): ReadonlyArray<LoadedCustomCommand> {
 		if (this.#mcpPromptCommands.length === 0) return this.#customCommands;
 		return [...this.#customCommands, ...this.#mcpPromptCommands];
+	}
+
+	/** Whether {@link prompt} runs `text` as an extension, custom, MCP prompt or file command, or a prompt template. */
+	hasSlashCommand(text: string): boolean {
+		const [name] = text.slice(1).split(" ", 1);
+		if (this.#extensionRunner?.getCommand(name)) return true;
+		if (this.customCommands.some(loaded => loaded.command.name === name)) return true;
+		if (this.#promptTemplates.some(template => template.name === name)) return true;
+		const file = parseFileSlashInvocation(text);
+		return file !== undefined && this.#slashCommands.some(command => command.name === file.name);
 	}
 
 	/** MCP prompt commands only, for command-list metadata. */
@@ -14131,6 +14243,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			const promptGeneration = this.#promptGeneration;
+			const coldPass = this.#runWakeColdPass();
+			if (coldPass) {
+				await coldPass;
+				if (this.#isDisposed) return false;
+				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
+					this.#requeueInterruptedWake(message, sessionGeneration);
+					return false;
+				}
+			}
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -14162,6 +14284,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
+	}
+
+	/**
+	 * Keep a message whose wake was interrupted before its turn: the stranded-aside path folds it into the
+	 * transcript after a user interrupt and wakes for it otherwise (once `/compact` reconnects). A session
+	 * transition settles first, detached because it may be waiting for the caller, and drops the message
+	 * when it replaced the transcript.
+	 */
+	#requeueInterruptedWake(message: CustomMessage, sessionGeneration: number): void {
+		if (!this.isSessionTransitioning && this.#sessionGeneration === sessionGeneration) {
+			// The caller's in-flight bracket drains it as it ends.
+			this.#irc.queueAside([message]);
+			return;
+		}
+		void (async () => {
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+			this.#irc.queueAside([message]);
+			this.#resumeStrandedIrcAsides();
+		})().catch(error => logger.warn("Requeueing an interrupted wake failed", { error: String(error) }));
 	}
 
 	/**
@@ -15754,7 +15896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun || this.#wakeColdPasses > 0) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
@@ -16472,6 +16614,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
 		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
 		this.#projectMoveScope?.adopt(paths);
+	}
+
+	/** Whether a project move holds this session, whose files must not be touched meanwhile. */
+	get isProjectMoving(): boolean {
+		return this.#projectMoveInput !== undefined;
+	}
+
+	/**
+	 * For a host about to exit: resolves once no project move holds this session. Rejects after a minute,
+	 * since a move whose coordinator is gone never lets go and must not keep the process alive.
+	 */
+	async waitForProjectMove(): Promise<void> {
+		while (this.#projectMoveInput) {
+			await withTimeout(
+				this.#projectMoveInput.promise,
+				PROJECT_MOVE_EXIT_LIMIT_MS,
+				"Timed out waiting for a project move to finish",
+			);
+		}
 	}
 
 	releaseProjectMoveInput(): void {
@@ -17932,11 +18093,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop the provider state a side request kept under its own session id. */
 	releaseSideSession(sessionId: string): void {
-		for (const [providerKey, state] of this.#providerSessionState) {
+		const release = (providerKey: string, state: ProviderSessionState): void => {
 			try {
 				state.releaseSession?.(sessionId);
 			} catch (error) {
 				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		};
+		for (const [key, state] of this.#providerSessionState) release(key, state);
+		// A provider parked by a model switch may come back with its old request chains.
+		for (const [state, key] of this.#retiredProviderSessions) release(key, state);
+	}
+
+	/** Runs a keyed side turn, releasing the conversation's provider state once no later turn can use it. */
+	async #runSideConversationTurn(args: EphemeralTurnOptions, conversationKey: string): Promise<EphemeralTurnResult> {
+		const { sessionId } = this;
+		const sideSessionId = `${sessionId}:side:conversation:${conversationKey}`;
+		const conversation = this.#runningSideConversations.get(sideSessionId) ?? { turns: 0, ended: false };
+		this.#runningSideConversations.set(sideSessionId, conversation);
+		conversation.turns++;
+		let reusable = false;
+		try {
+			const result = await this.#runEphemeralTurn(args, sideSessionId);
+			// A cancel can land after the reply's last event, and a new session id gives follow-ups another lineage.
+			reusable = !args.signal?.aborted && this.sessionId === sessionId;
+			return result;
+		} finally {
+			if (!reusable) conversation.ended = true;
+			if (--conversation.turns === 0) {
+				this.#runningSideConversations.delete(sideSessionId);
+				if (conversation.ended) this.releaseSideSession(sideSessionId);
 			}
 		}
 	}
@@ -17989,10 +18175,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.conversationKey
+				? this.#runSideConversationTurn(args, args.conversationKey)
+				: this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** `conversationSessionId`: the keyed conversation's side session; absent, the turn is one-shot. */
+	async #runEphemeralTurn(args: EphemeralTurnOptions, conversationSessionId?: string): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
@@ -18086,11 +18277,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
+		const sideSessionId = conversationSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 		const { context: sideContext, options } = this.prepareConversationRequest(
 			model,
 			builtContext,
@@ -18251,7 +18440,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (!conversationSessionId) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {
@@ -19018,14 +19207,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * null), emitting `session_before_branch`/`session_branch` with `reason` for `entryId`.
 	 * `trigger` is recorded on the new session; `copyArtifacts` goes to
 	 * {@link SessionManager.createBranchedSession}; `requireIdleFor`
-	 * refuses with {@link SessionBusyError} naming that action unless the session is idle.
+	 * refuses with {@link SessionBusyError} naming that action unless the session is idle;
+	 * `tail` is appended after the cut, and always reaches the live context.
 	 * @returns false when a `session_before_branch` hook cancelled
 	 */
 	async #branchIntoNewSession(
-		reason: "branch" | "fork",
+		reason: SessionBranchReason,
 		entryId: string,
 		leafId: string | null,
-		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
+		options: {
+			trigger: SessionForkTrigger;
+			copyArtifacts?: boolean;
+			requireIdleFor?: string;
+			tail?: readonly Message[];
+		},
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
@@ -19100,7 +19295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
-					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
+					const skipArtifacts = resumeSpillClaims && (await this.#branchSkippedArtifacts(options.trigger));
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -19124,6 +19319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
+			for (const message of options.tail ?? []) this.sessionManager.appendMessage(message);
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
@@ -19145,7 +19341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
-			if (!skipConversationRestore) {
+			if (!skipConversationRestore || options.tail) {
 				this.replaceMessagesFromSessionContext(sessionContext.messages);
 				this.#restartHeads();
 				this.#advisors.resetSessionState();
@@ -19165,137 +19361,88 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
+	/**
+	 * {@link fork} at `leafId`, where a /btw topic was asked, with the topic's answered turns as the new
+	 * session's tail. The session may have moved on since.
+	 */
 	async branchFromBtw(
-		question: string,
-		assistantMessage: AssistantMessage,
 		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
+		turns: readonly BtwHistoryTurn[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
-		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
-		);
+		const queued = this.#enterSessionTransition(() => this.branchFromBtw(leafId, turns));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		const previousSessionFile = this.sessionFile;
-		if (!this.sessionManager.getSessionFile()) {
-			throw new Error("Cannot branch /btw: session is not persisted");
-		}
+		const tail = await this.#btwBranchTail(leafId, turns);
+		const cut = this.#resolveCutLeaf(leafId);
+		const completed = await this.#branchIntoNewSession("btw", cut, cut, {
+			trigger: "btw",
+			copyArtifacts: true,
+			requireIdleFor: "branch /btw",
+			tail,
+		});
+		return { cancelled: !completed, sessionFile: this.sessionFile };
+	}
 
-		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
+	/** Writes what {@link branchFromBtw} moves onto as a session file of its own, leaving this session in place. */
+	async writeBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<{ file: string; id: string }> {
+		const tail = await this.#btwBranchTail(leafId, turns);
 		this.#assertIdleForSnapshot("branch /btw");
-
-		if (this.#extensionRunner?.hasHandlers("session_before_branch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_branch",
-				reason: "btw",
-				entryId: leafId,
-			})) as SessionBeforeBranchResult | undefined;
-
-			if (result?.cancel) {
-				return { cancelled: true, sessionFile: previousSessionFile };
-			}
-		}
-
-		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
-		// The promoted question gets a prompt's image handling.
-		const promotedImages = await this.#normalizeImagesForModel(images);
-
-		await withTimeout(
-			this.#cancelPostPromptTasks(),
-			POST_PROMPT_DRAIN_TIMEOUT_MS,
-			"Timed out draining post-prompt tasks before /btw branch",
-		);
-		this.#assertIdleForSnapshot("branch /btw");
-
-		this.#pendingNextTurnMessages = [];
-		this.#pendingExcludedRows = [];
-		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#releaseQueuedTtsrReservations();
-		this.agent.replaceQueues([], []);
-		this.#queuedMessageDrainBlocked = false;
-		this.#usagePreflightReadyForNextModelCall = false;
-		await this.#bash.flushPending();
-		await this.sessionManager.flush();
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
-		let sessionTransitioned = false;
-		let advisorRecordersDetached = false;
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
-			advisorRecordersDetached = true;
-			await this.#advisors.drainAndDetachRecorders();
-			try {
-				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-					throw new Error("Cannot branch /btw: session changed since /btw started");
-				}
-				// A prompt may have been admitted during the flush/drain awaits
-				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
-				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
-				this.#bash.markSessionTransition(bashTransition);
-				this.#advisors.clearCost();
-				sessionTransitioned = true;
-			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
-			}
-
-			this.#prunedTerminalFailure = undefined;
-			this.#clearSessionScopedToolState();
-
-			this.#rehydrateCheckpointRewindState();
-			this.sessionManager.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
-				attribution: "user",
-				timestamp: Date.now(),
-			});
-			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
-			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
-			this.#syncBranchRegistries();
-			this.#freshProviderSessionId = undefined;
-			this.#adoptInheritedProviderPromptCacheKey();
-			this.#syncAgentSessionId();
-			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
-
-			const sessionContext = this.buildDisplaySessionContext();
-
-			if (this.#extensionRunner) {
-				await this.#extensionRunner.emit({
-					type: "session_branch",
-					reason: "btw",
-					previousSessionFile,
-				});
-			}
-
-			this.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#restartHeads();
-			this.#advisors.resetSessionState();
-			this.#closeCodexProviderSessionsForHistoryRewrite();
-			advisorRecordersDetached = false;
-			await this.#reconcileModeAfterTransition();
-
-			return { cancelled: false, sessionFile: this.sessionFile };
+			const branch = this.sessionManager.cloneCurrentSession();
+			const file = branch.createBranchedSession(this.#resolveCutLeaf(leafId), {
+				trigger: "btw",
+				copyArtifacts: true,
+				skipArtifacts: await this.#branchSkippedArtifacts("btw"),
+				subagentTree: this.getSubagentTreeSpend(),
+			})!;
+			for (const message of tail) branch.appendMessage(message);
+			await branch.waitForArtifactCopy();
+			await branch.close();
+			return { file, id: branch.getSessionId() };
 		} finally {
-			if (advisorRecordersDetached) {
-				if (sessionTransitioned) this.#advisors.resetSessionState();
-				else this.#advisors.reattachRecorderFeeds();
-			}
+			resumeSpillClaims();
 		}
+	}
+
+	/**
+	 * What a branch leaves behind of this session's artifacts: spills still being written and, for a /btw branch,
+	 * the side history, whose card would repeat the turns the new chat continues.
+	 */
+	async #branchSkippedArtifacts(trigger: SessionForkTrigger): Promise<ReadonlySet<string>> {
+		const spills = await this.#bash.settledOpenSpills();
+		const artifacts = this.sessionManager.getArtifactsDir();
+		return trigger === "btw" && artifacts ? new Set([...spills, path.join(artifacts, BTW_HISTORY_DIR)]) : spills;
+	}
+
+	/** A /btw topic's answered turns as the messages its branch ends with; throws when it cannot be branched. */
+	async #btwBranchTail(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<Message[]> {
+		if (!this.sessionManager.getSessionFile()) {
+			throw new Error("session is not persisted");
+		}
+		if (!this.sessionManager.getEntry(leafId)) {
+			throw new Error("this session lacks the message it was asked at");
+		}
+		const model = this.model;
+		if (!model) throw new Error("no model is selected");
+
+		const tail: Message[] = [];
+		for (const turn of turns) {
+			if (!turn.answer.trim()) continue;
+			// A promoted question gets a prompt's image handling.
+			const images = await this.#normalizeImagesForModel(turn.images && [...turn.images]);
+			const now = Date.now();
+			tail.push(
+				{
+					role: "user",
+					content: [{ type: "text", text: turn.question }, ...(images ?? [])],
+					attribution: "user",
+					timestamp: now,
+				},
+				btwAnswerMessage(model, turn.answer, now),
+			);
+		}
+		return tail;
 	}
 
 	// =========================================================================

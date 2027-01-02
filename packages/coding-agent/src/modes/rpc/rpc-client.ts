@@ -18,12 +18,16 @@ import type { AgentSessionEvent, SessionStats } from "../../session/agent-sessio
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { SleepPreventionMode } from "../../session/settings";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import type { RpcEntriesOptions, RpcEntriesResult } from "./rpc-compat";
+import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import {
+	DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
 	RPC_MESSAGES_PAGE_BUSY_ERROR,
 	RPC_MESSAGES_PAGE_STALE_ERROR,
 	type RpcMessagesPage,
@@ -47,9 +51,11 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 	RpcLiveFrame,
+	RpcLocalFile,
 	RpcLoopUpdatedFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
+	RpcPausedChangedFrame,
 	RpcPromptResultFrame,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
@@ -184,6 +190,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_reviewing_changed: true,
 	advisor_catchup_start: true,
 	advisor_catchup_end: true,
 	ttsr_triggered: true,
@@ -297,6 +304,10 @@ function isRpcLoopUpdatedFrame(value: unknown): value is RpcLoopUpdatedFrame {
 	return isRecord(value) && value.type === "loop_updated" && (value.loop === null || isRecord(value.loop));
 }
 
+function isRpcPausedChangedFrame(value: unknown): value is RpcPausedChangedFrame {
+	return isRecord(value) && value.type === "paused_changed" && typeof value.paused === "boolean";
+}
+
 function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
 	return isRecord(value) && value.type === "btw_record" && isRecord(value.record);
 }
@@ -367,6 +378,7 @@ export class RpcClient {
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
 	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
+	#pausedChangedListeners = new Set<(paused: boolean) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -631,11 +643,11 @@ export class RpcClient {
 	 * Subscribe to agent events.
 	 */
 	onEvent(listener: RpcEventListener): () => void {
-		this.#eventListeners.push(listener);
+		this.#eventListeners = [...this.#eventListeners, listener];
 		return () => {
 			const index = this.#eventListeners.indexOf(listener);
 			if (index !== -1) {
-				this.#eventListeners.splice(index, 1);
+				this.#eventListeners = this.#eventListeners.toSpliced(index, 1);
 			}
 		};
 	}
@@ -644,11 +656,11 @@ export class RpcClient {
 	 * Subscribe to all top-level session events, including non-core session state events.
 	 */
 	onSessionEvent(listener: RpcSessionEventListener): () => void {
-		this.#sessionEventListeners.push(listener);
+		this.#sessionEventListeners = [...this.#sessionEventListeners, listener];
 		return () => {
 			const index = this.#sessionEventListeners.indexOf(listener);
 			if (index !== -1) {
-				this.#sessionEventListeners.splice(index, 1);
+				this.#sessionEventListeners = this.#sessionEventListeners.toSpliced(index, 1);
 			}
 		};
 	}
@@ -695,6 +707,12 @@ export class RpcClient {
 	onLoopUpdated(listener: (loop: RpcLoopUpdatedFrame["loop"]) => void): () => void {
 		this.#loopUpdatedListeners.add(listener);
 		return () => this.#loopUpdatedListeners.delete(listener);
+	}
+
+	/** Subscribe to `paused_changed` frames: the user pause went on or off. */
+	onPausedChanged(listener: (paused: boolean) => void): () => void {
+		this.#pausedChangedListeners.add(listener);
+		return () => this.#pausedChangedListeners.delete(listener);
 	}
 
 	/**
@@ -903,10 +921,11 @@ export class RpcClient {
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
 			advisorEnabled: state.advisorEnabled === true,
-			advisors: state.advisors ?? [],
+			advisors: (state.advisors ?? []).map(advisor => ({ ...advisor, reviewing: advisor.reviewing === true })),
 			modelPresets: state.modelPresets ?? { names: [], active: null },
 			compactionBoundaries: state.compactionBoundaries ?? null,
 			goal: state.goal ?? null,
+			paused: state.paused === true,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
 					? state.tokensPerSecond
@@ -930,6 +949,15 @@ export class RpcClient {
 	async setSlowMode(enabled: boolean): Promise<boolean> {
 		const response = await this.#send({ type: "set_slow_mode", enabled });
 		return this.#getData<{ enabled: boolean }>(response).enabled;
+	}
+
+	/**
+	 * Pause or resume every agent in the process, as `/pause` does. Agents hold before their next
+	 * model call or tool; what already started runs to its end. Resolves with whether the pause is on.
+	 */
+	async setPaused(paused: boolean): Promise<boolean> {
+		const response = await this.#send({ type: "set_paused", paused });
+		return this.#getData<{ paused: boolean }>(response).paused;
 	}
 
 	/**
@@ -1121,6 +1149,20 @@ export class RpcClient {
 	}
 
 	/**
+	 * One page of the append-history, newest page first. For the page before it, pass the first
+	 * entry's id as `before` while `hasMore` is true, and keep the first page's `leafId`. A page
+	 * with `truncated` holds one cut entry, so check it before reading more than the tree fields.
+	 */
+	async getEntriesPage(options: RpcEntriesOptions = {}): Promise<RpcEntriesResult> {
+		const response = await this.#send({
+			type: "get_entries",
+			...options,
+			limit: options.limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
+		});
+		return this.#getData<RpcEntriesResult>(response);
+	}
+
+	/**
 	 * Pi-compatible raw session tree plus the current leaf id.
 	 */
 	async getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
@@ -1187,6 +1229,12 @@ export class RpcClient {
 		return this.#getData<{ mode: CacheWarmingMode }>(response).mode;
 	}
 
+	/** Set the sleep prevention mode until omp exits, also for a turn in progress and after a session switch, and return the configured mode. */
+	async setSleepPrevention(mode: SleepPreventionMode): Promise<SleepPreventionMode> {
+		const response = await this.#send({ type: "set_sleep_prevention", mode });
+		return this.#getData<{ mode: SleepPreventionMode }>(response).mode;
+	}
+
 	/**
 	 * Set auto-retry enabled/disabled.
 	 */
@@ -1238,12 +1286,38 @@ export class RpcClient {
 	}
 
 	/**
+	 * Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`.
+	 * Rejects with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from.
+	 */
+	async getForgeItems(
+		options: { query?: string; state?: ForgeItemFilter; limit?: number } = {},
+	): Promise<ForgeItemList> {
+		const response = await this.#send({ type: "get_forge_items", ...options }, 75_000);
+		return this.#getData(response);
+	}
+
+	/**
 	 * Which of `sessionIds` a running process (this one included) owns, probed
 	 * without taking ownership. Ids in neither list are free.
 	 */
 	async getSessionLease(sessionIds: string[]): Promise<SessionLeaseReport> {
 		const response = await this.#send({ type: "get_session_lease", sessionIds });
 		return this.#getData(response);
+	}
+
+	/** The session's `local://` files, newest first. Open one by passing its `url` to {@link resolveLocalFile}. */
+	async getLocalFiles(): Promise<RpcLocalFile[]> {
+		const response = await this.#send({ type: "get_local_files" });
+		return this.#getData<{ files: RpcLocalFile[] }>(response).files;
+	}
+
+	/**
+	 * The real path of a `local://` file, from its address or the name the user typed. Rejects when it is
+	 * missing, is not a regular file, or is outside the session's `local://` folder.
+	 */
+	async resolveLocalFile(target: string): Promise<string> {
+		const response = await this.#send({ type: "resolve_local_file", target });
+		return this.#getData<{ path: string }>(response).path;
 	}
 
 	/**
@@ -1754,6 +1828,11 @@ export class RpcClient {
 
 		if (isRpcLoopUpdatedFrame(data)) {
 			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
+			return;
+		}
+
+		if (isRpcPausedChangedFrame(data)) {
+			for (const listener of this.#pausedChangedListeners) listener(data.paused);
 			return;
 		}
 
