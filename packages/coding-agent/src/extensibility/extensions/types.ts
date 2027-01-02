@@ -207,7 +207,8 @@ export type {
 	ExtensionAskDialogResult,
 } from "../../modes/view-model/overlays/ask-dialog";
 
-import type { HtmlFormResult } from "../../tools/html-form/data";
+import type { HtmlFormResult, HtmlFormValue } from "../../tools/html-form/data";
+import type { HtmlForm } from "../../tools/html-form/parse";
 export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
 /**
@@ -221,6 +222,16 @@ export interface ExtensionFormDialogResult extends HtmlFormResult {
 
 /** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
 export type ExtensionFormDismissal = "decline" | "cancel";
+
+/** A complete answer to an interactive ask, or a request to dismiss it. */
+export type ExtensionAskAnswer =
+	| "cancel"
+	| {
+			/** Every named editable control is required. Use null for an unselected single choice or skipped card. */
+			data: Record<string, HtmlFormValue | null>;
+			/** Optional single-line notes on named cards, including skipped cards. */
+			notes?: Record<string, string>;
+	  };
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -247,9 +258,12 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 	};
 }
 
-/**
- * UI dialog options for extensions.
- */
+export interface ExtensionFormDialogOptions extends ExtensionUIDialogOptions {
+	/** Let session extensions discover and answer this form as an ask. Omit for private dialogs. */
+	asAsk?: { toolCallId?: string };
+}
+
+/** UI dialog options for extensions. */
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
@@ -479,7 +493,10 @@ export interface ExtensionUIContext {
 	 * submit when it elapses (`timedOut: true`); input resets the countdown. Absent on hosts that
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
-	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+	formDialog?(
+		html: string,
+		dialogOptions?: ExtensionFormDialogOptions,
+	): Promise<ExtensionFormDialogResult | undefined>;
 
 	/**
 	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
@@ -1092,6 +1109,10 @@ export interface ExtensionContext {
 	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
 	 */
 	getPendingToolApprovals(): ToolApprovalRequestedEvent[];
+	/** Interactive asks still awaiting an answer, oldest first; includes the current idle deadlines. */
+	getPendingAsks(): AskRequestedEvent[];
+	/** Answer or cancel an open ask. False for an invalid, unknown, or already settled ask. */
+	resolveAsk(askId: string, answer: ExtensionAskAnswer): boolean;
 	/**
 	 * Open the interactive plan review on the newest plan file, like `/plan-review`, while the
 	 * session is idle. True once a review is awaiting an answer (an already-open review is kept,
@@ -1833,6 +1854,34 @@ export interface PlanReviewResolvedEvent {
 	by: "local" | "extension";
 }
 
+/** An interactive form that session extensions can answer while the terminal stays live. */
+export interface AskRequestedEvent {
+	type: "ask_requested";
+	askId: string;
+	sessionId: string;
+	/** Absent for an ask that is not a tool call, such as a yield-to-ask follow-up. */
+	toolCallId?: string;
+	/** Original untrusted HTML. Do not mount it as active HTML in a browser. */
+	html: string;
+	/** A detached snapshot of the form's renderable content, controls, defaults and cards. */
+	form: HtmlForm;
+	timeoutMs?: number;
+	/** Unix time in milliseconds. Changes on terminal activity; absent until the dialog is displayed. */
+	deadline?: number;
+}
+
+/** The form closed. It does not disclose the submitted values or any pasted content. */
+export interface AskResolvedEvent {
+	type: "ask_resolved";
+	askId: string;
+	sessionId: string;
+	toolCallId?: string;
+	status: "answered" | "cancelled";
+	by: "local" | "extension";
+	/** The dialog submitted its draft on expiry, not because someone picked Submit. */
+	timedOut?: boolean;
+}
+
 /**
  * An explicit, idempotent mode transition. Requesting a state that already holds succeeds with
  * `changed: false`. No transition submits a prompt; send one separately (e.g. `pi.sendUserMessage`).
@@ -2051,6 +2100,8 @@ export type ExtensionEvent =
 	| ToolApprovalResolvedEvent
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
+	| AskRequestedEvent
+	| AskResolvedEvent
 	| ModeChangedEvent
 	| AgentViewChangedEvent;
 
@@ -2336,6 +2387,8 @@ export interface ExtensionAPI {
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
 	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
+	on(event: "ask_requested", handler: ExtensionHandler<AskRequestedEvent>): void;
+	on(event: "ask_resolved", handler: ExtensionHandler<AskResolvedEvent>): void;
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;

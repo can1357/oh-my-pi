@@ -21,10 +21,12 @@ import { compactImageAtoms } from "../../../atoms/transform";
 import { imageAttachmentSource } from "../../../utils/image-source";
 import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
 import {
+	checkedDefaults,
 	choiceValue,
 	fieldError,
 	fieldQuestions,
 	type FormImages,
+	formInputText,
 	type HtmlFormData,
 	type HtmlFormResult,
 	type HtmlFormValue,
@@ -143,10 +145,8 @@ function boxKey(box: TextBox): string {
 
 function emptyAnswer(field: FormField): FieldAnswer {
 	const text = field.kind === "text" ? field.value : "";
-	const checked = field.kind === "choice" ? field.options.flatMap((o, i) => (o.checked ? [i] : [])) : [];
 	return {
-		// Several checked radios: the last one wins, as in a browser.
-		checked: new Set(field.kind === "choice" && !field.multi ? checked.slice(-1) : checked),
+		checked: field.kind === "choice" ? checkedDefaults(field) : new Set(),
 		other: { text: "", cursor: 0 },
 		otherChosen: false,
 		text: { text, cursor: 0 },
@@ -1291,9 +1291,7 @@ export class HtmlFormModel {
 		const flat =
 			target.kind === "note"
 				? text.replace(/\r\n/g, "\n")
-				: field?.kind === "text" && field.multiline
-					? text.replace(/\r\n?/g, "\n")
-					: text.replace(/\r?\n/g, " ");
+				: formInputText(text, field?.kind === "text" && field.multiline);
 		const { cursor } = this.#line(target);
 		this.#splice(target, cursor, cursor, flat, cursor + flat.length);
 		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.

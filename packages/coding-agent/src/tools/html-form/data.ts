@@ -99,6 +99,92 @@ export function choiceValue(
 	return typed || values[0];
 }
 
+/** Normalize pasted or remotely entered text as the same terminal text box would. */
+export function formInputText(text: string, multiline = false): string {
+	return multiline ? text.replace(/\r\n?/g, "\n") : text.replace(/\r?\n/g, " ");
+}
+
+/** A form-value answer to a choice, in the same order the desktop would submit it. */
+function normalizeChoice(field: ChoiceField, input: HtmlFormValue | null): HtmlFormValue | undefined | false {
+	const array = isArrayChoice(field);
+	if (input === null) return array ? false : undefined;
+	if (array ? !Array.isArray(input) : typeof input !== "string") return false;
+	const values = Array.isArray(input) ? input : [input];
+	const checked = new Set<number>();
+	let other: string | undefined;
+	for (const value of values) {
+		if (typeof value !== "string") return false;
+		const index = field.options.findIndex(
+			(option, i) => !option.disabled && option.value === value && !checked.has(i),
+		);
+		if (index !== -1) checked.add(index);
+		else if (field.other && other === undefined) other = formInputText(value);
+		else return false;
+	}
+	return choiceValue(field, checked, other);
+}
+
+/**
+ * Turn complete remote input into the desk's submitted shape, including fixed fields and explicit skips.
+ * Like desk Submit, this accepts form-rule warnings; missing controls and impossible value shapes are not answers.
+ */
+export function submittedForm(
+	form: HtmlForm,
+	input: Record<string, HtmlFormValue | null>,
+	cardNotes?: Record<string, string>,
+): HtmlFormResult | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+	const hidden = new Map(form.hidden);
+	const remaining = new Set(Object.keys(input));
+	const data: HtmlFormData = form.cards.length ? defaultFormData(form) : Object.create(null);
+	if (!form.cards.length) for (const [name, value] of hidden) data[name] = value;
+	for (const field of form.cards.length ? [] : form.fields) {
+		const { name } = field;
+		if (!name) continue;
+		if (!Object.hasOwn(input, name)) return undefined;
+		remaining.delete(name);
+		const value = input[name]!;
+		if (field.kind === "choice") {
+			const choice = normalizeChoice(field, value);
+			if (choice === false) return undefined;
+			if (choice !== undefined) data[name] = choice;
+		} else if (typeof value === "string") {
+			// A desk user can submit a model-written default untouched, even if it contains line breaks.
+			data[name] = textValue(field, value === field.value ? value : formInputText(value, field.multiline));
+		} else if (
+			typeof value === "number" &&
+			Number.isFinite(value) &&
+			(field.type === "number" || field.type === "range")
+		) {
+			data[name] = value;
+		} else {
+			return undefined;
+		}
+	}
+	const notes: OptionNote[] = [];
+	if (cardNotes !== undefined && (!cardNotes || typeof cardNotes !== "object" || Array.isArray(cardNotes)))
+		return undefined;
+	const remainingNotes = new Set(cardNotes && Object.keys(cardNotes));
+	for (const card of form.cards) {
+		const { name } = card;
+		if (!name) continue;
+		if (!Object.hasOwn(input, name)) return undefined;
+		remaining.delete(name);
+		const verdict = input[name];
+		if (typeof verdict === "boolean") data[name] = verdict;
+		else if (verdict !== null) return undefined;
+		if (cardNotes && Object.hasOwn(cardNotes, name)) {
+			remainingNotes.delete(name);
+			const text = cardNotes[name];
+			if (typeof text !== "string") return undefined;
+			if (text.trim()) notes.push(cardNote(card, verdict ?? undefined, formInputText(text)));
+		}
+	}
+	if (remainingNotes.size) return undefined;
+	for (const name of remaining) if (!hidden.has(name) || hidden.get(name) !== input[name]) return undefined;
+	return notes.length ? { data, notes } : { data };
+}
+
 /** Value a text field contributes: a number for non-empty numeric `number`/`range` inputs, else the text. */
 export function textValue(field: TextField, text: string): HtmlFormValue {
 	if ((field.type === "number" || field.type === "range") && text.trim() !== "") {
@@ -155,13 +241,27 @@ export function defaultFormData(form: HtmlForm): HtmlFormData {
 	for (const [name, value] of form.hidden) data[name] = value;
 	for (const field of form.fields) {
 		if (!field.name) continue;
-		const value =
-			field.kind === "text"
-				? textValue(field, field.value)
-				: choiceValue(field, new Set(field.options.flatMap((option, index) => (option.checked ? [index] : []))));
+		const value = field.kind === "text" ? textValue(field, field.value) : choiceValue(field, checkedDefaults(field));
 		if (value !== undefined) data[field.name] = value;
 	}
 	return data;
+}
+
+/** Initially checked option indices. The last marked radio wins, as in a browser. */
+export function checkedDefaults(field: ChoiceField): Set<number> {
+	const checked = field.options.flatMap((option, index) => (option.checked ? [index] : []));
+	return new Set(field.multi ? checked : checked.slice(-1));
+}
+
+/** The note the form attaches to a swiped or skipped card. */
+export function cardNote(card: SwipeCard, value: boolean | undefined, text: string): OptionNote {
+	return {
+		name: card.name,
+		question: cardQuestion(card),
+		option: value === undefined ? "Skip" : value ? card.yes : card.no,
+		...(value === undefined ? {} : { value }),
+		text,
+	};
 }
 
 /**
