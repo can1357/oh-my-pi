@@ -60,6 +60,8 @@ export async function managedGitWorktrees(): Promise<ManagedWorktree[]> {
 }
 
 async function removeEntry(entry: DiskEntry): Promise<void> {
+	// Teardown reads sidecars through a link and would release the target's mount or checkout.
+	if ((await fs.lstat(entry.path)).isSymbolicLink()) return fs.unlink(entry.path);
 	const parent = entry.parentRepo ? vcs.git(entry.parentRepo) : null;
 	if (entry.kind === "pr-checkout" && !entry.orphanReason && (await parent?.worktreeRemove(entry.path, true))) return;
 	if (entry.kind === "task-isolation") {

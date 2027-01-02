@@ -3,7 +3,7 @@
  */
 
 import { getProjectDir } from "@oh-my-pi/pi-utils";
-import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
+import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { worktreeHelp as commandHelp } from "../cli/command-help";
 import { addWorktree, clearWorktrees, listWorktrees } from "../cli/worktree-cli";
 import { Settings } from "../config/settings";
@@ -21,7 +21,7 @@ export default class Worktree extends Command {
 			default: "list",
 		}),
 		path: Args.string({
-			description: "Worktree path (add)",
+			description: "Worktree path (add), or the one orphaned worktree to remove (clear)",
 			required: false,
 		}),
 		commit: Args.string({
@@ -74,12 +74,19 @@ export default class Worktree extends Command {
 		"omp worktree add -b feature ../feature origin/main",
 		"omp worktree add --detach ../review HEAD~2",
 		"omp worktree clear",
+		"omp worktree clear ~/.omp/wt/<id>",
 		"omp worktree clear --dry-run",
 		"omp worktree clear --all",
 	];
 
 	async run(): Promise<void> {
-		const { args, flags } = await this.parse(Worktree);
+		const { args, flags, argv } = await this.parse(Worktree);
+		// Checked before anything is scanned: a target that is dropped would clear every orphan instead.
+		if (args.action === "clear") {
+			if (argv.length > 2) throw new CliUsageError(`Unexpected argument "${argv[2]}": clear takes one path`);
+			if (args.path === "") throw new CliUsageError("The path to clear is empty");
+			if (args.path !== undefined && flags.all) throw new CliUsageError("--all cannot be combined with a path");
+		}
 		// Load settings so the `worktree.base` override is applied before we scan
 		// — otherwise this command would inspect ~/.omp/wt while the agent created
 		// its worktrees under the configured base.
@@ -108,12 +115,18 @@ export default class Worktree extends Command {
 
 		await Settings.init({ cwd: getProjectDir() });
 		if (args.action === "clear") {
-			const { failed } = await clearWorktrees({
-				all: flags.all ?? false,
-				dryRun: flags["dry-run"] ?? false,
-				json: flags.json ?? false,
-			});
-			if (failed > 0) process.exitCode = 1;
+			try {
+				const { failed } = await clearWorktrees({
+					path: args.path,
+					all: flags.all ?? false,
+					dryRun: flags["dry-run"] ?? false,
+					json: flags.json ?? false,
+				});
+				if (failed > 0) process.exitCode = 1;
+			} catch (error) {
+				console.error(error instanceof Error ? error.message : String(error));
+				process.exitCode = 1;
+			}
 			return;
 		}
 		await listWorktrees({ json: flags.json ?? false });
