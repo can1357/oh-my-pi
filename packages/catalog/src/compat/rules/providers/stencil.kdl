@@ -51,6 +51,12 @@ provider "stencil" {
 		supports-argument-grammars #true
 	}
 
+	// Stencil Cloud's DeepSeek V4.1 Flash backend rejects requests carrying more
+	// than 8 image_url blocks with HTTP 422.
+	models "deepseek/deepseek-v4.1-flash" {
+		image-count-budget 8
+	}
+
 	// The Messages route serves Claude's 5-minute cache and takes the
 	// `max_tokens: 0` pre-warm, which reads the entry and bills no output. The
 	// OpenAI wires have no such request: a refresh there is a full generation.
