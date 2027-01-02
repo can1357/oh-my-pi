@@ -65,6 +65,7 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type InheritedContext,
 	isLocalAgentSession,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
@@ -74,7 +75,9 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
@@ -85,6 +88,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
+	HeadReload,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -863,6 +867,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		if (this.#closed !== undefined) return Promise.resolve([]);
+		// The home hands them all back: popping one from the mirror meanwhile would restore it twice.
+		this.#view = { ...this.#view, restorableQueue: { steering: [], followUp: [] } };
+		return this.#command("withdrawQueuedInput");
+	}
+
 	resume(): Promise<void> {
 		return this.#command("resume");
 	}
@@ -942,6 +953,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("prompt", text, options);
 	}
 
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean> {
+		return this.#command("promptCustomMessage", message, options);
+	}
+
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		return this.#command("steer", text, images, options);
 	}
@@ -959,8 +977,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return this.#command("inheritableContext");
 	}
 
 	/**

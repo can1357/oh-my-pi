@@ -56,6 +56,9 @@ export function parseRepoRef(repo: string): GhRepoRef {
 	return parts.length === 3 ? { host: parts[0], slug: `${parts[1]}/${parts[2]}` } : { slug: repo };
 }
 
+/** One `OWNER` or `REPO` path segment. */
+export const GITHUB_REPO_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
+
 /** Join a known host and `OWNER/REPO` into the form `--repo` accepts. */
 export function formatRepoRef(host: string | undefined, slug: string): string {
 	return host ? `${host}/${slug}` : slug;
@@ -147,7 +150,8 @@ export function githubRepoSlugEquals(left: string | undefined, right: string): b
  * drops them); corrected by {@link unrelatedOrigin}.
  */
 async function resolveRepoFromCwd(cwd: string, signal?: AbortSignal): Promise<string> {
-	const url = requireNonEmpty(await github.text(cwd, ["repo", "view", "--json", "url", "-q", ".url"], signal), "repo");
+	const args = ["repo", "view", "--json", "url", "-q", ".url"];
+	const url = requireNonEmpty(await github.text(cwd, args, signal, { readOnly: true }), "repo");
 	const repo = repoFromUrl(url);
 	if (!repo) throw new ToolError(`GitHub CLI returned an unrecognized repository URL: ${url}`);
 	const origin = await unrelatedOrigin(cwd, repo, signal).catch(err => {
@@ -226,8 +230,8 @@ export async function resolveGitHubRepo(
 const defaultRepoMemo = new CwdLookupMemo(cwd => resolveRepoFromCwd(cwd));
 
 /** `gh repo view` for `cwd`, memoized per absolute cwd (see {@link CwdLookupMemo}). */
-export function resolveDefaultRepoMemoized(cwd: string, signal?: AbortSignal): Promise<string> {
-	return defaultRepoMemo.get(cwd, signal);
+export function resolveDefaultRepoMemoized(cwd: string, signal?: AbortSignal, remotes?: string): Promise<string> {
+	return defaultRepoMemo.get(cwd, signal, remotes);
 }
 
 /** Cached cwd → `owner/repo`, `undefined` on any failure; for convenience fallbacks, not safety checks. */

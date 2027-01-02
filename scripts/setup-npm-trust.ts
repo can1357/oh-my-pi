@@ -42,6 +42,8 @@ import { packages } from "./ci-release-publish.ts";
 const repoRoot = path.join(import.meta.dir, "..");
 const MIN_NPM = "11.16.0";
 const DEFAULT_WORKFLOW = "ci.yml";
+/** GitHub environment of ci.yml's npm jobs, which waits for a maintainer's approval: npm trusts no run outside it. */
+const RELEASE_ENVIRONMENT = "release";
 const FALLBACK_REPO = "can1357/oh-my-pi";
 const PLACEHOLDER_VERSION = "0.0.0";
 
@@ -344,7 +346,9 @@ async function main(): Promise<void> {
 		for (const name of targets) {
 			const target = nativeLeafTargetForPackage(name);
 			if (target) console.log(`  if missing: npm publish ${name}@${PLACEHOLDER_VERSION} placeholder`);
-			console.log(`  npm trust github ${name} --repo ${repo} --file ${workflow} --allow-publish --yes`);
+			console.log(
+				`  npm trust github ${name} --repo ${repo} --file ${workflow} --env ${RELEASE_ENVIRONMENT} --allow-publish --yes`,
+			);
 		}
 		return;
 	}
@@ -437,6 +441,8 @@ async function main(): Promise<void> {
 			repo,
 			"--file",
 			workflow,
+			"--env",
+			RELEASE_ENVIRONMENT,
 			"--allow-publish",
 			"--yes",
 		]);
