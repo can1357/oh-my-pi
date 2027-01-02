@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { type Context, Effort, type Model, type ProviderSessionState } from "@oh-my-pi/pi-ai";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
@@ -241,6 +242,7 @@ it("keeps an inherited key through a model switch undone before the next request
 });
 
 it("keeps an inherited key when a pinned thinking level is put back to auto before the next request", async () => {
+	vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
 	await using h = await fixture({ defaultThinkingLevel: "auto" });
 	const forked = await h.create({
 		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("fork")),
@@ -250,11 +252,54 @@ it("keeps an inherited key when a pinned thinking level is put back to auto befo
 	});
 	expect(forked.configuredThinkingLevel()).toBe("auto");
 	await h.request(forked, muse, "parent-cache");
-	forked.setThinkingLevel(Effort.High);
+	forked.setThinkingLevel(Effort.Low);
 	forked.setThinkingLevel("auto");
 	await h.request(forked, muse, "parent-cache");
 	forked.setThinkingLevel(Effort.High);
 	await h.request(forked, muse, undefined);
+});
+
+it("keeps an inherited key across auto and pinned selectors at the same effort and releases when effort changes", async () => {
+	const classifier = vi.spyOn(autoThinkingClassifier, "classifyDifficulty");
+	await using h = await fixture({ defaultThinkingLevel: "auto" });
+
+	// High -> auto(High) retains the inherited key.
+	classifier.mockResolvedValue(Effort.High);
+	const highToAutoSame = await h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("high-auto-same")),
+		model: muse,
+		thinkingLevel: Effort.High,
+		providerPromptCacheKey: "parent-cache",
+		providerPromptCacheKeySource: "fork",
+	});
+	await h.request(highToAutoSame, muse, "parent-cache");
+	highToAutoSame.setThinkingLevel("auto");
+	await h.request(highToAutoSame, muse, "parent-cache");
+
+	// auto(Medium) -> pinned Medium retains the inherited key.
+	classifier.mockResolvedValue(Effort.Medium);
+	const autoToPinnedSame = await h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("auto-pinned-same")),
+		model: muse,
+		providerPromptCacheKey: "parent-cache",
+		providerPromptCacheKeySource: "fork",
+	});
+	await h.request(autoToPinnedSame, muse, "parent-cache");
+	autoToPinnedSame.setThinkingLevel(Effort.Medium);
+	await h.request(autoToPinnedSame, muse, "parent-cache");
+
+	// High -> auto(Low) releases the inherited key (falls back to fork session ID).
+	classifier.mockResolvedValue(Effort.Low);
+	const highToAutoDiff = await h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("high-auto-diff")),
+		model: muse,
+		thinkingLevel: Effort.High,
+		providerPromptCacheKey: "parent-cache",
+		providerPromptCacheKeySource: "fork",
+	});
+	await h.request(highToAutoDiff, muse, "parent-cache");
+	highToAutoDiff.setThinkingLevel("auto");
+	await h.request(highToAutoDiff, muse, highToAutoDiff.sessionId);
 });
 
 it("clears automatic affinity on new and partial sessions and restores the destination on switch", async () => {

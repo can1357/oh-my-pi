@@ -694,7 +694,6 @@ export class ModelControls {
 		}
 
 		const wasAuto = this.#autoThinking;
-		if (wasAuto) this.#host.notePromptShapeChanging();
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		const model = this.#model;
@@ -706,7 +705,7 @@ export class ModelControls {
 		// auto resolved to medium, then the user pins medium): otherwise the latest
 		// session entry keeps `configured: "auto"` and resume re-enables auto.
 		const isChanging = wasAuto || effectiveLevel !== this.#thinkingLevel;
-		if (isChanging) this.#host.notePromptShapeChanging();
+		if (effectiveLevel !== this.#thinkingLevel) this.#host.notePromptShapeChanging();
 
 		this.#thinkingLevel = effectiveLevel;
 		this.#applyThinkingLevelToAgent(effectiveLevel);
