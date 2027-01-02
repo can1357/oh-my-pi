@@ -1,4 +1,9 @@
-import { repairCollapsedScheme, tryExtractEmbeddedUrlSelector } from "./details/fetch";
+import {
+	formatReadUrlHeader,
+	isFailedReadUrlMethod,
+	repairCollapsedScheme,
+	tryExtractEmbeddedUrlSelector,
+} from "./details/fetch";
 import type { ReadUrlToolDetails } from "./details/fetch";
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
@@ -591,13 +596,12 @@ export async function fetchReadUrl(
 		const cutNote = `Response body exceeded ${formatBytes(MAX_BYTES)} and was cut mid-stream; content is incomplete`;
 		result = { ...result, notes: [...result.notes, cutNote] };
 	}
-	const notes = result.notes.length > 0 ? `Notes: ${result.notes.join("; ")}\n` : "";
 	// A raw read shows the body alone, unless there is none: a failed or empty response keeps its
 	// status header so the HTTP status and failure notes are not lost.
 	const output =
 		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
 			? result.content
-			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
+			: formatReadUrlHeader(result, result.notes) + result.content;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -740,11 +744,6 @@ export async function materializeSearchUrl(
 	const sourcePath = path.resolve(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
 	await Bun.write(sourcePath, content);
 	return { sourcePath, name };
-}
-
-/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
-export function isFailedReadUrlMethod(method: string): boolean {
-	return method === "failed" || method === "blocked";
 }
 
 /** Render a fetched URL entry as a whole-document read result; a program gets all of it, the model a preview. */

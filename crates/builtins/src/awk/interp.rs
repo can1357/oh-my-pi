@@ -175,6 +175,8 @@ pub(super) struct Interp<'a> {
 	record:       Vec<u8>,
 	scratch:      Vec<u8>,
 	record_str:   bool,
+	/// A field changed since `record` was built; `sync_record` rebuilds it.
+	record_stale: bool,
 	split_done:   bool,
 	spans:        Vec<(usize, usize)>,
 	fields:       Option<Vec<Value>>,
@@ -406,6 +408,7 @@ impl<'a> Interp<'a> {
 			record: Vec::new(),
 			scratch: Vec::new(),
 			record_str: false,
+			record_stale: false,
 			split_done: false,
 			spans: Vec::new(),
 			fields: None,
@@ -577,6 +580,7 @@ impl<'a> Interp<'a> {
 		}
 		match body {
 			None => {
+				self.sync_record();
 				let mut line = std::mem::take(&mut self.print_buf);
 				line.clear();
 				line.extend_from_slice(&self.record);
@@ -803,6 +807,7 @@ impl<'a> Interp<'a> {
 		let mut line = std::mem::take(&mut self.print_buf);
 		line.clear();
 		if args.is_empty() {
+			self.sync_record();
 			line.extend_from_slice(&self.record);
 		}
 		for (index, arg) in args.iter().enumerate() {
@@ -963,7 +968,10 @@ impl<'a> Interp<'a> {
 		Ok(match expr {
 			Expr::Num(n) => Value::Num(*n),
 			Expr::Str(s) => Value::Str(Rc::clone(s)),
-			Expr::RegexMatch(regex) => Value::boolean(regex.is_match(&self.record)),
+			Expr::RegexMatch(regex) => {
+				self.sync_record();
+				Value::boolean(regex.is_match(&self.record))
+			},
 			Expr::RegexArg(_, src) => Value::Str(Rc::clone(src)),
 			Expr::Var(var) => self.get_scalar(var.slot)?,
 			Expr::LengthArray(array) => {
@@ -1062,7 +1070,10 @@ impl<'a> Interp<'a> {
 		Ok(match expr {
 			Expr::Num(n) => Value::Num(*n),
 			Expr::Str(s) => Value::Str(Rc::clone(s)),
-			Expr::RegexMatch(regex) => Value::boolean(regex.is_match(&self.record)),
+			Expr::RegexMatch(regex) => {
+				self.sync_record();
+				Value::boolean(regex.is_match(&self.record))
+			},
 			Expr::RegexArg(_, src) => Value::Str(Rc::clone(src)),
 			Expr::Var(var) => self.get_scalar(var.slot)?,
 			Expr::LengthArray(array) => {
@@ -1465,10 +1476,17 @@ impl<'a> Interp<'a> {
 				self.rs_sep = RecordSep::new(&rs).map_err(Stop::Error)?;
 				self.rs = rs;
 			},
-			Special::Ofs => self.ofs = self.to_str(&value),
+			// A pending `$0` is joined with the `OFS` and `CONVFMT` its fields were assigned under.
+			Special::Ofs => {
+				self.sync_record();
+				self.ofs = self.to_str(&value);
+			},
 			Special::Ors => self.ors = self.to_str(&value),
 			Special::Subsep => self.subsep = self.to_str(&value),
-			Special::Convfmt => self.convfmt = self.to_str(&value),
+			Special::Convfmt => {
+				self.sync_record();
+				self.convfmt = self.to_str(&value);
+			},
 			Special::Ofmt => self.ofmt = self.to_str(&value),
 		}
 		Ok(())
@@ -1479,6 +1497,7 @@ impl<'a> Interp<'a> {
 	/// Resets field state after `self.record` changed.
 	fn record_changed(&mut self, is_str: bool) {
 		self.record_str = is_str;
+		self.record_stale = false;
 		self.split_done = false;
 		self.fields = None;
 		self.split_fs = self.fs_sep.clone();
@@ -1521,6 +1540,7 @@ impl<'a> Interp<'a> {
 
 	fn get_field(&mut self, index: usize) -> Value {
 		if index == 0 {
+			self.sync_record();
 			return if self.record_str { Value::str(&self.record) } else { Value::strnum(&self.record) };
 		}
 		self.ensure_fields();
@@ -1549,18 +1569,24 @@ impl<'a> Interp<'a> {
 		fields[index - 1] = value;
 		let nf = fields.len();
 		self.nf = nf;
-		self.rebuild_record();
+		self.record_stale = true;
 	}
 
 	fn set_nf(&mut self, nf: usize) {
 		let fields = self.own_fields();
 		fields.resize(nf, Value::Null);
 		self.nf = nf;
-		self.rebuild_record();
+		self.record_stale = true;
 	}
 
-	/// Rebuilds `$0` from the owned fields joined with `OFS`.
-	fn rebuild_record(&mut self) {
+	/// Rebuilds a stale `$0` from the owned fields joined with `OFS`. Call
+	/// before reading `self.record`: a rebuild per field assignment would make
+	/// a loop over the fields quadratic.
+	fn sync_record(&mut self) {
+		if !self.record_stale {
+			return;
+		}
+		self.record_stale = false;
 		let mut record = std::mem::take(&mut self.record);
 		record.clear();
 		if let Some(fields) = &self.fields {
@@ -1808,6 +1834,7 @@ impl<'a> Interp<'a> {
 		Ok(match func {
 			Func::Length => {
 				if args.is_empty() {
+					self.sync_record();
 					Value::Num(char_count(&self.record) as f64)
 				} else {
 					Value::Num(char_count(&self.arg_string(args, 0).await?) as f64)
