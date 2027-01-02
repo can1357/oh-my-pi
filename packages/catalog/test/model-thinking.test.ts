@@ -10,6 +10,7 @@ import {
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
 	requireSupportedEffort,
+	resolveServedEffortForModel,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig, ThinkingControlMode } from "@oh-my-pi/pi-catalog/types";
 
@@ -24,6 +25,7 @@ const XAI = "https://api.x.ai/v1";
 const VLLM = "http://127.0.0.1:8000/v1";
 const MIN_TO_XHIGH = "minimal low medium high xhigh";
 const LOW_TO_MAX = "low medium high xhigh max";
+const STENCIL = "https://cloud.stencil.so/v1";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 function mk(id: string, api: Api, provider: Provider, extra: Extra = {}): Model<Api> {
@@ -278,6 +280,13 @@ describe("effort ladder and wire map", () => {
 			MIN_TO_XHIGH,
 			{ minimal: "low" },
 		),
+		// Grok 5 tops out at max and has no xhigh; xAI's model list does not flag it as reasoning.
+		[
+			mk("grok-5-beta", "openai-responses", "xai", { baseUrl: XAI, reasoning: undefined }),
+			"minimal low medium high max",
+			{ minimal: "low" },
+		],
+		[completions("xai/grok-5-beta", "stencil", STENCIL), "minimal low medium high max", { minimal: "low" }],
 		// Hosted Qwen keeps the generic ladder; pre-3.8 templates only toggle thinking (#13454);
 		// local Ollama renders its own templates.
 		[completions("qwen3.8-27b", "nanogpt", "https://nano-gpt.com/api/v1"), "minimal low medium high"],
@@ -377,6 +386,19 @@ describe("thinking-related compat", () => {
 		[openRouterMimo, { reasoningEffortMap: MIMO_MAP }],
 		[staleMimo, { reasoningEffortMap: MIMO_MAP }],
 		[mk("grok-4.6", "openai-responses", "xai", { baseUrl: XAI }), { reasoningEffortMap: { minimal: "low" } }],
+		// Grok hosts drop the effort unless the revision takes the dial; no map entry may lower Grok 5's max.
+		...[
+			mk("grok-5-beta", "openai-responses", "xai", { baseUrl: XAI }),
+			completions("xai/grok-5-beta", "stencil", STENCIL),
+			completions("grok-5-beta", "custom-gateway", "https://gateway.example/v1"),
+		].map((model): Row => [
+			model,
+			{
+				supportsReasoningEffort: true,
+				omitReasoningEffort: false,
+				reasoningEffortMap: { minimal: "low", xhigh: "high" },
+			},
+		]),
 		[
 			claude("claude-fable-5-1"),
 			{
@@ -391,6 +413,19 @@ describe("thinking-related compat", () => {
 		...["claude-sonnet-5-5", "claude-fable-5-1"].flatMap((id): Row[] => [
 			[claude(id), { supportsThinkingBindingControls: true, supportsPerMessageEffort: true }],
 			[vertexClaude(id), { supportsThinkingBindingControls: false, supportsPerMessageEffort: false }],
+		]),
+		// Stencil Cloud passes the controls' betas on, except the one for tools defined inside a message.
+		...["fable-5-2", "haiku-5-5", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"].map((id): Row => [
+			claude(`anthropic/claude-${id}`, "stencil"),
+			{
+				supportsThinkingBindingControls: true,
+				supportsMidConversationSystem: true,
+				supportsTurnScopedSystem: true,
+				supportsMidConversationToolChanges: true,
+				supportsPerMessageEffort: true,
+				supportsThinkingDisplayTitles: true,
+				toolRedefinition: undefined,
+			},
 		]),
 		[claude("claude-opus-5"), { supportsPerMessageEffort: true }],
 		[vertexClaude("claude-opus-5"), { supportsPerMessageEffort: false }],
@@ -646,6 +681,14 @@ describe("model thinking runtime helpers", () => {
 		});
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
 		expect(model.thinking?.effortMap).toBeUndefined();
+	});
+
+	it("resolves effort aliases to served tiers without clamping unsupported levels", () => {
+		const model = gateway("low high max", { medium: "high", xhigh: "max" });
+		expect(resolveServedEffortForModel(model, Effort.XHigh)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Medium)).toBe(Effort.High);
+		expect(resolveServedEffortForModel(model, Effort.Max)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Minimal)).toBeUndefined();
 	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {

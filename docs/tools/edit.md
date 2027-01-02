@@ -181,6 +181,17 @@ fuzzy settings for other modes. Repeated context binds to the first match at
 or after the previous hunk; unmatched context rejects the entire envelope
 before any writes. Numeric prefixes in old and new lines remain literal text,
 not recovered line-number annotations.
+Hunk rows are content after exactly one leading space, `-`, or `+`, even when
+the remaining text resembles a diff header. The one exception is a unified-diff
+file header (`--- a/…` and/or `+++ b/…`, after any `diff --git`/`index` rows)
+that opens the update body; it is dropped directly before a unified range header
+(`@@ -l,s +l,s @@`), and before a bare or context `@@` when it names the updated
+file. Any other such rows are a header-less first hunk.
+
+When a hunk misses, the error names it by number (`hunk 2 of 4`) if the update
+has several, and shows how many lines of the closest block differ with up to
+three of them, or the line where the hunk matches above the search start. The
+closest block is never edited.
 
 An `*** Update File` followed only by `*** Move to:` renames a UTF-8 file
 without changing its bytes or permissions. An empty update without a move
@@ -207,7 +218,7 @@ For multi-section calls, every section is parsed and prepared before writes begi
 
 - Snapshot tags are four uppercase hexadecimal characters derived from normalized file content and recorded in the session snapshot store.
 - A section with a placeholder tag (`#AUTO`, `#????`, a bare `#`) or no tag, and input that is only a header with no ops, are rejected without writing. Like an unknown-tag mismatch, the reply carries the file's current tag, plus anchored context when the section has anchors.
-- `read`/`grep` exposure matters: with `edit.enforceSeenLines=true` (default), edits targeting lines outside recorded visible ranges are rejected. Re-read elided or undisplayed ranges before editing them. When the store holds no read of the tagged content (new process, evicted snapshot), only anchors on lines longer than the narrowest display column cap (grep's 512 bytes, or a lower `tools.outputMaxColumns`) are rejected, since only those can have been shown cut.
+- `read`/`grep` exposure matters: with `edit.enforceSeenLines=true` (default), edits targeting lines outside recorded visible ranges are rejected. Rows that a long result leaves to its saved artifact, or that Spotlight hides or shortens, are not recorded. Re-read elided or undisplayed ranges before editing them. When the store holds no read of the tagged content (new process, evicted snapshot), only anchors on lines longer than the narrowest display column cap (grep's 512 bytes, or a lower `tools.outputMaxColumns`) are rejected, since only those can have been shown cut.
 - Ranges are inclusive, must be ordered, and are bounded by a parser amplification limit of 100,000 expanded lines before the target file's actual bounds are checked.
 - Conflicting overlapping ranges are rejected. Exact repeated replacement ranges can coalesce to the later body with a warning; author one final-content hunk per range.
 - The rows a mismatch reply prints count as seen for a resend under the tag it hands back: content no retained snapshot holds starts from them, and a retained read's seen set gains them. A resend anchored elsewhere gets the seen-line rejection and reveal. Content recorded with no or an empty seen set (as `write` records) stays unrestricted.

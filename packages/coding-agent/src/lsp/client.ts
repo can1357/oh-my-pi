@@ -18,7 +18,12 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
+import {
+	applyWorkspaceEdit,
+	type ExecutedWorkspaceChange,
+	flattenWorkspaceTextEdits,
+	type RecordFileChange,
+} from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -49,6 +54,7 @@ import {
 	type LspTransport,
 	type LspWorkProgress,
 	type LspWriteSink,
+	type OpenFile,
 	type PublishDiagnosticsParams,
 	type ServerConfig,
 	type WorkspaceEdit,
@@ -71,6 +77,9 @@ export class LspResponseError extends Error {
 		this.name = "LspResponseError";
 	}
 }
+
+/** JSON-RPC `ContentModified`: the server's state changed while it computed its answer. */
+export const LSP_CONTENT_MODIFIED = -32801;
 
 /** A request the server did not answer within its timeout; it may still be computing the answer. */
 export class LspRequestTimeoutError extends Error {
@@ -98,7 +107,7 @@ interface PendingClient {
 const clientLocks = new Map<string, PendingClient>();
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
-const fileOperationLocks = new Map<string, Promise<void>>();
+const fileOperationLocks = new Map<string, Promise<unknown>>();
 /**
  * URIs whose server overlay OMP has intentionally advanced ahead of the on-disk
  * file for an in-flight write/edit: the writethrough syncs the new (and possibly
@@ -1159,8 +1168,39 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
 
+/** A `workspace/executeCommand` request awaiting its response. */
+interface RunningCommand {
+	recordFileChange: RecordFileChange | undefined;
+}
+
+const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
+
 /**
- * Handle workspace/applyEdit requests from the server.
+ * Run a server command for an agent. The server makes the command's edits by sending
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ */
+export async function executeCommand(
+	client: LspClient,
+	params: unknown,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+): Promise<unknown> {
+	let running = runningCommands.get(client);
+	if (!running) {
+		running = new Set();
+		runningCommands.set(client, running);
+	}
+	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	running.add(command);
+	try {
+		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
+	} finally {
+		running.delete(command);
+	}
+}
+
+/**
+ * Handle workspace/applyEdit requests from the server. The request does not name the command it
+ * belongs to, so its edits are journaled only while a single command runs on the client.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1175,7 +1215,9 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		const [command, ...others] = runningCommands.get(client) ?? [];
+		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1259,16 +1301,21 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
 ): Promise<string[]> {
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
+			onExecuted: change => executed.push(change),
+			recordFileChange,
+		}));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.
@@ -1564,6 +1611,18 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 	}
 }
 
+/** Whether rust-analyzer says that no crate it loaded contains `uri`; `false` when it does not answer in time. */
+export async function lacksRustCrate(client: LspClient, uri: string, signal?: AbortSignal): Promise<boolean> {
+	const status = await sendRequest(
+		client,
+		"rust-analyzer/analyzerStatus",
+		{ textDocument: { uri } },
+		signal,
+		client.config.workspaceReadyTimings?.statusRequestTimeoutMs ?? RUST_ANALYZER_STATUS_REQUEST_TIMEOUT_MS,
+	).catch(() => undefined);
+	return typeof status === "string" && status.includes("Does not belong to any crate");
+}
+
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
 /**
@@ -1730,6 +1789,29 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 }
 
 /**
+ * The program to start for `command`. rustup's `rust-analyzer` is a proxy that exports
+ * `RUSTUP_TOOLCHAIN`, which ties every Cargo the server runs to the toolchain of `cwd`: a
+ * checkout that pins another one then fails to load. The program behind it leaves the
+ * choice to each checkout.
+ */
+async function behindRustupProxy(command: string, cwd: string, signal?: AbortSignal): Promise<string> {
+	// A proxy is a link to the `rustup` next to it.
+	const rustup = path.join(path.dirname(command), process.platform === "win32" ? "rustup.exe" : "rustup");
+	const [proxy, target] = await Promise.all(
+		[command, rustup].map(file => fs.stat(file, { bigint: true }).catch(() => undefined)),
+	);
+	if (!proxy || proxy.ino !== target?.ino || proxy.dev !== target.dev) return command;
+	const { exitCode, stdout } = await ptree.exec([rustup, "which", path.basename(command, ".exe")], {
+		cwd,
+		// The proxy itself installs or reports a missing toolchain.
+		env: { ...Bun.env, RUSTUP_AUTO_INSTALL: "0" },
+		signal,
+		allowNonZero: true,
+	});
+	return (exitCode === 0 && stdout.trim()) || command;
+}
+
+/**
  * Environment that activates the Python virtual environment in `dir` (`.venv` or
  * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
  * interpreter they find on PATH; pyright does not look for a project venv on its own.
@@ -1810,7 +1892,7 @@ export async function getOrCreateClient(
 	// Create new client with lock
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
-		const baseCommand = config.resolvedCommand ?? config.command;
+		const baseCommand = await behindRustupProxy(config.resolvedCommand ?? config.command, cwd, signal);
 		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
@@ -2078,7 +2160,7 @@ async function openTrackedDocument(
 	languageId: string,
 	content: string,
 	signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<OpenFile> {
 	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
 	await sendNotification(
 		client,
@@ -2086,7 +2168,7 @@ async function openTrackedDocument(
 		{ textDocument: { uri, languageId, version, text: content } },
 		signal,
 	);
-	trackOpenedFile(client, uri, languageId, version, content);
+	return trackOpenedFile(client, uri, languageId, version, content);
 }
 
 /**
@@ -2094,20 +2176,28 @@ async function openTrackedDocument(
  * (for idleness, or to reopen it for diagnostics) is marked reopened, so diagnostics
  * waits treat the empty publish that cleared its earlier life as provisional.
  */
-function trackOpenedFile(client: LspClient, uri: string, languageId: string, version: number, content: string): void {
+function trackOpenedFile(
+	client: LspClient,
+	uri: string,
+	languageId: string,
+	version: number,
+	content: string,
+): OpenFile {
 	const reopened = client.idleClosedFiles?.delete(uri) === true;
-	client.openFiles.set(uri, {
+	const document: OpenFile = {
 		version,
 		languageId,
 		syncedHash: documentSignature(content),
 		lastUsedAt: Date.now(),
 		reopenedAt: reopened ? Date.now() : undefined,
-	});
+	};
+	client.openFiles.set(uri, document);
 	client.lastActivity = Date.now();
 	if (!silentLoadOpenedClients.has(client)) {
 		silentLoadOpenedClients.add(client);
 		settleProjectLoadWithoutProgress(client);
 	}
+	return document;
 }
 
 /**
@@ -2382,16 +2472,21 @@ export async function waitForProjectLoaded(client: LspClient, signal?: AbortSign
 	}
 }
 
-/**
- * Sync in-memory content to the LSP client without reading from disk.
- * Use this to provide instant feedback during edits before the file is saved.
- */
+/** The client and document revision to which in-memory content was sent. */
+export interface SyncedDocument {
+	client: LspClient;
+	uri: string;
+	document: OpenFile;
+	version: number;
+}
+
+/** Send in-memory content before saving, recording the revision for versionless LSP requests. */
 export async function syncContent(
 	client: LspClient,
 	filePath: string,
 	content: string,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<SyncedDocument> {
 	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 	throwIfAborted(signal);
@@ -2414,8 +2509,8 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			await openTrackedDocument(client, uri, languageId, content, signal);
-			return;
+			const document = await openTrackedDocument(client, uri, languageId, content, signal);
+			return { client, uri, document, version: document.version };
 		}
 
 		info.lastUsedAt = Date.now();
@@ -2432,11 +2527,12 @@ export async function syncContent(
 		);
 		info.syncedHash = documentSignature(content);
 		client.lastActivity = Date.now();
+		return { client, uri, document: info, version };
 	})();
 
 	fileOperationLocks.set(lockKey, syncPromise);
 	try {
-		await syncPromise;
+		return await syncPromise;
 	} finally {
 		fileOperationLocks.delete(lockKey);
 	}
@@ -2821,6 +2917,11 @@ export async function shutdownClient(key: string): Promise<boolean> {
 
 /** Default timeout for LSP requests when no abort signal is provided (30 seconds) */
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+/**
+ * Pauses before each retry of a request the server cancelled with ContentModified. The first
+ * retry starts right after the change and usually beats the next one; the rest outlast a burst.
+ */
+const CONTENT_MODIFIED_RETRY_DELAYS_MS = [0, 50, 100, 200, 400, 800];
 
 /**
  * Send an LSP request and wait for response.
@@ -2842,36 +2943,40 @@ export async function sendRequest(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	const started = Date.now();
-	try {
-		return await sendRequestOnce(client, method, params, signal, timeoutMs);
-	} catch (err) {
-		// A server cancels a request with ContentModified (-32801) when its state changed
-		// under it: another document was synced, a watched file changed, or a checkout
-		// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
-		// them. A command is never re-run: the server may have acted on it before cancelling.
-		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand") throw err;
-		// The retry waits out a project load in progress and spends what is left of the
-		// first attempt's budget, the default included.
-		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
-		const deadline = budget === undefined ? undefined : started + budget;
-		const deadlineReached = Promise.withResolvers<void>();
-		const deadlineTimer =
-			deadline === undefined ? undefined : setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+	const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
+	const deadline = budget === undefined ? undefined : Date.now() + budget;
+	let remaining = timeoutMs;
+	for (let retry = 0; ; retry++) {
 		try {
-			await untilAborted(signal, Promise.race([client.projectLoaded, deadlineReached.promise]));
-		} finally {
-			clearTimeout(deadlineTimer);
+			return await sendRequestOnce(client, method, params, signal, remaining);
+		} catch (err) {
+			// A server cancels a request with ContentModified when its state changed
+			// under it: another document was synced, a watched file changed, or a checkout
+			// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+			// them, and while files keep changing a retry can be cancelled too. A command is
+			// never re-run: the server may have acted on it before cancelling.
+			const contentModified = err instanceof LspResponseError && err.code === LSP_CONTENT_MODIFIED;
+			const delay = CONTENT_MODIFIED_RETRY_DELAYS_MS[retry];
+			if (!contentModified || method === "workspace/executeCommand" || delay === undefined) throw err;
+			// Each retry also waits out a project load in progress and spends what is left of
+			// the first attempt's budget, the default included.
+			const paused = Promise.withResolvers<void>();
+			const deadlineReached = Promise.withResolvers<void>();
+			const pauseTimer = setTimeout(paused.resolve, delay);
+			const deadlineTimer =
+				deadline === undefined
+					? undefined
+					: setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+			try {
+				const ready = paused.promise.then(() => client.projectLoaded);
+				await untilAborted(signal, Promise.race([ready, deadlineReached.promise]));
+			} finally {
+				clearTimeout(pauseTimer);
+				clearTimeout(deadlineTimer);
+			}
+			if (deadline !== undefined && Date.now() >= deadline) throw err;
+			remaining = deadline === undefined ? undefined : deadline - Date.now();
 		}
-		if (deadline !== undefined && Date.now() >= deadline) throw err;
-		return await sendRequestOnce(
-			client,
-			method,
-			params,
-			signal,
-			deadline === undefined ? undefined : deadline - Date.now(),
-		);
 	}
 }
 

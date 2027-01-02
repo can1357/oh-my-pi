@@ -6,20 +6,50 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireBrowser,
+	getBrowsersMapForTest,
+	releaseBrowser,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
+import {
+	acquireTab,
+	releaseAllTabs,
+	releaseTab,
+	runInTab,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumHost } from "../helpers/Ucodingagen3";
+import { htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const busy = Promise.withResolvers<void>();
+const busyUntil = Promise.withResolvers<void>();
 const server = Bun.serve({
 	port: 0,
 	// `/never-ends` must outlive the run budget instead of Bun's 10s idle cut.
 	idleTimeout: 0,
-	fetch(request) {
+	async fetch(request) {
 		const { pathname } = new URL(request.url);
+		if (pathname === "/is-busy") {
+			await busy.promise;
+			return new Response("yes");
+		}
+		if (pathname === "/busy-until") {
+			busy.resolve();
+			await busyUntil.promise;
+			return new Response("done");
+		}
+		if (pathname === "/busy") {
+			// A synchronous request holds the page's only thread, as a long script would.
+			return new Response(
+				`<p>Busy page</p><script>addEventListener("load", () => setTimeout(() => { const wait = new XMLHttpRequest(); wait.open("GET", "/busy-until", false); wait.send(); }, 0));</script>`,
+				{ headers: { "content-type": "text/html" } },
+			);
+		}
 		if (pathname === "/never-ends") {
 			// A frame document whose body never closes, like an ad or chat widget that keeps streaming.
 			return new Response(
@@ -29,6 +59,17 @@ const server = Bun.serve({
 					},
 				}),
 				{ headers: { "content-type": "text/html" } },
+			);
+		}
+		if (pathname === "/green") {
+			return new Response(`<body style="background:green">`, { headers: { "content-type": "text/html" } });
+		}
+		if (pathname === "/unstyled") {
+			return new Response(
+				`<!doctype html><head><link rel="stylesheet" href="/never-ends"><script>window.config = 1;</script></head><body>Unstyled</body>`,
+				{
+					headers: { "content-type": "text/html" },
+				},
 			);
 		}
 		if (pathname === "/stuck-frame") {
@@ -54,9 +95,9 @@ const server = Bun.serve({
 			);
 		}
 		if (pathname === "/frames-by-url") {
-			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
+			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret&html`;
 			return new Response(
-				`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
+				`<token></token><iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
 				{ headers },
 			);
 		}
@@ -175,6 +216,56 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await tab.run(loads)).toBe(before + 1);
 	}, 30_000);
 
+	test("keeps a tab's screenshots working after a page whose stylesheet never arrives", async () => {
+		const tab = await open("unstyled", "one");
+		// The script waits for the stylesheet, so a goto that gives up leaves a page with no body.
+		await rejectionOf(tab.run(`await tab.goto(${JSON.stringify(url("unstyled"))});`, 2));
+		await rejectionOf(tab.call("screenshot", { silent: true }));
+		await tab.call("goto", url("green"));
+		const { pixels } = await decodePng(
+			await Bun.file(await tab.call<string>("screenshot", { format: "png", silent: true })).bytes(),
+		);
+		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
+	}, 30_000);
+
+	test("says that a screenshot of a page that stopped drawing is stale and not cut to the element", async () => {
+		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		const name = `stale-${crypto.randomUUID()}`;
+		try {
+			const target = htmlUrl('<!doctype html><div id="f" style="width:160px;height:80px;background:green"></div>');
+			await acquireTab(name, browser, { url: target, timeoutMs: 20_000 });
+			const notices: string[] = [];
+			const { returnValue } = await runInTab(name, {
+				// omp waits for a frame in its isolated world; there, none ever comes.
+				code: `const poll = () => tab.screenshot({ selector: "#f", format: "png", silent: true, ifChanged: true });
+await poll();
+const realm = page.mainFrame().isolatedRealm();
+await realm.evaluate(() => { globalThis.draw = requestAnimationFrame; globalThis.requestAnimationFrame = () => 0; });
+const { path } = await poll();
+await realm.evaluate(() => { globalThis.requestAnimationFrame = globalThis.draw; });
+const { width, height } = page.viewport();
+return { width, height, path, changedAfter: (await poll()).changed };`,
+				timeoutMs: 20_000,
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings: Settings.isolated(),
+					getSessionFile: () => null,
+				} as never,
+				onNotice: text => notices.push(text),
+			});
+			const shot = returnValue as { width: number; height: number; path: string; changedAfter: boolean };
+			const { width, height } = await decodePng(await Bun.file(shot.path).bytes());
+			expect(width / height).toBeCloseTo(shot.width / shot.height, 2);
+			expect(notices.join("\n")).toMatch(/may be out of date.*whole viewport, not only the element/);
+			// The element's own history never saw the stale capture.
+			expect(shot.changedAfter).toBe(false);
+		} finally {
+			await releaseTab(name, { kill: true });
+			await releaseBrowser(browser, { kill: true });
+		}
+	}, 30_000);
+
 	test("navigates while a child frame never finishes loading", async () => {
 		const tab = await open("stuck", "one");
 		expect(
@@ -191,6 +282,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 				10,
 			),
 		).toEqual([url("stuck-frame"), "interactive"]);
+	}, 30_000);
+
+	test("answers a finished call and keeps the tab while the page is busy", async () => {
+		const tab = await open("busy", "one");
+		// The run ends once the page's request holds its thread.
+		const run = `await tab.goto(${JSON.stringify(url("busy"))}); return await (await fetch(${JSON.stringify(url("is-busy"))})).text();`;
+		try {
+			expect(await tab.run<string>(run, 3)).toBe("yes");
+		} finally {
+			busyUntil.resolve();
+		}
+		expect(await tab.call("text")).toBe("Busy page");
 	}, 30_000);
 
 	test("passes Playwright-style and array waitUntil values to Puppeteer for validation", async () => {
@@ -326,16 +429,32 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
 	}, 30_000);
 
-	test("lists the page's child frames when tab.frame() finds none", async () => {
+	test("picks a frame by part of its URL, and lists the frames when the part fits several or none", async () => {
 		const tab = await open("frames-by-url");
-		// Part of a frame's URL is still no frame name or exact URL.
-		const refusal = await tab.run<string>(
-			`try { await tab.frame("localhost"); } catch (error) { return error.message; }`,
-		);
-		expect(refusal).toContain(`name "card", ${baseUrl}/card`);
-		expect(refusal).toContain(`localhost:${server.port}/card`);
-		expect(refusal).toContain("about:blank");
-		expect(refusal).not.toContain("s3cret");
+		const same = `${baseUrl}/card?same`;
+		const cross = `http://localhost:${server.port}/card?token=s3cret&html`;
+		const frameAt = (query: string) =>
+			tab.run<string>(`
+			try { return await (await tab.frame(${JSON.stringify(query)})).evaluate(() => location.href); }
+			catch (error) { return error.message; }
+		`);
+		expect(await frameAt("localhost")).toBe(cross);
+		expect(await frameAt("*localhost*/card*")).toBe(cross);
+		// `token` is also a CSS selector, finding an element that holds no frame.
+		expect(await frameAt("token")).toBe(cross);
+		expect(await frameAt("html")).toBe(cross);
+		// The frame named "card" wins over the URLs that contain "card".
+		expect(await frameAt("card")).toBe(same);
+		const cards = [`name "card", ${baseUrl}/card`, `localhost:${server.port}/card`];
+		const ambiguous = await frameAt("/card");
+		for (const card of cards) expect(ambiguous).toContain(card);
+		expect(ambiguous).not.toContain("about:blank");
+		// `*` is also a CSS selector, matching the page's root element; as a glob it fits every child frame.
+		for (const query of ["checkout", "*"]) {
+			const refusal = await frameAt(query);
+			for (const card of [...cards, "about:blank"]) expect(refusal).toContain(card);
+			expect(refusal).not.toContain("s3cret");
+		}
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

@@ -88,6 +88,7 @@ export interface KernelExecutorBaseOptions {
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
+	onMedia?: (path: string) => void;
 	/** Host collector shared by this cell's I/O and bridged writes. */
 	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
@@ -196,6 +197,7 @@ export interface GenericKernel<TEnv> {
 		cancelled: boolean;
 		timedOut: boolean;
 		kernelKilled?: boolean;
+		requestWritten?: boolean;
 		stdinRequested?: boolean;
 	}>;
 }
@@ -627,6 +629,7 @@ export async function executeWithKernelBase<
 					emitStatus,
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
+					onMedia: options.onMedia,
 					touchLog: options.touchLog,
 					abortRequested: () => {
 						return abortShield.abortRequested;
@@ -661,7 +664,9 @@ export async function executeWithKernelBase<
 					? undefined
 					: abortShield.abortRequested
 						? "interrupted; kernel killed, state gone"
-						: "kernel died mid-cell; completion uncertain, not replayed";
+						: result.requestWritten === false
+							? "kernel died before cell ran; state gone"
+							: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

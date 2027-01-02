@@ -18,10 +18,13 @@ async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
 }
 
 describe("isUnexpectedSocketCloseMessage", () => {
-	it.each(["Socket is closed", "Error: Socket is closed.", "The socket connection was closed unexpectedly"])(
-		"recognizes %s",
-		message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true),
-	);
+	it.each([
+		"Socket is closed",
+		"Error: Socket is closed.",
+		"The socket connection was closed unexpectedly",
+		"connection lost after 41.0s, 32.0MB request body, no response received (ECONNRESET)",
+		"connection lost after 2.0s, no response received (ECONNRESET)",
+	])("recognizes %s", message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true));
 
 	it("does not match socket wording embedded in an application error", () => {
 		expect(isUnexpectedSocketCloseMessage("validation failed because socket is closed to remote control")).toBe(
@@ -115,6 +118,12 @@ it.each([
 	["429 5-hour usage limit reached. Resets in 2hr 15min.", 2 * hour + 15 * minute],
 	["429 usage limit reached. Resets in 2h15m.", 2 * hour + 15 * minute],
 	["429 usage limit reached. Resets in 2h0m.", 2 * hour],
+	["429 Rate limit reached. Please try again in 6m50.832s. Need more tokens?", 6 * minute + 50_832],
+	["429 OpenCode Go usage limit reached (monthly, resets in 9d 7h).", (9 * 24 + 7) * hour],
+	["429 Quota exceeded. Please retry in 1h28m19s or upgrade your tier.", hour + 28 * minute + 19_000],
+	["Please try again in 5m3s. Try again in 1h2m4s.", hour + 2 * minute + 4_000],
+	[`Resets in 1h ${"9".repeat(309)}m. Retry-After: 30`, hour],
+	['{"message":"Resets in 3h 20m. Please retry in 1m30s.","metadata":{"quotaResetDelay":"1m"}}', 90_000],
 	["429 Weekly usage limit reached. Resets in 3 days.", 3 * 24 * hour],
 	["API error (429): Individual quota reached. Resets in 71h48m47s.", 71 * hour + 48 * minute + 47_000],
 	['{"metadata":{"quotaResetDelay":"17h48m25.5s"}}', 64_105_500],
@@ -151,7 +160,8 @@ it.each([
 	["429 rests until 2099-09-01T09:44:51Z (quota)", "2099-09-01T09:44:51Z", undefined],
 ] as const)("parses %j with expected UTC conversion %s", (body, target, options) => {
 	const hint = extractRetryHint(undefined, body, options);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	// Time passes between the two clock reads. A wrong zone or date is off by hours.
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("only trusts an absolute reset over a relative hint when its timezone is known", () => {
@@ -180,12 +190,12 @@ it.each([
 	["Rate limited (retry-after: 2099-10-21 07:28:00Z)", "2099-10-21T07:28:00Z"],
 ] as const)("parses body retry-after date %j as UTC %s", (body, target) => {
 	const hint = extractRetryHint(undefined, body);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("parses obsolete asctime Retry-After headers in GMT regardless of host timezone", () => {
 	const hint = extractRetryHint(new Headers({ "retry-after": "Sun Nov  6 08:49:37 2099" }));
-	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(minute);
 });
 
 it("clamps elapsed retry-after HTTP dates and accepts delimited numeric values without matching garbage", () => {

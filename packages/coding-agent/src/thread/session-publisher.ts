@@ -749,6 +749,8 @@ function localModel(session: AgentSession, model: Model): Model {
 /** Worker-side implementation of {@link SessionHostProtocol}; commands flush state before their result posts. */
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
+	promptCustomMessage: async (publisher, message, options) =>
+		settle(publisher, publisher.session.promptCustomMessage(message, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
@@ -757,6 +759,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
+	inheritableContext: publisher => publisher.session.inheritableContext(),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
@@ -775,6 +778,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		if (message) session.withdrawQueuedMessage(message);
 		publisher.schedule();
 	},
+	withdrawQueuedInput: async publisher => settle(publisher, publisher.session.withdrawQueuedInput().then(toWireData)),
 	setTodoPhases: (publisher, phases) => {
 		publisher.session.setTodoPhases(phases);
 		publisher.schedule();
@@ -824,6 +828,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	},
 	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
 	rawSseText: publisher => publisher.rawSseText(),
+	renderTranscript: (publisher, options) => publisher.session.renderTranscript(options),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {
