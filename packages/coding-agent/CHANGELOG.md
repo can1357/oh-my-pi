@@ -95,6 +95,10 @@
 
 - One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
 
+### Fixed
+
+- A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
