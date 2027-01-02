@@ -403,7 +403,21 @@ export class Reconciler {
 	get awaitsRetention(): boolean {
 		const main = this.#main;
 		if (!main.kids[0]?.settled || !this.#env.hasFeature("settle")) return false;
-		return main.dirty || (main.childDirty && (!main.marked || main.marked.some(kid => kid.settled)));
+		if (main.dirty && !this.#mainOnlyGrew()) return true;
+		return main.childDirty && (!main.marked || main.marked.some(kid => kid.settled));
+	}
+
+	/** Whether `main` keeps every row in place and adds only after them, so no op names an old row. */
+	#mainOnlyGrew(): boolean {
+		if (this.#renewing) return false;
+		const kids = this.#main.kids;
+		let kept = 0;
+		for (const node of this.#surface.main()) {
+			if (kept === kids.length) return true;
+			if (kids[kept]!.node === node) kept++;
+			else if (!this.#evicted?.has(node)) return false;
+		}
+		return kept === kids.length;
 	}
 
 	/** The wire id `node` is described under, if it is. */

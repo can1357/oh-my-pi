@@ -818,6 +818,20 @@ describe("native reconciler", () => {
 		expect(h.doc().nodes.get("main")!.c).toEqual(["main/a", "main/b", "main/tail"]);
 	});
 
+	it("sends appended rows and the echo with them before the retention notices", async () => {
+		const settled = <text key="settled" ref={settle} text="Settled" />;
+		const rows = signal([settled]);
+		const typed = signal("");
+		const h = await mount(() => ({ main: rows, dock: <editor text={typed} /> }), { credits: 2, autoAck: false });
+		const sent = h.frames();
+		rows.set([settled, <text key="a" text="A" />, <text key="b" text="B" />]);
+		typed.set("h");
+		h.backend.flush();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().nodes.get("main")!.c).toEqual(["main/settled", "main/a", "main/b"]);
+		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
+	});
+
 	it("repairs an insertion refused after a credit reset without replaying trimmed rows", async () => {
 		const anchor = <text key="anchor" ref={settle} text="Trimmed" />;
 		const tail = <text key="tail" text="Tail" />;
