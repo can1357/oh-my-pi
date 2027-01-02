@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -236,7 +236,7 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 	] as const;
 	const savedEnv = new Map<string, string | undefined>();
 
-	beforeAll(() => {
+	beforeEach(() => {
 		for (const key of MANAGED_ENV_KEYS) savedEnv.set(key, Bun.env[key]);
 		Bun.env.LM_STUDIO_BASE_URL = `${serverOrigin}/v1`;
 		// Sibling implicit providers probe a dead port so they fail fast and never touch a real local service.
@@ -247,11 +247,14 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		}
 	});
 
-	afterAll(() => {
+	afterEach(() => {
 		for (const [key, value] of savedEnv) {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
+	});
+
+	afterAll(() => {
 		server.stop(true);
 	});
 

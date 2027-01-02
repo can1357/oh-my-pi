@@ -87,7 +87,7 @@ export class TranscriptReplica {
 			linkTargets: () => getAssistantMessageLinkTargets(mode),
 			// The blocks carry the session's controls, as its own do; here they act on nothing.
 			onAssistantAction: () => {},
-			messages: { ...host.messages, expanded: this.expanded, onUserAction: () => {} },
+			messages: { ...host.messages, asides: undefined, expanded: this.expanded, onUserAction: () => {} },
 		});
 		// Blocks the replay mounts for an entry before the entry's own: the usage row of the turn above.
 		let head: TranscriptBlock[] = [];

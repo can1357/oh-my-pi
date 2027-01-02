@@ -5,6 +5,11 @@
 ### Fixed
 
 - vLLM login asks for the endpoint URL and stores it with the key, so requests use the configured server ([#18263](https://github.com/can1357/oh-my-pi/issues/18263), [#21543](https://github.com/can1357/oh-my-pi/pull/21543) by [@JamieJ5926](https://github.com/JamieJ5926))
+- On Linux, a locked keyring no longer makes omp wait at startup or replace its encryption key, which made saved logins and secrets unreadable. Until you unlock it and restart omp, new logins and secrets are refused instead of saved unencrypted ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
+- Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
+- OpenCode Go HTTP 402 errors stating the Go limit is used up and the workspace balance is empty now trigger credential rotation and usage-limit fallback instead of stopping as unclassified errors ([#25320](https://github.com/can1357/oh-my-pi/pull/25320) by [@eggpeat](https://github.com/eggpeat))
+- Resumed Antigravity CLI turns with no new input now fail immediately instead of hanging until the stream timeout ([#25302](https://github.com/can1357/oh-my-pi/pull/25302) by [@eggpeat](https://github.com/eggpeat))
+- Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.2] - 2027-01-01
 

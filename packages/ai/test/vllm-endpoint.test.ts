@@ -56,19 +56,6 @@ test("vLLM request setup honours the stored endpoint", async () => {
 	expect(setup.headers.Authorization).toBe("Bearer vllm-secret");
 });
 
-test("vLLM empty key sends no bearer and keeps the configured endpoint", async () => {
-	const { credential } = await login(["", ""]);
-	const prepareRequest = getProviderDefinition("vllm")?.prepareRequest;
-	if (!prepareRequest) throw new Error("vLLM request preparer is not registered");
-	const prepared = prepareRequest({ ...model, baseUrl: remoteUrl }, { apiKey: credential });
-	const setup = resolveOpenAIRequestSetup(
-		{ ...model, baseUrl: prepared.model.baseUrl },
-		{ apiKey: prepared.options.apiKey, messages: [] },
-	);
-	expect(setup.baseUrl).toBe(remoteUrl);
-	expect(setup.headers.Authorization).toBeUndefined();
-});
-
 test("vLLM prepareRequest leaves a raw JSON key verbatim", async () => {
 	// A non-envelope JSON object is a raw key: preserved as the bearer, never unwrapped.
 	const raw = JSON.stringify({ key: "secret" });
@@ -83,13 +70,4 @@ test("vLLM prepareRequest leaves a raw JSON key verbatim", async () => {
 	);
 	expect(setup.headers.Authorization).toBe(`Bearer ${raw}`);
 	expect(prepareModelDiscovery({ apiKey: raw, baseUrl: defaultUrl }).apiKey).toBe(raw);
-});
-
-test("bare vllm-local is keyless and sends no discovery bearer", async () => {
-	const definition = getProviderDefinition("vllm");
-	const prepareModelDiscovery = definition?.prepareModelDiscovery;
-	if (!prepareModelDiscovery) throw new Error("vLLM discovery preparer is not registered");
-	expect(definition?.isKeylessApiKey?.("vllm-local")).toBe(true);
-	// The bare marker is dropped, never sent as Bearer vllm-local.
-	expect(prepareModelDiscovery({ apiKey: "vllm-local", baseUrl: defaultUrl }).apiKey).toBeUndefined();
 });

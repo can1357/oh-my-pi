@@ -25,6 +25,7 @@ import type {
 	ExtensionWidgetOptions,
 	TranscriptEvent,
 } from "../extensibility/extensions";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import type {
 	CompactOptions,
 	ExtensionLiveSession,
@@ -1201,9 +1202,6 @@ export interface InteractiveModeContext {
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
 	dispatchTangent(work: string, start: number): TanDispatch;
-	handleBtwBranchKey(): Promise<boolean>;
-	canBranchBtw(): boolean;
-	handlesBtwBranchKey(): boolean;
 	canCopyBtw(): boolean;
 	handleBtwCopyKey(): Promise<boolean>;
 	canFollowUpBtw(): boolean;
@@ -1216,13 +1214,7 @@ export interface InteractiveModeContext {
 	handleBtwTabKey(): boolean;
 	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
 	foldAnsweredAside?(): void;
-	handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void>;
+	handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
 	handleOmfgEscape(): boolean;
