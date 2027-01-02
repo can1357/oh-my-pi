@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Switching between main and a subagent no longer drops a `/btw` waiting to be sent, or sends a queued aside straight to the working agent ([#25266](https://github.com/can1357/oh-my-pi/pull/25266) by [@eggpeat](https://github.com/eggpeat)).
+- Messages marked "Not sent" and earlier answered asides stay in the transcript when you switch agent views or open `/btw`, and asides of a branch you rewound past no longer show on the other one ([#25267](https://github.com/can1357/oh-my-pi/pull/25267) by [@eggpeat](https://github.com/eggpeat)).
+- The fold key (`Alt+S`) works on main's newest `/btw` or aside again after you come back from a subagent ([#25268](https://github.com/can1357/oh-my-pi/pull/25268) by [@eggpeat](https://github.com/eggpeat)).
+- An aside that steers a subagent shows its request once, in the aside's card ([#25274](https://github.com/can1357/oh-my-pi/pull/25274) by [@eggpeat](https://github.com/eggpeat)).
+- Retrying a failed aside after resuming a session sends it, with its images, to the subagent it was for instead of main. `Alt+I` retries the card you are in first ([#25280](https://github.com/can1357/oh-my-pi/pull/25280) by [@eggpeat](https://github.com/eggpeat)).
 - `lsp` code actions include a linter's fixes (Ruff, ESLint, Biome) when the file also has a language server ([#25360](https://github.com/can1357/oh-my-pi/pull/25360) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
