@@ -36,6 +36,28 @@ function mount(options: ApprovalDialogOptions) {
 	return { answers, press: (raw: string) => bubbleKey([root], keyFromRaw(raw)), dispose };
 }
 
+describe("approval Ctrl+O routing", () => {
+	it("toggles its details but bubbles to the transcript toggle while focused", () => {
+		let now = 1_700_000_000_000;
+		const dialog = mount({
+			now: () => now,
+			fullPrompt: [
+				"Allow tool: edit",
+				...Array.from({ length: 20 }, (_, i) => `full ${i}`),
+			].join("\n"),
+		});
+		try {
+			// With prompt details available the dialog used to consume Ctrl+O, so the
+			// global `app.tools.expand` handler never expanded the pending edit card's
+			// streamed preview while the approval was focused (#22246).
+			expect(dialog.press("\x0f")).toBe(false);
+			expect(dialog.press("\x0f")).toBe(false);
+		} finally {
+			dialog.dispose();
+		}
+	});
+});
+
 describe("strict approval keys", () => {
 	it("ignores Enter and the arrows, approves with the approve key", () => {
 		let now = 1_700_000_000_000;
