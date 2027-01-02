@@ -15,7 +15,7 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageItems } from "../modes/settings";
 import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
-import { cfgContextFilesExtra } from "../session/context-settings";
+import { cfgCompactionExperimentalContextManagement, cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
@@ -57,6 +57,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
 	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
 	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
+	notesBackedContext: whenSettings(s => cfgCompactionExperimentalContextManagement.get(s)),
 };
 
 /** Resolves a {@link SubmenuOption.condition} name; an unknown name holds. */

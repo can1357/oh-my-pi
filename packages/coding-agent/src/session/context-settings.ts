@@ -152,6 +152,7 @@ export const cfgCompactionNotesRollover = register({
 		label: "Roll Over To Notes",
 		description:
 			"With notes-backed context windows on, start a new window at the threshold. Off keeps the notebook but runs the compaction methods instead",
+		condition: "notesBackedContext",
 	},
 });
 
