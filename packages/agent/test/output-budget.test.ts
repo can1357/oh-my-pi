@@ -229,8 +229,8 @@ describe("fitOutputTokensToContextWindow", () => {
 		// completion, 660774 prompt tokens — 329 past the 1,048,576-token window.
 		const model: Model = { ...deepseek, contextWindow: 1_048_576, maxTokens: 393_216 };
 		const context: Context = { messages: [reported(660_774, 1)] };
-		const cap = fitOutputTokensToContextWindow(model, context, undefined, tokenizer).maxTokens ?? 0;
-		expect(660_774 + cap + 400).toBeLessThanOrEqual(1_048_576);
+		const { maxTokens } = fitOutputTokensToContextWindow(model, context, undefined, tokenizer);
+		expect(maxTokens).toBeLessThanOrEqual(1_048_576 - 660_774 - 400);
 	});
 
 	test.each([
