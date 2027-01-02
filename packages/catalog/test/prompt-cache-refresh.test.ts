@@ -37,3 +37,20 @@ test("prompt-cache refresh method per endpoint", () => {
 	expect(stencil("anthropic-messages")).toBe("prewarm");
 	expect(stencil("openai-completions")).toBeUndefined();
 });
+
+test("github-copilot anthropic-messages models prewarm, openai-wire models do not", () => {
+	const copilotAnthropic = buildModel(
+		spec("anthropic-messages", "github-copilot", "claude-sonnet-5", {
+			baseUrl: "https://api.githubcopilot.com",
+			reasoning: true,
+		}),
+	);
+	const copilotOpenAi = buildModel(
+		spec("openai-responses", "github-copilot", "gpt-6.1-sol", {
+			baseUrl: "https://api.githubcopilot.com",
+			reasoning: true,
+		}),
+	);
+	expect(promptCacheRefresh(copilotAnthropic)).toBe("prewarm");
+	expect(promptCacheRefresh(copilotOpenAi)).toBeUndefined();
+});
