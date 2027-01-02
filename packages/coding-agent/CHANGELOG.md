@@ -85,6 +85,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- Session costs and `omp stats` now count prompt-cache refreshes sent after `/fresh` or `/clear`, in `/tan` sessions, and with `--provider-session-id`, and a refresh still running when you start a new session no longer counts toward the new one ([#24113](https://github.com/can1357/oh-my-pi/pull/24113) by [@jefgen](https://github.com/jefgen)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

@@ -295,6 +295,50 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 
+		it("counts a refresh for a reopened session when a rename lands before its reply", async () => {
+			session.setCacheWarmingMode("idle");
+			user();
+			const sentAt = send();
+			append(usage({ cacheWrite: 50_000 }));
+			const response = Promise.withResolvers<void>();
+			responseGate = response.promise;
+			await tick();
+			await session.setSessionName("New title", "user");
+			response.resolve();
+			await tick(0);
+
+			// Rebuilt messages leave only the branch to go by, as reopening the session does.
+			session.agent.replaceMessages(session.messages.map(message => ({ ...message })));
+			expectStatus(sentAt + SHORT_TTL_MS, {
+				state: "warm",
+				inferred: true,
+				touchedAt: sentAt + REFRESH_DELAY_MS,
+			});
+		});
+
+		it("leaves the cache status of a branch that /tree moves to before its reply alone", async () => {
+			session.setCacheWarmingMode("idle");
+			user();
+			const root = append(usage({}));
+			const left = append(usage({ cacheWrite: 50_000 }));
+			session.sessionManager.branch(root);
+			const sentAt = send();
+			const right = append(usage({ cacheWrite: 50_000 }));
+			const response = Promise.withResolvers<void>();
+			responseGate = response.promise;
+			await tick();
+			// `/tree` moves the leaf first, and replaces the messages only after some more work.
+			session.sessionManager.branch(left);
+			response.resolve();
+			await tick(0);
+
+			// The branch that paid for the refresh still counts it.
+			const refreshes = session.sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+			expect(refreshes.map(entry => entry.parentId)).toEqual([right]);
+			session.agent.replaceMessages(session.messages.map(message => ({ ...message })));
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		});
+
 		it("records no refresh outcome for a failed refresh or one the conversation moved on from", async () => {
 			session.setCacheWarmingMode("idle");
 			user();
