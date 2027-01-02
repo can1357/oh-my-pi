@@ -253,7 +253,7 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 
 ## ACP/RPC availability
 
-`buildAvailableSlashCommands(...)` publishes commands first-wins in this order: text-capable built-ins, optional skill commands, extension commands, TypeScript/MCP custom commands, then discovered file commands. Built-in primary names and aliases are reserved; extension names such as `model:foo`, whose prefix parses as a built-in, are filtered from ACP availability. The same file-command load updates the session expansion set.
+`buildAvailableSlashCommands(...)` publishes commands first-wins in this order: text-capable built-ins, optional skill commands, extension commands, TypeScript/MCP custom commands, then discovered file commands. Built-in primary names and aliases are reserved; extension names such as `model:foo`, whose prefix parses as a built-in, are filtered from ACP availability. A built-in that needs a feature the host lacks (`hostFeature`, such as `/loop` in ACP) is not listed and reserves nothing: another command with its name is listed and runs, and without one the built-in answers that it is not available. The same file-command load updates the session expansion set.
 
 ## 8) Streaming-time differences vs idle
 
@@ -288,7 +288,7 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 
 ## 10) Built-in command note: `/pause`
 
-`/pause` (host interactive sessions only) holds agents at safe boundaries; in-flight calls finish. The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
+`/pause` (host interactive sessions only; RPC hosts use `set_paused`) holds agents at safe boundaries; in-flight calls finish. The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
 
 The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does not abort agents.
 
@@ -299,6 +299,12 @@ viewed: the focused subagent's session when one is focused, otherwise the main
 session. It uses that session's active model and context, including partial
 streaming assistant text. Bare `/btw` opens that view's history, with the newest
 question selected.
+
+Each session answers one `/btw` at a time, but main and every subagent can answer
+at once: focus another one and ask there. Changing the view stops none of them; an
+answer that finishes out of view is announced with the agent's name and shows when
+you return to it. Ending or moving the main session stops them all, and commands
+that move it wait until none is running.
 
 In the interactive composer, one leading `?` followed by question text is a
 shortcut for `/btw <question>`. A bare `?` or a draft starting with consecutive
@@ -467,12 +473,16 @@ record reopens as `Interrupted` and is never automatically resubmitted.
 History remains attached to the session artifacts and follows operations that
 copy or remove those artifacts; it does not move the conversation leaf.
 
-The existing inline `b` action promotes a completed single-turn answer to a chat
-branch only when the original session/leaf is unchanged and the main session is
-idle. Focused-subagent answers cannot be promoted to a main-session branch.
-Multi-turn side conversations remain in BTW history; promoting only their
-latest pair would discard earlier context. History browsing does not promote
-answers or relax these branch guards.
+Branching (`b` in the `/btw` history; in Tern, also the branch button or menu entry
+on the card) forks the session at the message where the topic was asked
+and adds the topic's answered turns to the new chat. The main session may have moved
+on since, and topics saved by earlier runs work too. The cut keeps the results of
+tool calls that were still running when the question was asked. The added answers
+carry no usage, because the original session already recorded it. While the main
+session works, the branch waits until it settles; branching the same topic again
+cancels that. Like bare `/fork`, it opens in a new Tern pane beside the original,
+which stays where it is; other terminals switch to it in place. Focused-subagent
+answers, and topics asked before the chat's first message, cannot be branched.
 
 ## 12) Bundled command note: `/annotate`
 
@@ -486,7 +496,7 @@ answers or relax these branch guards.
 | `/annotate path/to/file`        | Text read from a file                                                        |
 | `/annotate "text"`              | Literal text                                                                 |
 
-`/copy` and `/annotate session` use the same picker. Highlight a message and choose **Blocks** in Tern (or press Right) to browse its blocks. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block. When Tern has room for a side preview, you can also click a preview section to accept its full text and close the picker.
+`/copy` and `/annotate session` use the same picker. Highlight a message and choose **Blocks** in Tern (or press Tab) to browse its blocks. Left and Right jump between user turns, and `f` filters the turns by words, as in `/rewind`. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block. When Tern has room for a side preview, you can also click a preview section to accept its full text and close the picker.
 
 The whole remainder after `/annotate` is one source specification (`CustomCommand.execute` receives it verbatim as `rawArgs`):
 
@@ -532,9 +542,9 @@ Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm 
 
 `/review` does not run a reviewer itself. It builds a prompt and returns it to the main session, which then calls the `task` tool with `agent: "reviewer"`. The reviewer is an ordinary task agent, so discovery, model routing, and spawn limits follow [Task agent discovery](./task-agent-discovery.md).
 
-**Target.** `/review [<dir>] [<ref> | #N | !N] [instructions]`. A ref is a GitHub PR URL, `pr://owner/repo/N`, `owner/repo#N`, a GitLab MR URL, or a fully qualified `mr://host/group/project/iid`; it needs no checkout, and the remaining words become extra instructions. URL and scheme refs count anywhere in the arguments; `owner/repo#N` only in the leading position, so prose citing a related PR stays an instruction. A first argument shaped like a path (`.`, `..`, `~`, absolute, or starting with one of those plus a separator) that is an existing directory names the review checkout instead of the session cwd; any other path stays instruction text. Directly after it (or first, without one), `#N` is a GitHub PR and `!N` a GitLab MR in that checkout's repository; later `#N` text stays an instruction.
+**Target.** `/review [<dir>] [<ref> | #N | !N | pr://N] [instructions]`. A ref is a GitHub PR URL, `pr://[host/]owner/repo/N`, `owner/repo#N`, a GitLab MR URL, or a fully qualified `mr://host/group/project/iid`; it needs no checkout, and the remaining words become extra instructions. URL and scheme refs count anywhere in the arguments; `owner/repo#N` only in the leading position, so prose citing a related PR stays an instruction. A first argument shaped like a path (`.`, `..`, `~`, absolute, or starting with one of those plus a separator) that is an existing directory names the review checkout instead of the session cwd; any other path stays instruction text. Directly after it (or first, without one), `#N` or `pr://N` (with any `/diff…` suffix) is a GitHub PR and `!N` a GitLab MR in that checkout's repository; later `#N` or `pr://N` text stays an instruction.
 
-**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). The open PR/MR picker searches the forge as you type (from two characters, after a pause), loads further pages through **Load more…**, and offers `#N`/`!N` or a pasted PR/MR reference directly. When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
+**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). The open PR/MR picker searches the forge as you type (from two characters, after a pause), loads further pages through **Load more…**, and offers `#N`/`!N`/`pr://N` or a pasted PR/MR reference directly. When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
 
 **Fan-out.** The prompt asks for one reviewer task when the diff has fewer than 100 changed lines or at most two files. Larger diffs ask for more reviewers, up to 16 once a diff reaches 5000 changed lines, grouped by locality. A diff over 50,000 characters or 20 files is not inlined. The prompt then carries a short preview per file and tells each reviewer to read its own diff.
 

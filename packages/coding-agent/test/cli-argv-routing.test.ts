@@ -42,6 +42,11 @@ describe("resolveCliArgv", () => {
 		expect(resolveCliArgv([...input])).toEqual({ argv: [...argv] });
 	});
 
+	test("refuses to drop --untrusted-project before a subcommand that cannot honor it", () => {
+		expect(resolveCliArgv(["--untrusted-project", "--cwd", "/x", "update"])).toHaveProperty("error");
+		expect(resolveCliArgv(["--untrusted-project", "acp"])).toEqual({ argv: ["acp", "--untrusted-project"] });
+	});
+
 	test("extension-shadowable `--plan` before another flag does not hide a trailing subcommand", () => {
 		expect(resolveCliArgv(["--plan", "--cwd", "/tmp", "update"])).toEqual({ argv: ["update"] });
 		const acpResolved = resolveCliArgv(["--plan", "--model", "opus", "acp"]);

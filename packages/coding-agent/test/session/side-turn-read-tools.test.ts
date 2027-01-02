@@ -44,6 +44,8 @@ function scripted(replies: Array<Partial<AssistantMessage>>) {
 			for (const block of reply.content) {
 				if (block.type === "text")
 					stream.push({ type: "text_delta", contentIndex: 0, delta: block.text, partial: reply });
+				if (block.type === "thinking")
+					stream.push({ type: "thinking_delta", contentIndex: 0, delta: block.thinking, partial: reply });
 			}
 			stream.push({ type: "done", reason: reply.stopReason === "toolUse" ? "toolUse" : "stop", message: reply });
 		});
@@ -113,6 +115,34 @@ describe("side turns with read tools", () => {
 		// Nothing of the side rounds lands in main's transcript.
 		expect(session.messages.some(message => message.role === "toolResult")).toBe(false);
 		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("streams each round's thinking apart from the reply", async () => {
+		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
+		const { factory } = sideSlate(sideRead);
+		const { sideStreamFn } = scripted([
+			{
+				content: [{ type: "thinking", thinking: "Look first." }, call("c", "read", { path: "a" })],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{ type: "thinking", thinking: "Now answer." },
+					{ type: "text", text: "Done" },
+				],
+			},
+		]);
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
+		let thinking = "";
+		const result = await session.runEphemeralTurn({
+			promptText: "Look around",
+			readTools: { names: ["read"] },
+			onThinkingDelta: delta => {
+				thinking += delta;
+			},
+		});
+		expect(thinking).toBe("Look first.\n\nNow answer.");
+		expect(result.replyText).toBe("Done");
 	});
 
 	it("refuses calls past the round budget once, then stops", async () => {

@@ -269,6 +269,64 @@ async fn utility_builtins_keep_non_utf8_operand_bytes() {
 	let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `env` hands a program the bytes of its `NAME=VALUE` operands, valid UTF-8
+/// or not, however the change reaches the child: in the subshell's state, by
+/// leading commands (`-i`, `-u`), or as a name no shell variable can have; and
+/// it searches a `PATH` operand by its bytes.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_keeps_non_utf8_assignment_bytes() {
+	use std::io::{Read as _, Seek as _};
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	for (operands, entry) in [
+		("\"PI_PROBE=$v\"", &b"PI_PROBE=a\xffb"[..]),
+		("-i \"PI_PROBE=$v\"", b"PI_PROBE=a\xffb"),
+		("-u HOME \"PI_PROBE=$v\"", b"PI_PROBE=a\xffb"),
+		("\"PI-PROBE=$v\"", b"PI-PROBE=a\xffb"),
+		("\"PI_$v=1\"", b"PI_a\xffb=1"),
+	] {
+		let mut out = tempfile::tempfile().expect("stdout file");
+		let command = format!("v=$(printf 'a\\377b'); env {operands} /bin/cat /proc/self/environ");
+		let exec = session
+			.run_test(command, &TestStdio::null().stdout(&out))
+			.await
+			.expect("run");
+		assert!(exec.status == 0, "env {operands}: exit {}", exit_code(&exec));
+		let mut environ = Vec::new();
+		out.rewind().expect("rewind");
+		out.read_to_end(&mut environ).expect("read environ");
+		let probes: Vec<_> = environ
+			.split(|&byte| byte == 0)
+			.filter(|var| {
+				var.starts_with(b"PI_PROBE") || var.starts_with(b"PI-PROBE") || var.starts_with(b"PI_a")
+			})
+			.map(|var| var.escape_ascii().to_string())
+			.collect();
+		assert_eq!(probes, [entry.escape_ascii().to_string()], "env {operands}");
+	}
+
+	let dir = tempfile::tempdir().expect("temp dir");
+	let command = format!(
+		"d={}/$(printf 'a\\377b'); mkdir \"$d\" && printf '#!/bin/sh\\nexit 7\\n' > \"$d/pi-probe\" \
+		 && chmod +x \"$d/pi-probe\" && env \"PATH=$d\" pi-probe",
+		quote_arg(dir.path().to_str().expect("utf8 temp path"))
+	);
+	let exec = session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run");
+	assert_eq!(exit_code(&exec), 7, "PATH operand lost its bytes");
+}
+
 /// `command -v`/`-V` must iterate over every operand like bash/zsh, printing
 /// one line per name that resolves and skipping the misses, rather than
 /// honoring only the first operand. Regression test for silently dropped

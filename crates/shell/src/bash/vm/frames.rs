@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
-		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
+		Atom, Awaited, ExecState, Frame, FrameKind, JobOrigin, JobState, Live, LoopRec, PendingSub,
 		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Scratch, ScratchIo, ScratchZsh,
 		ScriptKind, Stage, Target, Vproc,
 	},
@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 32;
+pub const FRAMES_VERSION: u32 = 34;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -96,6 +96,8 @@ struct Image {
 	bangs:     Vec<super::proc::Bang>,
 	/// Their commands' redirections still deciding ([`Kernel::deferrals`]).
 	deferrals: Vec<super::proc::Deferral>,
+	/// Virtual pids that name another vproc ([`Kernel::pid_owners`]).
+	owners:    Vec<(u32, Vpid, Vpid)>,
 }
 
 /// One fd object.
@@ -253,6 +255,8 @@ struct ProcImage {
 	/// This vproc's EXIT trap has already been started (a forked subshell
 	/// has no `Run` to keep the flag on).
 	exit_trap_run: bool,
+	/// This vproc runs a `>( … )` or a coprocess.
+	reader:        bool,
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
@@ -623,6 +627,7 @@ impl Shell {
 				stopped: p.stopped,
 				transient: p.transient,
 				exit_trap_run: p.exit_trap_run,
+				reader: p.reader,
 				procsubs: p.procsubs.clone(),
 				coprocs: p.coprocs.clone(),
 				restore_opts: p.restore_opts.clone(),
@@ -662,6 +667,12 @@ impl Shell {
 			mems: fds.mems,
 			bangs: k.bangs.clone(),
 			deferrals: k.deferrals.clone(),
+			owners: k
+				.pid_owners
+				.iter()
+				.filter(|&&(pid, _, job)| pid == job.0)
+				.copied()
+				.collect(),
 		};
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
@@ -759,7 +770,7 @@ impl Shell {
 			cx.store.del_blob(BlobSlot::Frames)?;
 		}
 		if !restored {
-			shell.lose_running(cx, &mut report)?;
+			shell.lose_running(cx, &mut report, opts.fork)?;
 		}
 		shell.k.sync_root(cx.store, &shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
@@ -809,6 +820,7 @@ impl Shell {
 			.into_iter()
 			.filter(|d| img.procs.iter().any(|p| p.vpid == d.vproc))
 			.collect();
+		k.pid_owners = img.owners;
 		let built = (0..img.fd_objs.len()).map(|_| None).collect();
 		let mut objs = FdRebuild {
 			objs: img.fd_objs,
@@ -860,6 +872,7 @@ impl Shell {
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_run = p.exit_trap_run;
+			vp.reader = p.reader;
 			vp.procsubs = p.procsubs;
 			vp.coprocs = p.coprocs;
 			vp.restore_opts = p.restore_opts;
@@ -1075,13 +1088,15 @@ impl Shell {
 
 	/// Restored without frames: a child vproc the store lists as running has
 	/// no execution position; it is lost (status 137, its job done, a
-	/// [`Lost::Vproc`] entry). Records of children of vprocs that are gone
+	/// [`Lost::Vproc`] entry). In a `fork` its job runs on in the source
+	/// shell and stays listed. Records of children of vprocs that are gone
 	/// (subshells' children) are dropped, and so are the root's function
 	/// scopes (the calls they belonged to are gone).
 	fn lose_running(
 		&mut self,
 		cx: &mut Cx<'_>,
 		report: &mut RestoreReport,
+		fork: bool,
 	) -> Result<(), StoreError> {
 		self.k.root.drop_scopes(cx.store);
 		let root = self.procs[0].vpid;
@@ -1096,9 +1111,15 @@ impl Shell {
 			if parent != Some(root) {
 				self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
 			} else if status.is_none() {
+				let job = self.procs[0].jobs.by_vpid_mut(vpid);
+				if fork && let Some(job) = job {
+					job.origin = JobOrigin::Sibling;
+					self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
+					continue;
+				}
 				report.lost.push(Lost::Vproc { vpid });
 				self.k.proc_exited(cx.store, vpid, parent, 137);
-				if let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {
+				if let Some(job) = job {
 					job.state = JobState::Done(137);
 					job.notified = false;
 				}

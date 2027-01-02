@@ -11,9 +11,9 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use resvg::{
-	tiny_skia::{IntRect, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform},
-	usvg,
+use stencil_svg::Tree;
+use tiny_skia::{
+	IntRect, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform,
 };
 
 use super::{
@@ -143,7 +143,7 @@ struct Item {
 	/// Halo transition start and the halo level at that time.
 	selection: Option<(Instant, f32)>,
 	shown:     Option<(State, Option<IntRect>)>,
-	typed:     Option<(usize, usvg::Tree)>,
+	typed:     Option<(usize, Arc<Tree>)>,
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -570,13 +570,16 @@ impl Stage {
 				.typed
 				.as_ref()
 				.filter(|(n, _)| *n == state.chars)
-				.map(|(_, tree)| tree);
-			item.ink.paint(&mut pixmap, ts, Look {
-				drawn: state.drawn,
-				fill: state.fill,
-				opacity: state.opacity,
-				prefix,
-			});
+				.map(|(_, tree)| tree.as_ref());
+			item
+				.ink
+				.paint(&mut pixmap, ts, Look {
+					drawn: state.drawn,
+					fill: state.fill,
+					opacity: state.opacity,
+					prefix,
+				})
+				.ok()?;
 			if state.halo > 0. {
 				halo(&mut pixmap, ts, item.ink.bounds(), state.halo * state.opacity);
 			}
@@ -616,7 +619,7 @@ fn halo(pixmap: &mut Pixmap, ts: Transform, [l, t, r, b]: [f32; 4], alpha: f32) 
 		width: 1.5,
 		line_cap: LineCap::Butt,
 		line_join: LineJoin::Miter,
-		dash: resvg::tiny_skia::StrokeDash::new(vec![6., 4.], 0.),
+		dash: StrokeDash::new(vec![6., 4.], 0.),
 		..Stroke::default()
 	};
 	pixmap.stroke_path(&path, &paint, &stroke, ts, None);

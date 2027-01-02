@@ -613,7 +613,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report whether the agent is working, waiting on you, done, or failed over OSC 7501, for terminal tab indicators and agent inboxes",
+			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes",
 	},
 });
 
@@ -762,7 +762,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501",
 	},
 });
 
@@ -1737,7 +1737,7 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip); pastes over paste.autoFileThreshold lines skip the menu and save to a local:// file.",
+			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip).",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },
@@ -1755,9 +1755,9 @@ export const cfgPasteAutoFileThreshold = register({
 	ui: {
 		tab: "interaction",
 		group: "Input",
-		label: "Auto-file Large Pastes",
+		label: "Prefer File for Large Pastes",
 		description:
-			"Pastes over this many lines skip the large-paste menu and save straight to a local:// file. 0 disables auto-saving.",
+			'For pastes over this many lines, the large-paste menu lists "Attach as local file" first and selects it. 0 keeps the usual order.',
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "500", label: "500 lines" },
