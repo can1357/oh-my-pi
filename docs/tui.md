@@ -31,6 +31,12 @@ On Windows, `start` and `resize` use the native `normalizePtyDimensions(cols, ro
 helper, which returns integer dimensions clamped to 20–400 columns and 5–200 rows.
 The PTY, emulated screen, and reported size use the same effective dimensions.
 
+`start` fails when the session ends before it is usable. A child that exits during
+startup fails with `"<target>" exited immediately (code N)` and a `terminal tail:`
+of its last output. A `stop` (or the tool's shutdown) during `start` wins over
+that report and fails with `Session stopped`, since the stop is what ended the
+child.
+
 `screen`, `send`, `resize`, and `stop` also work for programs without an
 `OMP_TUI_DEBUG` server. Renderer queries (`info`, `tree`, `values`, and `frame`)
 require an omp/pi-ui host: `startHost` (`packages/tui/src/host.ts`) lazily loads

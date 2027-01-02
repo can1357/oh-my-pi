@@ -31,6 +31,35 @@ async function sessionDirs(name: string): Promise<string[]> {
 	return (await fs.readdir(os.tmpdir())).filter(entry => entry.startsWith(`omp-tui-${name}-`));
 }
 
+const nativesModuleUrl = pathToFileURL(path.resolve(import.meta.dir, "../../packages/natives/native/index.js")).href;
+
+// The marker is written by a real child process, outside the reach of fake timers.
+async function waitForFile(file: string): Promise<void> {
+	const deadline = Date.now() + 8_000;
+	while (!(await Bun.file(file).exists())) {
+		if (Date.now() >= deadline) throw new Error(`Missing marker ${file}`);
+		await Bun.sleep(10);
+	}
+}
+
+/**
+ * A debug host on the production IPC server, which prepares the socket directory
+ * when a long TMPDIR relocates it. `onRequest` runs on the first request line,
+ * with `connection` in scope, before `marker` is written.
+ */
+function debugHostFixture(marker: string, onRequest: string): string {
+	return `
+import { writeFileSync } from "node:fs";
+import { IpcServer } from ${JSON.stringify(nativesModuleUrl)};
+await IpcServer.listen(process.env.OMP_TUI_DEBUG, { framing: "lines" }, connection => {
+  connection.start(() => {
+    ${onRequest}
+    writeFileSync(${JSON.stringify(marker)}, "");
+  }, () => {});
+});
+`;
+}
+
 afterEach(() => {
 	tool.onSession({ reason: "shutdown" });
 });
@@ -206,6 +235,51 @@ setTerminalHeadless(false);
 		},
 		15_000,
 	);
+
+	it("reports a child that exits while the first screenshot request is pending", async () => {
+		using dir = TempDir.createSync("@omp-tui-startup-exit-fixture-");
+		const file = dir.join("startup-exit.ts");
+		const marker = dir.join("requested");
+		await Bun.write(
+			file,
+			debugHostFixture(
+				marker,
+				`process.stderr.write("STARTUP_FAILED\\n"); setTimeout(() => process.exit(23), 200);`,
+			),
+		);
+		const name = `exit-${crypto.randomUUID()}`;
+		const failure = execute({ op: "start", name, file }).then(String, String);
+		await waitForFile(marker);
+		const requested = Date.now();
+		expect(await failure).toMatch(/code 23[\s\S]*STARTUP_FAILED/);
+		// Well below the 10 s request timeout: the exit itself must settle `start`.
+		expect(Date.now() - requested).toBeLessThan(5_000);
+		expect(await execute({ op: "list" })).not.toContain(name);
+		expect(await sessionDirs(name)).toEqual([]);
+	}, 15_000);
+
+	it("reports a stop, not a startup exit, when a session is stopped during start", async () => {
+		using dir = TempDir.createSync("@omp-tui-startup-stop-fixture-");
+		const file = dir.join("startup-stop.ts");
+		const marker = dir.join("disconnected");
+		// Drops the debug connection but stays alive until `stop` ends it.
+		await Bun.write(file, debugHostFixture(marker, "connection.destroy();"));
+		const name = `stop-${crypto.randomUUID()}`;
+		const failure = execute({ op: "start", name, file }).then(String, String);
+		await waitForFile(marker);
+		// Stop only once the tool has seen the disconnect, so `start` is waiting on the child's exit.
+		const deadline = Date.now() + 1_000;
+		while (!(await execute({ op: "list" })).includes("(no socket)")) {
+			if (Date.now() >= deadline) throw new Error("tool never saw the disconnect");
+			await Bun.sleep(10);
+		}
+		expect(await execute({ op: "stop", name })).toContain(`stopped "${name}"`);
+		const message = await failure;
+		expect(message).toMatch(/Session stopped/);
+		expect(message).not.toMatch(/exited immediately/);
+		expect(await execute({ op: "list" })).not.toContain(name);
+		expect(await sessionDirs(name)).toEqual([]);
+	}, 15_000);
 
 	it("cleans up a failed executable launch and permits reusing its session name", async () => {
 		const name = `missing-${crypto.randomUUID()}`;
