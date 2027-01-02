@@ -20,17 +20,18 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 	const line = (color: string, text: string): string => ` ${truncate(theme.fg(color, text), room)}`;
 	const rows = [""];
 	const displayOptions = { singleLine: true, symbols: (key: string) => theme.symbols.symbol(key) };
-	const sections = groups.flatMap(({ kind, messages }) => {
-		const taken = kind === "steering" ? sent : 0;
-		return [
-			{ label: "Sent", messages: messages.slice(0, taken), editable: false },
-			{ label: QUEUE_LABEL[kind], messages: messages.slice(taken), editable: true },
-		].filter(section => section.messages.length > 0);
-	});
-	for (const section of sections) {
-		rows.push(line("muted", `${section.label}${theme.symbols.symbol("sep.dot")}${section.messages.length}`));
-		section.messages.forEach((message, index) => {
-			let text = theme.fg("dim", `  ${index + 1}. `);
+	let editable = false;
+	for (const { kind, messages } of groups) {
+		const taken = kind === "steering" ? (sent ?? 0) : 0;
+		if (messages.length > taken) editable = true;
+		messages.forEach((message, index) => {
+			const start = index < taken ? 0 : taken;
+			if (index === start) {
+				const label = index < taken ? "Sent" : QUEUE_LABEL[kind];
+				const count = index < taken ? taken : messages.length - taken;
+				rows.push(line("muted", `${label}${theme.symbols.symbol("sep.dot")}${count}`));
+			}
+			let text = theme.fg("dim", `  ${index - start + 1}. `);
 			for (const span of richTextToSpans(message, displayOptions)) {
 				const color = span.fg ?? span.s;
 				const styled = color ? chipInk(theme, span.t, color, !span.fg) : theme.fg("dim", span.t);
@@ -39,7 +40,7 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 			rows.push(` ${truncate(text, room)}`);
 		});
 	}
-	if (sections.some(section => section.editable)) {
+	if (editable) {
 		rows.push(line("dim", `  ${theme.symbols.symbol("tree.hook")} ${keyLabel(theme, key ?? "alt+up")} to edit`));
 	}
 	return { rows };
