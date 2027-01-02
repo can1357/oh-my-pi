@@ -5,7 +5,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { resolveOpTimeouts, resolveWaitTimeout } from "@oh-my-pi/pi-coding-agent/tools/browser/op-timeouts";
 import { parseRoleSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/query-handlers";
-import { dispatchScroll, normalizeSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
+import {
+	dispatchScroll,
+	normalizeSelector,
+	selectorMatchCount,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import { resolvePredicateTimeout } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
 import type { ConnectionTransport, Logger } from "puppeteer-core";
 import { Connection } from "puppeteer-core/lib/puppeteer/cdp/Connection.js";
@@ -88,6 +92,47 @@ describe("browser per-op fail-fast ceilings", () => {
 		expect(big.actionOpMs).toBe(mid.actionOpMs);
 		expect(big.quickOpMs).toBe(mid.quickOpMs);
 		expect(big.actionOpMs).toBeLessThan(big.budgetBound);
+	});
+});
+
+describe("timed-out selector diagnostics", () => {
+	it("releases every late match once after reporting the deadline", async () => {
+		await withFakeTimers(async () => {
+			const first = vi.fn(async () => {});
+			const second = vi.fn(async () => {});
+			const matches = Promise.withResolvers<{ dispose: () => Promise<void> }[]>();
+			const probe = selectorMatchCount("button", () => matches.promise);
+			vi.advanceTimersByTime(1_000);
+			expect(await probe).toEqual({ failure: "no answer within 1000ms" });
+
+			matches.resolve([{ dispose: first }, { dispose: second }]);
+			await matches.promise;
+			expect(first).toHaveBeenCalledTimes(1);
+			expect(second).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("reports early matches without waiting for disposal or failing on a rejected release", async () => {
+		const release = Promise.withResolvers<void>();
+		const first = vi.fn(() => Promise.reject(new Error("detached")));
+		const second = vi.fn(() => release.promise);
+		const query = vi.fn(async (_selector: string) => [{ dispose: first }, { dispose: second }]);
+		expect(await selectorMatchCount("p-aria/Save", query)).toEqual({ count: 2 });
+		release.resolve();
+		expect(query).toHaveBeenCalledWith("aria/Save");
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(second).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports only the first line of a failed query", async () => {
+		const probe = selectorMatchCount("button", () => Promise.reject(new Error("frame detached\nat query")));
+		expect(await probe).toEqual({ failure: "frame detached" });
+	});
+
+	it("skips the query for snapshot refs", async () => {
+		const query = vi.fn(async () => []);
+		expect(await selectorMatchCount("aria-ref=e5", query)).toBeUndefined();
+		expect(query).not.toHaveBeenCalled();
 	});
 });
 
