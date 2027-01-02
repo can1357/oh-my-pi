@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/login aesoteric` and `AESOTERIC_API_KEY` for Aesoteric's OpenAI-compatible API ([#22762](https://github.com/can1357/oh-my-pi/pull/22762) by [@vvsotnikov](https://github.com/vvsotnikov)).
 ### Fixed
 
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
