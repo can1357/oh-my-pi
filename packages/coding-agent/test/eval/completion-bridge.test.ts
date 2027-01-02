@@ -1,8 +1,16 @@
-import { afterAll, afterEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import type { Api, AssistantMessage, Model, RawSseEvent } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
+import {
+	getCustomApi,
+	registerCustomApi,
+	type RegisteredCustomApi,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai/api-registry";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { cfgRetryFallbackChains, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -30,6 +38,7 @@ import { CostGate } from "../../src/session/cost-gate";
 import { SessionManager } from "../../src/session/session-manager";
 import { getBundledAgent } from "../../src/task/agents";
 import type { AgentDefinition } from "../../src/task/types";
+import { tinyModelClient } from "../../src/tiny/title-client";
 import type { ToolSession } from "../../src/tools";
 import { rejectionOf } from "../helpers/rejection";
 import { assistant, makeModel } from "../helpers/tcodingagen23";
@@ -107,14 +116,16 @@ function makeSession(opts: SessionOptions = {}): ToolSession {
 	if (opts.maxRetries !== undefined) cfgRetryMaxRetries.set(settings, opts.maxRetries);
 	if (opts.offline) cfgOffline.set(settings, true);
 	const available = opts.available ?? [SMOL, DEFAULT, SLOW];
+	const byKind = (kind: ModelKind | "all" = "chat") =>
+		kind === "all" ? available : available.filter(model => modelKind(model) === kind);
 	const apiKey = async () => (opts.apiKey === undefined ? "test-key" : opts.apiKey);
 	const modelRegistry = {
-		getAvailable: () => {
+		getAvailable: (kind?: ModelKind | "all") => {
 			if (cfgOffline.get(settings)) throw new Error("Offline mode read every provider's catalog");
-			return available;
+			return byKind(kind);
 		},
-		getAvailableForProviders: (providers: ReadonlySet<string>) =>
-			available.filter(model => providers.has(model.provider)),
+		getAvailableForProviders: (providers: ReadonlySet<string>, kind?: ModelKind | "all") =>
+			byKind(kind).filter(model => providers.has(model.provider)),
 		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
 		getApiKey: apiKey,
 		resolver: () => apiKey,
@@ -828,12 +839,103 @@ describe("runEvalCompletion model roles", () => {
 	const FAST_2 = makeModel("p", "fast2");
 	const FALLBACK = makeModel("p", "fallback");
 
+	let previousLocalApi: RegisteredCustomApi | undefined;
+	beforeEach(() => {
+		previousLocalApi = getCustomApi("local-inference");
+	});
+	afterEach(() => {
+		if (previousLocalApi === getCustomApi("local-inference")) return;
+		unregisterCustomApis("omp/local-inference");
+		if (previousLocalApi) {
+			const { streamSimple, sourceId, stream } = previousLocalApi;
+			registerCustomApi("local-inference", streamSimple, sourceId, stream);
+		}
+	});
+
 	/** A session whose `fastrole` model role is `role`, with optional retry chains for it. */
 	function roleSession(available: Model<Api>[], role: string, chains?: Record<string, string[]>): ToolSession {
 		const session = makeSession({ available, chains });
 		session.settings.setModelRole("fastrole", role);
 		return session;
 	}
+
+	it("runs @tiny without CLI or agent session initialization", async () => {
+		unregisterCustomApis("omp/local-inference");
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = makeSession({ available: [tiny] });
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
+		const chat = vi.spyOn(tinyModelClient, "chat").mockResolvedValue("Local title");
+
+		const result = await complete(session, { model: "@tiny" });
+
+		expect(result.text).toBe("Local title");
+		expect(result.details.model).toBe("local/lfm2.5-230m");
+		expect(chat.mock.calls[0]?.[2]?.maxTokens).toBe(1024);
+	});
+
+	it.each(["tiny", "memory", "judge"])("uses the first eligible text model for @%s", async role => {
+		const spy = mockCompletions(0);
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const speech = getBundledModel("local", "phonon-31m")!;
+		const judge = getBundledModel("typesafe", "jev-1.14.0")!;
+		const session = makeSession({ available: [speech, judge, tiny, FAST_1] });
+		session.settings.setModelRole(role, "local/phonon-31m,typesafe/jev-1.14.0,local/lfm2.5-230m,p/fast1");
+
+		await complete(session, { model: `@${role}` });
+		expect(calledIds(spy)).toEqual([tiny.id]);
+	});
+
+	it("does not offer tiny models to chat-only roles", async () => {
+		const spy = mockCompletions(0);
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = roleSession([tiny, FAST_1], "local/lfm2.5-230m,p/fast1");
+
+		await complete(session, { model: "@fastrole" });
+		expect(calledIds(spy)).toEqual([FAST_1.id]);
+		expect(spy.mock.calls[0]?.[2]).not.toHaveProperty("maxTokens");
+	});
+
+	it("explains why a tiny-only role cannot return structured output", async () => {
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = makeSession({ available: [tiny] });
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
+
+		await expect(complete(session, { model: "@tiny", schema: { type: "object" } })).rejects.toThrow(
+			"structured output requires an available chat model in modelRoles.tiny",
+		);
+	});
+
+	it("keeps structured @tiny requests on the configured chat model that receives the schema", async () => {
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const session = makeSession({ available: [tiny, FAST_1] });
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m,p/fast1");
+		const spy = mockCompletions(0, assistant({ toolCall: { name: "respond", arguments: { answer: 42 } } }));
+
+		const result = await complete(session, {
+			model: "@tiny",
+			schema: { type: "object", properties: { answer: { type: "number" } } },
+		});
+
+		expect(calledIds(spy)).toEqual([FAST_1.id]);
+		expect(JSON.parse(result.text)).toEqual({ answer: 42 });
+	});
+
+	it("keeps tiny role retries on the active provider offline", async () => {
+		const spy = mockCompletions(1);
+		const tiny = getBundledModel("local", "lfm2.5-230m")!;
+		const backup = getBundledModel("local", "gemma-3-1b")!;
+		const session = makeSession({
+			offline: true,
+			available: [FAST_1, tiny, backup],
+			chains: { tiny: ["p/fast1", "local/gemma-3-1b"] },
+		});
+		session.getActiveModel = () => tiny;
+		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
+
+		await complete(session, { model: "@tiny" });
+		expect(calledIds(spy)).toEqual([tiny.id, backup.id]);
+		expect(spy.mock.calls[1]?.[2]?.maxTokens).toBe(1024);
+	});
 
 	it("resolves the configured first available model and calls completeSimple with that model", async () => {
 		const spy = mockCompletions(0);
