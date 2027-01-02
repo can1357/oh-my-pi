@@ -37,7 +37,9 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	HeadReload,
@@ -321,6 +323,11 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
 }
 
+/** Whether `session` is working: a response streams, or its run is open between responses. */
+export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "runStartedAt">): boolean {
+	return session.isStreaming || session.runStartedAt !== undefined;
+}
+
 /** Optional session-local settings applied with a temporary model switch. */
 export interface TemporaryModelOptions {
 	ephemeral?: boolean;
@@ -456,6 +463,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
+	/**
+	 * Take back every user message the run has not recorded, for the {@link abort} that follows: left
+	 * queued, one would start the next turn. Queued agent messages go to the transcript instead.
+	 */
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]>;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */
@@ -470,6 +482,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cancelPendingColdCompaction?(): boolean;
 	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
 	spotlightAccessProbe?(): Promise<void> | undefined;
+	/** Send a custom message as a prompt (or steer while streaming, per `options.streamingBehavior`). */
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean>;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

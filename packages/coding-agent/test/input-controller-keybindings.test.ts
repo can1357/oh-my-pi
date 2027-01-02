@@ -198,10 +198,8 @@ describe("InputController keybinding setup", () => {
 	);
 
 	it.each([
-		["alt+j", "handlesBtwBranchKey", "", false, "composer"],
-		["alt+j", "handlesBtwBranchKey", "build", false, "unhandled"],
-		["alt+j", "hasActiveBtw", "", false, "unhandled"],
-		["alt+j", "handlesBtwBranchKey", "", true, "unhandled"],
+		// Starts a message: branching is left to the `/btw` history.
+		["b", "canCopyBtw", "", false, "unhandled"],
 		["alt+c", "canCopyBtw", "", false, "composer"],
 		["alt+c", "canCopyBtw", "continue", false, "unhandled"],
 		["alt+c", undefined, "", false, "unhandled"],
@@ -214,8 +212,7 @@ describe("InputController keybinding setup", () => {
 		if (focusInput) t.setFocused(fakeNode("input"));
 		new InputController(t.ctx).setupKeyHandlers();
 		expect(t.press(id)).toBe(stage);
-		const handled = t.fn.handleBtwBranchKey.mock.calls.length + t.fn.handleBtwCopyKey.mock.calls.length;
-		expect(handled).toBe(stage === "composer" ? 1 : 0);
+		expect(t.fn.handleBtwCopyKey).toHaveBeenCalledTimes(stage === "composer" ? 1 : 0);
 	});
 
 	it("gives Tab to an open aside only on an empty draft, and to file completion otherwise", async () => {
@@ -259,7 +256,6 @@ describe("InputController keybinding setup", () => {
 	describe.each([false, true])("raw keys over a shown /btw answer, kitty protocol %p", kitty => {
 		function shown() {
 			const t = wired();
-			t.fn.handlesBtwBranchKey.mockReturnValue(true);
 			t.fn.canFollowUpBtw.mockReturnValue(true);
 			t.fn.canCopyBtw.mockReturnValue(true);
 			return {
@@ -270,7 +266,6 @@ describe("InputController keybinding setup", () => {
 					sendKey(t.editor.node, t.editor.field, decoded);
 				},
 				acted: () => ({
-					branch: t.fn.handleBtwBranchKey.mock.calls.length,
 					followUp: t.fn.handleBtwFollowUpKey.mock.calls.length,
 					copy: t.fn.handleBtwCopyKey.mock.calls.length,
 				}),
@@ -283,26 +278,25 @@ describe("InputController keybinding setup", () => {
 			raw => {
 				const t = shown();
 				t.send(raw);
-				expect(t.acted()).toEqual({ branch: 0, followUp: 0, copy: 0 });
+				expect(t.acted()).toEqual({ followUp: 0, copy: 0 });
 			},
 		);
 
 		// ESC-prefixed, kitty CSI u, and xterm modifyOtherKeys.
 		it.each([
-			["\x1bj", "\x1b[106;3u", "\x1b[27;3;106~", { branch: 3, followUp: 0, copy: 0 }],
-			["\x1bq", "\x1b[113;3u", "\x1b[27;3;113~", { branch: 0, followUp: 3, copy: 0 }],
-			["\x1bc", "\x1b[99;3u", "\x1b[27;3;99~", { branch: 0, followUp: 0, copy: 3 }],
+			["\x1bq", "\x1b[113;3u", "\x1b[27;3;113~", { followUp: 3, copy: 0 }],
+			["\x1bc", "\x1b[99;3u", "\x1b[27;3;99~", { followUp: 0, copy: 3 }],
 		])("its chord acts in every encoding: %j, %j, %j", (escape, csiU, otherKeys, acted) => {
 			const t = shown();
 			for (const raw of [escape, csiU, otherKeys]) t.send(raw);
 			expect(t.acted()).toEqual(acted);
 		});
 
-		it.each(["b", "c", "f", "j", "q"])("a bare %s starts a message", letter => {
+		it.each(["b", "c", "f", "q"])("a bare %s starts a message", letter => {
 			const t = shown();
 			t.send(letter);
 			expect(t.editor.text()).toBe(letter);
-			expect(t.acted()).toEqual({ branch: 0, followUp: 0, copy: 0 });
+			expect(t.acted()).toEqual({ followUp: 0, copy: 0 });
 		});
 	});
 
@@ -381,7 +375,6 @@ describe("InputController keybinding setup", () => {
 	});
 	describe("remapped /btw answer actions", () => {
 		const ACTIONS = [
-			["app.btw.branch", "alt+j", "handlesBtwBranchKey", "handleBtwBranchKey"],
 			["app.btw.followUp", "alt+q", "canFollowUpBtw", "handleBtwFollowUpKey"],
 			["app.btw.copy", "alt+c", "canCopyBtw", "handleBtwCopyKey"],
 		] as const;

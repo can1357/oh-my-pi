@@ -26,7 +26,6 @@ describe("/btw answer panel keys", () => {
 				question="Why?"
 				state={state}
 				canFollowUp={() => true}
-				onBranch={() => ran.push("branch")}
 				onFollowUp={() => ran.push("follow-up")}
 				onCopy={() => ran.push("copy")}
 			/>
@@ -36,14 +35,14 @@ describe("/btw answer panel keys", () => {
 		};
 		send("\x1bb", "\x1bf", "\x1bB", "\x1bF", "\x1b[1;3D", "\x1b[1;3C", "b", "c", "f");
 		expect(ran).toEqual([]);
-		send("\x1bj", "\x1bq", "\x1bc");
-		expect(ran).toEqual(["branch", "follow-up", "copy"]);
+		send("\x1bq", "\x1bc");
+		expect(ran).toEqual(["follow-up", "copy"]);
 	});
 
 	it("follow the keymap: a remapped key acts and is hinted, an unbound action does neither", () => {
 		const loaded = getKeybindings();
 		setKeybindings(
-			KeybindingsManager.inMemory({ "app.btw.branch": "f7", "app.btw.copy": [], "app.btw.inject": "f8" }),
+			KeybindingsManager.inMemory({ "app.btw.followUp": "f7", "app.btw.copy": [], "app.btw.inject": "f8" }),
 		);
 		try {
 			const ran: string[] = [];
@@ -56,19 +55,17 @@ describe("/btw answer panel keys", () => {
 					state={state}
 					canFollowUp={() => true}
 					canInject={() => true}
-					onBranch={() => ran.push("branch")}
 					onFollowUp={() => ran.push("follow-up")}
 					onCopy={() => ran.push("copy")}
 					onInject={() => ran.push("inject")}
 				/>
 			)) as UiNode;
 			const text = nodeText(panel);
-			expect(text).toMatch(/F7\s+to branch/);
+			expect(text).toMatch(/F7\s+to follow up/);
 			expect(text).toMatch(/F8\s+to steer/);
-			expect(text).toMatch(/Q\s+to follow up/);
 			expect(text).not.toContain("to copy");
-			for (const id of ["alt+j", "alt+c", "alt+i", "f7", "alt+q", "f8"]) panel.handlers.onKey?.(keyEvent(id));
-			expect(ran).toEqual(["branch", "follow-up", "inject"]);
+			for (const id of ["alt+c", "alt+i", "f7", "alt+q", "f8"]) panel.handlers.onKey?.(keyEvent(id));
+			expect(ran).toEqual(["follow-up", "inject"]);
 		} finally {
 			setKeybindings(loaded);
 		}

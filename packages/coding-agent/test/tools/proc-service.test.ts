@@ -228,7 +228,83 @@ describe("proc:// background jobs", () => {
 			const settled = await protocol.resolve(parseProc(settledId), { session });
 			expect(settled.content).toContain("DONE");
 			expect(manager.isJobResultConsumed(settledId)).toBeFalse();
+			const lateKill = await protocol.write(parseProc(`${settledId}/kill`), "", { session });
+			const lateText = lateKill.content[0]?.type === "text" ? lateKill.content[0].text : "";
+			expect(lateText).toContain(`Background job ${settledId} is already completed.`);
+			expect(lateText).toContain("## Completed (1)");
+			expect(lateText).not.toContain("## Cancelled");
 		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("keeps an agent's finished result as completed when its run ends before the kill reaches it", async () => {
+		const manager = new AsyncJobManager({});
+		const registry = new AgentRegistry();
+		registry.register({ id: "Quick", displayName: "Quick", kind: "sub", parentId: "Main", session: null });
+		const run = Promise.withResolvers<string>();
+		const id = manager.register("task", "Quick", () => run.promise, {
+			id: "Quick",
+			agentId: "Quick",
+			ownerId: "Main",
+		});
+		const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(
+			stubClient(async () => {
+				run.resolve("the answer");
+				await manager.getJob(id)?.promise;
+				return { units: [] };
+			}),
+		);
+		const session = toolSession(undefined, manager);
+		session.agentRegistry = registry;
+		try {
+			const killed = await new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
+			expect(text).toContain("Killed agent Quick");
+			expect(text).toContain("### Quick [task] — completed");
+			expect(text).toContain("the answer");
+		} finally {
+			daemonSpy.mockRestore();
+			await manager.dispose();
+		}
+	});
+
+	it("reports a shell job that outlives its kill as running, then delivers its end", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			delivered.push(text);
+		});
+		const exit = Promise.withResolvers<string>();
+		const id = manager.register("bash", "stuck", () => exit.promise, { origin: "shellChild", ownerId: "Main" });
+		const session = toolSession(undefined, manager, { launch: false });
+		const killPastDeadline = async () => {
+			const killing = new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			for (let turn = 0; turn < 1_000 && vi.getTimerCount() === 0; turn++) await Promise.resolve();
+			expect(vi.getTimerCount()).toBe(1);
+			vi.advanceTimersByTime(10_000);
+			const killed = await killing;
+			expect(killed.details?.proc).toMatchObject({ jobs: [{ id, status: "running" }] });
+			return killed.content[0]?.type === "text" ? killed.content[0].text : "";
+		};
+		try {
+			const first = await killPastDeadline();
+			expect(first).toContain(
+				`Kill sent to background job ${id}, but it is still running; its end will be delivered.`,
+			);
+			expect(first).toContain("## Still Running (1)");
+			expect(first).not.toContain("## Cancelled");
+			const second = await killPastDeadline();
+			expect(second).toContain(`An earlier kill of background job ${id} is still in progress`);
+			expect(second).not.toContain("already cancelled");
+			exit.resolve("exit 0");
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries();
+			expect(delivered).toEqual(["exit 0"]);
+		} finally {
+			vi.useRealTimers();
+			exit.resolve("");
 			await manager.dispose();
 		}
 	});
@@ -483,6 +559,31 @@ describe("proc:// background jobs", () => {
 			);
 		} finally {
 			pending.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	it("names the agent of a running task job whose job id differs from its agent id", async () => {
+		// A workpool batch: job `LintPool-1-b1` runs on subagent `LintPool-1`. The job covers that agent, so the
+		// jobless-agents rows leave it out, and `agent://LintPool-1-b1` reaches no agent: the job row is where
+		// a caller learns the handle to message.
+		const manager = new AsyncJobManager({});
+		const registry = new AgentRegistry();
+		registry.register({ id: "LintPool-1", displayName: "LintPool-1", kind: "sub", parentId: "Main", session: null });
+		const batchId = runningJob(manager, "task", "LintPool-1-b1", {
+			id: "LintPool-1-b1",
+			agentId: "LintPool-1",
+			ownerId: "Main",
+		});
+		const session = toolSession(undefined, manager, { launch: false });
+		session.agentRegistry = registry;
+		try {
+			expect(batchId).toBe("LintPool-1-b1");
+			const list = await new ProcProtocolHandler().resolve(parseProc(), { session });
+			expect(list.content.split("\n")).toEqual([
+				expect.stringMatching(/^LintPool-1-b1 \[task\] running up \S+ — LintPool-1-b1 — agent:\/\/LintPool-1$/),
+			]);
+		} finally {
 			await manager.dispose();
 		}
 	});
