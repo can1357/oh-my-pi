@@ -7,7 +7,7 @@
  * from there. `Bun.spawn` without an explicit `env` uses Bun's launch-time
  * snapshot, which neither edit reaches; pass `env: Bun.env` there.
  */
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { ffi } from "./bun/builtin";
 
 /**
  * Delete `names` from `process.env` and from the OS environment.
@@ -25,13 +25,16 @@ export function unsetEnv(names: readonly string[]): void {
 }
 
 function unsetLibcEnv(names: readonly string[]): void {
+	if (!ffi.isAvailable) return;
 	// Darwin: dyld resolves libSystem from the shared cache. Linux: glibc, then musl-style layouts.
 	const candidates = process.platform === "darwin" ? ["libSystem.B.dylib"] : ["libc.so.6", "libc.so"];
 	for (const candidate of candidates) {
 		try {
-			const libc = dlopen(candidate, { unsetenv: { args: [FFIType.ptr], returns: FFIType.i32 } });
+			const libc = ffi.dlopen(candidate, {
+				unsetenv: { args: [ffi.FFIType.ptr], returns: ffi.FFIType.i32 },
+			}) as { symbols: { unsetenv(...args: unknown[]): number }; close(): void };
 			try {
-				for (const name of names) libc.symbols.unsetenv(ptr(Buffer.from(`${name}\0`)));
+				for (const name of names) libc.symbols.unsetenv(ffi.ptr(Buffer.from(`${name}\0`)));
 			} finally {
 				libc.close();
 			}
@@ -43,14 +46,15 @@ function unsetLibcEnv(names: readonly string[]): void {
 }
 
 function unsetWindowsEnv(names: readonly string[]): void {
+	if (!ffi.isAvailable) return;
 	try {
-		const kernel32 = dlopen("kernel32.dll", {
-			SetEnvironmentVariableW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
-		});
+		const kernel32 = ffi.dlopen("kernel32.dll", {
+			SetEnvironmentVariableW: { args: [ffi.FFIType.ptr, ffi.FFIType.ptr], returns: ffi.FFIType.i32 },
+		}) as { symbols: { SetEnvironmentVariableW(...args: unknown[]): number }; close(): void };
 		try {
 			// A null value deletes the variable.
 			for (const name of names) {
-				kernel32.symbols.SetEnvironmentVariableW(ptr(Buffer.from(`${name}\0`, "utf16le")), null);
+				kernel32.symbols.SetEnvironmentVariableW(ffi.ptr(Buffer.from(`${name}\0`, "utf16le")), null);
 			}
 		} finally {
 			kernel32.close();

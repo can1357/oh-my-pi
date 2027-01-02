@@ -1068,7 +1068,7 @@ async fn branch_badges_follow_real_negated_and_elif_decisions() {
 
 #[test]
 fn a_trace_saved_by_another_build_restores_from_its_source() {
-	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use stencil_encoding::base64::{Engine as _, STANDARD};
 	let (trace, _) = run_native_shell(
 		"f() { echo \"$1\"; }\nf one\nread -r d <<E\ndoc $(echo x)\nE\necho \"$d\"\n",
 	);

@@ -37,9 +37,12 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
+	HeadReload,
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
@@ -53,11 +56,18 @@ import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 import type { TranscriptViewOptions } from "./transcript-view";
+
+/** What a session hands the subagents below it, as it stands when read. */
+export interface InheritedContext {
+	rules?: Rule[];
+	contextFiles?: Array<{ path: string; content: string }>;
+	skills?: Skill[];
+}
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -148,6 +158,8 @@ export interface AgentSessionHandle {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
 	readonly servingModel: ServingModel | undefined;
+	/** The model a usage fallback stands in for; local sessions only. */
+	readonly preferredModel?: PreferredModel;
 	/** Session-local extension roots for post-startup rediscovery. */
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Whether the hindsight memory backend is active for the session. */
@@ -188,8 +200,13 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
-	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * `/reload` on this session: reload skills and commands, re-render and apply its head. A subagent first
+	 * takes what its spawn handed it from its live parent again.
+	 */
+	reloadContext(keepCache?: boolean): Promise<HeadReload>;
+	/** What this session would hand a subagent it spawned now. */
+	inheritableContext(): Promise<InheritedContext>;
 	/**
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is
@@ -304,6 +321,11 @@ export function localObfuscator(session: AgentSessionHandle): SecretObfuscator |
  */
 export function isAgentViewSession(session: AgentSessionHandle): session is AgentViewSession {
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
+}
+
+/** Whether `session` is working: a response streams, or its run is open between responses. */
+export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "runStartedAt">): boolean {
+	return session.isStreaming || session.runStartedAt !== undefined;
 }
 
 /** Optional session-local settings applied with a temporary model switch. */
@@ -441,6 +463,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
+	/**
+	 * Take back every user message the run has not recorded, for the {@link abort} that follows: left
+	 * queued, one would start the next turn. Queued agent messages go to the transcript instead.
+	 */
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]>;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */
@@ -455,6 +482,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cancelPendingColdCompaction?(): boolean;
 	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
 	spotlightAccessProbe?(): Promise<void> | undefined;
+	/** Send a custom message as a prompt (or steer while streaming, per `options.streamingBehavior`). */
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean>;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

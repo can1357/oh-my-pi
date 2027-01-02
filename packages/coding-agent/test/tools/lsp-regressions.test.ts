@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -34,7 +35,7 @@ import {
 	type TextEdit,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import { FileFormatResult, type LspParams, type LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import {
 	applyCodeAction,
 	collectGlobMatches,
@@ -51,6 +52,7 @@ import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
@@ -134,6 +136,7 @@ interface FakeLspOptions {
 	killResolvesExit?: boolean;
 	stderr?: string;
 	stdoutClosesBeforeExit?: boolean;
+	rejectWriteMethod?: string;
 }
 
 // In-memory LSP transport fake. Replaces the real subprocess (`ptree.spawn`)
@@ -267,6 +270,11 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 		},
 		stdin: {
 			write(chunk: string | Uint8Array) {
+				if (options?.rejectWriteMethod) {
+					const frame = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+					const message: RpcMessage = JSON.parse(frame.slice(frame.indexOf("\r\n\r\n") + 4));
+					if (message.method === options.rejectWriteMethod) throw new Error("LSP transport rejected the write");
+				}
 				feed(chunk);
 				return typeof chunk === "string" ? Buffer.byteLength(chunk, "utf-8") : chunk.byteLength;
 			},
@@ -1297,10 +1305,56 @@ describe("lsp regressions", () => {
 			"run#2",
 			'Symbol "run" not found on line 1; nearest: line 3',
 		],
+		[
+			"part of a longer name on the line",
+			"def test_real_packet_counts():\n",
+			1,
+			"test_real",
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		],
+		[
+			"part of longer names on other lines",
+			"rerun();\n\n\nTestRunner();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; only part of "TestRunner" on line 4',
+		],
+		[
+			"part of a name with other letters than ASCII",
+			"const café = 1;\n",
+			1,
+			"ca",
+			'Symbol "ca" not found on line 1; only part of "café" on line 1',
+		],
+		[
+			"part of a long run of data, then of a name",
+			`const key = "${"abcdef01".repeat(1000)}";\nundefine();\n`,
+			1,
+			"def",
+			'Symbol "def" not found on line 1; only part of "undefine" on line 2',
+		],
 	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
 		const filePath = path.join(cwd, "nearest.ts");
 		await Bun.write(filePath, contents);
 		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
+	});
+
+	it("names the longer name when code actions get part of one", async () => {
+		const filePath = path.join(cwd, "counts.ts");
+		await Bun.write(filePath, "function test_real_packet_counts() {}\n");
+		fakeServer({ codeActionProvider: true });
+		useServers({ "fake-lsp": FAKE_TS });
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 1,
+			symbol: "test_real",
+		});
+		expect(textResult(result)).toContain(
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		);
+		expect(result.isError).toBe(true);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
@@ -1334,6 +1388,15 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+
+		const missing = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "references",
+			file: filePath,
+			line,
+			symbol: "absent",
+		});
+		expect(textResult(missing)).toContain('Symbol "absent" not found');
+		expect(missing.isError).toBe(true);
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1793,6 +1856,85 @@ describe("lsp regressions", () => {
 		expect(await fresh()).toEqual([]);
 	});
 
+	it.each(["edit", "write"])("%s preserves CRLF Rust source when formatter sync fails", async tool => {
+		const target = path.join(cwd, "main.rs");
+		const original = "pub fn base() -> u32 {\n    1\n}\n";
+		const proposed = "pub fn revised() -> u32 {\n    let x = 1;\n    x + 1\n}\n";
+		const originalOnDisk = original.replaceAll("\n", "\r\n");
+		await Bun.write(target, originalOnDisk);
+
+		const server = fakeServer(
+			{ documentFormattingProvider: true },
+			(message, srv) => {
+				if (message.method === "textDocument/formatting") {
+					// The rejected didChange leaves the server formatting its three-line didOpen text.
+					srv.reply(message, [
+						{
+							range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } },
+							newText: originalOnDisk,
+						},
+					] satisfies TextEdit[]);
+				}
+			},
+			{ rejectWriteMethod: "textDocument/didChange" },
+		);
+		const config = { ...FAKE_TS, fileTypes: [".rs"] };
+		useServers({ "fake-lsp": config });
+		await lspClient.ensureFileOpen(await startClient(config), target);
+		await server.waitFor("textDocument/didOpen");
+
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"lsp.formatOnWrite": true,
+				"lsp.diagnosticsOnEdit": false,
+				"lsp.diagnosticsOnWrite": false,
+			}),
+		};
+		const result =
+			tool === "edit"
+				? await new EditTool(session, "replace").execute(tool, {
+						path: "main.rs",
+						old_string: original.trimEnd(),
+						new_string: proposed.trimEnd(),
+					})
+				: await new WriteTool(session).execute(tool, { path: "main.rs", content: proposed });
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(target).text()).toBe(proposed.replaceAll("\n", "\r\n"));
+		expect(result.details?.diagnostics?.formatter).toBe(FileFormatResult.FAILED);
+	});
+
+	it.each([
+		{ name: "accepts a reply for the synced document", superseded: false },
+		{ name: "rejects a reply after the document is superseded", superseded: true },
+	])("format-on-write $name", async ({ superseded }) => {
+		const target = path.join(cwd, "main.ts");
+		const proposed = "const value=1;\n";
+		const formatted = "const value = 1;\n";
+		await Bun.write(target, "const original = 0;\n");
+
+		const server = fakeServer({ documentFormattingProvider: true });
+		useServers({ "fake-lsp": FAKE_TS });
+		const client = await startClient();
+		await lspClient.ensureFileOpen(client, target);
+
+		const write = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false });
+		const writing = write(target, proposed);
+		const request = await server.waitFor("textDocument/formatting");
+		if (superseded) await lspClient.syncContent(client, target, "const concurrent = 42;\n");
+		server.reply(request, [
+			{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: formatted },
+		] satisfies TextEdit[]);
+
+		const result = await writing;
+		expect(await Bun.file(target).text()).toBe(superseded ? proposed : formatted);
+		expect(result.diagnostics?.formatter).toBe(superseded ? FileFormatResult.FAILED : FileFormatResult.FORMATTED);
+	});
+
 	it("reloads TypeScript projects after create before opening the new module (#12924, #12925)", async () => {
 		// tsserver pins a failed import resolution when the new module is opened before its filesystem watcher
 		// observes the create. The write path must await reloadProjects, not rely on watcher latency.
@@ -1901,7 +2043,24 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
-	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
+	it("reports failure only when no server handles any file to diagnose", async () => {
+		await initTheme();
+		await Bun.write(path.join(cwd, "first.ts"), "export {};\n");
+		useServers({
+			lint: { ...FAKE_TS, createClient: () => ({ format: async (_file, text) => text, lint: async () => [] }) },
+		});
+		const lsp = new LspTool(makeLspSession(cwd));
+
+		const unhandled = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled" });
+		expect(textResult(unhandled)).toContain("No language server handles .unhandled files");
+		expect(unhandled.isError).toBe(true);
+
+		const mixed = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled;first.ts" });
+		expect(textResult(mixed)).toContain("first.ts: no issues");
+		expect(mixed.isError).not.toBe(true);
+	});
+
+	it("reports failure when every server fails to diagnose (#8377), reload or list capabilities", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1912,8 +2071,17 @@ describe("lsp regressions", () => {
 
 		// A total server failure must not masquerade as a clean file.
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
+
+		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+		expect(textResult(reload)).toContain("Failed to reload broken");
+		expect(reload.isError).toBe(true);
+
+		const capabilities = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "capabilities" });
+		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
+		expect(capabilities.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -1962,6 +2130,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details).toMatchObject({ success: true, serverName: "healthy" });
+		expect(result.isError).not.toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("TargetSymbol");
 		expect(output).toContain("Server failures:");
@@ -3342,6 +3511,16 @@ describe("lsp regressions", () => {
 		expect(first).toContain("Fix fix-5");
 		expect(first).not.toContain("stale-40");
 
+		const unmatched = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 5,
+			query: "Remove unused import",
+			apply: true,
+		});
+		expect(textResult(unmatched)).toContain('No code action matches "Remove unused import"');
+		expect(unmatched.isError).toBe(true);
+
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
 		expect(applied).toContain('Applied "Fix fix-5"');
 		expect((await Bun.file(filePath).text()).split("\n")[4]).toBe("const good5 = 1;");
@@ -3983,6 +4162,18 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("workspace reload succeeds when it only stops a server the config no longer has", async () => {
+		const server = fakeServer();
+		await startClient();
+		useServers({});
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+
+		expect(server.messages("shutdown")).toHaveLength(1);
+		expect(textResult(result)).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
+		expect(result.isError).not.toBe(true);
 	});
 
 	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {

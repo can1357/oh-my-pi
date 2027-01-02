@@ -135,6 +135,24 @@ describe("task per-item blocking split", () => {
 		expect(manager.getAllJobs()).toHaveLength(0);
 	});
 
+	it("reports a tool error when the job limit prevents every task from starting", async () => {
+		mockDiscovery(agents);
+		const run = vi.spyOn(executorModule, "runSubprocess");
+		const manager = createManager(1);
+		const filler = Promise.withResolvers<string>();
+		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
+		const tool = await createTool(manager);
+		const result = await tool.execute("full", {
+			context: "ctx",
+			tasks: [{ name: "Worker", agent: "task", task: "Build." }],
+		});
+		filler.resolve("done");
+
+		expect(result.isError).toBe(true);
+		expect(taskText(result)).toContain("Background job limit");
+		expect(run).not.toHaveBeenCalled();
+	});
+
 	it("returns inline results and reports the failure when async scheduling fails", async () => {
 		mockDiscovery(agents);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options =>
@@ -152,6 +170,7 @@ describe("task per-item blocking split", () => {
 		filler.resolve("done");
 
 		const text = taskText(result);
+		expect(result.isError).not.toBe(true);
 		expect(text).toContain('id="ScoutThree"');
 		expect(text).toContain("Failed to schedule 1 spawn");
 		expect(text).toContain("WorkerThree");

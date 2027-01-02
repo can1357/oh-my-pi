@@ -113,6 +113,12 @@ provider "snowflake" {
 	// accept xhigh and max; Opus 4.6 and Sonnet 4.6 reject xhigh.
 	// Cortex compatibility chart: ephemeral 5-minute caching and Bedrock-compatible betas only.
 	class "anthropic" {
+		// "Images are limited to 20 per conversation with a 20 MiB max request size."
+		// https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#image-input
+		catalog-endpoint-budgets #true
+		image-count-budget 20
+		inline-image-byte-budget 20971520
+		request-body-byte-limit 20971520
 		supports-eager-tool-input-streaming #false
 		supports-long-cache-retention #false
 	}

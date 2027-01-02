@@ -231,10 +231,14 @@ export class LocalBlobBackend implements BlobBackend {
 			}
 			const bytes = getBytes();
 			if (bytes.byteLength === 0) return null;
+			const extension = EXT_BY_MIME[mimeType] ?? "bin";
+			// Named by content key: destinations that store under the given name
+			// would otherwise overwrite one blob with the next.
 			const publication = await this.#upload(key, {
 				bytes,
 				mimeType,
-				extension: EXT_BY_MIME[mimeType] ?? "bin",
+				extension,
+				filename: `${key}.${extension}`,
 			});
 			if (publication) this.#store.recordPublication(key, mimeType, publication);
 			return publication;

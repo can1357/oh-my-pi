@@ -1,5 +1,5 @@
 // Helpers shared by the vocabulary pack scripts (pack-openai, pack-jev, pack-deepseek, pack-glm, pack-kimi, pack-qwen,
-// pack-hf): the UTOK1 blob writer and the Hugging Face byte-level alphabet decoder.
+// pack-hf, pack-gemma4): the UTOK1 blob writer, its varints and the Hugging Face byte-level alphabet decoder.
 //
 // Layout: magic "UTOK1\n", u32le entry count, then per rank varint(len) + raw bytes;
 // a zero-length entry is an unused slot the engine's parser skips.
@@ -35,7 +35,8 @@ export function byteLevelBytes(key: string): Uint8Array | undefined {
 	return Uint8Array.from(out);
 }
 
-function varint(n: number): number[] {
+/** LEB128 bytes of a non-negative 32-bit integer. */
+export function varint(n: number): number[] {
 	const out: number[] = [];
 	while (n >= 0x80) {
 		out.push((n & 0x7f) | 0x80);
