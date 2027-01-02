@@ -5,7 +5,14 @@
 ### Added
 
 - Exported `isCompressedArchiveFormat`, `isSingleStreamMember`, `SINGLE_STREAM_EXTENSION_ALTERNATION`, and `ArchiveReader.singleStreamMemberPath` from `@oh-my-pi/pi-utils/ar` ([#24360](https://github.com/can1357/oh-my-pi/pull/24360) by [@eggpeat](https://github.com/eggpeat))
-- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
+### Breaking Changes
+
+- `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
+
+### Fixed
+
+- Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.9.1] - 2026-12-30
 

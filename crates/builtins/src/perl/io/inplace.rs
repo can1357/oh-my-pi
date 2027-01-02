@@ -9,6 +9,7 @@ use super::{Handle, Io, Layers, OpenMode, bad_fd, input_path};
 struct Pending {
 	fs: BlockingFs,
 	path: PathBuf,
+	backup: Option<(PathBuf, omp_vfs::Permissions)>,
 	output: Io,
 	bytes: Rc<RefCell<Vec<u8>>>,
 }
@@ -29,8 +30,8 @@ impl InPlace {
 	}
 
 	/// Publish the previous edit, then open the next ARGV file (already resolved
-	/// through the interpreter's cwd) and write any backup before selecting its
-	/// output. On failure the new source is not edited.
+	/// through the interpreter's cwd) and its output. On failure the new source
+	/// is not edited.
 	/// Keep its original spelling for the full-path `*` extension substitution.
 	/// `reuse` is ARGVOUT's current IO slot: when it is not open, the output is opened into that
 	/// same object (perl reopens the glob's IO), so a selection or localized `*ARGVOUT` keeps tracking it.
@@ -51,12 +52,11 @@ impl InPlace {
 			return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
 		}
 		let input = Handle::from_file(host.fs().open(&resolved)?, OpenMode::READ, input_layers);
-		if let Some(backup) = backup_name(spelling, &self.extension) {
-			let backup = host.resolve(absolute_path(cwd, &input_path(&backup)?));
-			let same_file = host.fs().symlink_metadata(&backup).is_ok_and(|other| meta.same_file(&other));
-			if resolved != backup && !same_file {
-				backup_file(host.fs(), &resolved, &backup, meta.permissions())?;
-			}
+		let mut backup = None;
+		if let Some(name) = backup_name(spelling, &self.extension) {
+			let path = host.resolve(absolute_path(cwd, &input_path(&name)?));
+			let same_file = host.fs().symlink_metadata(&path).is_ok_and(|other| meta.same_file(&other));
+			if resolved != path && !same_file { backup = Some((path, meta.permissions())); }
 		}
 		let bytes = Rc::new(RefCell::new(Vec::new()));
 		let handle = Handle::in_place(output_layers, Rc::clone(&bytes));
@@ -67,12 +67,12 @@ impl InPlace {
 			},
 			_ => Rc::new(RefCell::new(handle)),
 		};
-		self.pending = Some(Pending { fs: host.fs().clone(), path: resolved, output: Rc::clone(&output), bytes });
+		self.pending = Some(Pending { fs: host.fs().clone(), path: resolved, backup, output: Rc::clone(&output), bytes });
 		Ok((input, output))
 	}
 
-	/// Close ARGVOUT and atomically publish its bytes at the original name.
-	/// On an error, the original stays intact.
+	/// Close ARGVOUT, back up the original and atomically publish the bytes at
+	/// its name. On an error, the original stays intact.
 	pub fn finish(&mut self) -> io::Result<()> {
 		if let Some(pending) = self.pending.take() {
 			let mut output = pending.output.try_borrow_mut().map_err(|_| bad_fd())?;
@@ -81,6 +81,9 @@ impl InPlace {
 			}
 			drop(output);
 			let bytes = pending.bytes.try_borrow().map_err(|_| bad_fd())?;
+			if let Some((backup, permissions)) = pending.backup {
+				backup_file(&pending.fs, &pending.path, &backup, permissions)?;
+			}
 			atomic_write::replace(&pending.fs, &pending.path, &bytes, "perl")?;
 		}
 		Ok(())
