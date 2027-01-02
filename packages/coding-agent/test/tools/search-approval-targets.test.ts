@@ -137,6 +137,17 @@ describe("search tool approval cache targets", () => {
 		expect(glob.approvalCacheTargets?.({ path: "local://notes" })).toEqual(["local://notes"]);
 	});
 
+	it("does not share a read grant between files that differ only by a Unicode space", async () => {
+		const read = new ReadTool(createToolSession(cwd));
+		const ascii = "secret file.txt";
+		const unicode = "secret\u202ffile.txt";
+		await Bun.write(path.join(cwd, ascii), "public");
+		await Bun.write(path.join(cwd, unicode), "private");
+		const grants = readTierGrants(read.approvalCacheTargets({ path: ascii }));
+		expect(cached(read, { path: ascii }, grants)).toBe("allow");
+		expect(cached(read, { path: unicode }, grants)).toBe("prompt");
+	});
+
 	it("gates a private host written as an absolute name like its relative form", () => {
 		const read = new ReadTool(createToolSession(cwd));
 

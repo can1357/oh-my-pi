@@ -3861,10 +3861,11 @@ export class InputController {
 		return this.clipboard.isTerminalLocal?.() ?? true;
 	}
 
-	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
-		if (!this.#clipboardIsTerminalLocal()) return false;
+	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard?: ClipboardReads): Promise<boolean> {
+		// Only explicit pastes supply the source clipboard. macOS drops use a separate pasteboard.
+		if ((!clipboard && process.platform === "darwin") || !this.#clipboardIsTerminalLocal()) return false;
 		try {
-			const image = await clipboard.readImage();
+			const image = await (clipboard ?? this.clipboard).readImage();
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
@@ -3880,11 +3881,7 @@ export class InputController {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
 	}
 
-	async #pasteImagePaths(
-		paths: readonly string[],
-		sink: ImagePasteSink,
-		clipboard: ClipboardReads = this.clipboard,
-	): Promise<void> {
+	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink, clipboard?: ClipboardReads): Promise<void> {
 		// The fallback for one path (a clipboard image or literal text) must land before the next path.
 		for (const [index, path] of paths.entries()) {
 			if (sink.signal?.aborted) {
@@ -3896,12 +3893,8 @@ export class InputController {
 		}
 	}
 
-	/** `clipboard`: where an unreadable path falls back to the copied image ({@link #snapshotClipboard}). */
-	async #pasteImagePath(
-		path: string,
-		sink: ImagePasteSink,
-		clipboard: ClipboardReads = this.clipboard,
-	): Promise<void> {
+	/** `clipboard` is present only for paths from an explicit clipboard paste. */
+	async #pasteImagePath(path: string, sink: ImagePasteSink, clipboard?: ClipboardReads): Promise<void> {
 		try {
 			if (isAudioPath(path)) {
 				if (sink.attachAudio) {

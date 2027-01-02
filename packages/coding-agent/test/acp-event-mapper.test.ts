@@ -684,6 +684,16 @@ describe("ACP event mapper", () => {
 			expect(update).toMatchObject({ title: "read: file.ts", locations: [{ path: path.join(dir, "file.ts") }] });
 		});
 
+		it("keeps the Unicode-space read location at start and completion despite an ASCII sibling", async () => {
+			const name = "report\u202fpm.txt";
+			const file = path.join(dir, name);
+			await Bun.write(file, "selected");
+			await Bun.write(path.join(dir, "report pm.txt"), "other");
+			const result = { content: [{ type: "text", text: "selected" }], details: { resolvedPath: file } };
+			expect(one(start("read", { path: `${name}:1` }), { cwd: dir }).locations).toEqual([{ path: file }]);
+			expect(one(end("read", result), { cwd: dir }).locations).toEqual([{ path: file }]);
+		});
+
 		it("publishes the resolved file location when a read completes", () => {
 			const file = path.join(dir, "file.ts");
 			const result = { content: [{ type: "text", text: "data" }], details: { resolvedPath: file } };

@@ -16,7 +16,7 @@ import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
-import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
+import { resolveReadPathSync, resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
@@ -716,8 +716,8 @@ const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 function existingFileLocationPath(raw: string | undefined, cwd?: string): string | undefined {
 	if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
-	const resolved = toAcpLocationPath(raw, cwd);
 	try {
+		const resolved = cwd ? resolveReadPathSync(raw, cwd) : raw;
 		return fs.statSync(resolved).isFile() ? resolved : undefined;
 	} catch {
 		return undefined;
@@ -732,13 +732,8 @@ function existingFileLocationPath(raw: string | undefined, cwd?: string): string
  * internal resources, so only a path that resolves to a regular file is safe
  * to publish. Literal selector-shaped filenames retain read-tool precedence.
  */
-function readLocationBasePath(
-	raw: string | undefined,
-	cwd: string | undefined,
-	toolName: string | undefined,
-): string | undefined {
-	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
+function readLocationBasePath(raw: string | undefined, cwd?: string): string | undefined {
+	if (!raw || !cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
 
 	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
 	return existingFileLocationPath(candidate, cwd);
@@ -747,15 +742,15 @@ function readLocationBasePath(
 function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
-	const pushPath = (raw: string | undefined) => {
+	const pushPath = (raw: string | undefined, tool?: string) => {
 		if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return;
-		const path = toAcpLocationPath(raw, cwd);
-		if (seen.has(path)) return;
+		const path = tool === "read" ? readLocationBasePath(raw, cwd) : toAcpLocationPath(raw, cwd);
+		if (!path || seen.has(path)) return;
 		seen.add(path);
 		locations.push({ path });
 	};
 
-	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName));
+	pushPath(extractStringProperty<PathContainer>(args, "path"), toolName);
 	pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
 	pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
 
@@ -772,10 +767,7 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	if (typeof detailsLine === "number" && detailsLine > 0) {
 		for (const location of direct) location.line = detailsLine;
 	}
-	const resolvedFile = existingFileLocationPath(
-		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
-		cwd,
-	);
+	const resolvedFile = existingFileLocationPath(extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"));
 	if (resolvedFile && !direct.some(location => location.path === resolvedFile)) {
 		direct.push({ path: resolvedFile });
 	}

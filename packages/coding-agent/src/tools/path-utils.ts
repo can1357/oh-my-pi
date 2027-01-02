@@ -44,7 +44,7 @@ function normalizeUnicodeSpaces(str: string): string {
 }
 
 function tryMacOSScreenshotPath(filePath: string): string {
-	return filePath.replace(/ (AM|PM)\./g, `${NARROW_NO_BREAK_SPACE}$1.`);
+	return filePath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`);
 }
 
 function tryNFDVariant(filePath: string): string {
@@ -116,6 +116,10 @@ function stripFileUrl(filePath: string): string {
 export { expandTilde };
 
 export function expandPath(filePath: string): string {
+	return expandFilePath(filePath, true);
+}
+
+function expandFilePath(filePath: string, collapseSpaces: boolean): string {
 	// Untyped callers (browser helpers fed from eval code) can pass any value; name the contract
 	// instead of failing on `filePath.startsWith is not a function`.
 	if (typeof filePath !== "string") {
@@ -130,8 +134,9 @@ export function expandPath(filePath: string): string {
 	// lookahead admits POSIX (`/`, `~`, `./`, `../`) and Windows (`\`, `.\`,
 	// `..\`, drive-letter `C:`) path shapes.
 	const deColoned = /^:(?=[/\\~]|\.\.?[/\\]|[A-Za-z]:)/.test(filePath) ? filePath.slice(1) : filePath;
+	const raw = normalizeAtPrefix(deColoned);
 	const normalized = stripWindowsExtendedLengthPathPrefix(
-		stripFileUrl(normalizeUnicodeSpaces(normalizeAtPrefix(deColoned))),
+		stripFileUrl(collapseSpaces ? normalizeUnicodeSpaces(raw) : raw),
 	);
 	return expandTilde(normalized);
 }
@@ -337,7 +342,7 @@ export function isInternalUrlPath(filePath: string): boolean {
  * not a tool input: use {@link resolveShellDirectory}.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolveDirectory(filePath, cwd, true);
+	return resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: true });
 }
 
 /**
@@ -347,11 +352,15 @@ export function resolveToCwd(filePath: string, cwd: string): string {
  * is the filesystem root. Explicit tool path inputs keep the workspace alias.
  */
 export function resolveShellDirectory(filePath: string, cwd: string): string {
-	return resolveDirectory(filePath, cwd, false);
+	return resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: false });
 }
 
-function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boolean): string {
-	const expanded = normalizeWindowsDriveAliasPath(expandPath(filePath));
+function resolveDirectory(
+	filePath: string,
+	cwd: string,
+	{ aliasWorkspaceRoot, collapseSpaces = true }: { aliasWorkspaceRoot: boolean; collapseSpaces?: boolean },
+): string {
+	const expanded = normalizeWindowsDriveAliasPath(expandFilePath(filePath, collapseSpaces));
 	assertNotInternalUrl(expanded, filePath);
 	if (aliasWorkspaceRoot && /^\/+$/.test(expanded)) return cwd;
 	if (path.isAbsolute(expanded)) return expanded;
@@ -1311,14 +1320,23 @@ export async function partitionExistingPaths(
 }
 
 /**
- * Paths {@link resolveReadPath} tries, in order: the cwd-resolved path and its
- * shell-unescaped form, then each one's macOS filename variants (AM/PM narrow
- * no-break space, NFD, curly quote, NFD + curly quote).
+ * Paths {@link resolveReadPath} tries, in order: the literal path (preserving
+ * Unicode spaces), the space-normalized path and its shell-unescaped form, then
+ * each one's macOS filename variants (AM/PM narrow no-break space, NFD, curly
+ * quote, NFD + curly quote).
  *
  * The variants apply on every platform: a file copied from macOS keeps its
  * NFD/curly bytes wherever it lands.
  */
-function* readPathCandidates(resolved: string): Generator<string> {
+function* readPathCandidates(resolved: string, filePath: string, cwd: string): Generator<string> {
+	if (filePath.search(UNICODE_SPACES) !== -1) {
+		const literal = resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: true, collapseSpaces: false });
+		if (literal !== resolved) {
+			yield literal;
+			const literalUnescaped = tryShellEscapedPath(literal);
+			if (literalUnescaped !== literal && literalUnescaped !== resolved) yield literalUnescaped;
+		}
+	}
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
 	yield* baseCandidates;
@@ -1345,16 +1363,16 @@ function* readPathCandidates(resolved: string): Generator<string> {
  */
 export async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
 	const resolved = resolveToCwd(filePath, cwd);
-	for (const candidate of readPathCandidates(resolved)) {
+	for (const candidate of readPathCandidates(resolved, filePath, cwd)) {
 		if (await fileExists(candidate)) return candidate;
 	}
 	return resolved;
 }
 
-/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
-function resolveReadPathSync(filePath: string, cwd: string): string {
+/** Synchronous read resolution for approval and ACP callbacks. Each filesystem probe blocks the event loop. */
+export function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
-	for (const candidate of readPathCandidates(resolved)) {
+	for (const candidate of readPathCandidates(resolved, filePath, cwd)) {
 		if (fileExistsSync(candidate)) return candidate;
 	}
 	return resolved;
