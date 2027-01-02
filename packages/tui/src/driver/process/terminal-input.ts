@@ -10,7 +10,13 @@
  * are swallowed all the same.
  */
 import * as os from "node:os";
-import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
+import {
+	enableConsoleVtInput,
+	MacAppearanceObserver,
+	MacOSAppearance,
+	restoreConsoleInputMode,
+	startConsoleInputReader,
+} from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
@@ -103,8 +109,30 @@ export interface ProcessInputOptions {
 	readonly consoleMode?: ConsoleMode;
 	/** Reads Windows Terminal's displayed cell aspect from its settings (genuine local WT only). */
 	readonly windowsTerminalCell?: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
+	/** Starts the macOS appearance fallback watcher (terminals without Mode 2031). Default: `@oh-my-pi/pi-natives`. */
+	readonly macAppearance?: MacAppearanceWatcherFactory;
 	readonly decoder?: Omit<InputDecoderOptions, "clock" | "backspaceIsCtrl">;
 }
+
+/** Handle for a running macOS system appearance watcher. */
+export interface MacAppearanceWatcher {
+	stop(): void;
+}
+
+/**
+ * Starts reporting the macOS system appearance: once with the current value,
+ * then on every change. Injectable so tests can drive appearance events.
+ */
+export type MacAppearanceWatcherFactory = (report: (appearance: "dark" | "light") => void) => MacAppearanceWatcher;
+
+const watchMacAppearance: MacAppearanceWatcherFactory = report =>
+	MacAppearanceObserver.start((error, appearance) => {
+		if (error) {
+			logger.debug("macOS appearance observer failed", { error: error.message });
+			return;
+		}
+		report(appearance === MacOSAppearance.Dark ? "dark" : "light");
+	});
 
 /** Turns on VT input on a native Windows console; returns the previous mode to restore. */
 export interface ConsoleMode {
@@ -194,6 +222,12 @@ const ALTERNATE_SCROLL_ON = "\x1b[?1007h";
 const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
+/**
+ * Bounded re-queries after the macOS appearance notification: it reaches the
+ * observer and Terminal.app's profile switch at the same moment, so the first
+ * OSC 11 reply can still describe the old background.
+ */
+const MACOS_APPEARANCE_REPROBE_DELAYS_MS = [25, 50, 100, 250, 500, 1000] as const;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
 const WINDOWS_APPEARANCE_POLL_MS = 30_000;
 const CPR_TIMEOUT_MS = 500;
@@ -250,6 +284,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
 	readonly #windowsTerminal: boolean;
 	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
+	readonly #macAppearanceWatcher: MacAppearanceWatcherFactory;
 	#baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
@@ -285,6 +320,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#titlePushed = false;
 	/** Re-assert bracketed paste before input and output: some hosts reset it (iTerm2's state toggle, tmux panes). */
 	#rearmPaste = false;
+	/** At most one input-side rearm per read, and only before a paste is open. */
+	#rearmPasteOnInput = false;
 	/** Glyph Protocol handshake step awaiting a reply. */
 	#glyphPhase: "idle" | "support" | "confirm" = "idle";
 	/** tmux pane APC titles were turned off for TSP (restored on stop). */
@@ -293,6 +330,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
+	/** The size the native console reader last reported; libuv never sees those resizes, so stdout keeps its startup size. */
+	#consoleSize: { columns: number; rows: number } | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -303,6 +342,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	#schemeDebounce: (() => void) | null = null;
 	/** Last CSI ?997 report from a multiplexer that owns the color scheme; it outranks OSC 11 luminance. */
 	#reportedDark: boolean | null = null;
+	/** Native appearance watcher for macOS terminals without Mode 2031 notifications (Terminal.app). */
+	#macAppearance: MacAppearanceWatcher | undefined;
+	#macAppearanceReprobes: Array<() => void> = [];
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
@@ -369,6 +411,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
+		this.#macAppearanceWatcher = options.macAppearance ?? watchMacAppearance;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
 		// A grid-owning multiplexer inside the Herdr terminal (one known only by TERM
@@ -449,7 +492,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader =
 				this.#consoleMode.read?.(
 					this.#onData,
-					(columns, rows) => this.#resize({ columns, rows }),
+					(columns, rows) => {
+						this.#consoleSize = { columns, rows };
+						this.#resize(this.#consoleSize);
+					},
 					() => this.#disconnected("stdin failed"),
 				) ?? null;
 		}
@@ -544,6 +590,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#quiesce(): void {
 		this.#started = false;
+		this.#stopMacAppearanceFallback();
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
 		this.#schemeDebounce = null;
@@ -595,6 +642,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
+			this.#consoleSize = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -831,9 +879,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
+		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
+		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
 
@@ -847,8 +894,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size, keeping the current dimension where stdout reports none. */
+	/** The pty size: the native console reader's last report, else stdout's, keeping the current dimension where stdout reports none. */
 	#ptySize(): { columns: number; rows: number } {
+		if (this.#consoleSize) return this.#consoleSize;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {
@@ -938,6 +986,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
+		if (
+			this.#rearmPasteOnInput &&
+			(event.type === "key" || event.type === "mouse" || (event.type === "focus" && event.focused))
+		) {
+			this.#rearmPasteOnInput = false;
+			this.#port.write("\x1b[?2004h");
+		}
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1072,6 +1128,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
+		if (this.#platform === "darwin" && !this.#colorSchemeReports) this.#startMacAppearanceFallback();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
 	}
 
@@ -1140,6 +1197,72 @@ export class ProcessTerminalInput implements TerminalInput {
 			void this.#queryBackground();
 			this.#pollAppearance();
 		});
+	}
+
+	/**
+	 * macOS terminals without Mode 2031 notifications (Terminal.app) cannot
+	 * tell us the system appearance changed. Watch the native notification and
+	 * re-query the background (OSC 11), with a bounded retry burst: the
+	 * notification and Terminal.app's profile switch arrive together, so the
+	 * first reply can still describe the old background.
+	 */
+	#startMacAppearanceFallback(): void {
+		if (this.#macAppearance || this.#platform !== "darwin" || this.#colorSchemeReports) return;
+		let active = true;
+		let initial = true;
+		try {
+			const observer = this.#macAppearanceWatcher(() => {
+				if (!active || !this.#started) return;
+				if (initial) {
+					initial = false;
+					return;
+				}
+				this.#reprobeMacAppearance();
+			});
+			this.#macAppearance = {
+				stop: () => {
+					active = false;
+					observer.stop();
+				},
+			};
+		} catch (error) {
+			logger.debug("macOS appearance watcher unavailable", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#stopMacAppearanceFallback(): void {
+		this.#cancelMacAppearanceReprobes();
+		const observer = this.#macAppearance;
+		this.#macAppearance = undefined;
+		if (!observer) return;
+		try {
+			observer.stop();
+		} catch (error) {
+			logger.debug("macOS appearance watcher stop failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#cancelMacAppearanceReprobes(): void {
+		for (const cancel of this.#macAppearanceReprobes) cancel();
+		this.#macAppearanceReprobes = [];
+	}
+
+	#reprobeMacAppearance(): void {
+		this.#cancelMacAppearanceReprobes();
+		if (!this.#started) return;
+		this.refreshAppearance();
+		for (const delay of MACOS_APPEARANCE_REPROBE_DELAYS_MS) {
+			const cancel = this.#schedule(delay, () => {
+				const index = this.#macAppearanceReprobes.indexOf(cancel);
+				if (index >= 0) this.#macAppearanceReprobes.splice(index, 1);
+				if (this.#started) this.refreshAppearance();
+			});
+			this.#macAppearanceReprobes.push(cancel);
+		}
 	}
 
 	#queryBackground(): Promise<void> {
@@ -1348,6 +1471,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			case 2031:
 				if (on && !this.#colorSchemeReports) {
 					this.#colorSchemeReports = true;
+					this.#stopMacAppearanceFallback();
 					this.#port.write("\x1b[?2031h");
 				}
 				return;

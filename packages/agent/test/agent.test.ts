@@ -323,6 +323,52 @@ describe("Agent", () => {
 		]);
 	});
 
+	it("continue() re-executes unpaired tool calls behind trailing excludeFromContext rows before queued input", async () => {
+		const executed: string[] = [];
+		const { agent, mock } = mockAgent([{ content: ["done after replay"] }], {
+			tools: [valueTool("probe", value => executed.push(value))],
+			messages: [
+				createUserMessage("run the probe"),
+				createAssistantMessage([toolCall("call_1", "probe", { value: "again" })], "toolUse"),
+				{
+					role: "custom",
+					customType: "plugin-stats",
+					content: "[stats]",
+					display: true,
+					excludeFromContext: true,
+					timestamp: 1,
+				},
+			],
+		});
+		agent.steer(createUserMessage("after tool"));
+		const events = record(agent);
+
+		await agent.continue();
+
+		const agentStart = events.find(
+			(event): event is Extract<AgentEvent, { type: "agent_start" }> => event.type === "agent_start",
+		);
+		expect(agentStart?.resumedToolCallIds).toEqual(["call_1"]);
+		expect(executed).toEqual(["again"]);
+		expect(mock.calls.length).toBe(1);
+		expect(mock.calls[0]?.context.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"user",
+		]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("[stats]");
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(agent.state.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"custom",
+			"toolResult",
+			"user",
+			"assistant",
+		]);
+	});
+
 	it("removes duplicate queued-message hooks independently", async () => {
 		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
 		const agent = readyAgent({ streamFn: mock.stream });

@@ -311,6 +311,14 @@ function buildNativeOptionalDependencies(version: string): JsonObject {
 	return optionalDependencies;
 }
 
+/** The leaf versions the native core's published manifest pins. */
+function nativeLeafSpecs(manifest: PackageManifest): PackageSpec[] {
+	const specs: PackageSpec[] = [];
+	const leaves = manifest.optionalDependencies ?? {};
+	for (const name in leaves) specs.push({ name, version: String(leaves[name]) });
+	return specs;
+}
+
 /** Prepares the native core manifest and legal payloads for publication. */
 export async function prepareNativeCorePackage(pkgDir: string, write: boolean): Promise<PackageManifest> {
 	const manifestPath = path.join(pkgDir, "package.json");
@@ -321,10 +329,18 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 	manifest.files = [
 		"native/index.js",
 		"native/index.d.ts",
+		"native/browser.js",
+		"native/browser.d.ts",
+		"native/wasm.js",
+		"native/wasm.d.ts",
 		"native/clipboard.js",
 		"native/clipboard.d.ts",
+		"native/clipboard.browser.js",
+		"native/clipboard.browser.d.ts",
 		"native/desktop.js",
 		"native/desktop.d.ts",
+		"native/desktop.browser.js",
+		"native/desktop.browser.d.ts",
 		"native/desktop-adapter.js",
 		"native/desktop-adapter.d.ts",
 		"native/version-sentinel.js",
@@ -333,12 +349,20 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/loader-state.d.ts",
 		"native/file-poll.js",
 		"native/file-poll.d.ts",
+		"native/file-poll.browser.js",
+		"native/file-poll.browser.d.ts",
 		"native/path.js",
 		"native/path.d.ts",
+		"native/path.browser.js",
+		"native/path.browser.d.ts",
 		"native/sqlite-locks.js",
 		"native/sqlite-locks.d.ts",
+		"native/sqlite-locks.browser.js",
+		"native/sqlite-locks.browser.d.ts",
 		"native/vcs.js",
 		"native/vcs.d.ts",
+		"native/vcs.browser.js",
+		"native/vcs.browser.d.ts",
 		"native/embedded-addon.js",
 		"README.md",
 		"THIRD-PARTY-NOTICES.txt",
@@ -358,12 +382,10 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
  *
  * The tarball is handed to `npm publish` — not `bun publish` — because only the
  * npm CLI performs the OIDC trusted-publishing token exchange; `bun publish`
- * has no OIDC support (oven-sh/bun#22423). In CI with `id-token: write` granted
- * and `NODE_AUTH_TOKEN` set, npm tries OIDC per package and silently falls back
- * to the configured token when the package has no matching trusted publisher —
- * which also covers a package's first-ever publish. npm auto-enables provenance
- * only on the OIDC path, so we never pass `--provenance` (it would hard-fail the
- * token fallback).
+ * has no OIDC support (oven-sh/bun#22423). In CI that exchange is the only
+ * credential: a package without this repo's trusted publisher
+ * (scripts/setup-npm-trust.ts) fails to publish. npm enables provenance by
+ * itself on that path.
  */
 export interface PackedTarball {
 	name: string;
@@ -406,6 +428,12 @@ function createKeyedMutex(): KeyedMutex {
 	};
 }
 
+/** One package version on the registry. */
+export interface PackageSpec {
+	name: string;
+	version: string;
+}
+
 /** A prepared package whose manifest is final and whose tarball can be packed. */
 interface PublishTarget {
 	dir: string;
@@ -414,6 +442,65 @@ interface PublishTarget {
 	packLock?: string;
 	/** Workspace packages this one depends on; it publishes only after they did. */
 	dependsOn?: readonly string[];
+	/** Versions the registry must serve before this publishes (the native core's leaves). */
+	awaitServed?: readonly PackageSpec[];
+}
+
+/** The registry installers resolve releases from (setup-node's `registry-url`). */
+const NPM_REGISTRY = "https://registry.npmjs.org";
+
+/**
+ * How long the native core waits for its leaves. npm acknowledges a publish
+ * before the registry lists the version: v19.4.7's 137 MB darwin-arm64 leaf
+ * was listed ~25 minutes after its `npm publish` returned (issue #22042).
+ */
+const SERVED_TIMEOUT_MS = 60 * 60_000;
+const SERVED_POLL_MS = 30_000;
+
+/**
+ * Whether the registry serves `spec` to installers: the abbreviated packument
+ * `bun install`/`npm install` read lists the version, and its tarball
+ * downloads. Network failures count as not served yet.
+ */
+export async function isServedByRegistry(spec: PackageSpec, registry = NPM_REGISTRY): Promise<boolean> {
+	try {
+		const metadata = await fetch(`${registry}/${spec.name.replace("/", "%2F")}`, {
+			headers: { accept: "application/vnd.npm.install-v1+json" },
+		});
+		if (!metadata.ok) return false;
+		const body = (await metadata.json()) as { versions?: Record<string, { dist?: { tarball?: string } }> };
+		const tarball = body.versions?.[spec.version]?.dist?.tarball;
+		if (!tarball) return false;
+		return (await fetch(tarball, { method: "HEAD" })).ok;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Poll until the registry serves every spec, so a package never goes live
+ * before the versions its installs resolve.
+ *
+ * @throws when specs are still unserved after `timeoutMs`; the error lists them.
+ */
+export async function waitUntilServed(
+	specs: readonly PackageSpec[],
+	log: PublishLog,
+	{ registry = NPM_REGISTRY, timeoutMs = SERVED_TIMEOUT_MS, pollMs = SERVED_POLL_MS } = {},
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let pending = specs;
+	let reported = "";
+	while (true) {
+		const served = await Promise.all(pending.map(spec => isServedByRegistry(spec, registry)));
+		pending = pending.filter((_, index) => !served[index]);
+		if (pending.length === 0) return;
+		const names = pending.map(spec => `${spec.name}@${spec.version}`).join(", ");
+		if (Date.now() >= deadline) throw new Error(`registry does not serve ${names} yet`);
+		if (names !== reported) log(`Waiting for the registry to serve ${names}…`);
+		reported = names;
+		await Bun.sleep(pollMs);
+	}
 }
 
 /**
@@ -489,6 +576,7 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 					log(`Skipping ${packed.name} (version already published)`);
 					return;
 				}
+				if (target.awaitServed) await waitUntilServed(target.awaitServed, log);
 				log(`Publishing ${packed.name}…`);
 				const result = await $`${npm} publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
 				const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
@@ -679,7 +767,13 @@ async function publishWorkspacePackages(): Promise<string[]> {
 				continue;
 			}
 			prepared.push({
-				target: { dir: path.join(repoRoot, pkg.dir), name, version, packLock: pkg.packLock },
+				target: {
+					dir: path.join(repoRoot, pkg.dir),
+					name,
+					version,
+					packLock: pkg.packLock,
+					awaitServed: pkg.kind === "native" ? nativeLeafSpecs(manifest) : undefined,
+				},
 				prepack: typeof (manifest.scripts as JsonObject | undefined)?.prepack === "string",
 				manifest,
 			});

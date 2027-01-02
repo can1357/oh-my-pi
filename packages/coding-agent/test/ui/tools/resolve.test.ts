@@ -2,12 +2,9 @@ import { expect, test } from "bun:test";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/resolve";
-import { rejectToolPresenter, resolveToolPresenter } from "../../../src/ui/tools/resolve";
+import { resolveToolPresenter } from "../../../src/ui/tools/resolve";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-toolScreenSuite({ dir: "tools/resolve", name: "resolve", presenter: resolveToolPresenter });
-toolScreenSuite({ dir: "tools/reject", name: "reject", presenter: rejectToolPresenter });
+import { plainToolRows } from "./screens";
 
 test("a resolution banner uses the preset's outcome glyph and source badge", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));

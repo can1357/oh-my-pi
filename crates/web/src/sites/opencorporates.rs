@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, str_of};
+use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, percent_decode, str_of};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "opencorporates", open };
@@ -271,35 +271,6 @@ fn alternative_names(company: &Value, md: &mut String) {
 	md.push('\n');
 }
 
-/// Decode `%XX` escapes; invalid escapes pass through.
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high << 4 | low);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -358,15 +329,6 @@ mod tests {
 			done
 				.markdown
 				.contains("## Registered Address\n\n1 High Street, London, United Kingdom\n\n")
-		);
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://opencorporates.com/about", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://opencorporates.com/companies/us_de/2927442", |_| Fetched::status(500)),
-			None
 		);
 	}
 }

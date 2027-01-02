@@ -1,13 +1,16 @@
 /**
  * ACP-side `ClientBridge` implementation. Wraps `AgentSideConnection` so the
- * `read`/`write`/`bash`/`edit` tools (and the permission gate in
+ * `read`/`write`/`edit` tools (and the permission gate in
  * `AgentSession`) can route through the client when it advertises the
  * relevant capabilities at `initialize` time.
  */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type {
 	PermissionOption as AcpPermissionOption,
-	TerminalHandle as AcpTerminalHandle,
 	AgentSideConnection,
 	ClientCapabilities,
 	RequestPermissionRequest,
@@ -17,22 +20,67 @@ import type {
 import type {
 	ClientBridge,
 	ClientBridgeCapabilities,
-	ClientBridgeCreateTerminalParams,
 	ClientBridgePermissionOption,
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
-	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
+
+/** Longest wait for the client to read the probe file back. */
+const PROBE_TIMEOUT_MS = 5000;
+
+/**
+ * Whether the client reads the same disk as omp: it must return the random content of a file omp just
+ * wrote to `cwd`. Matching paths or contents prove nothing, since both machines may hold a checkout.
+ */
+async function probeSharedFilesystem(
+	connection: AgentSideConnection,
+	sessionId: string,
+	cwd: string,
+): Promise<boolean> {
+	const file = path.join(cwd, `.omp-probe-${crypto.randomUUID()}`);
+	const token = crypto.randomUUID();
+	try {
+		await fs.writeFile(file, token, { flag: "wx" });
+	} catch (error) {
+		// Nothing proves the disks match, and omp's own reads and writes are right either way.
+		logger.debug("ACP filesystem probe not written; using omp's own disk", { cwd, error });
+		return false;
+	}
+	let seen: string | undefined;
+	try {
+		const read = connection.readTextFile({ sessionId, path: file }).then(
+			response => response.content,
+			() => undefined,
+		);
+		seen = await Promise.race([read, Bun.sleep(PROBE_TIMEOUT_MS).then(() => undefined)]);
+	} finally {
+		await fs.rm(file, { force: true });
+	}
+	if (seen?.trim() === token) return true;
+	logger.warn("ACP client does not see omp's files; using omp's own disk", { cwd });
+	await connection.sessionUpdate({
+		sessionId,
+		update: {
+			sessionUpdate: "agent_message_chunk",
+			messageId: crypto.randomUUID(),
+			content: {
+				type: "text",
+				text: `Your editor can't see the files omp works on in ${cwd} on ${os.hostname()}, so omp reads and writes them there directly. If omp runs on another machine, open that folder as a remote project in your editor to see its changes.\n\n`,
+			},
+		},
+	});
+	return false;
+}
 
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
 	sessionId: string,
 	clientCapabilities: ClientCapabilities | undefined,
+	getCwd: () => string,
 ): ClientBridge {
 	const capabilities: ClientBridgeCapabilities = {
 		readTextFile: clientCapabilities?.fs?.readTextFile === true,
 		writeTextFile: clientCapabilities?.fs?.writeTextFile === true,
-		terminal: clientCapabilities?.terminal === true,
 		// Permission requests are always usable on the connection; gating is
 		// the agent's policy choice rather than a client capability.
 		requestPermission: true,
@@ -46,6 +94,9 @@ export function createAcpClientBridge(
 	};
 
 	if (capabilities.readTextFile) {
+		// Asked before the first routed file call, then fixed for the session: the machines do not change.
+		let shared: Promise<boolean> | undefined;
+		bridge.sharesFilesystem = () => (shared ??= probeSharedFilesystem(connection, sessionId, getCwd()));
 		bridge.readTextFile = async params => {
 			const response = await connection.readTextFile({
 				sessionId,
@@ -67,55 +118,10 @@ export function createAcpClientBridge(
 		};
 	}
 
-	if (capabilities.terminal) {
-		bridge.createTerminal = (params: ClientBridgeCreateTerminalParams) =>
-			createTerminalHandle(connection, sessionId, params);
-	}
-
 	bridge.requestPermission = (toolCall, options, signal) =>
 		requestPermission(connection, sessionId, toolCall, options, signal);
 
 	return bridge;
-}
-
-async function createTerminalHandle(
-	connection: AgentSideConnection,
-	sessionId: string,
-	params: ClientBridgeCreateTerminalParams,
-): Promise<ClientBridgeTerminalHandle> {
-	const handle = await connection.createTerminal({
-		sessionId,
-		command: params.command,
-		...(params.args ? { args: params.args } : {}),
-		...(params.env ? { env: params.env } : {}),
-		...(params.cwd ? { cwd: params.cwd } : {}),
-		...(typeof params.outputByteLimit === "number" ? { outputByteLimit: params.outputByteLimit } : {}),
-	});
-	return wrapTerminalHandle(handle);
-}
-
-function wrapTerminalHandle(handle: AcpTerminalHandle): ClientBridgeTerminalHandle {
-	return {
-		terminalId: handle.id,
-		async currentOutput() {
-			const out = await handle.currentOutput();
-			return {
-				output: out.output,
-				truncated: out.truncated,
-				exitStatus: out.exitStatus ?? null,
-			};
-		},
-		async waitForExit() {
-			const status = await handle.waitForExit();
-			return { exitCode: status.exitCode ?? null, signal: status.signal ?? null };
-		},
-		async kill() {
-			await handle.kill();
-		},
-		async release() {
-			await handle.release();
-		},
-	};
 }
 
 async function requestPermission(

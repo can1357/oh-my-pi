@@ -26,10 +26,10 @@ import { restoreEnvValue } from "./settings-test-state";
 
 export const RAW_SERVER_URL = `https://\${MCP_HOST}/mcp`;
 export const EXPANDED_SERVER_URL = "https://mcp.example.com/mcp";
-export const AUTH_ERROR = new Error(
+const AUTH_ERROR = new Error(
 	'HTTP 401: {"authorization_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token"}',
 );
-export const TOKEN_RESPONSE = { access_token: "fresh-access", refresh_token: "fresh-refresh", expires_in: 3600 };
+const TOKEN_RESPONSE = { access_token: "fresh-access", refresh_token: "fresh-refresh", expires_in: 3600 };
 export const TOKEN_URL = "https://auth.example.com/token";
 /** Authorization-server metadata endpoints on auth.example.com. */
 export const ENDPOINTS = { authorization_endpoint: "https://auth.example.com/authorize", token_endpoint: TOKEN_URL };

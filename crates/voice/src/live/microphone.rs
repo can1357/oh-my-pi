@@ -9,16 +9,16 @@
 
 use std::{
 	sync::{
-		Arc, Weak,
+		Arc,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
+	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
-use bytes::Bytes;
-use opus::{Application, Channels, Encoder};
+use etude::{Application, Channels, Encoder};
 
-use super::{LivePeerCore, LiveStatsShared, MAX_ENCODED_OPUS_BYTES};
+use super::{CLOSE_TASK_TIMEOUT, MAX_ENCODED_OPUS_BYTES};
 use crate::{
 	VoiceResult,
 	dump::{SampleSource, SampleTap, SampleWait},
@@ -28,7 +28,7 @@ use crate::{
 /// One Opus frame: 20 ms at the processing rate.
 const MIC_FRAME_SAMPLES: usize = PROCESSING_SAMPLE_RATE as usize / 50;
 /// Expected loss the encoder protects against with in-band FEC.
-const EXPECTED_PACKET_LOSS_PERCENT: i32 = 10;
+const EXPECTED_PACKET_LOSS_PERCENT: u8 = 10;
 /// Samples per level report: 50 ms.
 const LEVEL_SAMPLES: usize = PROCESSING_SAMPLE_RATE as usize / 20;
 /// A capture pause this long means the device stalled or changed.
@@ -108,10 +108,10 @@ impl MicPipeline {
 		dumps: MicDumps,
 	) -> VoiceResult<Self> {
 		let fail =
-			|error: opus::Error| format!("Failed to initialize the live Opus encoder: {error}");
+			|error: etude::Error| format!("Failed to initialize the live Opus encoder: {error}");
 		let mut encoder =
 			Encoder::new(PROCESSING_SAMPLE_RATE, Channels::Mono, Application::Voip).map_err(fail)?;
-		encoder.set_inband_fec(true).map_err(fail)?;
+		encoder.set_inband_fec(true);
 		encoder
 			.set_packet_loss_perc(EXPECTED_PACKET_LOSS_PERCENT)
 			.map_err(fail)?;
@@ -217,9 +217,24 @@ impl MicPipeline {
 	}
 }
 
+/// Where a [`MicWorker`] delivers; called on its thread, must not block.
+pub(super) trait MicSink: Send + 'static {
+	/// One encoded 20 ms packet.
+	fn packet(&self, packet: &[u8]);
+	/// Processed-microphone and speaker RMS over the last level window.
+	fn levels(&self, input: f64, output: f64);
+	/// Counters after each captured chunk.
+	fn stats(&self, stats: MicStats);
+	/// The pipeline broke; the thread ends.
+	fn failed(&self, error: String);
+	/// The capture device is gone, stopped by the call or lost; the thread
+	/// ends.
+	fn ended(&self);
+}
+
 /// The microphone thread: drains the speaker reference and the capture
-/// stream into a [`MicPipeline`] and forwards encoded packets.
-pub(super) struct MicWorker {
+/// stream into a [`MicPipeline`] and hands its output to a [`MicSink`].
+pub(super) struct MicWorker<S> {
 	pub(super) pipeline:        MicPipeline,
 	pub(super) capture:         SampleSource,
 	/// Overflow counter of the capture tap; growth means lost audio.
@@ -227,17 +242,42 @@ pub(super) struct MicWorker {
 	pub(super) reference:       SampleSource,
 	/// Echo path delay hint: speaker plus microphone device buffering.
 	pub(super) delay_ms:        i32,
-	pub(super) packets:         flume::Sender<Bytes>,
-	pub(super) core:            Weak<LivePeerCore>,
-	pub(super) stats:           Arc<LiveStatsShared>,
-	pub(super) stop:            Arc<AtomicBool>,
+	pub(super) sink:            S,
 }
 
-impl MicWorker {
-	pub(super) fn run(mut self) {
+/// A running [`MicWorker`].
+pub(super) struct MicThread {
+	stop:   Arc<AtomicBool>,
+	thread: JoinHandle<()>,
+}
+
+impl MicThread {
+	/// Ask the thread to stop and wait for it, at most
+	/// [`CLOSE_TASK_TIMEOUT`].
+	pub(super) async fn stop(self) {
+		self.stop.store(true, Ordering::Release);
+		let joined = tokio::task::spawn_blocking(move || {
+			let _ = self.thread.join();
+		});
+		let _ = tokio::time::timeout(CLOSE_TASK_TIMEOUT, joined).await;
+	}
+}
+
+impl<S: MicSink> MicWorker<S> {
+	pub(super) fn spawn(self) -> VoiceResult<MicThread> {
+		let stop = Arc::new(AtomicBool::new(false));
+		let stopped = Arc::clone(&stop);
+		std::thread::Builder::new()
+			.name("omp-live-mic".to_owned())
+			.spawn(move || self.run(&stopped))
+			.map(|thread| MicThread { stop, thread })
+			.map_err(|error| format!("Failed to start the live microphone thread: {error}"))
+	}
+
+	fn run(mut self, stop: &AtomicBool) {
 		let mut last_capture: Option<Instant> = None;
 		let mut seen_dropped = self.capture_dropped.load(Ordering::Relaxed);
-		while !self.stop.load(Ordering::Acquire) {
+		while !stop.load(Ordering::Acquire) {
 			let pipeline = &mut self.pipeline;
 			self.reference.drain(|samples| pipeline.render(samples));
 			let mut failure = None;
@@ -251,31 +291,23 @@ impl MicWorker {
 					pipeline.reset();
 				}
 				last_capture = Some(now);
-				let packets = &self.packets;
-				let core = &self.core;
+				let sink = &self.sink;
 				if let Err(error) = pipeline.capture(
 					samples,
 					self.delay_ms,
-					|packet| {
-						let _ = packets.send(Bytes::copy_from_slice(packet));
-					},
-					|input, output| {
-						if let Some(core) = core.upgrade() {
-							core.report_levels(input, output);
-						}
-					},
+					|packet| sink.packet(packet),
+					|input, output| sink.levels(input, output),
 				) {
 					failure = Some(error);
 				}
 			});
-			*self.stats.mic.lock() = self.pipeline.stats();
+			self.sink.stats(self.pipeline.stats());
 			if let Some(error) = failure {
-				if let Some(core) = self.core.upgrade() {
-					core.report_failure(error);
-				}
+				self.sink.failed(error);
 				return;
 			}
 			if received == Err(SampleWait::Closed) {
+				self.sink.ended();
 				return;
 			}
 		}
@@ -284,7 +316,7 @@ impl MicWorker {
 
 #[cfg(test)]
 mod tests {
-	use opus::Decoder;
+	use etude::Decoder;
 
 	use super::*;
 

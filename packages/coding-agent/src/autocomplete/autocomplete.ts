@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import { isOsJunkName } from "./os-junk";
 
 import {
@@ -132,7 +134,7 @@ export interface AutocompleteItem {
 	/** Native detail when it differs from {@link description} (static text, parent dir). */
 	nativeDetail?: string;
 	/** Live state drawn right-aligned natively ("demo/demo", "off"). */
-	state?: string;
+	state?: TspText;
 	/** Dim hint text shown inline after cursor when this item is selected */
 	hint?: string;
 	/**
@@ -168,6 +170,8 @@ export interface SlashCommand {
 	argumentHint?: string;
 	/** Whether the command consumes argument text after the command name. False means the full input stays normal prompt text once args are present. */
 	allowArgs?: boolean;
+	/** Set false when arguments are not file paths and must not fall back to file completion. */
+	allowFileArgs?: boolean;
 	/** The argument is one model selector, completed by the model mention palette instead of {@link getArgumentCompletions}. */
 	modelArgument?: boolean;
 	/** Dynamic display-only description for slash-command autocomplete. Must be synchronous and side-effect free. */
@@ -638,6 +642,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 				}
 			}
 		}
+
+		if (!this.#allowsFileArguments(lines, cursorLine, textBeforeCursor)) return null;
 
 		// Check for @ file reference (fuzzy search) - must be after a delimiter or at start
 		const atPrefix = extractAtFilePrefix(textBeforeCursor);
@@ -1120,7 +1126,6 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		}
 	}
 
-	// Force file completion (called on Tab key) - always returns suggestions
 	async getForceFileSuggestions(
 		lines: string[],
 		cursorLine: number,
@@ -1131,8 +1136,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
-		// Don't trigger if we're typing a slash command at the start of the line
-		if (isTypingSlashCommandName(textBeforeCursor)) return null;
+		if (!this.#canCompleteFilesOnTab(lines, cursorLine, textBeforeCursor)) return null;
 
 		// Force extract path prefix - this will always return something
 		const pathMatch = extractPathPrefix(textBeforeCursor, true);
@@ -1153,9 +1157,21 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
+		return this.#canCompleteFilesOnTab(lines, cursorLine, textBeforeCursor);
+	}
 
-		// Don't trigger if we're typing a slash command at the start of the line
-		return !isTypingSlashCommandName(textBeforeCursor);
+	#canCompleteFilesOnTab(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
+		return (
+			!isTypingSlashCommandName(textBeforeCursor) && this.#allowsFileArguments(lines, cursorLine, textBeforeCursor)
+		);
+	}
+
+	#allowsFileArguments(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
+		const start = findLeadingSlashCommandStart(textBeforeCursor);
+		if (start === null || hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, start)) return true;
+		const name = slashCommandName(textBeforeCursor.slice(start));
+		const command = name === undefined ? undefined : this.#commands.find(cmd => commandMatchesNameOrAlias(cmd, name));
+		return !command || !("allowFileArgs" in command) || command.allowFileArgs !== false;
 	}
 
 	/** Get inline hint text for slash commands with subcommand hints */

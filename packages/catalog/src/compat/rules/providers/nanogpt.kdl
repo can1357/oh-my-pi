@@ -101,4 +101,20 @@ provider "nanogpt" {
 	models "*deepseek-r1-distill*" {
 		stream-markup-healing-pattern "dsml"
 	}
+	// `nano-gpt.com`, the default host, takes about 4.5 MB per request; images get
+	// what text and tools leave of it. Another host keeps the default count.
+	// https://docs.nano-gpt.com/api-reference/miscellaneous/request-compression
+	class "anthropic" {
+		catalog-endpoint-budgets #true
+		official-image-count-budget 90
+		inline-image-byte-budget 4500000
+		request-body-byte-limit 4500000
+	}
+	// residue: Qwen and Gemma models distilled from Claude are classed with their
+	// teacher, but no Claude platform serves them.
+	models "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled" \
+		"Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-Derestricted" \
+		"Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-Derestricted-Lite" {
+		official-image-count-budget 5
+	}
 }

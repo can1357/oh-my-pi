@@ -157,6 +157,7 @@ fn print_job(ctx: &mut Ctx<'_, '_>, number: u32, form: Form, show: &Show<'_>) {
 		line.extend_from_slice(&dirstack::polite(show.home, &job.wd, false));
 		line.push(b')');
 	}
+	line.extend_from_slice(job.owner_note().as_bytes());
 	line.push(b'\n');
 	ctx.out(&line);
 	if let Some(job) = ctx.vp.jobs.get_mut(number) {
@@ -220,6 +221,7 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				Some(true) => matches!(j.state, JobState::Stopped(_)),
 				Some(false) => j.state == JobState::Running,
 			})
+			.filter(|j| !j.in_sibling())
 			.map(|j| j.number)
 			.collect();
 		if matches!(form, Form::Long | Form::Pids) {
@@ -382,7 +384,7 @@ fn movable(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> Result<u32, i32> {
 		ctx.usage(format!("job {number} started without job control"));
 		return Err(1);
 	}
-	if job.inherited {
+	if !job.own() {
 		ctx.usage("no current jobs");
 		return Err(1);
 	}

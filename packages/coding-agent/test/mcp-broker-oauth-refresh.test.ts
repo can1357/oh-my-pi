@@ -6,11 +6,17 @@
  */
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { AuthStorage, type OAuthCredential, REMOTE_REFRESH_SENTINEL, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	AuthBrokerClient,
+	AuthBrokerRefresher,
+	DEFAULT_REFRESH_SKEW_MS,
+	RemoteAuthCredentialStore,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { createBrokerAuthStorage, refreshBrokerOAuthCredential } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { mcpOAuthCredentialId } from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { mcpOAuthCredentialId, type MCPStoredOAuthCredential } from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER_URL = "https://mcp.granola.ai/mcp";
 const MCP_PROVIDER = mcpOAuthCredentialId(SERVER_URL, "default");
@@ -84,6 +90,41 @@ test("remote MCP token refreshes repeatedly through the broker", async () => {
 		await handle.close();
 		serverStorage.close();
 		serverStore.close();
+	}
+});
+
+test("broker sweeps leave an access-only MCP login usable past its inferred expiry", async () => {
+	using tempDir = TempDir.createSync("omp-broker-mcp-access-only-");
+	const store = await SqliteAuthCredentialStore.open(tempDir.join("broker.db"));
+	const storage = createBrokerAuthStorage(store);
+	const failures: string[] = [];
+	const dispose = logger.registerLogSink(event => {
+		if (event.message.startsWith("auth-broker refresh failed")) failures.push(event.message);
+	});
+	try {
+		let now = Date.now();
+		const credential: MCPStoredOAuthCredential = {
+			type: "oauth",
+			access: "still-valid-access",
+			refresh: "",
+			expires: now + DEFAULT_REFRESH_SKEW_MS,
+			expiresInferred: true,
+			tokenUrl: `${SERVER_URL}/token`,
+			clientId: "client-xyz",
+		};
+		await storage.credentials.set(MCP_PROVIDER, credential);
+		const refresher = new AuthBrokerRefresher({ storage, now: () => now });
+
+		await refresher.tick();
+		now = credential.expires + 60_000;
+		await refresher.tick();
+
+		expect(failures).toEqual([]);
+		expect(store.getOAuth(MCP_PROVIDER)?.access).toBe("still-valid-access");
+	} finally {
+		dispose();
+		storage.close();
+		store.close();
 	}
 });
 

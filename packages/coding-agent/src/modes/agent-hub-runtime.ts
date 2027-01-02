@@ -14,7 +14,7 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import type { UsageStatistics } from "../session/session-entries";
-import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import { normalizeAssistantMessage, parseSessionEntries } from "../session/session-loader";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
@@ -29,7 +29,7 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 		const entries: AgentTranscriptEntry[] = [];
 		for (const entry of parseSessionEntries(text)) {
 			if (entry.type === "message") {
-				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+				if (entry.message.role === "assistant") normalizeAssistantMessage(entry.message);
 				entries.push(entry);
 			} else if (
 				entry.type === "compaction" ||

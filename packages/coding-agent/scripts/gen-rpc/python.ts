@@ -36,6 +36,8 @@ interface PythonBinding {
 	handwrittenCommands: string[];
 	/** `command.key` string params that accept `pathlib.Path`. */
 	pathParams: string[];
+	/** `command.key` optional params that stay positional, where keyword-only would break the public API. */
+	positionalParams: string[];
 	/** Commands whose unwrapped string result is returned as `pathlib.Path`. */
 	pathResults: string[];
 	/** Frame `type` → listener method name, where `on_<type>` would break the public API. */
@@ -68,6 +70,7 @@ const PYTHON_BINDING: PythonBinding = {
 		"get_messages",
 	],
 	pathParams: ["open_session.sessionDir", "switch_session.sessionPath", "export_html.outputPath"],
+	positionalParams: ["get_entries.since"],
 	pathResults: ["export_html"],
 	listenerNames: { extension_ui_request: "on_ui_request" },
 	extraDefs: ["AskAnswer"],
@@ -508,7 +511,10 @@ class PythonEmitter {
 				annotation = "str | Path";
 				value = `str(${name})`;
 			}
-			const kwOnly = ordered.length > 1 && (!field.required || field.type.kind === "boolean");
+			const kwOnly =
+				ordered.length > 1 &&
+				(!field.required || field.type.kind === "boolean") &&
+				!this.#binding.positionalParams.includes(`${command.name}.${field.key}`);
 			if (kwOnly && !keywordOnly) {
 				signature.push("*");
 				keywordOnly = true;

@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { embeddingDimFor, isApiModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
-import { env } from "./helpers/Umnemopi2";
+import { environment as env } from "./helpers/Umnemopi1";
 
 it("resolves known embedding dimensions and lets an explicit dimension override both lookup and fallback", () => {
 	using _defaults = env({ MNEMOPI_EMBEDDING_DIM: undefined });

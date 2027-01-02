@@ -21,7 +21,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use opus::{Channels, Decoder};
+use etude::{Channels, Decoder};
 use parking_lot::Mutex;
 use rtc::{
 	media::Sample,
@@ -63,9 +63,11 @@ use crate::{
 };
 
 mod microphone;
+mod socket;
 
-use microphone::{MicDumps, MicPipeline, MicStats, MicWorker};
+use microphone::{MicDumps, MicPipeline, MicSink, MicStats, MicThread, MicWorker};
 
+pub use self::socket::{PacketCallback, SocketAudioCallbacks, SocketAudioCore, SocketAudioOptions};
 pub use crate::processing::AudioProcessing;
 
 const DATA_CHANNEL_LABEL: &str = "oai-events";
@@ -393,8 +395,7 @@ struct LiveResources {
 	data_channel_task: JoinHandle<()>,
 	playback:          PlaybackStream,
 	microphone:        CaptureStream,
-	mic_thread:        std::thread::JoinHandle<()>,
-	mic_stop:          Arc<AtomicBool>,
+	mic_thread:        MicThread,
 	dumps:             Vec<WavDump>,
 }
 
@@ -682,17 +683,17 @@ impl LivePeerCore {
 			return Err(format!("Failed to install the live SDP offer: {error}"));
 		}
 		let (packet_tx, packet_rx) = flume::unbounded();
-		let mic_stop = Arc::new(AtomicBool::new(false));
 		let worker = MicWorker {
 			pipeline,
 			capture: capture_source,
 			capture_dropped,
 			reference: reference_source,
 			delay_ms: (playback.device_latency_ms() + microphone.device_latency_ms()) as i32,
-			packets: packet_tx,
-			core: Arc::downgrade(self),
-			stats: Arc::clone(&self.stats),
-			stop: Arc::clone(&mic_stop),
+			sink: PeerMicSink {
+				packets: packet_tx,
+				core:    Arc::downgrade(self),
+				stats:   Arc::clone(&self.stats),
+			},
 		};
 		let mut resources_slot = self.resources.lock();
 		if self.closing.load(Ordering::Acquire) {
@@ -700,15 +701,12 @@ impl LivePeerCore {
 			let _ = peer.close().await;
 			return Err("Native live WebRTC peer was closed while starting".to_owned());
 		}
-		let mic_thread = match std::thread::Builder::new()
-			.name("omp-live-mic".to_owned())
-			.spawn(move || worker.run())
-		{
+		let mic_thread = match worker.spawn() {
 			Ok(thread) => thread,
 			Err(error) => {
 				drop(resources_slot);
 				let _ = peer.close().await;
-				return Err(format!("Failed to start the live microphone thread: {error}"));
+				return Err(error);
 			},
 		};
 
@@ -730,7 +728,6 @@ impl LivePeerCore {
 			playback,
 			microphone,
 			mic_thread,
-			mic_stop,
 			dumps: dump_writers,
 		};
 		*resources_slot = Some(resources);
@@ -871,12 +868,7 @@ impl LivePeerCore {
 			let _ = resources.peer.close().await;
 			let _ = resources.microphone.stop();
 			let _ = resources.playback.stop();
-			resources.mic_stop.store(true, Ordering::Release);
-			let mic_thread = resources.mic_thread;
-			let joined = tokio::task::spawn_blocking(move || {
-				let _ = mic_thread.join();
-			});
-			let _ = tokio::time::timeout(CLOSE_TASK_TIMEOUT, joined).await;
+			resources.mic_thread.stop().await;
 			let dumps = std::mem::take(&mut resources.dumps);
 			if !dumps.is_empty() {
 				let finish =
@@ -889,6 +881,39 @@ impl LivePeerCore {
 		}
 		self.signal_tx.send_replace(PeerSignal::Closed);
 	}
+}
+
+/// Queues the peer's microphone packets for [`run_input_audio`] and reports
+/// the rest to its [`LivePeerCore`].
+struct PeerMicSink {
+	packets: flume::Sender<Bytes>,
+	core:    Weak<LivePeerCore>,
+	stats:   Arc<LiveStatsShared>,
+}
+
+impl MicSink for PeerMicSink {
+	fn packet(&self, packet: &[u8]) {
+		let _ = self.packets.send(Bytes::copy_from_slice(packet));
+	}
+
+	fn levels(&self, input: f64, output: f64) {
+		if let Some(core) = self.core.upgrade() {
+			core.report_levels(input, output);
+		}
+	}
+
+	fn stats(&self, stats: MicStats) {
+		*self.stats.mic.lock() = stats;
+	}
+
+	fn failed(&self, error: String) {
+		if let Some(core) = self.core.upgrade() {
+			core.report_failure(error);
+		}
+	}
+
+	/// The peer stays up without a microphone, still playing the remote side.
+	fn ended(&self) {}
 }
 
 fn opus_codec() -> RTCRtpCodec {
@@ -1144,7 +1169,7 @@ struct OutputDecoder {
 }
 
 impl OutputDecoder {
-	fn new() -> Result<Self, opus::Error> {
+	fn new() -> Result<Self, etude::Error> {
 		Ok(Self {
 			decoder:           Decoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono)?,
 			decoded:           vec![0.0; MAX_DECODED_OPUS_SAMPLES].into_boxed_slice(),
@@ -1260,7 +1285,7 @@ fn write_output(playback_tx: &PlaybackWriter, samples: &[f32], core: &Weak<LiveP
 
 #[cfg(test)]
 mod tests {
-	use opus::{Application, Encoder};
+	use etude::{Application, Encoder};
 
 	use super::*;
 
@@ -1275,7 +1300,7 @@ mod tests {
 		for lost in [&[5u16][..], &[3, 4, 5]] {
 			let mut encoder = Encoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono, Application::Voip)
 				.expect("Opus encoder initializes");
-			encoder.set_inband_fec(true).expect("FEC enables");
+			encoder.set_inband_fec(true);
 			encoder.set_packet_loss_perc(10).expect("loss hint applies");
 			let mut decoder = OutputDecoder::new().expect("Opus decoder initializes");
 			let mut played = 0;

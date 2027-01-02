@@ -6864,7 +6864,7 @@ use std::{borrow::Cow, cell::OnceCell, error::Error, ops::ControlFlow};
 use fancy_regex::{Captures as FancyCaptures, Regex as FancyRegex};
 use memchr::memmem;
 use onig::{EncodedBytes, MatchParam, RegexOptions, Region, SearchOptions, Syntax};
-use regex::{Captures as UnicodeCaptures, Regex as RustRegex};
+use regex::{Captures as UnicodeCaptures, Match as UnicodeMatch, Regex as RustRegex};
 use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::sed::fast_io::IOChunk;
@@ -7123,11 +7123,12 @@ impl Regex {
 		}
 	}
 
-	/// Visit matches until the callback stops. A byte-mode search reuses the
-	/// same capture region for every match, including matches of invalid bytes.
+	/// Visit matches until the callback stops. When `needs_groups` is false,
+	/// only group 0 is guaranteed. Byte-mode searches reuse one capture region.
 	pub fn visit_captures(
 		&self,
 		chunk: &IOChunk,
+		needs_groups: bool,
 		mut visit: impl FnMut(Captures<'_>) -> SedResult<ControlFlow<()>>,
 	) -> SedResult<()> {
 		if let Some(re) = self.raw_for(chunk)? {
@@ -7152,7 +7153,14 @@ impl Regex {
 		match self {
 			Self::Literal(m) => {
 				for (start, end, text) in m.iter(chunk.as_bytes()) {
-					if visit(Captures::Literal(Match { start, end, text }))?.is_break() {
+					if visit(Captures::Whole(Match { start, end, text }))?.is_break() {
+						break;
+					}
+				}
+			},
+			Self::Unicode(re, _) if !needs_groups => {
+				for m in re.find_iter(chunk.as_str().unwrap()) {
+					if visit(Captures::Whole(m.into()))?.is_break() {
 						break;
 					}
 				}
@@ -7195,7 +7203,7 @@ impl Regex {
 
 		match self {
 			Self::Literal(m) => Ok(m.find(bytes)
-				.map(|(start, end, text)| Captures::Literal(Match { start, end, text }))),
+				.map(|(start, end, text)| Captures::Whole(Match { start, end, text }))),
 			Self::Unicode(re, _) => Ok(re.captures(chunk.as_str().unwrap()).map(Captures::Unicode)),
 			Self::Fancy(re, _) => Ok(re.captures(chunk.as_str().unwrap())?.map(Captures::Fancy)),
 		}
@@ -7216,8 +7224,7 @@ impl Regex {
 
 		match self {
 			Self::Literal(m) => Ok(m.find(bytes).map(|(start, end, text)| Match { start, end, text })),
-			Self::Unicode(re, _) => Ok(re.find(chunk.as_str().unwrap())
-				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })),
+			Self::Unicode(re, _) => Ok(re.find(chunk.as_str().unwrap()).map(Match::from)),
 			Self::Fancy(re, _) => Ok(re.find(chunk.as_str().unwrap())?
 				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })),
 		}
@@ -7230,6 +7237,12 @@ pub struct Match<'t> {
 	start: usize,   // Match start
 	end:   usize,   // Match end
 	text:  &'t [u8],
+}
+
+impl<'t> From<UnicodeMatch<'t>> for Match<'t> {
+	fn from(m: UnicodeMatch<'t>) -> Self {
+		Self { start: m.start(), end: m.end(), text: m.as_str().as_bytes() }
+	}
 }
 
 /// Provide interface compatible with Regex::Match.
@@ -7249,7 +7262,7 @@ impl<'t> Match<'t> {
 
 /// Provide interface compatible with Regex::Captures.
 pub enum Captures<'t> {
-	Literal(Match<'t>), // only group 0
+	Whole(Match<'t>), // only group 0
 	Unicode(UnicodeCaptures<'t>),
 	Fancy(FancyCaptures<'t, str>),
 	Raw(Cow<'t, Region>, &'t [u8]),
@@ -7259,9 +7272,8 @@ impl<'t> Captures<'t> {
 	/// Get a capture by index, or None if that group didn't match.
 	pub fn get(&self, i: usize) -> Option<Match<'t>> {
 		match self {
-			Self::Literal(m) => (i == 0).then_some(*m),
-			Self::Unicode(caps) => caps.get(i)
-				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() }),
+			Self::Whole(m) => (i == 0).then_some(*m),
+			Self::Unicode(caps) => caps.get(i).map(Match::from),
 			Self::Fancy(caps) => caps.get(i)
 				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() }),
 			Self::Raw(region, bytes) => region.pos(i)
@@ -8610,7 +8622,8 @@ fn substitute(
 	};
 
 	let single = sub.occurrence == 1 && !sub.global;
-	let subst_result = if single && sub.replacement.max_group_number == 0 {
+	let needs_groups = sub.replacement.max_group_number != 0;
+	let subst_result = if single && !needs_groups {
 		regex.find(pattern).map(|matched| {
 			if let Some(m) = matched {
 				before_match(&mut result, m.start(), m.end());
@@ -8628,7 +8641,7 @@ fn substitute(
 		})
 	} else {
 		let mut count = 0;
-		regex.visit_captures(pattern, |caps| {
+		regex.visit_captures(pattern, needs_groups, |caps| {
 			count += 1;
 			// `Ng` replaces the Nth match and every later one (GNU).
 			if count == sub.occurrence || (sub.global && count > sub.occurrence) {
@@ -9221,6 +9234,11 @@ pub fn process_all_files(
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		// The cancelled file is only partly edited: dropping `in_place` keeps the original.
+		// Asks the cancel signal, which `host.is_cancelled()` lags.
+		if context.in_place && host.stdin.is_cancelled() {
+			break;
+		}
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -11064,6 +11082,14 @@ mod tests {
 	}
 
 	#[test]
+	fn builtin_reuses_groups_after_a_whole_match_replacement() {
+		let script = r"s/(.)[0-9]/<&>/2;s//\1/2g";
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", script], "a1 é2 z3\n", "/");
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(capture.out(), "a1 <é> z\n");
+	}
+
+	#[test]
 	fn builtin_substitutes_empty_matches_around_multibyte_characters() {
 		let (code, capture) = crate::host::run_util::<Sed>(&["s/ */_/g"], "café au lait\n", "/");
 		assert_eq!(code, 0, "{}", capture.err());
@@ -11626,6 +11652,18 @@ mod tests {
 			assert_eq!(out.len(), written.len(), "{args:?}");
 			assert_eq!(out, written, "{args:?}");
 		}
+	}
+
+	#[test]
+	fn a_cancelled_in_place_edit_keeps_the_file() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "one\ntwo\n").unwrap();
+		let (mut host, _) = crate::host::Host::for_test("sed", "", dir.path());
+		host.cancel_flag().store(true, std::sync::atomic::Ordering::Relaxed);
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", "s/o/O/", "f"]).unwrap();
+		crate::host::run_caught::<Sed>(parsed, &mut host);
+		assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "one\ntwo\n");
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "left its temporary file behind");
 	}
 
 	/// A closed reader kills GNU sed 4.9 with SIGPIPE before it writes its `w`

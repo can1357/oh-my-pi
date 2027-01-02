@@ -3,14 +3,15 @@ import type { RawSseEvent } from "../types";
 import { sanitizeOpenAIResponsesAssistantHistoryItemsForReplay } from "../utils";
 import { toWebSocketUrl } from "../utils/websocket";
 import { hasOpenAIResponsesGenerationEvidence, readOpenAIResponsesRequestRejection } from "./openai-request-error";
-import type {
-	ResponseCreateParamsBase,
-	ResponseInput,
-	ResponseOutputItem,
-	ResponseStreamEvent,
-} from "./openai-responses-wire";
-import { buildResponsesDeltaInput, isOpenAIResponsesStalePreviousResponseError } from "./openai-shared";
+import type { ResponseCreateParamsBase, ResponseOutputItem, ResponseStreamEvent } from "./openai-responses-wire";
+import {
+	buildResponsesDeltaInput,
+	type ResponsesAppendBaseline,
+	SentResponsesRequest,
+} from "./openai-responses-baseline";
+import { isOpenAIResponsesStalePreviousResponseError } from "./openai-shared";
 import { ResponsesWebSocketConnection, ResponsesWebSocketTransportError } from "./responses-websocket-connection";
+import type { OpenAICursorRole, OpenAIWireTransport } from "./openai-wire-prefix";
 
 const IDLE_REUSE_MS = 30_000;
 /** Consecutive definite anchor rejections before a logical session stops sending continuation anchors (matches HTTP). */
@@ -28,9 +29,7 @@ export interface ResponsesTransportScope {
 export class StandardResponsesWebSocketSession {
 	readonly connection: ResponsesWebSocketConnection;
 	#completed = false;
-	#lastResponseId?: string;
-	#lastRequest?: ResponseCreateParamsBase;
-	#lastResponseItems?: ResponseInput;
+	#baseline?: ResponsesAppendBaseline;
 
 	constructor(
 		url: string,
@@ -51,12 +50,6 @@ export class StandardResponsesWebSocketSession {
 
 	get reusable(): boolean {
 		return this.#completed && this.connection.isHealthyForReuse();
-	}
-
-	#clearBaseline(): void {
-		this.#lastResponseId = undefined;
-		this.#lastRequest = undefined;
-		this.#lastResponseItems = undefined;
 	}
 
 	async *events(
@@ -80,14 +73,12 @@ export class StandardResponsesWebSocketSession {
 		delete request.stream;
 		delete request.stream_options;
 		delete request.background;
-		const delta =
-			options.chain && this.#lastResponseId
-				? buildResponsesDeltaInput(this.#lastRequest, this.#lastResponseItems, request)
-				: null;
+		const baseline = options.chain ? this.#baseline : undefined;
+		this.#baseline = undefined;
+		const delta = buildResponsesDeltaInput(baseline, request);
 		let wireRequest =
-			delta !== null ? { ...request, previous_response_id: this.#lastResponseId, input: delta } : request;
+			baseline && delta ? { ...request, previous_response_id: baseline.responseId, input: delta } : request;
 		let chained = delta !== null;
-		this.#clearBaseline();
 		for (;;) {
 			let exchangeEnded = false;
 			let staleRetry = false;
@@ -148,10 +139,11 @@ export class StandardResponsesWebSocketSession {
 									cloneJsonTree(items as unknown as Array<Record<string, unknown>>),
 									{ supportsImageDetailOriginal: options.supportsImageDetailOriginal },
 								);
-								if (replayable && replayable.length === items.length) {
-									this.#lastResponseId = response.id;
-									this.#lastRequest = cloneJsonTree(request);
-									this.#lastResponseItems = replayable;
+								if (replayable && replayable.length === items.length && Array.isArray(request.input)) {
+									this.#baseline = new SentResponsesRequest(request, request.input).complete(
+										response.id,
+										replayable,
+									);
 								}
 							}
 						}
@@ -181,7 +173,7 @@ export class StandardResponsesWebSocketSession {
 
 	close(): void {
 		this.#completed = false;
-		this.#clearBaseline();
+		this.#baseline = undefined;
 		this.connection.close("released");
 	}
 }
@@ -196,6 +188,10 @@ interface SessionConnection {
 interface TransportSession {
 	sessionId: string;
 	sseOnly: boolean;
+	/** Last transport encoding observed on the main cursor for this lineage scope. */
+	activeTransport?: OpenAIWireTransport;
+	/** Frozen cache-defining root recorded by the last main turn on this lineage scope. */
+	liveRoot?: Readonly<Record<string, unknown>>;
 	activeLeases: number;
 	connectFailures: number;
 	staleAnchors: number;
@@ -209,6 +205,8 @@ export interface StandardResponsesWebSocketLease {
 	readonly chainDisabled: boolean;
 	/** Mark only the logical entry this lease acquired, never a replacement created after releaseSession/close. */
 	markSseOnly(): void;
+	/** Record the transport encoding (and optional frozen root) on this lease's logical entry without resurrecting released entries. */
+	recordActiveTransport(transport: OpenAIWireTransport, liveRoot?: Readonly<Record<string, unknown>>): void;
 	/** Count a pre-send network failure; returns true once consecutive failures made SSE sticky. */
 	recordConnectFailure(): boolean;
 	/** Count an accepted (resets) or definitely stale (increments) continuation anchor. */
@@ -230,10 +228,47 @@ export class OpenAIResponsesTransportSessions {
 		return key !== undefined && this.#sessions.get(key)?.sseOnly === true;
 	}
 
+	/** Return the transport encoding last used by the main cursor on this lineage scope, if recorded. */
+	getActiveTransport(scope: ResponsesTransportScope): OpenAIWireTransport | undefined {
+		const key = this.#key(scope);
+		return key !== undefined ? this.#sessions.get(key)?.activeTransport : undefined;
+	}
+
+	/** Frozen cache-defining root recorded by the last main turn on this lineage scope, if any. */
+	getLiveRoot(scope: ResponsesTransportScope): Readonly<Record<string, unknown>> | undefined {
+		const key = this.#key(scope);
+		return key !== undefined ? this.#sessions.get(key)?.liveRoot : undefined;
+	}
+
+	/** Record the transport encoding (and optional frozen root) used by a direct SSE main turn. */
+	recordActiveTransport(
+		scope: ResponsesTransportScope,
+		transport: OpenAIWireTransport,
+		liveRoot?: Readonly<Record<string, unknown>>,
+	): void {
+		const key = this.#key(scope);
+		if (!key) return;
+		let entry = this.#sessions.get(key);
+		if (!entry) {
+			entry = {
+				sessionId: scope.sessionId!,
+				sseOnly: false,
+				activeLeases: 0,
+				connectFailures: 0,
+				staleAnchors: 0,
+				chainDisabled: false,
+			};
+			this.#sessions.set(key, entry);
+		}
+		entry.activeTransport = transport;
+		if (liveRoot) entry.liveRoot = liveRoot;
+	}
+
 	#discardUnused(key: string, entry: TransportSession): void {
 		if (
 			!entry.sseOnly &&
 			!entry.chainDisabled &&
+			entry.activeTransport === undefined &&
 			entry.connectFailures === 0 &&
 			entry.staleAnchors === 0 &&
 			entry.activeLeases === 0 &&
@@ -249,7 +284,8 @@ export class OpenAIResponsesTransportSessions {
 		headers: Record<string, string>;
 		proxy?: string;
 		connectTimeoutMs: number;
-		retainConnection: boolean;
+		/** `"main"` owns/reuses the pooled socket; `"fork"` opens an isolated disposable socket. */
+		role: OpenAICursorRole;
 	}): StandardResponsesWebSocketLease {
 		const key = this.#key(args.scope);
 		let entry = key ? this.#sessions.get(key) : undefined;
@@ -264,7 +300,8 @@ export class OpenAIResponsesTransportSessions {
 			};
 			this.#sessions.set(key, entry);
 		}
-		let cached = entry?.connection;
+		const isMain = args.role === "main";
+		let cached = isMain ? entry?.connection : undefined;
 		if (cached && !cached.busy) {
 			clearTimeout(cached.timer);
 			const previousHeaders = cached.session.headers;
@@ -272,13 +309,13 @@ export class OpenAIResponsesTransportSessions {
 			const sameHeaders =
 				names.length === Object.keys(previousHeaders).length &&
 				names.every(name => args.headers[name] === previousHeaders[name]);
-			if (!cached.session.reusable || !sameHeaders || !args.retainConnection || entry?.sseOnly) {
+			if (!cached.session.reusable || !sameHeaders || entry?.sseOnly) {
 				cached.session.close();
 				entry!.connection = undefined;
 				cached = undefined;
 			}
 		}
-		const retained = entry !== undefined && args.retainConnection && !entry.sseOnly && !cached?.busy;
+		const retained = isMain && entry !== undefined && !entry.sseOnly && !cached?.busy;
 		const leased =
 			cached && retained
 				? cached
@@ -303,6 +340,7 @@ export class OpenAIResponsesTransportSessions {
 			const owned = current();
 			if (!owned) return;
 			owned.sseOnly = true;
+			owned.activeTransport = "sse";
 			const idle = owned.connection;
 			if (idle && !idle.busy) {
 				clearTimeout(idle.timer);
@@ -316,6 +354,12 @@ export class OpenAIResponsesTransportSessions {
 				return current()?.chainDisabled === true;
 			},
 			markSseOnly,
+			recordActiveTransport: (transport, liveRoot) => {
+				const owned = current();
+				if (!owned) return;
+				owned.activeTransport = transport;
+				if (liveRoot) owned.liveRoot = liveRoot;
+			},
 			recordConnectFailure: () => {
 				const owned = current();
 				if (!owned) return false;

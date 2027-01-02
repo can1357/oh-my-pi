@@ -1094,6 +1094,32 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(orphanInBranch).toBe(false);
 	});
 
+	it("drops a waiting reload instead of starting it inside the compaction that follows a turn", async () => {
+		seedCompactableBranch();
+		stubContinue();
+		const gate = Promise.withResolvers<void>();
+		hooks.compactGate = gate.promise;
+		emitTurn(assistant(text("Done."), "stop", NEAR_FULL));
+		await waitForSignal("before_compact:enter");
+		// The turn is over, so only the compaction still holds the reload.
+		expect(session.isStreaming).toBe(false);
+
+		const reload = vi.fn(async () => null);
+		const waiting = session.reloadAll(reload).then(
+			() => "ran",
+			() => "dropped",
+		);
+		session.abandonReloadWaits();
+		expect(await waiting).toBe("dropped");
+		expect(reload).not.toHaveBeenCalled();
+
+		gate.resolve();
+		await settleTurn();
+		// Nothing holds this one, so an exit lets it finish.
+		await session.reloadAll(reload);
+		expect(reload).toHaveBeenCalledTimes(1);
+	});
+
 	it("has isCompacting true when the auto_compaction_start event fires", async () => {
 		// The abort controller backing isCompacting must exist before the event, or input typed the instant the
 		// loader appears is mis-routed into the core steering queue instead of the UI compaction queue.

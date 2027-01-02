@@ -96,7 +96,7 @@ import { MODEL_ROLES } from "../config/model-roles";
 import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
-import { estimateContextToolSchemaTokens } from "./context-usage";
+import { computeSessionToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
@@ -147,7 +147,8 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { textToolCallsAllowed } from "./text-tool-call-consent";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
@@ -381,6 +382,14 @@ interface ActiveAdvisor {
 	pendingCoveredTurn: number;
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
+	/**
+	 * Routed model and effective thinking level a fallback hop has already left
+	 * in the current failing batch. A failed model's suppression cooldown can
+	 * expire while the batch is still recovering, and every switch resets the
+	 * runtime's consecutive-failure count, so a chain that points back at it
+	 * would ping-pong forever. Reset with the batch's recovery budgets.
+	 */
+	retryFallbackWalkTried: Set<string>;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -624,6 +633,8 @@ export interface AdvisorStatusOverviewEntry {
 	status: AdvisorRuntimeStatus;
 	model?: Pick<Model, "provider" | "id">;
 	yielded: boolean;
+	/** A review is queued or running; false once the advisor stops, even with reviews left in its backlog. */
+	reviewing: boolean;
 	backlog: number;
 	isPaused: boolean;
 }
@@ -1184,6 +1195,7 @@ export class SessionAdvisors {
 			// A reset aborts any pending provider-block wait; clear its budget so the new
 			// conversation starts with a fresh retry allowance (issue #11947).
 			this.#resetRecoveryBudgets(a);
+			this.#resetFallbackWalk(a);
 			this.#releaseRefusalPin(a);
 			// Resets the emission guard and every tool-side note state together.
 			a.adviseTool.resetDeliveredNotes();
@@ -1575,6 +1587,7 @@ export class SessionAdvisors {
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
 				// a retry discards stays out of it rather than landing in the primary session's journal.
@@ -1605,7 +1618,7 @@ export class SessionAdvisors {
 				getToolContext: getAdvisorScopedToolContext,
 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
 				streamFn: advisorStreamFn,
-				textToolCalls: cfgToolsTextToolCalls.get(this.#host.settings),
+				textToolCalls: requestModel => textToolCallsAllowed(this.#host.settings, requestModel),
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),
@@ -1821,6 +1834,7 @@ export class SessionAdvisors {
 					// A completed turn ended the provider-block episode — start the next
 					// block's bounded wait budget fresh.
 					this.#resetRecoveryBudgets(advisorRef);
+					this.#resetFallbackWalk(advisorRef);
 					const fallback = advisorRef.retryFallback;
 					if (!advisorRef.retryFallbackPendingSuccess || !fallback) return;
 					advisorRef.retryFallbackPendingSuccess = false;
@@ -1834,6 +1848,10 @@ export class SessionAdvisors {
 					advisorRef.recorder.abandonTurn();
 					// The dropped batch ends this episode; the next batch gets a fresh budget.
 					this.#resetRecoveryBudgets(advisorRef);
+					this.#resetFallbackWalk(advisorRef);
+					// A dropped batch never reports success: clear the flag here so it
+					// cannot hold the restore guard's mid-run check for a later review.
+					advisorRef.retryFallbackPendingSuccess = false;
 				},
 				notifyFailure: error => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "error" });
@@ -1864,6 +1882,11 @@ export class SessionAdvisors {
 						.emitSessionEvent({ type: "advisor_yielded" })
 						.catch(err => logger.debug("advisor yield notification failed", { err: String(err) }));
 				},
+				notifyReviewing: reviewing => {
+					void this.#host
+						.emitSessionEvent({ type: "advisor_reviewing_changed", name: advisorName, reviewing })
+						.catch(err => logger.debug("advisor reviewing notification failed", { err: String(err) }));
+				},
 			});
 
 			const advisorRef: ActiveAdvisor = {
@@ -1887,6 +1910,7 @@ export class SessionAdvisors {
 				reviewOwed: carried?.get(slug)?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
+				retryFallbackWalkTried: new Set(),
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -2126,6 +2150,7 @@ export class SessionAdvisors {
 			// Match the conversation-boundary re-prime: a reset must not carry a
 			// pending wait's provider-block budget into the reset conversation.
 			this.#resetRecoveryBudgets(a);
+			this.#resetFallbackWalk(a);
 			if (compacted) this.#releaseRefusalPin(a);
 		}
 	}
@@ -2263,7 +2288,6 @@ export class SessionAdvisors {
 			return;
 		}
 		if (this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) return;
-
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
 			this.#host.modelRegistry,
@@ -2271,7 +2295,13 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (!primaryModel) return;
+		if (
+			advisor.retryFallbackWalkTried.size > 0 &&
+			advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(primaryModel, fallback.originalThinkingLevel))
+		)
+			return;
+		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
@@ -2315,6 +2345,7 @@ export class SessionAdvisors {
 					errorId: assistantFailure.errorId,
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
+					errorRequiresCompaction: assistantFailure.errorRequiresCompaction,
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
@@ -2333,7 +2364,12 @@ export class SessionAdvisors {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
-				{ error: message, modelId: currentModel.id, signal },
+				{
+					error: message,
+					modelId: currentModel.id,
+					signal,
+					credentialId: assistantFailure?.credentialId,
+				},
 			);
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
@@ -2424,6 +2460,13 @@ export class SessionAdvisors {
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		// The request shape this hop leaves. Captured before any swap so the
+		// applied candidate's thinking level cannot leak into the key.
+		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
+		const fallbackPrimarySelector =
+			advisor.retryFallback !== undefined
+				? parseRetryFallbackSelector(advisor.retryFallback.originalSelector, this.#host.modelRegistry)
+				: undefined;
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2433,9 +2476,6 @@ export class SessionAdvisors {
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
-				if (!apiKey) continue;
-				signal.throwIfAborted();
 
 				const originalThinkingLevel = advisor.thinkingLevel;
 				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
@@ -2443,7 +2483,24 @@ export class SessionAdvisors {
 					selector.thinkingLevel === AUTO_THINKING
 						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
 						: (selector.thinkingLevel ?? originalThinkingLevel);
+				if (
+					advisor.retryFallbackWalkTried.size > 0 &&
+					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
+						(selector.thinkingLevel === undefined &&
+							fallbackPrimarySelector !== undefined &&
+							selector.provider === fallbackPrimarySelector.provider &&
+							selector.id === fallbackPrimarySelector.id &&
+							advisor.retryFallbackWalkTried.has(
+								this.#advisorFallbackWalkKey(candidate, advisor.retryFallback!.originalThinkingLevel),
+							)))
+				) {
+					continue;
+				}
+				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
+				if (!apiKey) continue;
+				signal.throwIfAborted();
 				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+				advisor.retryFallbackWalkTried.add(leftKey);
 				if (advisor.retryFallback) {
 					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
@@ -2491,6 +2548,16 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+	}
+
+	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
+	#resetFallbackWalk(advisor: ActiveAdvisor): void {
+		advisor.retryFallbackWalkTried.clear();
+	}
+
+	/** Identity of one advisor fallback-walk request shape: routed model plus effective thinking level. */
+	#advisorFallbackWalkKey(model: Model, thinkingLevel: ThinkingLevel | undefined): string {
+		return `${formatModelStringWithRouting(model)}:${resolveThinkingLevelForModel(model, thinkingLevel) ?? ThinkingLevel.Inherit}`;
 	}
 
 	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
@@ -2762,20 +2829,16 @@ export class SessionAdvisors {
 		// local arm against the promoted model's schema policy.
 		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
 		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
-		const contextTokensFor = (model: Model): number =>
+		const contextTokens = (): number =>
 			compactionContextTokens(
 				providerContextTokens,
 				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-						pruneDescriptions: agent.prunesToolDescriptions(model),
-					}) +
+					computeSessionToolSchemaTokens(advisor, agent.tokenizer, this.#host.settings.revision) +
 					storedConversationTokens +
 					incomingTokens,
 			);
-		const contextTokens = contextTokensFor(advisorModel);
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+		if (!shouldCompact(contextTokens(), contextWindow, compactionSettings)) {
 			return false;
 		}
 
@@ -2789,7 +2852,7 @@ export class SessionAdvisors {
 			);
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
+				const stillNeedsCompaction = shouldCompact(contextTokens(), newWindow, compactionSettings);
 				if (!stillNeedsCompaction) return false;
 			}
 		}
@@ -3266,6 +3329,7 @@ export class SessionAdvisors {
 				status: AdvisorRuntimeStatus;
 				model: Pick<Model, "provider" | "id">;
 				yielded: boolean;
+				reviewing: boolean;
 				canReview: boolean;
 				backlog: number;
 				isPaused: boolean;
@@ -3277,6 +3341,7 @@ export class SessionAdvisors {
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
+				reviewing: a.runtime.reviewing,
 				canReview: !a.runtime.quotaExhausted && !a.runtime.halted && !a.runtime.disposed,
 				isPaused: a.agent.isPaused,
 			});
@@ -3287,6 +3352,7 @@ export class SessionAdvisors {
 				name,
 				status: live?.status ?? status,
 				model: live?.model,
+				reviewing: live?.reviewing ?? false,
 				backlog: live?.backlog ?? 0,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it

@@ -94,6 +94,20 @@ it.each(["openai-responses", api] as const)("sanitizes lone surrogates in %s too
 	expect(call).toMatchObject({ input: { text: "broken \ufffd end", nested: { parts: ["broken \ufffd end"] } } });
 });
 
+it("preserves own JSON keys and leaves history intact when repairing nested tool arguments", () => {
+	const parts = ["first", "\ud800", "valid \ud83d\udc7b", "\udc00"];
+	const args = { path: "file.ts", ["__proto__"]: { parts }, replace: true };
+	Object.setPrototypeOf(args, { inherited: "\ud800" });
+	const { content } = replay(model(), assistant([writeCall(args)]));
+	const call = content.find(block => block.type === "tool_use");
+	expect(call?.input).toEqual({
+		path: "file.ts",
+		["__proto__"]: { parts: ["first", "\ufffd", "valid \ud83d\udc7b", "\ufffd"] },
+		replace: true,
+	});
+	expect(parts).toEqual(["first", "\ud800", "valid \ud83d\udc7b", "\udc00"]);
+});
+
 it("sanitizes caller payload replacements before SDK JSON serialization", async () => {
 	const text = `render \`"icon.ghost": "\\ud83d${String.fromCharCode(0xdc7b)}"\``;
 	let captured: string | undefined;

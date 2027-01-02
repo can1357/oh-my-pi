@@ -3,7 +3,7 @@
  * `cache` marker and its details. Display only: nothing here changes a request.
  */
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
-import type { PromptCacheColdReason, PromptCacheStatus } from "../modes/view-model/status-line/host";
+import type { PromptCacheColdReason, PromptCacheReport, PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { CacheWarmingStatus, ConfirmedPromptCacheEntry } from "./cache-warmer";
 
 /**
@@ -21,6 +21,8 @@ export interface PromptCacheStatusInputs {
 	warming?: CacheWarmingStatus;
 	/** Estimated prompt tokens of the next request. */
 	nextTokens: number;
+	/** The branch's newest reply's report, when that reply came from the entry's model and reported its prompt. */
+	lastReply?: PromptCacheReport;
 }
 
 /**
@@ -50,6 +52,7 @@ export function promptCacheStatus(entry: ObservedPromptCacheEntry, inputs: Promp
 		...(persistent ? {} : { ttlMs: entry.ttlMs, expiresAt }),
 		cachedTokens: entry.promptTokens,
 		nextTokens: inputs.nextTokens,
+		...(inputs.lastReply ? { lastReply: inputs.lastReply } : {}),
 		warming: warming && {
 			state: warming.state,
 			nextWarmAt: warming.state === "scheduled" ? warming.nextWarmAt : undefined,

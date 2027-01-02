@@ -160,6 +160,14 @@ export const eventDefs = {
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
+	AdvisorReviewingChangedEvent: doc(
+		{
+			type: "'advisor_reviewing_changed'",
+			name: doc("string", "The advisor's name, as listed in the session state's `advisors`."),
+			reviewing: "boolean",
+		},
+		"An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.",
+	),
 	AdvisorCatchupStartEvent: doc(
 		{
 			type: "'advisor_catchup_start'",
@@ -182,6 +190,10 @@ export const eventDefs = {
 		maxAttempts: "number.integer",
 	},
 	TodoAutoClearEvent: { type: "'todo_auto_clear'" },
+	TodoUpdatedEvent: doc(
+		{ type: "'todo_updated'", phases: "TodoPhase[]" },
+		"The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.",
+	),
 	IrcMessageEvent: { type: "'irc_message'", message: "CustomMessage" },
 	NoticeEvent: { type: "'notice'", level: "NotifyType", message: "string", "source?": "string" },
 	ThinkingLevelChangedEvent: doc(
@@ -240,11 +252,13 @@ export const eventDefs = {
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",
+			"AdvisorReviewingChangedEvent",
 			"AdvisorCatchupStartEvent",
 			"AdvisorCatchupEndEvent",
 			"TtsrTriggeredEvent",
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",
+			"TodoUpdatedEvent",
 			"IrcMessageEvent",
 			"NoticeEvent",
 			"ThinkingLevelChangedEvent",

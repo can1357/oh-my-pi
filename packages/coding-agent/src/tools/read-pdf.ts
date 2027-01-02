@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type PdfPageImage, renderPdfPage } from "@oh-my-pi/pi-natives";
-import { $which, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { $which, Serial, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import { readImageHeaderDimensions } from "../utils/image-resize";
 import { CHROMIUM_INSTALL_HINT, chromiumAvailability, NO_CHROME_FOR_TESTING_BUILD } from "./browser/launch";
@@ -26,7 +26,11 @@ const PDF_SCREENSHOT_CODE = `
 const viewerFrame = await wait(async () => {
 	for (const frame of page.frames()) {
 		try {
-			const loaded = await frame.evaluate(() => {
+			// A frame the viewer adds can stay without a JavaScript context (its embed's), and an evaluate there never
+			// settles: probe each one briefly, so the next poll reaches the viewer instead of waiting out the render.
+			// Every poll probes afresh: one started before a frame's document can stay pending after the document
+			// loads. The stuck ones (at most one per frame per second of the render's budget) end with the tab.
+			const probe = frame.evaluate(() => {
 				const viewer = document.querySelector("pdf-viewer");
 				const toolbar = viewer?.shadowRoot?.querySelector("viewer-toolbar");
 				const pageLength = toolbar
@@ -39,6 +43,8 @@ const viewerFrame = await wait(async () => {
 				const sizer = document.querySelector("#sizer");
 				return plugin !== null && sizer !== null && sizer.clientWidth > 0 && sizer.clientHeight > 0;
 			});
+			probe.catch(() => {});
+			const loaded = await Promise.race([probe, Bun.sleep(1000).then(() => false)]);
 			if (loaded) return frame;
 		} catch {}
 	}
@@ -220,8 +226,30 @@ async function rasterizePdfPage(
 	};
 }
 
-/** Render one PDF page through the browser capability's shared headless Chromium. */
+/**
+ * Chromium's PDF viewer can stall for good when two tabs start it at once: its frame, or the plugin frame inside
+ * it, stays blank, and no wait outlasts that. Renders take turns.
+ */
+const chromiumRenders = new Serial();
+
+/** Render one PDF page through the browser capability's shared headless Chromium, after any render before it. */
 export async function renderPdfPageInChromium(
+	session: ToolSession,
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	try {
+		return await untilAborted(signal, () =>
+			chromiumRenders.run(() => renderPdfPageInTab(session, absolutePdfPath, page, signal)),
+		);
+	} catch (error) {
+		if (signal?.aborted) throw new ToolAbortError();
+		throw error;
+	}
+}
+
+async function renderPdfPageInTab(
 	session: ToolSession,
 	absolutePdfPath: string,
 	page: number,
@@ -231,6 +259,8 @@ export async function renderPdfPageInChromium(
 		import("./browser/registry"),
 		import("./browser/tab-supervisor"),
 	]);
+	// Aborted while it waited its turn.
+	if (signal?.aborted) throw new ToolAbortError();
 	// `acquireTab` counts its worker-init time against this same budget instead of restarting the clock.
 	const deadlineStart = performance.now();
 	const timeoutSignal = AbortSignal.timeout(PDF_RENDER_TIMEOUT_MS);

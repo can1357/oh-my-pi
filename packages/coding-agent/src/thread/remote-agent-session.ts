@@ -65,6 +65,7 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type InheritedContext,
 	isLocalAgentSession,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
@@ -74,7 +75,9 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	CustomPromptOptions,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
@@ -85,6 +88,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
+	HeadReload,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -108,6 +112,7 @@ import {
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -628,6 +633,18 @@ export class RemoteAgentSession implements AgentViewSession {
 		});
 	}
 
+	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+		if (this.#closed === undefined && this.#host) {
+			try {
+				return await this.#command("renderTranscript", options);
+			} catch (error) {
+				if (!(error instanceof RpcClosedError)) throw error;
+			}
+		}
+		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: false }).messages;
+		return transcript.length > 0 ? renderTranscriptMessages(transcript, options).text : null;
+	}
+
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
 		const usage = this.#view.contextUsage;
 		if (!usage || options?.contextWindow === undefined) return usage;
@@ -767,6 +784,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 		this.setTodoPhases(phases);
+		// The home worker only applies the list; the event belongs to the session that committed it.
+		this.#dispatch({ type: "todo_updated", phases });
 	}
 
 	/**
@@ -848,6 +867,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		if (this.#closed !== undefined) return Promise.resolve([]);
+		// The home hands them all back: popping one from the mirror meanwhile would restore it twice.
+		this.#view = { ...this.#view, restorableQueue: { steering: [], followUp: [] } };
+		return this.#command("withdrawQueuedInput");
+	}
+
 	resume(): Promise<void> {
 		return this.#command("resume");
 	}
@@ -927,6 +953,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("prompt", text, options);
 	}
 
+	promptCustomMessage(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: CustomPromptOptions,
+	): Promise<boolean> {
+		return this.#command("promptCustomMessage", message, options);
+	}
+
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		return this.#command("steer", text, images, options);
 	}
@@ -944,8 +977,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return this.#command("inheritableContext");
 	}
 
 	/**
@@ -1068,6 +1105,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		const event = this.#rebuildEvent(forwarded);
 		this.#trackEvent(event, tokenRate);
+		this.#dispatch(event);
+	}
+
+	#dispatch(event: AgentSessionEvent): void {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {

@@ -27,23 +27,38 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import {
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
+import type { ExtensionFormDialogResult, ExtensionUIContext } from "../extensibility/extensions";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
+import { cfgAskNotify } from "../modes/settings";
+import { cfgSpeechEnabled } from "../tts/settings";
+import { vocalizer } from "../tts/vocalizer";
+import { cardQuestion, fieldQuestions } from "../tools/html-form/data";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
@@ -95,16 +110,17 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
-	type RetryFallbackRevertPolicy,
 	type RetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
 	type ServingModel,
+	type PreferredModel,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import {
 	describeFallbackCause,
 	describeUsageFallback,
+	earliestUsageReset,
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
@@ -113,13 +129,25 @@ import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { journalJudgmentUsage } from "../judgment";
+import { journalJudgmentUsage, judgeGateOpen } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
+import { UsageResetWait } from "./usage-reset-wait";
+import {
+	classifyYieldToAsk,
+	extractYieldAskForm,
+	extractYieldToAskTurn,
+	formatYieldAskAnswer,
+	YIELD_TO_ASK_EXTRACT_TIMEOUT_MS,
+	YIELD_TO_ASK_JUDGE_TIMEOUT_MS,
+	YIELD_TO_ASK_MAX_PER_TURN,
+} from "./yield-to-ask";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
+	cfgFeaturesYieldToAsk,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryMaxDelayMs,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
@@ -134,6 +162,8 @@ const UNEXPECTED_STOP_MAX_RETRIES = 3;
 const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
+/** Every attempt is a full billed generation, and a schema the model keeps missing rarely starts matching. */
+const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
@@ -325,6 +355,15 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
  */
 export type TextOutputSink = "buffered" | "committed" | "discardable";
 
+/**
+ * Whether the model's output never matched a strict tool schema (Anthropic
+ * `schema_enforcement_failed`), so nothing in the turn may run. The reason moves
+ * to `category` when the agent loop drops an unfinished call.
+ */
+function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean {
+	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -416,12 +455,17 @@ export interface TurnRecoveryHost {
 	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
 	withBranchTransition<T>(operation: () => T): T;
 	preciseModeEnabled?(): boolean;
+	canPromptYieldAsk?(): boolean;
+	yieldAskUI?(): ExtensionUIContext | undefined;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
 	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	ephemeralMaxTokensPreservesRequest?(): boolean;
 	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
+
+/** Result of inspecting a text-only turn end for a prose yield that belongs in an interactive `ask` form. */
+export type YieldToAskOutcome = "handled" | "superseded" | "pass";
 
 /** Construction-time retry state restored from model selection. */
 export interface TurnRecoveryOptions {
@@ -496,6 +540,15 @@ export class TurnRecovery {
 	 * the exhausted budget, a cancelled wait, an abort), so no turn inherits another turn's walk.
 	 */
 	readonly #refusalWalkTried = new Set<string>();
+	/**
+	 * Routed model and effective thinking level a fallback hop has already left
+	 * in the current retry saga (see {@link #fallbackWalkKey}). A failed model's
+	 * suppression cooldown can expire while the saga is still running, so a
+	 * chain that points back at it (`A -> B -> A`) would be walked again; each
+	 * switch also resets the retry budget, so the budget alone cannot end that
+	 * walk. Cleared in `resolveRetry()`, which every end of a saga goes through.
+	 */
+	readonly #fallbackWalkTried = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -515,6 +568,8 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#preciseCorrectionCount = 0;
 	#lastPrecisePrediction: string | undefined;
+	#yieldAskCount = 0;
+	#yieldAskAbortController: AbortController | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
@@ -736,6 +791,7 @@ export class TurnRecovery {
 		this.#unexpectedStopRetryCount = 0;
 		this.#preciseCorrectionCount = 0;
 		this.#lastPrecisePrediction = undefined;
+		this.#yieldAskCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
@@ -887,6 +943,23 @@ export class TurnRecovery {
 		return this.#handlePreciseModeStop(message);
 	}
 
+	/** Whether a turn-end yield-to-ask check or dialog is currently active. */
+	get hasPendingYieldAsk(): boolean {
+		return this.#yieldAskAbortController !== undefined;
+	}
+
+	/**
+	 * Synchronously abort any in-flight yield-to-ask classification, extraction,
+	 * or mounted form dialog (e.g., when the operator sends a new prompt or aborts).
+	 */
+	cancelPendingYieldAsk(): boolean {
+		const controller = this.#yieldAskAbortController;
+		if (!controller) return false;
+		this.#yieldAskAbortController = undefined;
+		controller.abort("superseded");
+		return true;
+	}
+
 	/**
 	 * Continue past a provider-rejected function call that the replay-based
 	 * retry declined. Gemini reports `MALFORMED_FUNCTION_CALL` when the model
@@ -895,13 +968,15 @@ export class TurnRecovery {
 	 * rendered, so {@link isRetryableError} refuses to replay the turn and the
 	 * session stopped on a pinned error. Nothing ran and nothing needs
 	 * replaying: keep the failed turn in context so the model sees its own
-	 * output, append a corrective developer message, and resume. Bounded per
-	 * prompt; past the cap the error surfaces as before.
+	 * output, append a corrective developer message, and resume. An Anthropic
+	 * schema enforcement failure after committed text takes the same path. Bounded
+	 * per prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
-		if (!AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
+		if (!schemaEnforcementFailure && !AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
 			this.#malformedFunctionCallRetryCount = 0;
 			return false;
 		}
@@ -928,10 +1003,13 @@ export class TurnRecovery {
 			content: [
 				{
 					type: "text",
-					text: prompt.render(malformedFunctionCallRetryTemplate, {
-						retryCount: this.#malformedFunctionCallRetryCount,
-						maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
-					}),
+					text: prompt.render(
+						schemaEnforcementFailure ? schemaEnforcementRetryTemplate : malformedFunctionCallRetryTemplate,
+						{
+							retryCount: this.#malformedFunctionCallRetryCount,
+							maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
+						},
+					),
 				},
 			],
 			attribution: "agent",
@@ -952,8 +1030,9 @@ export class TurnRecovery {
 	 * with tool calls, so the session used to stop on a pinned error. Resuming
 	 * from the trailing assistant message would be a prefill, which newer Claude
 	 * models reject: keep the partial turn in context, append a developer
-	 * reminder to pick up where the text stopped, and continue. Honors
-	 * `retry.enabled`; bounded per prompt, past the cap the error surfaces as before.
+	 * reminder to pick up where the text stopped, and continue. The turn is marked
+	 * `continued`, which hides its error; {@link persistContinuedTurn} saves the mark.
+	 * Honors `retry.enabled`; bounded per prompt, past the cap the error surfaces as before.
 	 * A socket close counts here but not for tool turns: without tool calls there
 	 * is no executed side effect whose resumption policy it could change. So does a
 	 * Codex native-lane steer rejection: the server dropped the response over our
@@ -996,6 +1075,11 @@ export class TurnRecovery {
 			provider: message.provider,
 			errorMessage: message.errorMessage,
 		});
+		message.retryRecovery = {
+			kind: "auto-retry",
+			status: "continued",
+			attempt: this.#streamStallContinueCount,
+		};
 		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [
@@ -1017,6 +1101,18 @@ export class TurnRecovery {
 		return true;
 	}
 
+	/**
+	 * Saves the `continued` mark {@link handleCommittedTextStreamStall} left on `message`, so a
+	 * reloaded transcript does not bring back the error of a turn the session carried on from.
+	 */
+	async persistContinuedTurn(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		const entry = this.#persistedAssistantEntry(message);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
+		entry.message.retryRecovery = message.retryRecovery;
+		await this.#host.sessionManager.rewriteEntries();
+	}
+
 	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
 	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined> {
 		return this.#dropPersistedAssistantTurn(message);
@@ -1026,7 +1122,12 @@ export class TurnRecovery {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -1167,9 +1268,10 @@ export class TurnRecovery {
 		return parsed ? formatRetryFallbackBaseSelector(parsed) : selector;
 	}
 
-	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
+	/** Resolve the pending retry promise; the saga is over, and so is its fallback walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
+		this.#fallbackWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -1278,6 +1380,21 @@ export class TurnRecovery {
 		return parts.join("; ");
 	}
 
+	/** The branch entry that holds `message`; undefined when it was never persisted. */
+	#persistedAssistantEntry(message: AssistantMessage): SessionEntry | undefined {
+		const persistenceKey = sessionMessagePersistenceKey(message);
+		if (!persistenceKey) return undefined;
+		return this.#host.sessionManager
+			.getBranchView()
+			.findLast(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+					(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
+			);
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
@@ -1285,16 +1402,8 @@ export class TurnRecovery {
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
-		if (!persistenceKey) return;
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = branch.findLast(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				sessionMessagePersistenceKey(entry.message) === persistenceKey &&
-				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
-		);
-		if (!branchEntry) return;
+		const branchEntry = this.#persistedAssistantEntry(message);
+		if (!persistenceKey || !branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = this.#retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
@@ -1600,7 +1709,7 @@ export class TurnRecovery {
 		}
 		const model = this.#host.model();
 		const runEphemeralTurn = this.#host.runEphemeralTurn;
-		if (!model || !runEphemeralTurn) return false;
+		if (!model || !runEphemeralTurn || !canCacheTurnEndSideTurn(model)) return false;
 
 		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
 		if (!extracted) {
@@ -1658,6 +1767,7 @@ export class TurnRecovery {
 								errorMessage: usageMessage.errorMessage,
 								duration: usageMessage.duration,
 								ttft: usageMessage.ttft,
+								conversationReadAt: usageMessage.timestamp,
 								completion,
 							},
 							{ sessionId, parentId: leafId },
@@ -1755,6 +1865,161 @@ export class TurnRecovery {
 		return true;
 	}
 
+	/**
+	 * Classify a text-only turn end with Jev, extract a succinct `ask` form with
+	 * `@smol`, and present it before the run settles or is marked complete.
+	 */
+	async handleYieldToAskStop(assistantMessage: AssistantMessage): Promise<YieldToAskOutcome> {
+		const mode = cfgFeaturesYieldToAsk.get(this.#host.settings);
+		const model = this.#host.model();
+		if (!judgeGateOpen(mode, this.#host.settings, this.#host.modelRegistry, model)) return "pass";
+		if (this.#host.agentKind?.() === "sub") return "pass";
+		if (!this.#host.canPromptYieldAsk?.()) return "pass";
+		const ui = this.#host.yieldAskUI?.();
+		const formDialog = ui?.formDialog?.bind(ui);
+		if (!formDialog) return "pass";
+		if (assistantMessage.stopReason !== "stop") return "pass";
+		if (assistantMessage.content.some(block => block.type === "toolCall")) return "pass";
+		if (this.#host.hasQueuedMessages?.() || this.#host.abortInProgress() || this.#host.isDisposed()) {
+			return "pass";
+		}
+		if (this.#yieldAskCount >= YIELD_TO_ASK_MAX_PER_TURN) {
+			logger.debug("yield-to-ask: reached consecutive ask cap; letting turn settle", {
+				count: this.#yieldAskCount,
+				max: YIELD_TO_ASK_MAX_PER_TURN,
+			});
+			return "pass";
+		}
+
+		const extractedTurn = extractYieldToAskTurn(this.#host.agent.state.messages, assistantMessage);
+		if (!extractedTurn) return "pass";
+
+		const generation = this.#host.promptGeneration();
+		const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
+		const yieldAskController = new AbortController();
+		this.#yieldAskAbortController = yieldAskController;
+
+		const isSuperseded = (): boolean =>
+			yieldAskController.signal.aborted ||
+			sessionSignal?.aborted === true ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.hasQueuedMessages?.() === true;
+
+		const askSignal = sessionSignal
+			? AbortSignal.any([sessionSignal, yieldAskController.signal])
+			: yieldAskController.signal;
+
+		try {
+			const judgeBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_JUDGE_TIMEOUT_MS);
+			const judgeController = new AbortController();
+			const judgeTimeout = setTimeout(() => judgeController.abort(), judgeBudgetMs);
+			const judgeSignal = AbortSignal.any([askSignal, judgeController.signal]);
+			let verdict;
+			try {
+				verdict = await classifyYieldToAsk(extractedTurn, {
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					model,
+					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					telemetry: this.#host.agent.telemetry,
+					signal: judgeSignal,
+				});
+			} finally {
+				clearTimeout(judgeTimeout);
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!verdict?.shouldExtract) return "pass";
+
+			const extractBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_EXTRACT_TIMEOUT_MS);
+			const extractController = new AbortController();
+			const extractTimeout = setTimeout(() => extractController.abort(), extractBudgetMs);
+			const extractSignal = AbortSignal.any([askSignal, extractController.signal]);
+			let extractedForm;
+			try {
+				extractedForm = await extractYieldAskForm(extractedTurn, {
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					activeProvider: model?.provider,
+					usageLedger: this.#host.sessionManager,
+					signal: extractSignal,
+				});
+			} finally {
+				clearTimeout(extractTimeout);
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!extractedForm) return "pass";
+
+			if (cfgAskNotify.get(this.#host.settings) !== "off") {
+				notifyTerminal({
+					title: "omp",
+					body: "Waiting for input",
+					type: "ask",
+					urgency: "normal",
+					actions: "focus",
+				});
+			}
+			if (cfgSpeechEnabled.get(this.#host.settings)) {
+				const questions = fieldQuestions(extractedForm.form);
+				const namedFields = extractedForm.form.fields.filter(field => field.name);
+				const namedCards = extractedForm.form.cards.filter(card => card.name);
+				const spoken = [
+					...namedFields.map(field => questions.get(field) ?? field.name),
+					...namedCards.map(cardQuestion),
+				]
+					.filter(Boolean)
+					.join("\n");
+				if (spoken) vocalizer.speak(spoken);
+			}
+
+			let answered: ExtensionFormDialogResult | undefined;
+			try {
+				// No auto-submit timeout: a synthetic ask must never auto-approve side effects if the user steps away.
+				answered = await untilAborted(askSignal, () =>
+					formDialog(extractedForm.html, {
+						timeout: undefined,
+						signal: askSignal,
+						acceptImages: true,
+					}),
+				);
+			} catch (error) {
+				if (error instanceof Error && error.name === "AbortError") return "superseded";
+				logger.debug("yield-to-ask: form dialog failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return "pass";
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!answered) return "pass";
+
+			const formatted = formatYieldAskAnswer(extractedForm.form, answered);
+			if (!formatted) return "pass";
+
+			this.#yieldAskCount++;
+			this.#host.agent.followUp({
+				role: "user",
+				content: [{ type: "text", text: formatted.text }, ...formatted.images],
+				timestamp: Date.now(),
+			});
+			this.#host.scheduleAgentContinue({
+				source: "yield-ask",
+				generation,
+			});
+			return "handled";
+		} finally {
+			if (this.#yieldAskAbortController === yieldAskController) {
+				this.#yieldAskAbortController = undefined;
+			}
+		}
+	}
+
 	removeAssistantMessageFromActiveContext(
 		assistantMessage: AssistantMessage,
 		reason = "assistant-context-cleanup",
@@ -1826,7 +2091,12 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
 		await this.dropPersistedAssistantTurn(assistantMessage);
@@ -1835,6 +2105,7 @@ export class TurnRecovery {
 			triggerContextTokens: options.triggerContextTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
+			suppressContinuation: options.suppressContinuation,
 		});
 		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
@@ -1989,6 +2260,7 @@ export class TurnRecovery {
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
+			errorRequiresCompaction: message.errorRequiresCompaction,
 		});
 		message.errorId = id;
 		return id;
@@ -2210,9 +2482,10 @@ export class TurnRecovery {
 
 	/**
 	 * Mid-generation transport death: the local idle watchdog's stream stall, an
-	 * HTTP/2 stream reset, a gateway close without the terminal event, or a
-	 * truncated stream envelope. A premature close (no finish_reason/terminal
-	 * event) and an envelope that never reached its terminal frame — including a
+	 * HTTP/2 stream reset, a dropped WebSocket or delta tunnel, a gateway close
+	 * without the terminal event, or a truncated stream envelope. A premature
+	 * close (no finish_reason/terminal event) and an envelope that never reached
+	 * its terminal frame — including a
 	 * gateway's in-band `error` frame, which the provider reports as the same
 	 * envelope truncation — are the same failure class as a stall or reset.
 	 * Resets and closes are ignored while a deliberate abort, disposal, or
@@ -2227,6 +2500,7 @@ export class TurnRecovery {
 		}
 		return (
 			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
+			AIError.isTransientStreamDropError(errorMessage) ||
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
 			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
 			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
@@ -2299,7 +2573,11 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
 		const errorMessage = message.errorMessage ?? "";
-		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
+		if (
+			!isUnexpectedSocketCloseMessage(errorMessage) &&
+			!AIError.isTransientStreamDropError(errorMessage) &&
+			!GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)
+		) {
 			return false;
 		}
 		return message.content.some(
@@ -2394,14 +2672,24 @@ export class TurnRecovery {
 		return changed;
 	}
 
-	#getRetryFallbackRevertPolicy(): RetryFallbackRevertPolicy {
-		return getRetryFallbackRevertPolicy(this.#host.settings);
+	#canRestorePrimary(active: ActiveRetryFallbackState): boolean {
+		return (
+			!active.pinned &&
+			getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry" &&
+			(active.usageResetAt === undefined ||
+				(this.#fallbackRouted && cfgRetryUsageAwareFallback.get(this.#host.settings)))
+		);
 	}
 
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/** Ends a usage fallback when a new session starts; a rate-limit fallback still returns after its cooldown. */
+	clearActiveUsageFallback(): void {
+		if (this.#activeRetryFallback?.usageResetAt !== undefined) this.clearActiveRetryFallback();
 	}
 
 	/**
@@ -2467,8 +2755,9 @@ export class TurnRecovery {
 	 * `runinfra/deepseek-v4-pro -> openrouter/deepseek/…` chain was unreachable).
 	 *
 	 * Two keys is the whole walk per attempt. Chains that point at each other
-	 * alternate models instead of looping in place, and every hop still spends a
-	 * retry attempt, so the budget terminates either way.
+	 * alternate models instead of looping in place; the walk itself is bounded
+	 * per saga by `#fallbackWalkTried`, because every hop resets the retry
+	 * budget and a failed model's cooldown may expire before the next hop.
 	 */
 	retryFallbackChainKeys(
 		currentSelector: string,
@@ -2516,6 +2805,16 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
+	#modelUsageHealth(model: Model, signal?: AbortSignal): Promise<ModelUsageHealth> {
+		return this.#host.modelRegistry.authStorage.health.model(model.provider, {
+			modelId: model.id,
+			sessionId: this.#host.sessionId(),
+			baseUrl: model.baseUrl,
+			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			signal,
+		});
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2524,13 +2823,7 @@ export class TurnRecovery {
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
 		try {
-			health = await this.#host.modelRegistry.authStorage.health.model(currentModel.provider, {
-				modelId: currentModel.id,
-				sessionId: this.#host.sessionId(),
-				baseUrl: currentModel.baseUrl,
-				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-				signal,
-			});
+			health = await this.#modelUsageHealth(currentModel, signal);
 		} catch (error) {
 			if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
 			logger.debug("Usage-aware runtime preflight failed open", {
@@ -2608,13 +2901,16 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#usageReserveApproval = undefined;
+		// A first hop leaves the model the session returns to; a later hop keeps the original's terms.
+		const returns =
+			!this.#activeRetryFallback && getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry";
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			pinFallback: true,
+			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
 			cause: {
 				trigger: "usage-preflight",
-				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings), returns),
 			},
 		});
 	}
@@ -2658,16 +2954,7 @@ export class TurnRecovery {
 				// never switch onto an oversized request (issue #8065).
 				if (!this.#host.contextFitsModel(candidateModel)) continue;
 				try {
-					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
-						candidateModel.provider,
-						{
-							modelId: candidateModel.id,
-							sessionId: this.#host.sessionId(),
-							baseUrl: candidateModel.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-							signal,
-						},
-					);
+					const candidateHealth = await this.#modelUsageHealth(candidateModel, signal);
 					if (stale()) return undefined;
 					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
 					if (candidateHealth.state === "healthy") {
@@ -2745,7 +3032,13 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			usageResetAt?: number | null;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2817,6 +3110,7 @@ export class TurnRecovery {
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
+				usageResetAt: options.usageResetAt,
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
@@ -2837,7 +3131,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		failedMessage: AssistantMessage,
 		options?: {
-			excludeProvider?: string;
+			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
+			exhaustedQuotaProvider?: string;
 			pinFallback?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
@@ -2875,6 +3170,13 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		// The request shape this hop leaves, keyed the way `#isNoOpRetryFallback`
+		// compares a candidate: the configured level (auto included), never the
+		// level `auto` happened to resolve to for this turn. Captured before any
+		// swap so the applied candidate's thinking level cannot leak into the key.
+		const leftKey = sourceModel
+			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
+			: undefined;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2886,6 +3188,17 @@ export class TurnRecovery {
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
+				// A model this saga already left is not a fresh chance: its failure was
+				// not the cooldown's, so re-entering it only re-runs the same failed
+				// request while the switch resets the retry budget (`A -> B -> A`).
+				// `wrapAround` is the long-usage-limit last resort: it deliberately
+				// revisits earlier cross-provider entries, whose cooldowns keep those
+				// revisits finite instead of this walk set.
+				if (
+					!options?.wrapAround &&
+					this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
+				)
+					continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
 				// must never be applied: `findRetryFallbackCandidates` excludes the
@@ -2895,7 +3208,14 @@ export class TurnRecovery {
 				// sets `switchedModel`, and the retry budget is reset to 1 on every
 				// failure — an unbounded retry loop against a model that cannot work.
 				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
+				// A provider quota bills only priced models; OpenCode Go's free models keep
+				// answering once its usage limit is reached (issue #23359).
+				if (
+					options?.exhaustedQuotaProvider === candidate.provider &&
+					getModelPricingStatus(candidate) === "fixed"
+				) {
+					continue;
+				}
 				// Redeeming Anthropic fallback credit replays the refused request's frozen
 				// body; the server validates thinking blocks across the boundary itself
 				// using the credit token.
@@ -2996,11 +3316,33 @@ export class TurnRecovery {
 						handle: creditHandle,
 					};
 				}
+				if (applied && leftKey) this.#fallbackWalkTried.add(leftKey);
 				return applied;
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Identity of one fallback-walk request shape: the routed model plus the
+	 * thinking level a request to it would run at, resolved the same way
+	 * {@link #isNoOpRetryFallback} compares a candidate — the configured level
+	 * (`auto` stays `auto`) unless the chain entry pins one. A hop that leaves a
+	 * model at a level is never routed back to that same shape in the saga; the
+	 * same model at a different level is a genuinely different request.
+	 */
+	#fallbackWalkKey(model: Model, requestedThinkingLevel: ConfiguredThinkingLevel | undefined): string {
+		const configured = this.#host.configuredThinkingLevel();
+		const requested = requestedThinkingLevel ?? configured;
+		if (requested !== AUTO_THINKING && configured !== AUTO_THINKING) {
+			const effective = resolveThinkingLevelForModel(
+				model,
+				clampThinkingLevelToCeiling(model, requested, this.#host.thinkingLevelCeiling(model)),
+			);
+			return `${formatModelStringWithRouting(model)}:${effective ?? ""}`;
+		}
+		return `${formatModelStringWithRouting(model)}:${requested === configured ? AUTO_THINKING : requested}`;
 	}
 
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
@@ -3086,6 +3428,7 @@ export class TurnRecovery {
 	 * compaction cannot help but a different model can.
 	 */
 	#overflowTextContradictedByFit(message: AssistantMessage, model: Model, contextWindow: number): boolean {
+		if (message.errorRequiresCompaction === true) return false;
 		if (contextWindow <= 0) return false;
 		if (AIError.isUsageBackedContextOverflow(message, contextWindow)) return false;
 		// Judge the text alone: a provider that attached the overflow flag itself keeps compaction.
@@ -3138,9 +3481,7 @@ export class TurnRecovery {
 
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
-		if (!active) return false;
-		if (active.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		if (!active || !this.#canRestorePrimary(active)) return false;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
@@ -3174,6 +3515,24 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		// Quota can return before its reported reset (a redeemed reset, a new account) or stay spent after it
+		// (another window), so only a healthy reading decides. The reading comes from cached usage reports.
+		if (active.usageResetAt !== undefined) {
+			let health: ModelUsageHealth;
+			try {
+				health = await this.#modelUsageHealth(primaryModel, signal);
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				logger.debug("Usage recovery check failed; keeping the fallback", { error: String(error) });
+				return false;
+			}
+			if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel)
+				return false;
+			if (health.state !== "healthy") {
+				active.usageResetAt = earliestUsageReset(health, Date.now()) ?? null;
+				return false;
+			}
+		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
@@ -3197,7 +3556,30 @@ export class TurnRecovery {
 		this.#host.setThinkingLevel(thinkingToApply);
 		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
 		await this.#host.reconcileHead();
+		if (active.usageResetAt !== undefined) {
+			await this.#host.emitSessionEvent({
+				type: "notice",
+				level: "info",
+				message: `Back on ${primarySelector}: its usage recovered.`,
+			});
+		}
 		return true;
+	}
+
+	/**
+	 * The model a usage fallback stands in for while the session runs the fallback, or
+	 * `undefined` when no usage fallback is active.
+	 */
+	get preferredModel(): PreferredModel | undefined {
+		const active = this.#activeRetryFallback;
+		if (active?.usageResetAt === undefined || !this.#fallbackRouted) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		if (!selector) return undefined;
+		return {
+			selector: formatRetryFallbackBaseSelector(selector),
+			returns: this.#canRestorePrimary(active),
+			resetsAt: active.usageResetAt ?? undefined,
+		};
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
@@ -3292,10 +3674,14 @@ export class TurnRecovery {
 			message.errorStatus !== 429 &&
 			!AIError.is(id, AIError.Flag.UsageLimit) &&
 			(AIError.is(id, AIError.Flag.Transient) || AIError.is(id, AIError.Flag.Timeout));
+		// Discarded whole and resent, so its unrun calls are never preserved below.
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
 		const maxRetries =
 			stencilFailure || this.#isBoundedThinkingStreamClose(message)
 				? Math.min(retrySettings.maxRetries, 1)
-				: retrySettings.maxRetries;
+				: schemaEnforcementFailure
+					? Math.min(retrySettings.maxRetries, SCHEMA_ENFORCEMENT_MAX_RETRIES)
+					: retrySettings.maxRetries;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3311,7 +3697,8 @@ export class TurnRecovery {
 			requestProvider !== model.provider;
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
-			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
+			(!schemaEnforcementFailure &&
+				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
@@ -3327,6 +3714,16 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
+		const limitedModel = this.#host.model();
+		// Created before the reset lookup below so a login that lands during it still ends the wait.
+		const usageResetWait =
+			AIError.is(id, AIError.Flag.UsageLimit) && !staleUsageLimit && limitedModel
+				? new UsageResetWait(this.#host.modelRegistry.authStorage, {
+						provider: limitedModel.provider,
+						modelId: limitedModel.id,
+						sessionId: this.#host.sessionId(),
+					})
+				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
@@ -3509,6 +3906,7 @@ export class TurnRecovery {
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
+						credentialId: message.credentialId,
 					},
 				);
 				switchedCredential = rotation.switched;
@@ -3548,11 +3946,15 @@ export class TurnRecovery {
 						recordedUsageLimitOutcome?.retryAfterMs ?? parsedRetryAfterMs ?? Infinity,
 						siblingAvailabilityWaitMs,
 					));
+		// A disabled cap permits any wait, but must not prefer a multi-hour one over a
+		// usable fallback model: the preference keeps the default cap as its bound.
+		const siblingPreferenceMaxMs =
+			retrySettings.maxDelayMs > 0 ? retrySettings.maxDelayMs : cfgRetryMaxDelayMs.default;
 		const waitForSiblingCredential =
 			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			effectiveUsageLimitWaitMs <= siblingPreferenceMaxMs;
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&
@@ -3659,7 +4061,9 @@ export class TurnRecovery {
 			// that name each other alternate rather than loop in place, and every hop used
 			// to spend an attempt. The walk is bounded here instead — a refusal visits any
 			// one model at most once per turn, so A -> B -> A terminates whatever the
-			// chains say.
+			// chains say. Outside refusals `#fallbackWalkTried` bounds the same walk at
+			// the hop itself, so an expired cooldown cannot route back to a failed model
+			// once its switch has reset the retry budget.
 			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
@@ -3685,7 +4089,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -3773,12 +4177,12 @@ export class TurnRecovery {
 			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
 			: terminalCause;
 
-		// Name the fallbacks the context guard skipped, so every saga exit below
-		// shows why no fallback was tried, not only its own reason.
+		// Log the skips even when recovery waits or succeeds without a final error.
 		const fitSkipped =
 			this.#contextFitRejections.length > 0
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
+		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
@@ -3903,7 +4307,9 @@ export class TurnRecovery {
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
 		try {
-			if (usageResetDeadline !== undefined) {
+			if (usageResetDeadline !== undefined && usageResetWait && !staleUsageLimit) {
+				await usageResetWait.until(usageResetDeadline, retryAbortController.signal);
+			} else if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
 			} else {
 				await sleepLong(delayMs, retryAbortController.signal);

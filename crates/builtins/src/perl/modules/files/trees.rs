@@ -104,7 +104,7 @@ fn path_destination(interp: &mut Interp<'_>, value: Value) -> PResult<Option<Sv>
 fn identity(interp: &mut Interp<'_>, value: &Value, user: bool) -> Option<u32> {
 	if value.is_undef() { return None; }
 	let s = value.to_pstr();
-	let name = s.to_string_lossy();
+	let name = s.native_lossy();
 	if let Ok(id) = name.parse() { return Some(id); }
 	#[cfg(unix)]
 	{

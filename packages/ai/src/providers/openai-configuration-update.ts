@@ -44,6 +44,8 @@ export interface OpenAIEffortControlState<TEffort extends string = string> {
 	baseEffort?: TEffort;
 	currentEffort?: TEffort;
 	transitions: EffortTransition<TEffort>[];
+	/** Efforts rejected by the endpoint and remapped via reasoning-effort fallback. */
+	fallbackEfforts?: Record<string, TEffort>;
 }
 
 export function createOpenAIEffortControlState<TEffort extends string>(
@@ -137,6 +139,42 @@ function resetOpenAIEffortControlState(state: OpenAIEffortControlState<string>):
 }
 
 /**
+ * Sync the conversation effort state after a request succeeded via a reasoning-effort fallback,
+ * so subsequent turns and forked compaction requests reuse the accepted effort instead of
+ * re-sending the rejected one.
+ */
+export function applyEffortFallbackToControlState<TEffort extends string>(
+	state: OpenAIEffortControlState<TEffort>,
+	rejectedEffort: string | undefined,
+	fallbackEffort: TEffort | null,
+): void {
+	if (fallbackEffort === null) {
+		resetOpenAIEffortControlState(state);
+		return;
+	}
+	if (rejectedEffort !== undefined) {
+		state.fallbackEfforts = { ...state.fallbackEfforts, [rejectedEffort]: fallbackEffort };
+	}
+	if (rejectedEffort === undefined || state.baseEffort === rejectedEffort) {
+		state.baseEffort = fallbackEffort;
+	}
+	if (rejectedEffort === undefined || state.currentEffort === rejectedEffort) {
+		state.currentEffort = fallbackEffort;
+	}
+	for (const transition of state.transitions) {
+		if (rejectedEffort === undefined || transition.effort === rejectedEffort) {
+			transition.effort = fallbackEffort;
+		}
+	}
+	let active = state.baseEffort;
+	state.transitions = state.transitions.filter(transition => {
+		if (transition.effort === active) return false;
+		active = transition.effort;
+		return true;
+	});
+}
+
+/**
  * Discard the baseline when the request no longer continues the conversation
  * it was captured for: a wire history that shrank or was rewritten under a
  * recorded transition (compaction, branch switch, `/clear`). The next request
@@ -170,12 +208,14 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	minimized?: TEffort,
 ): TEffort {
 	syncOpenAIEffortControlState(state, input);
+	const effectiveRequested = state.fallbackEfforts?.[requested] ?? requested;
+	const effectiveMinimized = minimized !== undefined ? (state.fallbackEfforts?.[minimized] ?? minimized) : undefined;
 	if (state.baseEffort === undefined) {
-		state.baseEffort = requested;
-		state.currentEffort = requested;
-		return requested;
+		state.baseEffort = effectiveRequested;
+		state.currentEffort = effectiveRequested;
+		return effectiveRequested;
 	}
-	const effort = minimized ?? requested;
+	const effort = effectiveMinimized ?? effectiveRequested;
 	if (state.currentEffort !== effort) {
 		const last = input[input.length - 1];
 		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;

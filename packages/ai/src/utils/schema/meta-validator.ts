@@ -1,3 +1,4 @@
+import { compilePattern } from "@oh-my-pi/omptype/jsonschema/runtime";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { areJsonValuesEqual } from "./equality";
 import { epochNext, once } from "./stamps";
@@ -140,7 +141,7 @@ function checkNode(node: Json, epoch: number): boolean {
 	if ("pattern" in node) {
 		if (typeof node.pattern !== "string") return false;
 		try {
-			new RegExp(node.pattern);
+			compilePattern(node.pattern);
 		} catch {
 			return false;
 		}
