@@ -230,8 +230,8 @@ export async function resolveGitHubRepo(
 const defaultRepoMemo = new CwdLookupMemo(cwd => resolveRepoFromCwd(cwd));
 
 /** `gh repo view` for `cwd`, memoized per absolute cwd (see {@link CwdLookupMemo}). */
-export function resolveDefaultRepoMemoized(cwd: string, signal?: AbortSignal): Promise<string> {
-	return defaultRepoMemo.get(cwd, signal);
+export function resolveDefaultRepoMemoized(cwd: string, signal?: AbortSignal, remotes?: string): Promise<string> {
+	return defaultRepoMemo.get(cwd, signal, remotes);
 }
 
 /** Cached cwd → `owner/repo`, `undefined` on any failure; for convenience fallbacks, not safety checks. */
