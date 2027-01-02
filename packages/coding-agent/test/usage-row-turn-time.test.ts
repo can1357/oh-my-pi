@@ -159,11 +159,14 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	});
 
 	function createFixture() {
-		const streamState = { isStreaming: false };
+		const streamState = { isStreaming: false, isTtsrAbortPending: false };
 		const ctx = createInteractiveModeContext({
 			session: {
 				get isStreaming() {
 					return streamState.isStreaming;
+				},
+				get isTtsrAbortPending() {
+					return streamState.isTtsrAbortPending;
 				},
 			},
 		});
@@ -213,6 +216,21 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		if (!anchors) throw new Error("an idle view parks its anchors");
 		controller.resetTranscriptAnchors();
 		controller.restoreParkedAnchors(anchors);
+		await controller.handleEvent({ type: "agent_start" });
+		await driveAssistantTurn(controller);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
+	it("times a pending rewind's rerun from its prompt when its view was parked before the rerun", async () => {
+		const { ctx, controller, streamState } = createFixture();
+		controller.resetTranscriptAnchors();
+		await controller.handleEvent({ type: "message_start", message: userMessage() });
+		streamState.isTtsrAbortPending = true;
+		const anchors = controller.parkAnchors();
+		if (!anchors) throw new Error("an idle view parks its anchors");
+		controller.resetTranscriptAnchors();
+		controller.restoreParkedAnchors(anchors);
+		streamState.isTtsrAbortPending = false;
 		await controller.handleEvent({ type: "agent_start" });
 		await driveAssistantTurn(controller);
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);

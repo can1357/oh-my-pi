@@ -110,16 +110,23 @@ export interface TurnUsageSummary {
 	readonly cost: number;
 }
 
+/** Where a turn's summary shows: the view of the reply that ends it. */
+export interface TurnUsageTarget {
+	readonly turnUsage: { set(summary: TurnUsageSummary | undefined): void };
+}
+
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its
  * requests and returns the turn's summary on the message that ends the run (any stop but
- * `toolUse`), then starts the sums over.
+ * `toolUse`, and not a TTSR-rewound reply, whose rerun goes on with the run), then starts the sums over.
  */
 export class TurnUsageTally {
 	#startedAt: number | undefined;
 	#input = 0;
 	#output = 0;
 	#cost = 0;
+	/** The TTSR-rewound reply whose rerun has not come yet; the turn closes on it when none comes. */
+	#rewound: { readonly message: AssistantMessage; readonly target: TurnUsageTarget | undefined } | undefined;
 
 	/** When the current turn's prompt was sent; undefined when no prompt anchors it. */
 	get startedAt(): number | undefined {
@@ -129,6 +136,7 @@ export class TurnUsageTally {
 	/** Forget the turn: its clock and partial sums (a new session view). */
 	reset(): void {
 		this.#startedAt = undefined;
+		this.#rewound = undefined;
 		this.#clearSums();
 	}
 
@@ -137,21 +145,25 @@ export class TurnUsageTally {
 	 * agent's assignment or advisor redirect), a custom message that initiated the run for the user,
 	 * or a synthetic developer message (a fresh run: auto-continue, an approved plan), timed only
 	 * when the user set it off. Same-turn reminders (developer messages without `synthetic`) start
-	 * nothing. Returns whether a turn started.
+	 * nothing. Returns whether a turn started; a rewound reply whose rerun never came closes the
+	 * previous turn first.
 	 */
 	observe(message: AgentMessage): boolean {
+		let startedAt: number | undefined;
 		if (message.role === "user") {
 			if (message.attribution === "agent") return false;
-			this.#startedAt = message.timestamp;
+			startedAt = message.timestamp;
 		} else if (message.role === "developer") {
 			if (!message.synthetic) return false;
-			this.#startedAt = message.userInitiated ? message.timestamp : undefined;
+			startedAt = message.userInitiated ? message.timestamp : undefined;
 		} else if (message.role === "custom") {
 			if (!isUserTurnInitiator(message)) return false;
-			this.#startedAt = message.timestamp;
+			startedAt = message.timestamp;
 		} else {
 			return false;
 		}
+		this.settleRewound();
+		this.#startedAt = startedAt;
 		this.#clearSums();
 		return true;
 	}
@@ -163,12 +175,44 @@ export class TurnUsageTally {
 		}
 	}
 
-	add(message: AssistantMessage): TurnUsageSummary | undefined {
+	/**
+	 * Count `message`. A `rewound` reply (a TTSR rule stopped it and re-runs the request) keeps the
+	 * run open: its rerun's summary includes it, or {@link settleRewound} closes the turn on it, showing
+	 * the summary on `rewound.target` when given.
+	 */
+	add(
+		message: AssistantMessage,
+		rewound?: { readonly target: TurnUsageTarget | undefined },
+	): TurnUsageSummary | undefined {
 		const { usage } = message;
 		this.#input += billedInput(usage);
 		this.#output += billedOutput(usage);
 		this.#cost += usage.cost.total;
-		if (message.stopReason === "toolUse") return undefined;
+		this.#rewound = rewound ? { message, target: rewound.target } : undefined;
+		if (rewound || message.stopReason === "toolUse") return undefined;
+		return this.#close(message);
+	}
+
+	/** Close the turn on the pending TTSR-rewound reply: its rerun was cancelled, skipped or will not come. */
+	settleRewound(): void {
+		const rewound = this.#rewound;
+		if (!rewound) return;
+		this.#rewound = undefined;
+		const summary = this.#close(rewound.message);
+		if (summary) rewound.target?.turnUsage.set(summary);
+	}
+
+	/**
+	 * Go on with the turn that closed with `summary`, before anything else is counted: its last reply turned
+	 * out to be TTSR-rewound, for a reader that learns of the rewind only from records saved after the reply.
+	 */
+	reopen(summary: TurnUsageSummary): void {
+		this.#input = summary.input;
+		this.#output = summary.output;
+		this.#cost = summary.cost;
+	}
+
+	#close(message: AssistantMessage): TurnUsageSummary | undefined {
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0
 				? {

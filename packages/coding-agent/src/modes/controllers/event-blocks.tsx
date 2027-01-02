@@ -2,7 +2,9 @@
 /** Transcript blocks the event controller mounts for session events (recap, usage row). */
 import { type JSXNode, read } from "@oh-my-pi/pi-tui";
 import type { TranscriptBlock } from "../../ui/shell";
+import type { AssistantView } from "../types";
 import type { ReplayTarget } from "../utils/ui-helpers";
+import type { TurnUsageSummary, TurnUsageTarget } from "../view-model/overlays/usage-row";
 import { UsageRow, type UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import { Recap } from "../../ui/transcript/messages/notices";
 
@@ -43,6 +45,24 @@ export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, p
 	));
 	block[usageInputs] = props;
 	transcript.remember(block, () => key);
+}
+
+/**
+ * Show a turn's late summary on `view` (a TTSR-rewound reply whose rerun never came). The reply is
+ * settled by then and may already sit whole in scrollback, which a plain terminal cannot repaint:
+ * the transcript redraws it, replaying history when it has rows there.
+ */
+export function turnUsageTarget(host: Pick<ReplayTarget, "shell">, view: AssistantView): TurnUsageTarget {
+	return {
+		turnUsage: {
+			set: (summary: TurnUsageSummary | undefined) =>
+				host.shell.transcript.redraw([view.block], () => {
+					const changed = !Bun.deepEquals(view.turnUsage.peek(), summary);
+					view.turnUsage.set(summary);
+					return changed;
+				}),
+		},
+	};
 }
 
 /** The idle recap line. */

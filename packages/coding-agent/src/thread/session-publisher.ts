@@ -696,6 +696,7 @@ export class SessionPublisher {
 			isRetryRequestInFlight: session.isRetryRequestInFlight,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
+			ttsrAbortTarget: session.ttsrAbortTarget,
 			hasInterruptibleInput: session.hasInterruptibleInput,
 			autoResolvedThinkingLevel: session.autoResolvedThinkingLevel(),
 			configuredThinkingLevel: session.configuredThinkingLevel(),
