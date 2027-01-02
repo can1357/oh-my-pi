@@ -190,6 +190,66 @@ describe("GitlabTool approval matrix & host trust", () => {
 	});
 });
 
+describe("GitlabTool code and commit searches", () => {
+	for (const op of ["search_code", "search_commits"]) {
+		it(`${op} rejects group and global refs before searching`, async () => {
+			const tool = createTool();
+			const api = spyEndpoints(() => []);
+			for (const group of ["acme", undefined]) {
+				await expect(run(tool, { op, repo: undefined, group, query: "fix", ref: " release " })).rejects.toThrow(
+					/ref.*project/,
+				);
+			}
+			expect(api).not.toHaveBeenCalled();
+		});
+
+		it(`${op} searches groups and globally without a ref or branch`, async () => {
+			const tool = createTool();
+			const api = spyEndpoints(() => []);
+			for (const [group, ref, endpoint] of [
+				["acme", "  ", "groups/acme/search"],
+				[undefined, undefined, "search"],
+			] as const) {
+				const { details } = await run(tool, { op, repo: undefined, group, query: "fix", ref });
+				const args = api.mock.calls.at(-1)![1];
+				expect(args).toContain(endpoint);
+				expect(args.some(arg => arg.startsWith("ref="))).toBe(false);
+				expect(details?.branch).toBeUndefined();
+			}
+		});
+
+		it(`${op} forwards the trimmed ref for explicit and detected projects`, async () => {
+			git(tempDir, "init", "-q");
+			const tool = createTool();
+			const api = spyEndpoints((_endpoint, args) => (args[0] === "repo" ? { web_url: `https://${REPO}` } : []));
+			for (const repo of [REPO, undefined]) {
+				const { details } = await run(tool, { op, repo, query: "fix", ref: " release " });
+				const args = api.mock.calls.at(-1)![1];
+				expect(args).toContain(`${PROJECT}/search`);
+				expect(args).toContain("ref=release");
+				expect(details.branch).toBe("release");
+			}
+		});
+	}
+
+	it("preserves date and query restrictions before validating refs", async () => {
+		const tool = createTool();
+		const api = spyEndpoints(() => []);
+		const params = { repo: undefined, group: "acme", ref: "release", since: "2025-01-01" };
+		for (const op of ["search_code", "search_commits"]) {
+			await expect(run(tool, { ...params, op, query: "fix" })).rejects.toThrow(/since/);
+		}
+		await expect(run(tool, { ...params, op: "search_commits" })).rejects.toThrow(/without query.*project/);
+		expect(api).not.toHaveBeenCalled();
+
+		await run(tool, { op: "search_commits", ref: params.ref, since: params.since });
+		const args = api.mock.calls[0]![1];
+		expect(args).toContain(`${PROJECT}/repository/commits`);
+		expect(args).toContain("ref_name=release");
+		expect(args).toContain("since=2025-01-01T00:00:00.000Z");
+	});
+});
+
 describe("GitlabTool file_read", () => {
 	it("decodes UTF-8 files, detects binary files, falls back to directory tree on 404, and rejects leading /", async () => {
 		const tool = createTool();

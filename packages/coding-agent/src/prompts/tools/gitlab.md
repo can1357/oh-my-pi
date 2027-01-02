@@ -9,6 +9,7 @@ Select via `op`.
 - `mr_push`: requires prior `op: mr_checkout`.
 - `mr_discussions`: hides system notes by default; filter with `state`, `noteType`, `path`.
 - `mr_note`: mutually exclusive modes — reply (`discussionId`, ≥8-char prefix), diff comment (`path`, optional `line` or `oldLine`), or general note/discussion.
+- `search_code`/`search_commits`: `ref` requires project scope (`repo` or current GitLab checkout).
 - `search_code`: `query` required; rejects `since`/`until`. `search_commits`: `query` and `since`/`until` are mutually exclusive; omit `query` with project scope for date-filtered commits.
 - `pipeline_view`/`pipeline_watch`/`job_log`: omitting `pipeline`/`mr`/`ref` prefers the current branch's open MR head pipeline over branch push pipelines.
 - `pipeline_watch`: ignores `allow_failure` jobs and fast-fails on real job failures.
