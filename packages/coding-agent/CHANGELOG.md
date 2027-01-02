@@ -39,6 +39,7 @@
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- Added `task.perCallModelFallbacks` (default `off`): `runtime` lets a per-call `model` subagent retry a failed request on approved models from the `retry.fallbackChains` entry for its own model, never the main loop's `default` chain; usage forecasts and missing credentials never switch it, and revival starts on its spawn model ([#21779](https://github.com/can1357/oh-my-pi/pull/21779) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
