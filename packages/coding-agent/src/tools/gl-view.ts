@@ -60,18 +60,29 @@ export interface MrViewLookupOptions {
 	cacheAuthKey?: string | null;
 }
 
-function extractReadmePath(readmeUrl: string | null | undefined): string {
-	if (!readmeUrl) return "README.md";
+function extractReadmePath(data: GlProjectApi, projectPath: string): string {
+	if (!data.readme_url) return "README.md";
 	try {
-		const url = new URL(readmeUrl);
-		const segments = url.pathname.split("/").filter(Boolean);
-		const blobIdx = segments.indexOf("blob");
-		if (blobIdx >= 0 && blobIdx + 2 < segments.length) {
-			const fileSegments = segments.slice(blobIdx + 2);
-			if (fileSegments.every(segment => GITLAB_PATH_SEGMENT_PATTERN.test(segment))) {
-				return fileSegments.join("/");
-			}
+		const url = new URL(data.readme_url);
+		// A self-managed GitLab can serve projects under a prefix such as /gitlab.
+		const project = data.web_url
+			? new URL(data.web_url).pathname.replace(/\/$/, "")
+			: `/${data.path_with_namespace ?? projectPath}`;
+		const modern = `${project}/-/blob/`;
+		const route = url.pathname.startsWith(modern) ? modern : `${project}/blob/`;
+		if (!url.pathname.startsWith(route)) return "README.md";
+
+		// GitLab builds readme_url from the default branch, even when fetching another ref.
+		const segments = url.pathname.slice(route.length).split("/");
+		let ref = decodeURIComponent(segments[0]);
+		if (!ref) return "README.md";
+		let fileStart = 1;
+		while (data.default_branch && ref !== data.default_branch) {
+			if (!data.default_branch.startsWith(`${ref}/`) || fileStart >= segments.length) return "README.md";
+			ref += `/${decodeURIComponent(segments[fileStart++])}`;
 		}
+		const file = segments.slice(fileStart);
+		if (file.length && file.every(segment => GITLAB_PATH_SEGMENT_PATTERN.test(segment))) return file.join("/");
 	} catch {
 		// Fall back to README.md when readme_url is malformed.
 	}
@@ -125,7 +136,7 @@ export async function executeRepoView(
 	const targetRef = requestedRef ?? data.default_branch ?? undefined;
 
 	let readmeText: string | undefined;
-	const readmePath = extractReadmePath(data.readme_url);
+	const readmePath = extractReadmePath(data, ref.path);
 	try {
 		const file = await glabApiJson<GlFileApi>(
 			session.cwd,
