@@ -20,6 +20,10 @@
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
+### Added
+
+- Added the opt-in `tools.writeRoots` setting confining `write`, `edit` (including rename/delete) and `ast_edit` to the listed folders (e.g. `["."]` for the session cwd). Empty (default) leaves writes unrestricted. Confinement is physical (symlinks resolved, dangling links refused) and enforced at tool execution in every approval mode (`yolo` included) and headless runs as a tool error, never a prompt; reads stay unrestricted ([#19011](https://github.com/can1357/oh-my-pi/issues/19011), [#19024](https://github.com/can1357/oh-my-pi/pull/19024) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Branching a `/btw` answer works again, with `b` in the `/btw` history instead of under the answer, where it also caught the first letter of a new message. It now also works after the main chat has moved on, includes follow-ups, and works for saved topics. While the agent works, the branch waits for the turn to end.
