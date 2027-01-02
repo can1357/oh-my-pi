@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Android apps that embed the `omp-voice` Rust crate can run live calls through the phone’s microphone and speaker or a connected headset; this npm package still ships no Android addon ([#24319](https://github.com/can1357/oh-my-pi/pull/24319) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
+
 ### Fixed
 
 - `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` no longer load whole transcripts into memory, and stop promptly when cancelled ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).

@@ -263,6 +263,40 @@ jobs:
               name: MODULE.bazel.lock
               path: MODULE.bazel.lock
 
+   # The Android voice backend (crates/voice/src/device/android.rs) is compiled
+   # out of every other target here, so only an Android build lints it and links
+   # it and its tests against AAudio. The tests are not run. No shipped addon
+   # targets Android; this keeps omp-voice building for apps that embed it
+   # there. The linker is the NDK's for API 28, the oldest Android the crate
+   # supports, so using a newer system API fails the link. Non-PR only, like
+   # rust_validate.
+   voice_android:
+      name: Lint and link omp-voice for Android
+      if: github.event_name != 'pull_request'
+      runs-on: ubuntu-22.04
+      timeout-minutes: 30
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         - name: Install the rust-toolchain.toml toolchain and the Android targets
+           run: |
+              rustup toolchain install
+              rustup target add aarch64-linux-android x86_64-linux-android
+         - name: Use the runner's NDK for API 28
+           run: |
+              bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              for arch in aarch64 x86_64; do
+                clang="$bin/$arch-linux-android28-clang"
+                echo "CC_${arch}_linux_android=$clang"
+                echo "AR_${arch}_linux_android=$bin/llvm-ar"
+                echo "CARGO_TARGET_${arch^^}_LINUX_ANDROID_LINKER=$clang"
+              done >> "$GITHUB_ENV"
+         - name: Clippy (aarch64-linux-android)
+           run: cargo clippy --locked --target aarch64-linux-android -p omp-voice --all-targets -- -D warnings
+         - name: Link the tests (aarch64-linux-android)
+           run: cargo test --locked --target aarch64-linux-android -p omp-voice --no-run
+         - name: Link the tests (x86_64-linux-android)
+           run: cargo test --locked --target x86_64-linux-android -p omp-voice --no-run
+
    # Rust validation (tests, clippy, rustfmt) runs on non-PR events only.
    # Native-changing PRs are rare enough that they do not warrant PR-side
    # Rust validation or a PR-side addon build (see native_addons): Rust is
