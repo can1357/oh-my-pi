@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { Message, TextContent } from "@oh-my-pi/pi-ai";
 import { obfuscateMessages, redactToolResult } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { sealDetail } from "@oh-my-pi/pi-coding-agent/secrets/sealed-details";
 import {
 	SecretValueSet,
 	sanitizedLabelCollidesWithSecret,
@@ -113,6 +114,57 @@ describe("Tool result redaction Pass-2 pruning", () => {
 
 		const { result: masked } = redactToolResult(obfuscator, result);
 		expect(masked.details).toEqual({ clean: cleanBranch, dirty: { note: "see $$OLDHASH:L$$ here" } });
+	});
+});
+
+describe("Sealed tool detail redaction", () => {
+	function record(text: string): { kind: string; text: string } {
+		const event = { kind: "Output", text };
+		sealDetail(event);
+		return event;
+	}
+
+	it("masks a secret registered after the record already passed as clean", () => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }], "fixed-test-key");
+		const details = { history: [record("newly-sensitive-value"), record("ordinary")] };
+		expect(redactToolResult(obfuscator, { content: [], details }).result.details).toBe(details);
+
+		const token = obfuscator.registerNamedSecret("credential", "newly-sensitive-value");
+
+		expect(redactToolResult(obfuscator, { content: [], details }).result.details).toEqual({
+			history: [
+				{ kind: "Output", text: token },
+				{ kind: "Output", text: "ordinary" },
+			],
+		});
+	});
+
+	it("masks new, dirty and copied records next to ones that already passed as clean", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "private-token" }], "fixed-test-key");
+		const clean = record("ordinary");
+		const dirty = record("has private-token");
+		for (const history of [[clean], [clean, dirty], [clean, dirty, { ...clean, text: "copied private-token" }]]) {
+			const { result } = redactToolResult(obfuscator, { content: [], details: { history } });
+			const output = JSON.stringify(result.details);
+			expect(output).not.toContain("private-token");
+			expect(output).toContain("ordinary");
+		}
+	});
+
+	it("rescans a clean record when a mint in the same update makes its text a secret", () => {
+		const key = "lazy-sealed-key-0123456789";
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }], () => key);
+		const early = record(`printed ${key}`);
+		redactToolResult(obfuscator, { content: [], details: { history: [early] } });
+
+		const { result } = redactToolResult(obfuscator, {
+			content: [],
+			details: { history: [early, record("tok_abc123")] },
+		});
+
+		const output = JSON.stringify(result);
+		expect(output).not.toContain("tok_abc123");
+		expect(output).not.toContain(key);
 	});
 });
 
