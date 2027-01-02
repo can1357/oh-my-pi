@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	getActiveProfile,
@@ -34,13 +35,19 @@ let home: TempDir;
 let registryFile: string;
 let relay: RelayServer | undefined;
 const sockets: WebSocket[] = [];
+const configHome = process.env.XDG_CONFIG_HOME;
 
 beforeEach(async () => {
 	home = await TempDir.create("omp-relay-installs-");
 	registryFile = home.join("state", "installs.json");
+	// A sync rewrites the native host manifest of every browser it finds: never the developer's own.
+	spyOn(os, "homedir").mockReturnValue(home.path());
+	delete process.env.XDG_CONFIG_HOME;
 });
 
 afterEach(async () => {
+	spyOn(os, "homedir").mockRestore();
+	if (configHome !== undefined) process.env.XDG_CONFIG_HOME = configHome;
 	for (const socket of sockets.splice(0)) socket.close();
 	relay?.stop();
 	relay = undefined;
