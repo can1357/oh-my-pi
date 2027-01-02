@@ -123,8 +123,13 @@ export function mapReplaceRegexMatch(
 	cutResumeIndex: number;
 	firstPlaceholderScanStart: number;
 } {
-	const startSegment = findScanSegment(segments, scanStart);
-	const endSegment = findScanSegment(segments, scanEnd - 1);
+	const startIndex = findScanSegmentIndex(segments, scanStart);
+	const startSegment = segments[startIndex]!;
+	const endIndex =
+		scanEnd > scanStart && scanEnd - 1 < startSegment.scanEnd
+			? startIndex
+			: findScanSegmentIndex(segments, scanEnd - 1, scanEnd > scanStart ? startIndex : 0);
+	const endSegment = segments[endIndex]!;
 	const start = startSegment.generatedPlaceholder
 		? startSegment.textStart
 		: startSegment.textStart + (scanStart - startSegment.scanStart);
@@ -148,7 +153,8 @@ export function mapReplaceRegexMatch(
 	// redacted on its own rather than skipped along with the cut span.
 	let cutResumeIndex = scanStart;
 	let firstPlaceholderScanStart = -1;
-	for (const segment of segments) {
+	for (let i = startIndex; i <= endIndex; i++) {
+		const segment = segments[i]!;
 		if (segment.scanStart >= scanEnd || segment.scanEnd <= scanStart) continue;
 		recursive ||= segment.recursive;
 		preserveGeneratedPlaceholders ||= segment.generatedPlaceholder;
@@ -168,10 +174,57 @@ export function mapReplaceRegexMatch(
 	};
 }
 
-function findScanSegment(segments: ReadonlyArray<RegexScanSegment>, scanIndex: number): RegexScanSegment {
-	for (const segment of segments) {
-		if (scanIndex >= segment.scanStart && scanIndex < segment.scanEnd) return segment;
+function firstSegmentEndingAfter(segments: ReadonlyArray<RegexScanSegment>, scanIndex: number, from = 0): number {
+	let lo = from;
+	let hi = segments.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (segments[mid]!.scanEnd <= scanIndex) lo = mid + 1;
+		else hi = mid;
 	}
+	return lo;
+}
+
+function firstSegmentTextEndingAfter(segments: ReadonlyArray<RegexScanSegment>, textIndex: number): number {
+	let lo = 0;
+	let hi = segments.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (segments[mid]!.textEnd <= textIndex) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+/** First index in sorted non-overlapping `ranges` whose `end` is strictly greater than `index`. */
+export function firstPlaceholderRangeEndingAfter(
+	ranges: ReadonlyArray<{ start: number; end: number }>,
+	index: number,
+): number {
+	let lo = 0;
+	let hi = ranges.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (ranges[mid]!.end <= index) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+/** Whether `[start, end)` lies completely inside a single sorted non-overlapping placeholder range. */
+export function isContainedByPlaceholderRange(
+	start: number,
+	end: number,
+	ranges: ReadonlyArray<{ start: number; end: number }>,
+): boolean {
+	const range = ranges[firstPlaceholderRangeEndingAfter(ranges, start)];
+	return range !== undefined && start >= range.start && end <= range.end;
+}
+
+function findScanSegmentIndex(segments: ReadonlyArray<RegexScanSegment>, scanIndex: number, from = 0): number {
+	const index = firstSegmentEndingAfter(segments, scanIndex, from);
+	const segment = segments[index];
+	if (segment !== undefined && scanIndex >= segment.scanStart) return index;
 	throw new Error("regex match did not map to source text");
 }
 
@@ -198,11 +251,14 @@ function findScanSegment(segments: ReadonlyArray<RegexScanSegment>, scanIndex: n
  */
 export function extendPastAdjacentPlaceholders(segments: ReadonlyArray<RegexScanSegment>, index: number): number {
 	let cursor = index;
-	for (;;) {
-		const segment = segments.find(candidate => candidate.scanStart === cursor && candidate.generatedPlaceholder);
-		if (!segment) return cursor;
+	let segmentIndex = firstSegmentEndingAfter(segments, cursor);
+	while (segmentIndex < segments.length) {
+		const segment = segments[segmentIndex]!;
+		if (segment.scanStart !== cursor || !segment.generatedPlaceholder) return cursor;
 		cursor = segment.scanEnd;
+		segmentIndex++;
 	}
+	return cursor;
 }
 
 // Apply a fixed custom replacement across a matched span while preserving any
@@ -248,8 +304,9 @@ export function deobfuscateGeneratedPlaceholderRanges(
 	let result = "";
 	let cursor = start;
 	let recursive = false;
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		result += text.slice(cursor, overlapStart);
@@ -276,8 +333,9 @@ export function placeholderInnerText(
 	deobfuscateMap: ReadonlyMap<string, { secret: string; recursive: boolean }>,
 ): string {
 	let result = "";
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		const placeholder = text.slice(overlapStart, overlapEnd);
@@ -300,8 +358,9 @@ export function textOutsidePlaceholderRanges(
 ): string {
 	let result = "";
 	let cursor = start;
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		result += text.slice(cursor, overlapStart);
@@ -343,13 +402,17 @@ export function outsidePlaceholderRangesAnyIndependentlyMatch(
 	// A text-space outside chunk lies entirely within one non-placeholder scan
 	// segment (placeholder ranges are exactly the gaps between such segments),
 	// so its scan-space span is a fixed offset from its text-space span.
+	let segmentCursor = firstSegmentTextEndingAfter(segments, start);
 	const toScanSpace = (chunkStart: number, chunkEnd: number): [number, number] | undefined => {
-		for (const segment of segments) {
-			if (segment.generatedPlaceholder || segment.textStart > chunkStart || segment.textEnd < chunkEnd) continue;
-			const offset = segment.scanStart - segment.textStart;
-			return [chunkStart + offset, chunkEnd + offset];
+		while (segmentCursor < segments.length && segments[segmentCursor]!.textEnd < chunkEnd) {
+			segmentCursor++;
 		}
-		return undefined;
+		const segment = segments[segmentCursor];
+		if (segment === undefined || segment.generatedPlaceholder || segment.textStart > chunkStart) {
+			return undefined;
+		}
+		const offset = segment.scanStart - segment.textStart;
+		return [chunkStart + offset, chunkEnd + offset];
 	};
 	const chunkIndependentlyMatches = (chunkStart: number, chunkEnd: number): boolean => {
 		if (chunkMatchesInSourceContext(text, chunkStart, chunkEnd, regex)) return true;
@@ -357,8 +420,9 @@ export function outsidePlaceholderRangesAnyIndependentlyMatch(
 		return scanSpan !== undefined && chunkMatchesInSourceContext(scanText, scanSpan[0], scanSpan[1], regex);
 	};
 	let cursor = start;
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		if (cursor < overlapStart && chunkIndependentlyMatches(cursor, overlapStart)) return true;
@@ -387,8 +451,9 @@ export function firstOutsidePlaceholderRange(
 	ranges: ReadonlyArray<{ start: number; end: number }>,
 ): { start: number; end: number } | undefined {
 	let cursor = start;
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		if (cursor < overlapStart) return { start: cursor, end: overlapStart };
@@ -404,8 +469,9 @@ export function countOutsidePlaceholderRanges(
 ): number {
 	let count = 0;
 	let cursor = start;
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
+	for (let i = firstPlaceholderRangeEndingAfter(ranges, start); i < ranges.length; i++) {
+		const range = ranges[i]!;
+		if (range.start >= end) break;
 		const overlapStart = Math.max(range.start, start);
 		const overlapEnd = Math.min(range.end, end);
 		if (cursor < overlapStart) count++;
@@ -413,10 +479,6 @@ export function countOutsidePlaceholderRanges(
 	}
 	if (cursor < end) count++;
 	return count;
-}
-
-export function replaceRange(text: string, start: number, end: number, replacement: string): string {
-	return text.slice(0, start) + replacement + text.slice(end);
 }
 
 /** Deep-walk an object, transforming all string values. */
