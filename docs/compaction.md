@@ -167,7 +167,7 @@ When provider usage proves token overflow, maintenance can still shrink context.
 
 ### Experimental notes-backed context windows
 
-Enable **Notes-backed context windows (experimental)** in `/settings`; the running session gains the tools immediately. An edit of the config file does not change a running session: it applies to the next new or resumed one. Moving to another project changes it only when that project sets it. The equivalent configuration is:
+Enable **Notes-backed context windows (experimental)** in `/settings`; the running session gains the tools immediately. An edit of the config file does not change a running session: it applies to the next new or resumed one. Moving to another project changes it only when that project sets it. A running subagent hosted in a worker thread, which needs nine or more at once, does not follow a change in `/settings` and keeps its mode until it ends. The equivalent configuration is:
 
 ```yaml
 compaction:

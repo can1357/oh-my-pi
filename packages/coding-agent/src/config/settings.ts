@@ -1644,6 +1644,7 @@ export class Settings {
 	/**
 	 * Calls `listener` for every write, unset or override of a setting on this instance or an overlay parent,
 	 * also one that leaves its value as it is, and never for a re-read of the config. Returns the unsubscribe.
+	 * A worker {@link mirror} does not call it: the state it adopts does not tell a write from a re-read.
 	 */
 	onWrite(listener: SettingChangeListener): () => void {
 		const stopParent = this.#parent?.onWrite(listener);
