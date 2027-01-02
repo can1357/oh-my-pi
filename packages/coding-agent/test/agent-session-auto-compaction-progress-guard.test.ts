@@ -872,6 +872,48 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(kept).not.toContain("pasted log line");
 	});
 
+	it.each([
+		{ order: "shake alone", methods: ["shake"] as const, compacts: false },
+		{ order: "shake before a summary", methods: ["shake", "soft"] as const, compacts: true },
+	])(
+		"retries an overflow with $order when the initial shake pass already fits the window above a low threshold",
+		async ({ methods, compacts }) => {
+			cfgCompactionMethodOrder.set(session.settings, [...methods]);
+			cfgCompactionThresholdTokens.set(session.settings, 5_000);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			compactHookEnabled = compacts;
+			const { resume } = spyLoop();
+			const toolCallId = "call-old-read";
+			sessionManager.appendMessage(
+				assistant({
+					content: [{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: "huge.log" } }],
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: "old tool output line\n".repeat(30_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage(assistant({ content: [{ type: "text", text: "Read it." }] }));
+			const typed = "Please keep every one of these typed words. ".repeat(3_000);
+			sessionManager.appendMessage({ role: "user", content: typed, timestamp: Date.now() });
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+
+			await endTurn(overflow(), { persist: true });
+
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()).toBeUndefined();
+			expect(branchHasAssistant("error", OVERFLOW_ERROR)).toBe(false);
+			const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
+			expect(kept).toContain("Please keep every one of these typed words.");
+			expect(kept).not.toContain("old tool output line");
+		},
+	);
+
 	it("durably caps repeated empty length-stop recovery across restart (#10594)", async () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.

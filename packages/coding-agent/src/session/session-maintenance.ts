@@ -8917,8 +8917,9 @@ export class SessionMaintenance {
 				if (this.#dropUnactionableTrailingTurn(reason) || reclaimed) this.#host.rebaseAfterCompaction();
 				// The newest user message gives up its large blocks when the retry has no other way to fit: no method is
 				// left, or the next one would summarize the history and still not make room.
+				const retryFits = reclaimed && this.#compactionCreatedRetryFit();
 				let rescueConfig: ShakeConfig | undefined;
-				if (!reclaimed || !this.#compactionCreatedRetryFit()) {
+				if (!retryFits) {
 					if (lastMethod) rescueConfig = RESCUE_SHAKE_CONFIG;
 					else if (this.#newestBlocksBlockRetry()) rescueConfig = NEWEST_BLOCKS_SHAKE_CONFIG;
 				}
@@ -8931,6 +8932,8 @@ export class SessionMaintenance {
 					}
 					signal.throwIfAborted();
 					stillOverThreshold = !this.#compactionCreatedRetryFit();
+				} else {
+					stillOverThreshold = !retryFits;
 				}
 			}
 			const shouldFallBack =
