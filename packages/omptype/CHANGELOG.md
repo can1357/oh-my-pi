@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved authored descriptions on enum and union schemas when wrapped with `.optional()`, `.nullable()`, `.default()`, `.or()`, `type.or()`, `Type.Optional()`, `Type.Nullable()`, or `Type.Union()` ([#25161](https://github.com/can1357/oh-my-pi/pull/25161) by [@baisiqi6](https://github.com/baisiqi6)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Changed

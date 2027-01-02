@@ -166,6 +166,177 @@ describe("methods", () => {
 		const s = type("string").describe("a name");
 		expect(s.toJsonSchema()).toEqual({ type: "string", description: "a name" });
 	});
+
+	it("preserves authored enum descriptions in fluent, n-ary and tuple unions", () => {
+		const mode = type.enumerated("fast", "slow").describe("How to run.");
+		const described = { enum: ["fast", "slow"], type: "string", description: "How to run." };
+		expect(mode.or("undefined").toJsonSchema()).toEqual(described);
+		expect(mode.or("null").toJsonSchema()).toEqual({ anyOf: [described, { type: "null" }] });
+		expect(mode.or("number").toJsonSchema()).toEqual({ anyOf: [described, { type: "number" }] });
+		expect(type("number").or(mode).toJsonSchema()).toEqual({ anyOf: [{ type: "number" }, described] });
+		expect(type.or(mode, "undefined").toJsonSchema()).toEqual(described);
+		expect(type([mode, "|", "undefined"]).toJsonSchema()).toEqual(described);
+		expect(type({ "mode?": mode }).get("mode").toJsonSchema()).toEqual(described);
+	});
+
+	it("reports allowed and rejected values for a described enum widened with null", () => {
+		const schema = type.enumerated("fast", "slow").describe("How to run.").or("null");
+		for (let i = 0; i < JIT; i++) {
+			expect(error(schema("x")).summary).toBe('must be "fast", "slow" or null (was "x")');
+		}
+	});
+
+	it("compares and collapses equivalent shared schema DAGs without losing memoization", () => {
+		let a = type.raw("number");
+		let b = type.raw("number");
+		for (let i = 0; i < 18; i++) {
+			a = type.raw({ l: a, r: a });
+			b = type.raw({ l: b, r: b });
+		}
+		expect(a.extends(b)).toBe(true);
+		expect(type.or(a, b).ir.k).toBe("object");
+	});
+
+	it("rolls back dependent subtype proofs before trying another recursive union branch", () => {
+		const definitions: Record<string, unknown> = {
+			A: { l: "A12", r: "A12", value: "string" },
+			B: { l: "B12", r: "B12", value: "number" },
+			C: { l: "B12", r: "B12" },
+			A0: { "next?": "A" },
+			B0: { "next?": "B" },
+		};
+		for (let i = 1; i <= 12; i++) {
+			definitions[`A${i}`] = { l: `A${i - 1}`, r: `A${i - 1}` };
+			definitions[`B${i}`] = { l: `B${i - 1}`, r: `B${i - 1}` };
+		}
+		const $ = type.scope(definitions);
+		expect($.type("A").extends("B | C")).toBe(false);
+	});
+
+	it("applies bounds through an alias to a nested described union", () => {
+		const w = type("3<=number<=5 | 10<=number<=12").describe("n");
+		const schema = type.scope({ N: w.or("20<=number<=30") }).type("N > 4");
+		expect([5, 10, 25, 4, 31].map(schema.allows)).toEqual([true, true, true, false, false]);
+
+		const mixed = type
+			.scope({
+				W: type("number % 2 | number % 3").describe("n"),
+				More: "number % 5",
+				N: "W | More",
+			})
+			.type("N > 4");
+		expect([5, 6, 9, 4, 7].map(mixed.allows)).toEqual([true, true, true, false, false]);
+	});
+
+	it("keeps distinct object branches beside a described union across the lazy JIT swap", () => {
+		const pair = type.or({ value: "string", kind: "'a'" }, { value: "string", kind: "'b'" });
+		const schema = pair.describe("pair").or({ value: "number", kind: "'b'" });
+		const input = { value: 2, kind: "b" } as const;
+		for (let i = 0; i < JIT; i++) expect(schema(input)).toEqual(input);
+		expect(schema.allows(input)).toBe(true);
+		expect(schema.toJsonSchema()).toEqual({
+			anyOf: [
+				{
+					anyOf: [
+						type({ value: "string", kind: "'a'" }).toJsonSchema(),
+						type({ value: "string", kind: "'b'" }).toJsonSchema(),
+					],
+					description: "pair",
+				},
+				type({ value: "number", kind: "'b'" }).toJsonSchema(),
+			],
+		});
+	});
+
+	it("compares, filters and distributes described unions by their individual branches", () => {
+		const mode = type.enumerated("fast", "slow").describe("How to run.");
+		const optional = mode.or("undefined");
+		expect(optional.equals("'fast' | 'slow' | undefined")).toBe(true);
+		expect(type("'fast' | 'slow' | undefined").equals(optional)).toBe(true);
+		expect(optional.extends("string | undefined")).toBe(true);
+		expect(optional.extends("string")).toBe(false);
+		expect(mode.or("'fast'").toJsonSchema()).toEqual(mode.toJsonSchema());
+		expect(optional.exclude("undefined").toJsonSchema()).toEqual(mode.toJsonSchema());
+		expect(optional.extract("string").toJsonSchema()).toEqual(mode.toJsonSchema());
+		expect(optional.exclude("'fast'").toJsonSchema()).toEqual({ const: "slow" });
+		expect(optional.extract("'fast'").toJsonSchema()).toEqual({ const: "fast" });
+		const distributed = optional.distribute(branch => branch.array());
+		expect(distributed.allows(["fast", "fast"])).toBe(true);
+		expect(distributed.allows(["slow"])).toBe(true);
+		expect(distributed.allows([undefined])).toBe(true);
+		expect(distributed.allows(["fast", "slow"])).toBe(false);
+	});
+
+	it.each(["Mode", "ModeAlias"])("filters and distributes described unions through the %s alias", alias => {
+		const $ = type.scope({ Mode: type.enumerated("fast", "slow").describe("How to run."), ModeAlias: "Mode" });
+		const schema = $.type.or(alias, "undefined");
+		const extracted = schema.extract("'fast'");
+		expect(extracted.allows("fast")).toBe(true);
+		expect(extracted.allows("slow")).toBe(false);
+		const excluded = schema.exclude("'fast'");
+		expect(excluded.allows("fast")).toBe(false);
+		expect(excluded.allows("slow")).toBe(true);
+		const defined = schema.exclude("undefined");
+		expect(defined.allows(undefined)).toBe(false);
+		expect(defined.toJsonSchema()).toMatchObject({
+			$ref: `#/$defs/${alias}`,
+			$defs: { Mode: { enum: ["fast", "slow"], type: "string", description: "How to run." } },
+		});
+		const distributed = schema.distribute(branch => branch.array());
+		expect(distributed.allows(["fast", "fast"])).toBe(true);
+		expect(distributed.allows(["slow"])).toBe(true);
+		expect(distributed.allows([undefined])).toBe(true);
+		expect(distributed.allows(["fast", "slow"])).toBe(false);
+		const chained = defined.distribute(branch => branch.array());
+		expect(chained.allows(["fast", "fast"])).toBe(true);
+		expect(chained.allows(["slow"])).toBe(true);
+		expect(chained.allows(["fast", "slow"])).toBe(false);
+	});
+
+	it("preserves both authored descriptions when combining two described enums", () => {
+		const combined = type.enumerated("a", "b").describe("first").or(type.enumerated("b", "c").describe("second"));
+		expect(combined.equals("'a' | 'b' | 'c'")).toBe(true);
+		expect(combined.toJsonSchema()).toEqual({
+			anyOf: [
+				{ enum: ["a", "b"], type: "string", description: "first" },
+				{ enum: ["b", "c"], type: "string", description: "second" },
+			],
+		});
+	});
+
+	it("preserves recursive object aliases when filtering and distributing unions", () => {
+		const $ = type.scope({ Node: { value: "number", "next?": "Node" } });
+		const schema = $.type.or("Node", "undefined");
+		const ref = { $ref: "#/$defs/Node" };
+		const defs = {
+			Node: { type: "object", properties: { value: { type: "number" }, next: ref }, required: ["value"] },
+		};
+		const node = { value: 1, next: { value: 2 } };
+		const invalid = { value: 1, next: { value: "two" } };
+		const extracted = schema.extract("object");
+		expect(extracted.allows(node)).toBe(true);
+		expect(extracted.allows(invalid)).toBe(false);
+		expect(extracted.toJsonSchema()).toEqual({ ...ref, $defs: defs });
+		const distributed = schema.distribute(branch => branch.array());
+		expect(distributed.allows([node])).toBe(true);
+		expect(distributed.allows([invalid])).toBe(false);
+		expect(distributed.toJsonSchema()).toMatchObject({
+			anyOf: expect.arrayContaining([{ type: "array", items: ref }]),
+			$defs: defs,
+		});
+	});
+
+	it("checks morph determinacy against leaf branches of described unions", () => {
+		const text = type("string").pipe(value => value.length);
+		const number = type("number").pipe(value => value * 2);
+		const pair = type.or(text, number).describe("Length or doubled number");
+		const combined = pair.or(text);
+		for (let i = 0; i < JIT; i++) {
+			expect(combined("abc")).toBe(3);
+			expect(combined(4)).toBe(8);
+		}
+		expect(() => pair.or(type("string").pipe(value => value.toUpperCase()))).toThrow("indeterminate");
+	});
 });
 
 describe("embedded schemas", () => {

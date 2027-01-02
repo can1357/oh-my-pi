@@ -9,7 +9,7 @@
  * - failure returns an `OmpErrors` with a single fast-fail entry
  */
 import { MISSING, OmpErrors } from "./errors";
-import { expectedOf, hasAlias, hasMorph, type IR } from "./ir";
+import { expectedOf, hasAlias, hasMorph, type IR, unionLeaves } from "./ir";
 
 const own = Object.prototype.hasOwnProperty;
 /** Return an independent runtime value for a prevalidated static default. */
@@ -312,10 +312,7 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 		case "union": {
 			// fast path: any pure member matching returns the input unchanged
 			for (const m of ir.members) {
-				if (m.k !== "sub" && checks(m, v)) {
-					if (hasMorph(m)) break;
-					return v;
-				}
+				if (m.k !== "sub" && !hasMorph(m) && checks(m, v)) return v;
 			}
 			let targeted: OmpErrors | undefined;
 			let targetCount = 0;
@@ -525,7 +522,16 @@ function prefixAll(errs: OmpErrors, path: PropertyKey[]): OmpErrors {
 
 /** True when a union failure can be replaced with a more specific nested error. */
 export function canRefineUnionFailure(member: IR): boolean {
-	const base = unwrapBase(member);
+	return canRefineBase(unwrapBase(member));
+}
+
+function canRefineBase(base: IR, seen?: Set<IR>): boolean {
+	if (base.k === "union") {
+		seen ??= new Set();
+		if (seen.has(base)) return false;
+		seen.add(base);
+		return base.members.some(member => canRefineBase(unwrapBase(member), seen));
+	}
 	if (base.k === "array" || base.k === "object") return true;
 	if (base.k === "string") return base.min !== undefined || base.max !== undefined || base.url === true;
 	return base.k === "number" && (base.int === true || base.min !== undefined || base.max !== undefined);
@@ -549,16 +555,17 @@ export function unionFail(ir: IR & { k: "union" }, v: unknown, path: PropertyKey
 		}
 		best = member;
 	}
-	if (best === undefined) {
-		const discriminated = discriminateFailure(ir.members, v, path);
-		if (discriminated !== undefined) return discriminated;
-	}
 	if (best !== undefined) {
 		const out = visit(best, v, path);
 		if (out instanceof OmpErrors) return out;
 	}
-	if (ir.members.every(member => unwrapBase(member).k === "object")) {
-		const branches = ir.members.flatMap(member => {
+	const members = unionLeaves(ir);
+	if (best === undefined) {
+		const discriminated = discriminateFailure(members, v, path);
+		if (discriminated !== undefined) return discriminated;
+	}
+	if (members.every(member => unwrapBase(member).k === "object")) {
+		const branches = members.flatMap(member => {
 			const result = visit(member, v, path);
 			return result instanceof OmpErrors ? [[...result]] : [];
 		});
@@ -705,8 +712,13 @@ function discriminateFailure(members: IR[], value: unknown, path: PropertyKey[])
 }
 
 /** True when a value's runtime shape could only be aimed at this member. */
-function kindMatches(base: IR, v: unknown): boolean {
+function kindMatches(base: IR, v: unknown, seen?: Set<IR>): boolean {
 	switch (base.k) {
+		case "union":
+			seen ??= new Set();
+			if (seen.has(base)) return false;
+			seen.add(base);
+			return base.members.some(member => kindMatches(unwrapBase(member), v, seen));
 		case "array":
 			return Array.isArray(v);
 		case "object":
