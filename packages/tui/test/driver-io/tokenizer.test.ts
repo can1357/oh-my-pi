@@ -77,12 +77,21 @@ describe("InputTokenizer reassembly", () => {
 		],
 	]);
 
-	it.each(["\x07", "\x1b\\"])("ends a short reply whose ESC closed the last read of a long one (%j)", end => {
+	describe.each(["\x07", "\x1b\\"])("a short reply after a long one read in two parts (%j)", end => {
 		const data = `\x1b]5522;type=read:status=DATA;${"A".repeat(200)}${end}`;
 		const done = `\x1b]5522;type=read:status=DONE${end}`;
-		const { tokenizer, run } = setup();
-		run(data.slice(0, 150), `${data.slice(150)}\x1b`, done.slice(1), [data, done]);
-		expect(tokenizer.pending).toBe("");
+
+		it("completes when its ESC ended the last read of the long one", () => {
+			const { tokenizer, run } = setup();
+			run(data.slice(0, 150), `${data.slice(150)}\x1b`, done.slice(1), [data, done]);
+			expect(tokenizer.pending).toBe("");
+		});
+
+		it.each(["\r", "\x1b[13u"])("completes when it waits behind an Enter (%j)", enter => {
+			const { tokenizer, run } = setup();
+			run(data.slice(0, 150), data.slice(150) + enter + done, [data, enter], 0, [data, enter, done]);
+			expect(tokenizer.pending).toBe("");
+		});
 	});
 
 	it("decodes UTF-8 split inside a code point across byte reads", () => {
