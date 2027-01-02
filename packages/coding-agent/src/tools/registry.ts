@@ -107,7 +107,7 @@ import {
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
-import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+import { usesContextNotes } from "../session/context-settings";
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
@@ -803,11 +803,7 @@ async function buildBuiltinToolPlan(
 	// Auto-include AST counterparts when their text-based sibling is present.
 	// Restricted callers own the active list and must not have it widened.
 	if (requestedTools && !restrictToolNames) {
-		if (
-			cfgCompactionExperimentalContextManagement.get(session.settings) &&
-			requestedTools.includes("read") &&
-			requestedTools.includes("grep")
-		) {
+		if (usesContextNotes(session) && requestedTools.includes("read") && requestedTools.includes("grep")) {
 			if (!requestedTools.includes("context_notes")) requestedTools.push("context_notes");
 			if (!requestedTools.includes("new_context")) requestedTools.push("new_context");
 		}
@@ -886,8 +882,7 @@ async function buildBuiltinToolPlan(
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
-		if (name === "context_notes" || name === "new_context")
-			return cfgCompactionExperimentalContextManagement.get(session.settings);
+		if (name === "context_notes" || name === "new_context") return usesContextNotes(session);
 		if (name === "checkpoint" || name === "rewind")
 			return (
 				cfgCheckpointEnabled.get(session.settings) &&

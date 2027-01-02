@@ -10,7 +10,7 @@ import {
 	getContextNotes,
 	MAX_CONTEXT_NOTES_BYTES,
 } from "../session/context-notes";
-import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+import { usesContextNotes } from "../session/context-settings";
 import type { ToolSession } from ".";
 import { ToolError, throwIfAborted } from "./tool-errors";
 
@@ -43,7 +43,7 @@ export function ownedSessionJournal(session: ToolSession): SessionJournal | "dis
 
 /** The session journal when experimental context management may use it, else why not. */
 function resolveExperimentalContextSession(session: ToolSession): SessionJournal | string {
-	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true) {
+	if (!usesContextNotes(session)) {
 		return "Experimental context management is disabled.";
 	}
 	const manager = ownedSessionJournal(session);

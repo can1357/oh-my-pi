@@ -871,7 +871,7 @@ export class Settings {
 	#overlayShellPathSource: string | undefined;
 	/** Runtime overrides (not persisted) */
 	#overrides: RawSettings = {};
-	/** Settings whose runtime override is a soft-pinned default ({@link pinDefaultValue}) or a `sessionHeld` value. */
+	/** Settings whose runtime override is a soft-pinned default ({@link pinDefaultValue}). */
 	#softPins = new Set<AnySetting>();
 	/** Merged view (global + project + overrides) */
 	#merged: RawSettings = {};
@@ -888,6 +888,8 @@ export class Settings {
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
 	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
 	#anyChangeListeners = new Set<SettingChangeListener>();
+	/** Listeners of deliberate writes ({@link onWrite}). */
+	#writeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -1543,14 +1545,13 @@ export class Settings {
 
 	/**
 	 * Removes from `layers.overrides` (replaced by a copy) every soft pin the persisted `layers`
-	 * (global, project, `--config` overlay, parent) now configure; returns the settled settings. A
-	 * `sessionHeld` value yields only to the project layer, which a move brings in.
+	 * (global, project, `--config` overlay, parent) now configure; returns the settled settings.
 	 */
 	#settlePins(layers: OwnLayers): AnySetting[] {
 		if (this.#softPins.size === 0) return [];
 		const persisted = this.#mergeOverParent(this.#mergeOwnLayers({ ...layers, overrides: {} }));
 		const settled = [...this.#softPins].filter(setting => {
-			const value = getByPath(setting.definition.sessionHeld ? layers.project : persisted, setting.segments);
+			const value = getByPath(persisted, setting.segments);
 			return value !== undefined && value !== null;
 		});
 		if (settled.length === 0) return settled;
@@ -1578,28 +1579,6 @@ export class Settings {
 	}
 
 	/**
-	 * Merges layers just re-read from disk and notifies every setting that moved from `previous`. A
-	 * `sessionHeld` setting keeps its previous value as a soft pin, so the edit waits for the next session.
-	 */
-	#applyReread(previous: readonly unknown[]): void {
-		this.#remerge();
-		const settings = allSettings();
-		for (let i = 0; i < previous.length; i++) {
-			const setting = settings[i];
-			if (!setting.definition.sessionHeld || settingValuesEqual(setting.get(this), previous[i])) continue;
-			setByPath(this.#overrides, setting.segments, previous[i]);
-			this.#softPins.add(setting);
-		}
-		this.#rebuildMerged();
-		this.#fireChangesSince(previous);
-	}
-
-	/** Another session takes over this instance: every `sessionHeld` setting follows the config again. */
-	releaseSessionHeld(): void {
-		for (const setting of this.#softPins) if (setting.definition.sessionHeld) this.clearOverrideValue(setting);
-	}
-
-	/**
 	 * Notifies change listeners for every setting whose effective value differs from
 	 * `previous` (disk reload, save-time merge, project re-scope).
 	 */
@@ -1622,6 +1601,7 @@ export class Settings {
 	}
 
 	#fireIfChanged(setting: AnySetting, prev: unknown, presetPrev?: [roles: unknown, thinking: unknown]): void {
+		runChangeListeners(this.#writeListeners, setting);
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 		if (!presetPrev) return;
 		if (!settingValuesEqual(cfgModelRoles.get(this), presetPrev[0])) this.#notifyChange(cfgModelRoles);
@@ -1655,6 +1635,19 @@ export class Settings {
 		this.#anyChangeListeners.add(listener);
 		return () => {
 			this.#anyChangeListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` for every write, unset or override of a setting on this instance or an overlay parent,
+	 * also one that leaves its value as it is, and never for a re-read of the config. Returns the unsubscribe.
+	 */
+	onWrite(listener: SettingChangeListener): () => void {
+		const stopParent = this.#parent?.onWrite(listener);
+		this.#writeListeners.add(listener);
+		return () => {
+			stopParent?.();
+			this.#writeListeners.delete(listener);
 		};
 	}
 
@@ -1844,7 +1837,6 @@ export class Settings {
 		cloned.#overrides = layers.overrides;
 		cloned.#sessionModelPreset = this.#sessionModelPreset;
 		cloned.#rebuildMerged();
-		cloned.releaseSessionHeld();
 		inheritWarnings(cloned, this);
 		cloned.#validateAll();
 		return cloned;
@@ -1989,7 +1981,8 @@ export class Settings {
 			this.#configOverlay = layers.configOverlay;
 			this.#overrides = layers.overrides;
 			for (const setting of settled) this.#softPins.delete(setting);
-			this.#applyReread(previous);
+			this.#rebuildMerged();
+			this.#fireChangesSince(previous);
 			return;
 		}
 	}
@@ -4755,7 +4748,8 @@ export class Settings {
 		this.#global = saved;
 		this.#configOverlay = layers.configOverlay;
 		if (overlay) this.#overlayShellPathSource = overlay.shellPathSource;
-		this.#applyReread(previous);
+		this.#rebuildMerged();
+		this.#fireChangesSince(previous);
 	}
 
 	/** Re-applies every global write still pending a save onto `target`, a global layer read from disk. */

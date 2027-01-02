@@ -109,12 +109,6 @@ interface DefinitionBase {
 	 */
 	protocolDefault?: readonly ProtocolHost[];
 	/**
-	 * A running session keeps this setting's value when config files are re-read: an outside edit waits for
-	 * the next session, while a write through the settings applies at once. Not combinable with
-	 * {@link protocolDefault}.
-	 */
-	sessionHeld?: true;
-	/**
 	 * The prepaint frame (`modes/startup-composer.ts`) draws this setting from the last launch's
 	 * startup cache before settings load, so a `--config` / `PI_CONFIG_FILES` overlay configuring it
 	 * skips that frame (`overlaysKeepPrepaint`). Declare it only in `modes/settings.ts`: the CLI loads

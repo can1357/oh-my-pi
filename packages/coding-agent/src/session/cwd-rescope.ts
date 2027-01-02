@@ -38,7 +38,9 @@ export async function rescopeSessionToCwd(
 		// A forward move reads memory before the reload, whose memory scope hooks can already tear the running
 		// backend down. A return reads none: what runs now is the rejected destination's.
 		const memoryBefore = options?.restore ? undefined : await memoryBeforeCwdMove(session);
+		if (!options?.restore) session.holdContextNotesMode();
 		await settings.reloadForCwd(cwd);
+		await session.moveContextNotesMode(options?.restore === true);
 		// The reload fired the memory scope hooks; complete the rebind before the move
 		// commits so the next prompt cannot recall or retain against the source project.
 		memoryWarning = await rebindMemoryBackendForCwd(session, memoryBefore);
