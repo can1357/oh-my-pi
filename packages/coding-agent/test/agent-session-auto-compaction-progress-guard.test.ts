@@ -744,6 +744,14 @@ describe("AgentSession auto-compaction progress guard", () => {
 			keeps: "paste",
 		},
 		{
+			name: "keeps a parent agent's message when a summary alone makes room",
+			fromParent: true,
+			historyLines: 30_000,
+			pasteLines: 10_000,
+			reads: 0,
+			keeps: "paste",
+		},
+		{
 			name: "keeps the paste when dropping it makes too little room",
 			historyLines: 40_000,
 			pasteLines: 40_000,
@@ -759,7 +767,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			keeps: "paste",
 		},
 	])("$name on an overflow with shake before a summary", async testCase => {
-		const { earlierSummaryLines, historyLines, pasteLines, reads, keeps } = testCase;
+		const { earlierSummaryLines, fromParent, historyLines, pasteLines, reads, keeps } = testCase;
 		cfgCompactionMethodOrder.set(session.settings, ["shake", "soft"]);
 		cfgContextPromotionEnabled.set(session.settings, false);
 		const { resume } = spyLoop();
@@ -771,7 +779,18 @@ describe("AgentSession auto-compaction progress guard", () => {
 			assistant({ content: [{ type: "text", text: "earlier answer line\n".repeat(historyLines) }] }),
 		);
 		const paste = `\`\`\`\n${"pasted log line\n".repeat(pasteLines)}\`\`\``;
-		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+		const request = `Find the error:\n${paste}`;
+		if (fromParent) {
+			sessionManager.appendCustomMessageEntry(
+				"irc:incoming",
+				`<irc>\n${request}\n</irc>`,
+				true,
+				{ from: "Main", fromParent: true },
+				"agent",
+			);
+		} else {
+			sessionManager.appendMessage({ role: "user", content: request, timestamp: Date.now() });
+		}
 		for (let i = 0; i < reads; i++) {
 			const toolCallId = `call-read-${i}`;
 			sessionManager.appendMessage(
