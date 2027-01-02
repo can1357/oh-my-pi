@@ -2243,7 +2243,7 @@ export async function runRootCommand(
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",
-				waitShellJobs: parsedArgs.waitAsync === true && !isInteractive && !isProtocolMode,
+				waitShellJobs: parsedArgs.waitAsync === true && !isInteractive,
 				printMode: !isInteractive && !isProtocolMode,
 				autoTitle: isInteractive || mode === "acp",
 				showsTitle: isProtocolMode,
