@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
+- In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
+- Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
+- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
+- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
+- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
+- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
+- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
+- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
@@ -18,6 +30,7 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Shell commands now keep internal URLs intact for omp, including through launchers, without skipping URL resolution when `omp` is just an argument. ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat)).
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
@@ -57,15 +70,6 @@
 
 - `/tan` and `/plan-review` are now built-in commands in RPC mode and take precedence over your own commands with those names; ACP and RPC hosts that cannot run them use your own command, or answer that they are not available instead of sending them to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
-- `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
-- In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
-- Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
-- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
-- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
-- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
-- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
-- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
-- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
 - Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
 - Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
@@ -73,7 +77,6 @@
 
 ### Fixed
 
-- Shell commands now keep internal URLs intact for omp, including through launchers, without skipping URL resolution when `omp` is just an argument. ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat)).
 - Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#25207](https://github.com/can1357/oh-my-pi/pull/25207) by [@eggpeat](https://github.com/eggpeat))
 - Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models, and failed or cancelled ones are released right away ([#25208](https://github.com/can1357/oh-my-pi/pull/25208) by [@Xytronix](https://github.com/Xytronix))
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
