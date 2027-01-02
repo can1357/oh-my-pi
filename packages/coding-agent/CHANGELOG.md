@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a SQLite database with a trailing `:raw` or line-range selector (for example `file.db?q=SELECT * FROM items LIMIT 4:raw`) now works instead of failing with a SQLite syntax error ([#23791](https://github.com/can1357/oh-my-pi/pull/23791) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
