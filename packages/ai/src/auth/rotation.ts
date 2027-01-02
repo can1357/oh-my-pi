@@ -348,7 +348,7 @@ export class RateLimits implements LimitsApi {
 	}
 
 	/**
-	 * Re-check blocked OAuth siblings whose block a healthy live report can
+	 * Re-check blocked siblings whose block a healthy live report can
 	 * lift, exactly as selection does. Returns whether any probe ran.
 	 */
 	async #probeHealableSiblings(
@@ -360,15 +360,8 @@ export class RateLimits implements LimitsApi {
 		const reports = await raceSignal(
 			Promise.all(
 				siblings
-					.filter(
-						sibling =>
-							sibling.credential.type === "oauth" &&
-							this.#deps.blocks.canHeal(
-								provider,
-								routing.providerKey,
-								sibling.index,
-								routing.siblingBlockScopes,
-							),
+					.filter(sibling =>
+						this.#deps.blocks.canHeal(provider, routing.providerKey, sibling.index, routing.siblingBlockScopes),
 					)
 					.map(sibling => this.#deps.usage.known(provider, sibling.credential, probe)),
 			),

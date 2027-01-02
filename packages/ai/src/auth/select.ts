@@ -258,17 +258,27 @@ export class CredentialSelector {
 			args.order.map(async idx => {
 				const selection = args.credentials[idx];
 				if (!selection) return null;
-				const blockedUntil = this.#deps.blocks.blockedUntil(
-					args.provider,
-					args.providerKey,
-					selection.index,
-					args.blockScopes ?? args.blockScope,
-				);
-				if (blockedUntil !== undefined) {
+				const { provider, providerKey } = args;
+				const blockScopes = args.blockScopes ?? args.blockScope;
+				const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
+				if (credentialId === undefined) return null;
+				const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
+				if (
+					blockedUntil !== undefined &&
+					!this.#deps.blocks.canHeal(provider, providerKey, selection.index, blockScopes)
+				) {
 					return { selection, usage: null, usageChecked: false, blockedUntil };
 				}
-				const usage = await this.#deps.usage.known(args.provider, selection.credential, args.options);
-				return { selection, usage, usageChecked: true, blockedUntil: undefined };
+				const usage = await this.#deps.usage.known(provider, selection.credential, args.options);
+				// The await can lift a healable block, and the row may have moved.
+				const currentIndex = this.#credentialIndexById(provider, credentialId, selection.index);
+				if (currentIndex === -1) return null;
+				return {
+					selection,
+					usage,
+					usageChecked: true,
+					blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, currentIndex, blockScopes),
+				};
 			}),
 		);
 

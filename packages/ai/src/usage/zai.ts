@@ -435,17 +435,18 @@ function createGlmCodingPlanRankingStrategy(idPrefix: string): CredentialRanking
 		},
 		healableBlockScopes(report) {
 			const limits = getCredentialLimits(report, idPrefix);
+			const poolLimits = limits.filter(
+				limit => limit.id.startsWith(`${idPrefix}:credits:`) || limit.id.startsWith(`${idPrefix}:tokens:`),
+			);
 			// A feature-only report cannot prove the shared credit/token pool recovered.
-			if (
-				!limits.some(
-					limit => limit.id.startsWith(`${idPrefix}:credits:`) || limit.id.startsWith(`${idPrefix}:tokens:`),
-				)
-			) {
-				return [];
-			}
+			if (poolLimits.length === 0) return [];
+			// Some plans report only the 5-hour window; it says nothing about a
+			// block that outlasts it, such as one from a weekly cap.
+			const longestMs = Math.max(...poolLimits.map(limit => limit.window?.durationMs ?? Number.POSITIVE_INFINITY));
+			const maxBlockMs = Number.isFinite(longestMs) ? longestMs : undefined;
 			return [
-				{ blockScope: "credits", limits },
-				{ blockScope: "", limits },
+				{ blockScope: "credits", limits, maxBlockMs },
+				{ blockScope: "", limits, maxBlockMs },
 			];
 		},
 		windowDefaults: {

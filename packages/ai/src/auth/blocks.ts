@@ -723,17 +723,24 @@ export class CredentialBlocks implements BlocksApi {
 	 * verdicts via {@link CredentialRankingStrategy.healableBlockScopes}.
 	 */
 	reconcile(provider: Provider, credentialId: number, report: UsageReport): void {
-		const providerKey = providerTypeKey(provider, "oauth");
-		const credentialIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
-		if (credentialIndex < 0) return;
+		const entry = this.#deps.pool.entries(provider).find(candidate => candidate.id === credentialId);
+		if (!entry) return;
+		const providerKey = providerTypeKey(provider, entry.credential.type);
 		const strategy = this.#deps.strategies(provider);
 		// Only a live report proves recovery. A broker can serve its retained
 		// last-good report for hours after `/usage` starts failing, and those
 		// healthy limits describe the account before the 429 that blocked it.
 		if (!Number.isFinite(report.fetchedAt) || Date.now() - report.fetchedAt > USAGE_REPORT_TTL_MS) return;
-		for (const { blockScope, limits, healthy, resetMatchRequired } of strategy?.healableBlockScopes?.(report) ?? []) {
+		for (const { blockScope, limits, healthy, resetMatchRequired, maxBlockMs } of strategy?.healableBlockScopes?.(
+			report,
+		) ?? []) {
 			if (healthy === false || isUsageLimitReached(limits) || (healthy === undefined && limits.length === 0))
 				continue;
+			if (maxBlockMs !== undefined) {
+				const blockedUntilMs = this.#exactBlockedUntil(credentialId, providerKey, blockScope);
+				if (blockedUntilMs === undefined) continue;
+				if (blockedUntilMs - Date.now() > maxBlockMs + BLOCK_RESET_MATCH_TOLERANCE_MS) continue;
+			}
 			if (resetMatchRequired) {
 				const blockedUntilMs = this.#exactBlockedUntil(credentialId, providerKey, blockScope);
 				if (blockedUntilMs === undefined) continue;
@@ -789,7 +796,12 @@ export class CredentialBlocks implements BlocksApi {
 
 	reconcileRequest(request: UsageRequestDescriptor, report: UsageReport): void {
 		if (!this.supportsHealing(request.provider)) return;
-		const credentialId = this.#deps.pool.findIdForUsageCredential(request.provider, request.credential);
+		// An API key carries no account identity to match on: only the row id its
+		// request was built from names it. Env and runtime keys have no row.
+		const credentialId =
+			request.credential.type === "api_key"
+				? request.credentialId
+				: this.#deps.pool.findIdForUsageCredential(request.provider, request.credential);
 		if (credentialId === undefined) return;
 		this.reconcile(request.provider, credentialId, report);
 	}

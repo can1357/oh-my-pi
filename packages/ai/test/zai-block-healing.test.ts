@@ -4,12 +4,19 @@ import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usa
 import { zaiRankingStrategy } from "@oh-my-pi/pi-ai/usage/zai";
 import { seededAuthStore } from "./helpers/uai1";
 
+const HOUR = 60 * 60_000;
+
 function creditLimit(windowId: string, fraction: number): UsageLimit {
 	return {
 		id: `zai:credits:${windowId}`,
 		label: `${windowId} credits`,
 		scope: { provider: "zai", shared: true, windowId },
-		window: { id: windowId, label: windowId, resetsAt: Date.now() + 4 * 24 * 60 * 60_000 },
+		window: {
+			id: windowId,
+			label: windowId,
+			durationMs: (windowId === "1w" ? 168 : 5) * HOUR,
+			resetsAt: Date.now() + (windowId === "1w" ? 96 : 4) * HOUR,
+		},
 		amount: { usedFraction: fraction, unit: "credits" },
 		status: fraction >= 1 ? "exhausted" : "ok",
 	};
@@ -24,27 +31,36 @@ function report(weeklyFraction: number, fetchedAt = Date.now()): UsageReport {
 	};
 }
 
-function makeStorage(usage: UsageReport, scope = ""): { storage: AuthStorage; blocks: Map<string, number> } {
+function makeStorage(
+	usage: UsageReport,
+	scope = "",
+	type: "oauth" | "api_key" = "oauth",
+	blockMs = 96 * HOUR,
+): { storage: AuthStorage; blocks: Map<string, number> } {
 	const row: StoredAuthCredential = {
 		id: 1,
 		provider: "zai",
-		credential: {
-			type: "oauth",
-			access: "zai-access",
-			refresh: "zai-refresh",
-			expires: Date.now() + 60 * 60_000,
-			accountId: "account-1",
-		},
+		credential:
+			type === "api_key"
+				? { type, key: "zai-key", source: "login" }
+				: {
+						type,
+						access: "zai-access",
+						refresh: "zai-refresh",
+						expires: Date.now() + 60 * 60_000,
+						accountId: "account-1",
+					},
 		disabledCause: null,
 	};
-	const blocks = new Map([[scope, Date.now() + 4 * 24 * 60 * 60_000]]);
+	const blocks = new Map([[scope, Date.now() + blockMs]]);
 	const store = seededAuthStore([row], {
-		getCredentialBlock: (_id, _providerKey, blockScope) => blocks.get(blockScope),
+		getCredentialBlock: (_id, providerKey, blockScope) =>
+			providerKey === `zai:${type}` ? blocks.get(blockScope) : undefined,
 		upsertCredentialBlock: block => {
 			blocks.set(block.blockScope, block.blockedUntilMs);
 		},
-		deleteCredentialBlock: (_id, _providerKey, blockScope) => {
-			blocks.delete(blockScope);
+		deleteCredentialBlock: (_id, providerKey, blockScope) => {
+			if (providerKey === `zai:${type}`) blocks.delete(blockScope);
 		},
 	});
 	const usageProvider: UsageProvider = { id: "zai", fetchUsage: async () => usage };
@@ -83,6 +99,48 @@ describe("ZAI usage-block healing", () => {
 		expect((await preflight(storage)).accounts[0]?.state).toBe("healthy");
 		expect(blocks.has(scope)).toBe(false);
 		expect(await storage.keys.get("zai", "recovered", { modelId: "glm-5.3" })).toBe("zai-access");
+	});
+
+	it.each(["", "credits"])("heals a stored API key from a usage poll and a preflight with scope %j", async scope => {
+		const polled = makeStorage(report(0.013), scope, "api_key");
+		const preflighted = makeStorage(report(0.013), scope, "api_key");
+		storages.push(polled.storage, preflighted.storage);
+		await polled.storage.credentials.reload();
+		await preflighted.storage.credentials.reload();
+
+		await polled.storage.usage.reports();
+		expect(polled.blocks.has(scope)).toBe(false);
+
+		expect((await preflight(preflighted.storage)).accounts[0]?.state).toBe("healthy");
+		expect(preflighted.blocks.has(scope)).toBe(false);
+	});
+
+	it.each([
+		["clears a block that window can explain", 4 * HOUR, false],
+		["keeps a block that outlasts it", 96 * HOUR, true],
+	] as const)("given only a healthy 5-hour window, %s", async (_case, blockMs, blocked) => {
+		for (const type of ["oauth", "api_key"] as const) {
+			const monthlyRequests: UsageLimit = {
+				...creditLimit("5h", 0.1),
+				id: "zai:requests:1mo",
+				window: { id: "1mo", label: "Monthly", durationMs: 720 * HOUR },
+			};
+			const usage = { ...report(0), limits: [creditLimit("5h", 0.5), monthlyRequests] };
+			const { storage, blocks } = makeStorage(usage, "credits", type, blockMs);
+			storages.push(storage);
+			await storage.credentials.reload();
+			await storage.usage.reports();
+			expect(blocks.has("credits")).toBe(blocked);
+		}
+	});
+
+	it("keeps a stored API key blocked while its credits are spent", async () => {
+		const { storage, blocks } = makeStorage(report(1), "credits", "api_key");
+		storages.push(storage);
+		await storage.credentials.reload();
+		await storage.usage.reports();
+		expect(blocks.has("credits")).toBe(true);
+		expect((await preflight(storage)).accounts[0]?.state).toBe("depleted");
 	});
 
 	const featureReport = (): UsageReport => ({

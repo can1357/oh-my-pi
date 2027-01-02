@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { diskAuthFixture } from "./helpers/uai1";
 
@@ -33,6 +33,9 @@ describe("Z.AI API-key usage ranking", () => {
 	});
 
 	beforeEach(() => usage.clear());
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
 	function report(key: string, ...limits: UsageLimit[]): void {
 		usage.set(key, { provider: "zai", fetchedAt: Date.now(), limits });
@@ -68,6 +71,41 @@ describe("Z.AI API-key usage ranking", () => {
 			futureReset,
 		);
 		expect(await fixture.auth.keys.get("zai", "session-xyz")).toBe("zai-acc2");
+	});
+
+	/** Block `key`, then move ten minutes on: a block younger than one usage-cache window never heals. */
+	function blockKey(key: string): void {
+		const row = fixture.store
+			.listAuthCredentials("zai")
+			.find(entry => entry.credential.type === "api_key" && entry.credential.key === key);
+		const now = Date.now();
+		fixture.store.upsertCredentialBlock({
+			credentialId: row!.id,
+			providerKey: "zai:api_key",
+			blockScope: "credits",
+			blockedUntilMs: now + 96 * HOUR,
+		});
+		vi.spyOn(Date, "now").mockReturnValue(now + HOUR / 6);
+	}
+
+	test("selects a blocked key again once its live usage shows quota", async () => {
+		await loginKeys("zai-recovered", "zai-busier");
+		blockKey("zai-recovered");
+		const reset = Date.now() + 2 * HOUR;
+		report("zai-recovered", quota("credits", 0.1, reset));
+		report("zai-busier", quota("credits", 0.9, reset));
+		expect(await fixture.auth.keys.get("zai")).toBe("zai-recovered");
+	});
+
+	test("rotates to a blocked sibling key whose live usage shows quota", async () => {
+		await loginKeys("zai-spent", "zai-recovered");
+		blockKey("zai-recovered");
+		const reset = Date.now() + 2 * HOUR;
+		report("zai-spent", quota("credits", 1, reset));
+		report("zai-recovered", quota("credits", 0.1, reset));
+		const outcome = await fixture.auth.limits.markReached("zai", "session-abc", { apiKey: "zai-spent" });
+		expect(outcome.switched).toBe(true);
+		expect(await fixture.auth.keys.get("zai", "session-abc")).toBe("zai-recovered");
 	});
 
 	test("ignores an exhausted feature quota when routing model requests", async () => {

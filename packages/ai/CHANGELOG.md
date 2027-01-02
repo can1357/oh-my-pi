@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- API keys blocked by a usage limit, such as Z.AI and Zhipu Coding Plan keys, are used again as soon as live usage shows quota, instead of waiting out the block
+- Z.AI accounts whose usage shows only a 5-hour window stay blocked when the limit they hit lasts longer than that
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).
 - On Linux, a locked keyring no longer makes omp wait at startup or replace its encryption key, which made saved logins and secrets unreadable. Until you unlock it and restart omp, new logins and secrets are refused instead of saved unencrypted ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
 - Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
