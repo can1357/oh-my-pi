@@ -98,7 +98,7 @@ export const launchHelp = {
 		}),
 		"no-tools": Flags.boolean({
 			description:
-				"Allow only the built-in tools named in --tools; load no MCP, LSP, extensions, custom tools or memory",
+				"Allow only the built-in tools named in --tools; load no MCP (unless --only-mcp is passed), LSP, extensions, custom tools or memory",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),
@@ -157,7 +157,8 @@ export const launchHelp = {
 			multiple: true,
 		}),
 		"only-mcp": Flags.string({
-			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
+			description:
+				"Comma-separated MCP server names; load only these, skipping every other discovered server (combines with --no-tools for MCP-only sessions)",
 		}),
 		"no-rules": Flags.boolean({ description: "Disable rules discovery and loading" }),
 		"no-context-files": Flags.boolean({ description: "Disable context files (AGENTS.md, CLAUDE.md, ...)" }),
