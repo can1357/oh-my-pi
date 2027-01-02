@@ -237,6 +237,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import type { SessionBranchReason } from "../extensibility/shared-events";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -570,6 +571,7 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
+	invalidateConvertToLlmArrayCache,
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
@@ -659,6 +661,9 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
+import type { BtwHistoryTurn } from "./btw-history-model";
+import { btwAnswerMessage } from "./btw-turn";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
@@ -2048,6 +2053,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
+	/**
+	 * Keyed side conversations with turns in flight, by side session id. `ended` once a turn failed or was
+	 * cancelled: follow-ups use another key, so the last turn to finish releases its provider state.
+	 */
+	readonly #runningSideConversations = new Map<string, { turns: number; ended: boolean }>();
 	/**
 	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
 	 * is committed by the next model call: switching back before it puts them back untouched, the call
@@ -4149,6 +4159,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => this.#restoreModeContext(context.messages)),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
@@ -11171,6 +11184,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 	}
 
+	/**
+	 * Puts back the plan and Vibe rules a history rewrite dropped, before a model call reads `activeMessages` (the
+	 * running loop's context). They are never persisted, so history rebuilt from the session (compaction, shake,
+	 * prune, rewind) lacks them, and only an assembled prompt brings them along: a run that goes on after the
+	 * rewrite would continue without them (#24610).
+	 */
+	async #restoreModeContext(activeMessages: AgentMessage[]): Promise<void> {
+		const lacks = (customType: string): boolean =>
+			!activeMessages.some(message => message.role === "custom" && message.customType === customType);
+		const lacksPlan = this.#planModeState?.enabled === true && lacks(PLAN_MODE_CONTEXT_MESSAGE_TYPE);
+		const lacksVibe = this.#vibeModeState?.enabled === true && lacks(VIBE_MODE_CONTEXT_MESSAGE_TYPE);
+		if (!lacksPlan && !lacksVibe) return;
+		// Let the agent record the finished turn, so its history ends where this call's new input starts. The rules
+		// go in between, in both lists, as an assembled prompt orders them.
+		await Bun.sleep(0);
+		// Built after the wait: a mode that ended meanwhile builds nothing.
+		const missing = [
+			lacksPlan ? this.#buildPlanModeMessage() : null,
+			lacksVibe ? this.#buildVibeModeMessage() : null,
+		].filter(message => message !== null);
+		const recorded = this.agent.state.messages.at(-1);
+		const recordedIndex = recorded ? activeMessages.lastIndexOf(recorded) : -1;
+		activeMessages.splice(recordedIndex < 0 ? activeMessages.length : recordedIndex + 1, 0, ...missing);
+		invalidateConvertToLlmArrayCache(activeMessages);
+		for (const message of missing) this.agent.appendMessage(message);
+	}
+
 	#assertVibeSessionTransitionAllowed(action: string): void {
 		if (this.#vibeModeState?.enabled) {
 			throw new Error(`Cannot ${action} while vibe mode is active. Exit vibe mode first.`);
@@ -11324,7 +11364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Inject the plan mode context message into the conversation history.
 	 */
 	async sendPlanModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
-		const message = await this.#buildPlanModeMessage();
+		const message = this.#buildPlanModeMessage();
 		if (!message) return;
 		await this.sendCustomMessage(
 			{
@@ -11455,7 +11495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scoutAllowedBySpawnPolicy && !cfgTaskDisabledAgents.get(this.settings).includes("scout");
 	}
 
-	async #buildPlanModeMessage(): Promise<CustomMessage | null> {
+	#buildPlanModeMessage(): CustomMessage | null {
 		const state = this.#planModeState;
 		if (!state?.enabled) return null;
 		const sessionPlanUrl = "local://PLAN.md";
@@ -12905,7 +12945,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				messages.push(planReferenceMessage);
 			}
-			const planModeMessage = await this.#buildPlanModeMessage();
+			const planModeMessage = this.#buildPlanModeMessage();
 			if (planModeMessage) {
 				messages.push(planModeMessage);
 			}
@@ -18084,11 +18124,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop the provider state a side request kept under its own session id. */
 	releaseSideSession(sessionId: string): void {
-		for (const [providerKey, state] of this.#providerSessionState) {
+		const release = (providerKey: string, state: ProviderSessionState): void => {
 			try {
 				state.releaseSession?.(sessionId);
 			} catch (error) {
 				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		};
+		for (const [key, state] of this.#providerSessionState) release(key, state);
+		// A provider parked by a model switch may come back with its old request chains.
+		for (const [state, key] of this.#retiredProviderSessions) release(key, state);
+	}
+
+	/** Runs a keyed side turn, releasing the conversation's provider state once no later turn can use it. */
+	async #runSideConversationTurn(args: EphemeralTurnOptions, conversationKey: string): Promise<EphemeralTurnResult> {
+		const { sessionId } = this;
+		const sideSessionId = `${sessionId}:side:conversation:${conversationKey}`;
+		const conversation = this.#runningSideConversations.get(sideSessionId) ?? { turns: 0, ended: false };
+		this.#runningSideConversations.set(sideSessionId, conversation);
+		conversation.turns++;
+		let reusable = false;
+		try {
+			const result = await this.#runEphemeralTurn(args, sideSessionId);
+			// A cancel can land after the reply's last event, and a new session id gives follow-ups another lineage.
+			reusable = !args.signal?.aborted && this.sessionId === sessionId;
+			return result;
+		} finally {
+			if (!reusable) conversation.ended = true;
+			if (--conversation.turns === 0) {
+				this.#runningSideConversations.delete(sideSessionId);
+				if (conversation.ended) this.releaseSideSession(sideSessionId);
 			}
 		}
 	}
@@ -18141,10 +18206,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.conversationKey
+				? this.#runSideConversationTurn(args, args.conversationKey)
+				: this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** `conversationSessionId`: the keyed conversation's side session; absent, the turn is one-shot. */
+	async #runEphemeralTurn(args: EphemeralTurnOptions, conversationSessionId?: string): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
@@ -18238,11 +18308,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
+		const sideSessionId = conversationSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 		const { context: sideContext, options } = this.prepareConversationRequest(
 			model,
 			builtContext,
@@ -18403,7 +18471,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (!conversationSessionId) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {
@@ -19170,14 +19238,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * null), emitting `session_before_branch`/`session_branch` with `reason` for `entryId`.
 	 * `trigger` is recorded on the new session; `copyArtifacts` goes to
 	 * {@link SessionManager.createBranchedSession}; `requireIdleFor`
-	 * refuses with {@link SessionBusyError} naming that action unless the session is idle.
+	 * refuses with {@link SessionBusyError} naming that action unless the session is idle;
+	 * `tail` is appended after the cut, and always reaches the live context.
 	 * @returns false when a `session_before_branch` hook cancelled
 	 */
 	async #branchIntoNewSession(
-		reason: "branch" | "fork",
+		reason: SessionBranchReason,
 		entryId: string,
 		leafId: string | null,
-		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
+		options: {
+			trigger: SessionForkTrigger;
+			copyArtifacts?: boolean;
+			requireIdleFor?: string;
+			tail?: readonly Message[];
+		},
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
@@ -19252,7 +19326,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
-					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
+					const skipArtifacts = resumeSpillClaims && (await this.#branchSkippedArtifacts(options.trigger));
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -19276,6 +19350,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
+			for (const message of options.tail ?? []) this.sessionManager.appendMessage(message);
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
@@ -19297,7 +19372,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
-			if (!skipConversationRestore) {
+			if (!skipConversationRestore || options.tail) {
 				this.replaceMessagesFromSessionContext(sessionContext.messages);
 				this.#restartHeads();
 				this.#advisors.resetSessionState();
@@ -19317,137 +19392,88 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
+	/**
+	 * {@link fork} at `leafId`, where a /btw topic was asked, with the topic's answered turns as the new
+	 * session's tail. The session may have moved on since.
+	 */
 	async branchFromBtw(
-		question: string,
-		assistantMessage: AssistantMessage,
 		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
+		turns: readonly BtwHistoryTurn[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
-		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
-		);
+		const queued = this.#enterSessionTransition(() => this.branchFromBtw(leafId, turns));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		const previousSessionFile = this.sessionFile;
-		if (!this.sessionManager.getSessionFile()) {
-			throw new Error("Cannot branch /btw: session is not persisted");
-		}
+		const tail = await this.#btwBranchTail(leafId, turns);
+		const cut = this.#resolveCutLeaf(leafId);
+		const completed = await this.#branchIntoNewSession("btw", cut, cut, {
+			trigger: "btw",
+			copyArtifacts: true,
+			requireIdleFor: "branch /btw",
+			tail,
+		});
+		return { cancelled: !completed, sessionFile: this.sessionFile };
+	}
 
-		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
+	/** Writes what {@link branchFromBtw} moves onto as a session file of its own, leaving this session in place. */
+	async writeBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<{ file: string; id: string }> {
+		const tail = await this.#btwBranchTail(leafId, turns);
 		this.#assertIdleForSnapshot("branch /btw");
-
-		if (this.#extensionRunner?.hasHandlers("session_before_branch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_branch",
-				reason: "btw",
-				entryId: leafId,
-			})) as SessionBeforeBranchResult | undefined;
-
-			if (result?.cancel) {
-				return { cancelled: true, sessionFile: previousSessionFile };
-			}
-		}
-
-		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
-		// The promoted question gets a prompt's image handling.
-		const promotedImages = await this.#normalizeImagesForModel(images);
-
-		await withTimeout(
-			this.#cancelPostPromptTasks(),
-			POST_PROMPT_DRAIN_TIMEOUT_MS,
-			"Timed out draining post-prompt tasks before /btw branch",
-		);
-		this.#assertIdleForSnapshot("branch /btw");
-
-		this.#pendingNextTurnMessages = [];
-		this.#pendingExcludedRows = [];
-		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#releaseQueuedTtsrReservations();
-		this.agent.replaceQueues([], []);
-		this.#queuedMessageDrainBlocked = false;
-		this.#usagePreflightReadyForNextModelCall = false;
-		await this.#bash.flushPending();
-		await this.sessionManager.flush();
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
-		let sessionTransitioned = false;
-		let advisorRecordersDetached = false;
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
-			advisorRecordersDetached = true;
-			await this.#advisors.drainAndDetachRecorders();
-			try {
-				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-					throw new Error("Cannot branch /btw: session changed since /btw started");
-				}
-				// A prompt may have been admitted during the flush/drain awaits
-				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
-				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
-				this.#bash.markSessionTransition(bashTransition);
-				this.#advisors.clearCost();
-				sessionTransitioned = true;
-			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
-			}
-
-			this.#prunedTerminalFailure = undefined;
-			this.#clearSessionScopedToolState();
-
-			this.#rehydrateCheckpointRewindState();
-			this.sessionManager.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
-				attribution: "user",
-				timestamp: Date.now(),
-			});
-			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
-			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
-			this.#syncBranchRegistries();
-			this.#freshProviderSessionId = undefined;
-			this.#adoptInheritedProviderPromptCacheKey();
-			this.#syncAgentSessionId();
-			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
-
-			const sessionContext = this.buildDisplaySessionContext();
-
-			if (this.#extensionRunner) {
-				await this.#extensionRunner.emit({
-					type: "session_branch",
-					reason: "btw",
-					previousSessionFile,
-				});
-			}
-
-			this.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#restartHeads();
-			this.#advisors.resetSessionState();
-			this.#closeCodexProviderSessionsForHistoryRewrite();
-			advisorRecordersDetached = false;
-			await this.#reconcileModeAfterTransition();
-
-			return { cancelled: false, sessionFile: this.sessionFile };
+			const branch = this.sessionManager.cloneCurrentSession();
+			const file = branch.createBranchedSession(this.#resolveCutLeaf(leafId), {
+				trigger: "btw",
+				copyArtifacts: true,
+				skipArtifacts: await this.#branchSkippedArtifacts("btw"),
+				subagentTree: this.getSubagentTreeSpend(),
+			})!;
+			for (const message of tail) branch.appendMessage(message);
+			await branch.waitForArtifactCopy();
+			await branch.close();
+			return { file, id: branch.getSessionId() };
 		} finally {
-			if (advisorRecordersDetached) {
-				if (sessionTransitioned) this.#advisors.resetSessionState();
-				else this.#advisors.reattachRecorderFeeds();
-			}
+			resumeSpillClaims();
 		}
+	}
+
+	/**
+	 * What a branch leaves behind of this session's artifacts: spills still being written and, for a /btw branch,
+	 * the side history, whose card would repeat the turns the new chat continues.
+	 */
+	async #branchSkippedArtifacts(trigger: SessionForkTrigger): Promise<ReadonlySet<string>> {
+		const spills = await this.#bash.settledOpenSpills();
+		const artifacts = this.sessionManager.getArtifactsDir();
+		return trigger === "btw" && artifacts ? new Set([...spills, path.join(artifacts, BTW_HISTORY_DIR)]) : spills;
+	}
+
+	/** A /btw topic's answered turns as the messages its branch ends with; throws when it cannot be branched. */
+	async #btwBranchTail(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<Message[]> {
+		if (!this.sessionManager.getSessionFile()) {
+			throw new Error("session is not persisted");
+		}
+		if (!this.sessionManager.getEntry(leafId)) {
+			throw new Error("this session lacks the message it was asked at");
+		}
+		const model = this.model;
+		if (!model) throw new Error("no model is selected");
+
+		const tail: Message[] = [];
+		for (const turn of turns) {
+			if (!turn.answer.trim()) continue;
+			// A promoted question gets a prompt's image handling.
+			const images = await this.#normalizeImagesForModel(turn.images && [...turn.images]);
+			const now = Date.now();
+			tail.push(
+				{
+					role: "user",
+					content: [{ type: "text", text: turn.question }, ...(images ?? [])],
+					attribution: "user",
+					timestamp: now,
+				},
+				btwAnswerMessage(model, turn.answer, now),
+			);
+		}
+		return tail;
 	}
 
 	// =========================================================================

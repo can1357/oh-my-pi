@@ -24,6 +24,10 @@ provider "deepseek" {
 		}
 	}
 	supports-reasoning-effort #true
+	// api.deepseek.com's context check counts 400 tokens more than `max_tokens`, whatever its size
+	// (probed 2027-01-02: flash 100→500 and 393216→393616, v4-pro 393216→393616). OpenCode Go and
+	// Stencil do not. 1024 covers it plus framing and estimate slack.
+	output-fit-headway 1024
 	class "deepseek" {
 		thinking-mode "effort"
 	}

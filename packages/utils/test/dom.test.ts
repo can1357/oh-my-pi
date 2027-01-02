@@ -125,6 +125,21 @@ describe("DOM scraper compatibility", () => {
 		expect(div.cloneNode(true).outerHTML).toBe(div.outerHTML);
 	});
 
+	test("prototype names do not close a paragraph or break the surrounding form", () => {
+		const { document } = parseHTML(
+			'<form><constructor>name</constructor><p>before<constructor>inside</constructor>after<input name="reply"></form>',
+		);
+		expect(document.querySelector("form > constructor")?.textContent).toBe("name");
+		const markup = "<constructor>a<b>c</b></constructor>";
+		const div = document.createElement("div");
+		div.innerHTML = markup;
+		expect(div.innerHTML).toBe(markup);
+		div.innerHTML = "&constructor;";
+		expect(div.textContent).toBe("&constructor;");
+		expect(document.querySelector("p")?.textContent).toBe("beforeinsideafter");
+		expect(document.querySelector("form input")?.getAttribute("name")).toBe("reply");
+	});
+
 	test("reads HTML textarea and title as RCDATA but keeps SVG title as elements", () => {
 		const { document } = parseHTML(
 			"<title>A <b> &amp; B</title><textarea>x <t> &lt;y&gt;</textarea><p>after</p><svg><title><tspan>s</tspan></title></svg>",
