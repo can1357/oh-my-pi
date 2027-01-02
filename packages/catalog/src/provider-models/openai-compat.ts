@@ -141,6 +141,8 @@ function toInputCapabilities(value: unknown): ("text" | "image")[] {
 	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
 }
 
+const AUDIO_VIDEO = ["audio", "video"] as const satisfies readonly InputModality[];
+
 /**
  * Conditional-request state, scoped per fetch implementation so isolated
  * registries never observe each other's payloads, ETags, or in-flight requests.
@@ -2577,8 +2579,9 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
-				? toInputCapabilities(architecture.input_modalities)
+			const modalities = architecture?.input_modalities;
+			const input: InputModality[] = Array.isArray(modalities)
+				? [...toInputCapabilities(modalities), ...AUDIO_VIDEO.filter(modality => modalities.includes(modality))]
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]
 					: ["text"];

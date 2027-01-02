@@ -11,6 +11,10 @@
 - Resumed Antigravity CLI turns with no new input now fail immediately instead of hanging until the stream timeout ([#25302](https://github.com/can1357/oh-my-pi/pull/25302) by [@eggpeat](https://github.com/eggpeat))
 - Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
 
+### Added
+
+- Audio and video reach OpenRouter models that take them, on both its Responses and Chat Completions APIs ([#24321](https://github.com/can1357/oh-my-pi/pull/24321) by [@qt715](https://github.com/qt715))
+
 ## [19.9.2] - 2027-01-01
 
 ### Fixed

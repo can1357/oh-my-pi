@@ -143,6 +143,7 @@ import type {
 	ResponseInput,
 	ResponseInputAudioFormat,
 	ResponseInputAudioURL,
+	ResponseInputVideo,
 	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputText,
@@ -165,9 +166,11 @@ import { isMalformedToolCallName, isValidToolCallId, transformMessages } from ".
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import {
 	joinTextWithImagePlaceholder,
+	type InlineVideo,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VIDEO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsVideoInputOnWire,
 } from "./vision-guard";
 
 export interface OpenAIModelIdentity {
@@ -2124,6 +2127,15 @@ export function convertResponsesInputVideoReference(item: VideoReferenceContent)
 	};
 }
 
+/** Encode a video whose bytes were loaded for this request as an OpenRouter Responses `input_video`. */
+function convertResponsesInputVideo(item: InlineVideo): ResponseInputVideo {
+	return { type: "input_video", video_url: `data:${item.mimeType};base64,${item.data}` };
+}
+
+function isInlineVideo(item: VideoReferenceContent): item is InlineVideo {
+	return Boolean(item.data);
+}
+
 export function convertResponsesInputContent(
 	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
@@ -2131,6 +2143,7 @@ export function convertResponsesInputContent(
 	escapeControlTokens = false,
 	supportsAudio = false,
 	supportsVideoRead = false,
+	supportsInlineVideo = false,
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -2171,6 +2184,8 @@ export function convertResponsesInputContent(
 		} else if (item.type === "video") {
 			if (supportsVideoRead) {
 				mediaBlocks.push(convertResponsesInputVideoReference(item));
+			} else if (supportsInlineVideo && isInlineVideo(item)) {
+				mediaBlocks.push(convertResponsesInputVideo(item));
 			} else if (item.preview) {
 				if (supportsImages) imageBlocks.push(item.preview);
 				else omittedImages = true;
@@ -2585,6 +2600,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		: buildCustomToolWireNameMap(options.context.tools);
 	const supportsAudio = options.model.input.includes("audio");
 	const supportsVideoRead = modelSupportsVideoRead(options.model);
+	const supportsInlineVideo = sendsVideoInputOnWire(options.model);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
@@ -2710,6 +2726,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				escapeControlTokens,
 				supportsAudio,
 				supportsVideoRead,
+				supportsInlineVideo,
 			);
 			if (!content) continue;
 			const developerText =
@@ -3308,6 +3325,12 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 					type: "text",
 					text: `(video attached in following user message; inspect via video_read with video_id="${block.videoId}")`,
 				});
+			} else if (hoistedUserMedia && sendsVideoInputOnWire(model) && isInlineVideo(block)) {
+				hoistedUserMedia.push(
+					{ type: "input_text", text: `Attached video from ${toolResult.toolName || "tool"}:` },
+					convertResponsesInputVideo(block),
+				);
+				effectiveBlocks.push({ type: "text", text: "(video attached in following user message)" });
 			} else if (block.preview) {
 				effectiveBlocks.push(block.preview);
 			} else {

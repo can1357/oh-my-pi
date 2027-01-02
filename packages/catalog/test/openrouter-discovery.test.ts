@@ -62,6 +62,23 @@ function host(routes: Record<string, object[] | Error>, apiKey?: string) {
 	return { requests, options: openrouterModelManagerOptions({ apiKey, fetch }) };
 }
 
+it("keeps the audio and video input OpenRouter lists for a chat model, and adds none it does not list", async () => {
+	const row = (id: string, ...input_modalities: string[]) => chatRow(id, { input_modalities });
+	const { options } = host({
+		[chat]: [
+			row("google/gemini-4-neon", "audio", "file", "image", "text", "video"),
+			row("google/gemini-omni-1.2-flash", "text", "image", "video"),
+			row("vendor/text-only", "text"),
+		],
+	});
+	const models = (await options.fetchDynamicModels!()) ?? [];
+	expect(Object.fromEntries(models.map(spec => [spec.id, buildModel(spec).input]))).toMatchObject({
+		"google/gemini-4-neon": ["text", "image", "audio", "video"],
+		"google/gemini-omni-1.2-flash": ["text", "image", "video"],
+		"vendor/text-only": ["text"],
+	});
+});
+
 it("discovers endpoint-specific kinds and lets the image listing win chat id collisions", async () => {
 	const judge = "typesafe/jev-1.14";
 	const jev116 = "typesafe/jev-1.16";

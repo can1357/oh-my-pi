@@ -4,6 +4,7 @@
 
 ### Added
 
+- OpenRouter models declare the audio and video input OpenRouter reports for them ([#24321](https://github.com/can1357/oh-my-pi/pull/24321) by [@qt715](https://github.com/qt715))
 - Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways
 
 ### Fixed
