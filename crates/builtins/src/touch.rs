@@ -25,7 +25,7 @@ use uucore::{display::Quotable, parser::shortcut_value_parser::ShortcutValuePars
 use thiserror::Error as ThisError;
 
 use crate::{
-	host::{Host, Utility, format_usage, matches_parser, strip_errno},
+	host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, matches_parser, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -241,6 +241,9 @@ impl Utility for Touch {
 	fn run(self, host: &mut Host) -> i32 {
 		if let Err(error) = touch_main(&self.matches, host) {
 			host.error(error, 1);
+		}
+		if host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
 		}
 		host.exit_code()
 	}
@@ -487,6 +490,9 @@ fn touch(
 	};
 
 	for file in files {
+		if host.is_cancelled() {
+			return Ok(());
+		}
 		let (path, is_stdout) = match file {
 			InputFile::Stdout => (Cow::Owned(pathbuf_from_stdout()?), true),
 			InputFile::Path(path) => (Cow::Borrowed(path), false),
@@ -1114,5 +1120,47 @@ mod tests {
 				&uu_app().try_get_matches_from(["touch", "-m", "f"]).unwrap()
 			)
 		);
+	}
+
+	#[test]
+	fn cancellation_stops_before_touching_remaining_files() {
+		use std::{
+			sync::atomic::{AtomicBool, Ordering},
+			time::Duration,
+		};
+
+		let (_dir, root) = canonical_tempdir();
+		let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+		let names: Vec<String> = (0..500).map(|i| format!("f{i:03}")).collect();
+		for name in &names {
+			let file = fs::File::create(root.join(name)).unwrap();
+			file.set_modified(old).unwrap();
+		}
+		let first = root.join(&names[0]);
+		let last = root.join(&names[names.len() - 1]);
+		let (mut host, _capture) = Host::for_test(Touch::NAME, "", &root);
+		let cancel = host.cancel_flag_for_test();
+		let done = AtomicBool::new(false);
+		let argv: Vec<String> = std::iter::once("touch".to_owned())
+			.chain(names.iter().cloned())
+			.collect();
+		let cmd = <Touch as clap::Parser>::try_parse_from(argv).unwrap();
+
+		let code = std::thread::scope(|scope| {
+			scope.spawn(|| {
+				while fs::metadata(&first)
+					.and_then(|m| m.modified())
+					.is_ok_and(|mtime| mtime == old)
+					&& !done.load(Ordering::Relaxed)
+				{}
+				cancel.store(true, Ordering::Relaxed);
+			});
+			let code = cmd.run(&mut host);
+			done.store(true, Ordering::Relaxed);
+			code
+		});
+
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert_eq!(fs::metadata(&last).unwrap().modified().unwrap(), old);
 	}
 }

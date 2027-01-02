@@ -17,7 +17,7 @@ use uucore::{display::Quotable, fs};
 #[cfg(not(windows))]
 use uucore::mode;
 
-use crate::host::{Host, Utility, format_usage, matches_parser, strip_errno};
+use crate::host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, matches_parser, strip_errno};
 
 const DEFAULT_PERM: u32 = 0o777;
 
@@ -110,6 +110,9 @@ impl Utility for Mkdir {
 		};
 
 		exec(dirs, &config, host);
+		if host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
+		}
 		host.exit_code()
 	}
 }
@@ -171,6 +174,9 @@ fn app() -> Command {
 
 fn exec(dirs: ValuesRef<'_, OsString>, config: &Config, host: &mut Host) {
 	for dir in dirs {
+		if host.is_cancelled() {
+			return;
+		}
 		if let Err(error) = mkdir(Path::new(dir), config, host) {
 			host.error(error, 1);
 		}
@@ -293,6 +299,9 @@ fn create_dir(
 		current = parent;
 	}
 	for dir in dirs_to_create.iter().rev() {
+		if host.is_cancelled() {
+			return Ok(());
+		}
 		if !host.fs().exists(host.resolve(dir)) {
 			create_single_dir(dir, true, config, host)?;
 		}
@@ -440,5 +449,36 @@ mod tests {
 			.mode()
 			& 0o777;
 		assert_eq!(parent_mode & 0o300, 0o300);
+	}
+
+	#[test]
+	fn cancellation_stops_before_creating_remaining_dirs() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use crate::host::{Host, Utility as _};
+
+		let cwd = tempfile::tempdir().unwrap();
+		let names: Vec<String> = (0..500).map(|i| format!("d{i:03}")).collect();
+		let first = cwd.path().join(&names[0]);
+		let last = cwd.path().join(&names[names.len() - 1]);
+		let (mut host, _capture) = Host::for_test(Mkdir::NAME, "", cwd.path());
+		let cancel = host.cancel_flag_for_test();
+		let done = AtomicBool::new(false);
+		let argv: Vec<String> = std::iter::once("mkdir".to_owned())
+			.chain(names.iter().cloned())
+			.collect();
+		let cmd = <Mkdir as clap::Parser>::try_parse_from(argv).unwrap();
+
+		let code = std::thread::scope(|scope| {
+			scope.spawn(|| {
+				while !first.exists() && !done.load(Ordering::Relaxed) {}
+				cancel.store(true, Ordering::Relaxed);
+			});
+			let code = cmd.run(&mut host);
+			done.store(true, Ordering::Relaxed);
+			code
+		});
+
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert!(!last.exists());
 	}
 }

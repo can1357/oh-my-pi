@@ -1171,6 +1171,9 @@ for details about the options it supports.";
 
 			let mut ret = 0;
 			for f in &self.files {
+				if host.is_cancelled() {
+					return host::INTERRUPTED_EXIT_CODE;
+				}
 				ret |= self.do_stat(f, stdin_is_fifo, host);
 			}
 			ret
@@ -2403,6 +2406,42 @@ mod tests {
 		// with a filesystem error on a nonexistent operand.
 		let (code, stdout, stderr) = run_in(root, vec!["-f", "no percent here", "data.bin"]);
 		assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "no percent here\n", ""));
+	}
+
+	#[test]
+	fn cancellation_stops_before_stating_remaining_files() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let (_dir, root) = canonical_tempdir();
+		let names: Vec<String> = (0..500).map(|i| format!("f{i:03}")).collect();
+		for name in &names {
+			fs::write(root.join(name), b"x").unwrap();
+		}
+		for (flag, fmt) in [("-c", "%n"), ("-f", "%N")] {
+			let (mut host, capture) = Host::for_test(Stat::NAME, "", &root);
+			let cancel = host.cancel_flag_for_test();
+			let stdout = capture.stdout_buffer();
+			let done = AtomicBool::new(false);
+			let argv: Vec<String> = ["stat", flag, fmt]
+				.into_iter()
+				.map(String::from)
+				.chain(names.iter().cloned())
+				.collect();
+			let cmd = <Stat as clap::Parser>::try_parse_from(argv).unwrap();
+
+			let code = std::thread::scope(|scope| {
+				scope.spawn(|| {
+					while stdout.lock().is_empty() && !done.load(Ordering::Relaxed) {}
+					cancel.store(true, Ordering::Relaxed);
+				});
+				let code = cmd.run(&mut host);
+				done.store(true, Ordering::Relaxed);
+				code
+			});
+
+			assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE, "flag {flag}");
+			assert!(capture.out().lines().count() < 500, "flag {flag}");
+		}
 	}
 }
 
