@@ -170,4 +170,21 @@ describe("TerminalReplay", () => {
 			rows: ["\x1b[0mline 9998", "\x1b[0mline 9999"],
 		});
 	});
+
+	it("returns rows an earlier read already drew, with their colors, after more output", () => {
+		const replay = new TerminalReplay({ pty: true, lines: 100, rows: 100 });
+		const write = (from: number, to: number) => {
+			for (let index = from; index < to; index++) {
+				replay.write(index % 2 === 0 ? `\x1b[32mline ${index}\x1b[0m\r\n` : `line ${index}\r\n`);
+			}
+		};
+		write(0, 50);
+		replay.read();
+		write(50, 100);
+		const { lines, rows } = replay.read();
+		expect(lines).toEqual(Array.from({ length: 100 }, (_, index) => `line ${index}`));
+		expect(rows).toEqual(
+			lines.map((line, index) => (index % 2 === 0 ? `\x1b[0m\x1b[38;5;2m${line}` : `\x1b[0m${line}`)),
+		);
+	});
 });
