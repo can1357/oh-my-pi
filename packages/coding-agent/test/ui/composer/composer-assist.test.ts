@@ -162,6 +162,30 @@ describe("macOS spelling", () => {
 		}),
 	);
 
+	test("settles on a draft of many lines, each checked once", async () => {
+		const checkSpelling = mock(backend.checkSpelling);
+		const provider = new MacOSSpellingProvider({ ...backend, checkSpelling });
+		provider.setFeatures({ typoDetection: true, autocorrect: false });
+		const lines = Array.from({ length: 300 }, (_, i) => `teh line ${i}`);
+		const editorText = lines.join("\n");
+		// As the composer does: every answer that changes the marks asks for every line again.
+		let stale = true;
+		provider.onUpdate = () => {
+			stale = true;
+		};
+		let marked = 0;
+		for (let pass = 0; stale && pass < 1000; pass++) {
+			stale = false;
+			marked = lines.filter(
+				(text, line) => provider.typoRanges(text, { editorText, lines, line, startCol: 0 }).length > 0,
+			).length;
+			await settle();
+		}
+		expect(stale).toBe(false);
+		expect(marked).toBe(lines.length);
+		expect(checkSpelling).toHaveBeenCalledTimes(lines.length);
+	});
+
 	test("autocorrect judges a candidate on the whole logical line the typo pass checks", async () => {
 		const autocorrectWord = mock(async () => "received");
 		const provider = new MacOSSpellingProvider({

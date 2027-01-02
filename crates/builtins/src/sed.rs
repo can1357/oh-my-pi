@@ -9234,6 +9234,11 @@ pub fn process_all_files(
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		// The cancelled file is only partly edited: dropping `in_place` keeps the original.
+		// Asks the cancel signal, which `host.is_cancelled()` lags.
+		if context.in_place && host.stdin.is_cancelled() {
+			break;
+		}
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -11647,6 +11652,18 @@ mod tests {
 			assert_eq!(out.len(), written.len(), "{args:?}");
 			assert_eq!(out, written, "{args:?}");
 		}
+	}
+
+	#[test]
+	fn a_cancelled_in_place_edit_keeps_the_file() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "one\ntwo\n").unwrap();
+		let (mut host, _) = crate::host::Host::for_test("sed", "", dir.path());
+		host.cancel_flag().store(true, std::sync::atomic::Ordering::Relaxed);
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", "s/o/O/", "f"]).unwrap();
+		crate::host::run_caught::<Sed>(parsed, &mut host);
+		assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "one\ntwo\n");
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "left its temporary file behind");
 	}
 
 	/// A closed reader kills GNU sed 4.9 with SIGPIPE before it writes its `w`
