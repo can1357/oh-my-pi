@@ -170,7 +170,14 @@ describe("automatic compaction method chain", () => {
 
 	it("tries every method in order, then only shake until the turn ends", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
-		const state = await start(["shake", "smolscan"], overTrigger("a", 6));
+		const state = await start(["shake", "smolscan"], overTrigger("a", 6), (m: SessionManager) => {
+			const now = Date.now();
+			m.appendMessage({ role: "user", content: "first", timestamp: now });
+			m.appendMessage(assistantMessage("first answer"));
+			m.appendMessage({ role: "user", content: "second", timestamp: now });
+			m.appendMessage({ ...assistantMessage(""), content: [{ type: "toolCall", id: "big", name: "noop", arguments: {} }], stopReason: "toolUse" });
+			m.appendMessage({ role: "toolResult", toolCallId: "big", toolName: "noop", content: [{ type: "text", text: words(30_000) }], isError: false, timestamp: now });
+		});
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
