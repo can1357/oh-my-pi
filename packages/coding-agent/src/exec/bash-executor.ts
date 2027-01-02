@@ -55,6 +55,7 @@ import {
 	type ShellJobAdmission,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
+import { sealDetail } from "../secrets/sealed-details";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
@@ -259,6 +260,8 @@ interface TraceFrame {
 	snapshot: ShellTrace;
 	/** Absolute journal index of history[0]; a single revision can produce multiple entries. */
 	historyStart: number;
+	/** Absolute journal index up to which history is sealed. */
+	sealedEnd: number;
 }
 
 function traceIndex(value: unknown): value is number {
@@ -267,7 +270,9 @@ function traceIndex(value: unknown): value is number {
 
 /**
  * Validate just the changed records of `json` (a {@link RunTrace.snapshotSince} relative to `previous`), then
- * assemble a complete frame without mutating earlier frames.
+ * assemble a complete frame without mutating earlier frames. Records carried over from `previous` are sealed, so
+ * secret redaction stops rescanning them. New ones are not: a burst can replace the whole journal between
+ * polls, and freezing records that no later frame keeps would only slow it down.
  */
 function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFrame | undefined {
 	const update: unknown = JSON.parse(json);
@@ -288,6 +293,7 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 			if (!traceIndex(index) || index > units.length) return;
 			units[index] = snapshot.units[i]!;
 		}
+		for (const [index, unit] of previous.snapshot.units.entries()) if (units[index] === unit) sealDetail(unit);
 		snapshot.units = units;
 	}
 
@@ -296,6 +302,9 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 		if (!previous || !history) return;
 		const start = historyStart - previous.historyStart;
 		if (start < 0 || start + historyKeep > history.length) return;
+		for (let i = Math.max(start, previous.sealedEnd - previous.historyStart); i < start + historyKeep; i++) {
+			sealDetail(history[i]!);
+		}
 		// The native journal can evict from the front and coalesce more output
 		// into the last entry. Only the interval between those edits survives.
 		if (historyKeep === history.length) {
@@ -306,7 +315,7 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 			snapshot.history = retained;
 		}
 	}
-	return { snapshot, historyStart };
+	return { snapshot, historyStart, sealedEnd: historyStart + historyKeep };
 }
 
 /**
@@ -373,7 +382,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			// A rejected or dropped live update must not suppress the authoritative final snapshot.
 			if (version !== latest?.snapshot.seq) {
 				const snapshot: unknown = JSON.parse(trace.snapshot());
-				forward(version, isShellTrace(snapshot) ? { snapshot, historyStart: 0 } : undefined);
+				forward(version, isShellTrace(snapshot) ? { snapshot, historyStart: 0, sealedEnd: 0 } : undefined);
 			}
 			return latest?.snapshot;
 		},
