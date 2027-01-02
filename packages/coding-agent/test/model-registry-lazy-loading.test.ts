@@ -140,6 +140,57 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(ids).toEqual(expect.arrayContaining(["cached-only-cerebras", "cached-only-groq"]));
 	});
 
+	test("a background pass without cached lists defers bundled rows with a baseUrl override until read", async () => {
+		const { dir, authStorage } = await fixtureDir("bundled-lazy-override");
+		const cacheDbPath = path.join(dir, "models.db");
+		const modelsPath = path.join(dir, "models.yml");
+		const baseUrlOverride = "http://127.0.0.1:8999/v1";
+		const source = authStorage.keys.source.bind(authStorage.keys);
+		track(
+			spyOn(authStorage.keys, "source").mockImplementation((provider, authOptions) => {
+				const auth = source(provider, authOptions);
+				return auth?.kind === "env" ? undefined : auth;
+			}),
+		);
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"startup-bundled-probe": {
+						api: "openai-completions",
+						baseUrl: "http://127.0.0.1:8998/v1",
+						auth: "none",
+						models: [{ id: "fixture-chat", name: "Fixture Chat" }],
+					},
+					groq: { baseUrl: "http://127.0.0.1:8997/v1" },
+					cerebras: { baseUrl: baseUrlOverride },
+				},
+			}),
+		);
+		authStorage.keys.setRuntime("groq", "test-key");
+
+		const registry = new ModelRegistry(authStorage, modelsPath, {
+			settings: Settings.isolated(),
+			cacheDbPath,
+		});
+		const build = track(spyOn(catalogBuild, "buildModel"));
+		const builtProviders = () => new Set(build.mock.calls.map(([spec]) => spec.provider));
+
+		await registry.refresh("offline");
+		expect(builtProviders().has("groq")).toBe(true);
+		expect(builtProviders().has("cerebras")).toBe(false);
+
+		authStorage.keys.setRuntime("cerebras", "test-key");
+		const cerebrasAvailable = registry.getAvailable().filter(model => model.provider === "cerebras");
+		expect(cerebrasAvailable.length).toBeGreaterThan(0);
+		for (const model of cerebrasAvailable) {
+			expect(model.baseUrl).toBe(baseUrlOverride);
+		}
+		const first = cerebrasAvailable[0];
+		expect(registry.find("cerebras", first.id)?.baseUrl).toBe(baseUrlOverride);
+		expect(registry.getAll().some(model => model.provider === "cerebras" && model.id === first.id)).toBe(true);
+	});
+
 	test("rules out native judges unless an available provider has an uninspected compatible cache", async () => {
 		const { registry, authStorage, cacheDbPath, settings } = await startupJudgeFixture();
 		// `local` and `web` are still available; a keyless runner is not a native judge.

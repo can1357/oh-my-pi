@@ -46,6 +46,15 @@ describe("parseArgs — --cwd flag", () => {
 		}
 	});
 
+	it.each([{ options: ["--cwd", ""] }, { options: ["--cwd="] }])(
+		"rejects an empty working directory from $options without changing cwd",
+		async ({ options }) => {
+			const parsed = parseArgs(["-p", ...options, "hi"]);
+			await expect(applyStartupCwd(parsed)).rejects.toThrow(/--cwd.*non-empty/);
+			expect(utils.getProjectDir()).toBe(originalProjectDir);
+		},
+	);
+
 	it.each([undefined, "EACCES"])(
 		"keeps the old cwd on failure and adds a hint only for permission errors (%s)",
 		async code => {

@@ -22,6 +22,7 @@ import {
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	BTW_INJECT_MESSAGE_TYPE,
+	type BtwInjectDetails,
 	type SkillPromptDetails,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
@@ -36,7 +37,7 @@ import {
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
-import { BtwToAgent, shownInAsideCard } from "../../ui/transcript/btw-aside";
+import { BtwToAgent } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -106,6 +107,8 @@ export interface MessageFaceEnv {
 	readonly fleet?: FleetView;
 	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
 	readonly tangents?: TangentView;
+	/** The view's aside cards: a request one of them shows draws no block of its own. */
+	readonly asides?: { showsRequest(turnKey: string): boolean };
 	/** The current view's local obfuscator, when available: names the secrets a message holds placeholders of. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
@@ -215,8 +218,8 @@ function customFace(
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
-		if (shownInAsideCard(message)) return undefined;
-		const { content, details } = message as CustomMessage<{ agent?: string }>;
+		const { content, details } = message as CustomMessage<BtwInjectDetails>;
+		if (details?.turn !== undefined && env.asides?.showsRequest(details.turn)) return undefined;
 		return { face: () => <BtwToAgent content={content} agent={details?.agent} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
