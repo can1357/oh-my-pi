@@ -3460,7 +3460,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					const modelText = prependHashlineHeader(bodyText, summaryHashContext);
 					details = {
 						[kReadRows]: summaryHashContext && [
-							{ path: absolutePath, tag: summaryHashContext.tag, at: 0, body: modelText },
+							{
+								path: absolutePath,
+								tag: summaryHashContext.tag,
+								at: 0,
+								body: prependHashlineHeader(renderedSummary.seenText, summaryHashContext),
+							},
 						],
 						displayContent: { text: renderedSummary.displayText, startLine: 1 },
 						rowPrefixes: renderedSummary.rowPrefixes,
