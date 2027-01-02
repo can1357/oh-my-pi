@@ -387,7 +387,7 @@ export class UsageService implements UsageApi {
 	async #fetchUsageUncached(
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
-	): Promise<UsageReport | 401 | 403 | null> {
+	): Promise<UsageReport | "unmetered" | 401 | 403 | null> {
 		const providerImpl = this.providerFor(request.provider);
 		if (!providerImpl) return null;
 
@@ -462,6 +462,7 @@ export class UsageService implements UsageApi {
 			const previousReport = this.#deps.cache.getStale<UsageReport | null>(
 				this.#deps.cache.reportKey(request),
 			)?.value;
+			let unmetered = false;
 			const report = await providerImpl.fetchUsage(params, {
 				fetch: wrapFetchForProxy(this.fetch, params.provider),
 				history: sinceMs => {
@@ -472,6 +473,9 @@ export class UsageService implements UsageApi {
 				},
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
+				onUnmetered: () => {
+					unmetered = true;
+				},
 				...(previousReport ? { previousReport } : {}),
 			});
 			// Attribute the report to the credential's organization. The orgId and
@@ -493,7 +497,7 @@ export class UsageService implements UsageApi {
 				}
 			}
 			if (report) this.#recordBillingMode(request.provider, params.credential, report);
-			return report;
+			return report ?? (unmetered ? "unmetered" : null);
 		} catch (error) {
 			logger.debug("AuthStorage usage fetch failed", {
 				provider: request.provider,
@@ -616,7 +620,7 @@ export class UsageService implements UsageApi {
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
 			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
-			if (result !== null && typeof result !== "number") {
+			if (result !== null && typeof result === "object") {
 				const report = result;
 				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
@@ -638,18 +642,25 @@ export class UsageService implements UsageApi {
 				this.#recordUsageHistory(request, report);
 				return report;
 			}
-			// Failure: apply a short jittered cool-down so the credential doesn't
-			// re-hit the endpoint on every poll. Most providers serve the last good
-			// value through transient failures. Session-cookie providers can opt out
-			// so an expired login does not display stale quota indefinitely.
+			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
+			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
+			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
+			if (result === "unmetered") {
+				// An unrelated provider can bump the global epoch. Only a refresh of
+				// this provider or a newer report from another session supersedes us.
+				if (refreshEpoch !== this.#deps.cache.refreshEpoch(request.provider)) return null;
+				const current = this.#deps.cache.lastGood(cacheKey);
+				if (current && current.fetchedAt >= now) return current;
+				// No failure marker: Refresh after subscribing must work immediately.
+				this.#deps.cache.set(cacheKey, { value: null, expiresAt: coolDown });
+				return null;
+			}
+			// Most providers serve the last good value through transient failures.
 			// Read the current cache, not the snapshot at probe start. A reset
 			// can preserve unaffected windows while another account gets blocked.
 			const retainLastGood = providerImpl?.retainLastGoodOnFailure !== false;
 			const retained = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
 			const lastGood = owedRefresh(retained) ? null : retained;
-			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
-			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
-			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
 			// Dropping snapshots is not recovery from a failed endpoint. Persist its
 			// cooldown even if a manual refresh or block update raced this probe.
 			// A confirmed reset is the exception: the old failure cannot suppress
