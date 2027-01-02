@@ -19,8 +19,14 @@ const DEFAULT_COMPACT_MAX_LINE_CHARS = 240;
 /** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
 export const DEFAULT_PROSE_MIN_TOKENS = 600;
 
-/** Find complete, outermost blocks; spans include delimiter lines but not the final newline. */
-export function shakeBlockRanges(text: string): Array<{ start: number; end: number }> {
+/** Tag around a message from another agent. */
+export const IRC_TAG = "irc";
+
+/**
+ * Find complete, outermost blocks; spans include delimiter lines but not the final newline. Lines that open or
+ * close `envelopeTag` count as plain text, so the blocks inside that envelope are found instead of the envelope.
+ */
+export function shakeBlockRanges(text: string, envelopeTag?: string): Array<{ start: number; end: number }> {
 	const ranges: Array<{ start: number; end: number }> = [];
 	let fenceStart = -1;
 	const tagStack: string[] = [];
@@ -39,7 +45,7 @@ export function shakeBlockRanges(text: string): Array<{ start: number; end: numb
 			}
 		} else if (fenceStart < 0) {
 			const open = line.length === trimmedStart.length ? OPENING_XML.exec(line) : null;
-			if (open) {
+			if (open && open[1] !== envelopeTag) {
 				if (tagStack.length === 0) xmlStart = lineStart;
 				tagStack.push(open[1]);
 			} else {
@@ -175,10 +181,10 @@ function isValidSpillUrl(url: string | undefined): boolean {
 	return id !== undefined && url === spillUrl(id);
 }
 
-function matchesShakenBlocks(original: string, candidate: string): boolean {
+function matchesShakenBlocks(original: string, candidate: string, envelopeTag?: string): boolean {
 	let start = 0;
 	let offset = 0;
-	const ranges = shakeBlockRanges(original);
+	const ranges = shakeBlockRanges(original, envelopeTag);
 	for (let i = 0; i < ranges.length; i++) {
 		const range = ranges[i];
 		if (!candidate.startsWith(original.slice(start, range.start), offset)) return false;
@@ -229,5 +235,9 @@ function matchesWholeProseShake(original: string, candidate: string): boolean {
 export function matchesShakenText(original: string, candidate: string): boolean {
 	if (original === candidate) return true;
 	if (!candidate.includes("[shaken ~") && !candidate.includes("compacted (~")) return false;
-	return matchesShakenBlocks(original, candidate) || matchesWholeProseShake(original, candidate);
+	return (
+		matchesShakenBlocks(original, candidate) ||
+		(original.startsWith(`<${IRC_TAG}>\n`) && matchesShakenBlocks(original, candidate, IRC_TAG)) ||
+		matchesWholeProseShake(original, candidate)
+	);
 }

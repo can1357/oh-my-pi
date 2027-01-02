@@ -296,6 +296,55 @@ describe("planSpotlightCompaction", () => {
 		expect(plan.items.some(item => item.region.entry === turn2FirstResult)).toBe(false);
 	});
 
+	it("ranks turns opened by a parent agent's messages against the newest of them", async () => {
+		const entries: SessionEntry[] = [userMsg("List the sensors")];
+		// 3 turns x 14 tool calls = 42 regions, enough for turn-level briefs.
+		for (const [turn, message] of [undefined, "Check the pump driver", "Write the valve report"].entries()) {
+			if (message) {
+				entries.push({
+					type: "custom_message",
+					id: `e-${++seq}`,
+					parentId: `e-${seq - 1}`,
+					timestamp: new Date().toISOString(),
+					customType: "irc:incoming",
+					content: `<irc>\nIncoming IRC message from agent \`Main\`:\n\n${message}\n\nReply if expected.\n</irc>`,
+					display: true,
+					details: { from: "Main", message, fromParent: true },
+				});
+			}
+			for (let i = 0; i < 14; i++) {
+				const id = `c-parent-${turn}-${i}`;
+				entries.push(assistantCall(id, "read", { path: `src/${turn}-${i}.ts` }));
+				entries.push(toolOut(id, "read", bigBody(`file ${turn}-${i}`, 20)));
+			}
+		}
+		entries.push(assistantReply("Done."));
+
+		const seenRequests: SpotlightRequest[] = [];
+		const ranker: SpotlightRanker = {
+			rank: async req => {
+				seenRequests.push(req);
+				return {
+					scores: { followup: req.items.map(() => 0.5), state: req.items.map(() => 0.5) },
+					inputTokens: 100,
+					costUsd: 0,
+					ms: 1,
+					requestId: "req-parent",
+				};
+			},
+		};
+		await planSpotlightCompaction(
+			entries,
+			tokenizer,
+			{ ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, targetTokens: 7_000 },
+			{ client: ranker },
+		);
+
+		expect(seenRequests[0].state.intent).toBe("Write the valve report");
+		expect(seenRequests[0].items).toHaveLength(3);
+		expect(seenRequests[0].items[1]).toContain("[Turn #2] User: Check the pump driver");
+	});
+
 	it("renders concise region briefs containing tool target, error flag, and structural signal lines", () => {
 		const brief = buildRegionBrief(
 			{

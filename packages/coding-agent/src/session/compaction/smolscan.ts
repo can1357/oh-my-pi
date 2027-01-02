@@ -19,7 +19,12 @@
  */
 
 import type { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type CompactionResult, estimateShakeEntryTokens, type SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	type CompactionResult,
+	estimateShakeEntryTokens,
+	isInstructionEntry,
+	type SessionEntry,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AssistantMessage,
 	completeSimple,
@@ -161,8 +166,9 @@ function firstLine(text: string): string {
  * `[image omitted: <mime type>]`.
  */
 function entryText(entry: SessionEntry, imageSource?: string): string {
-	if (entry.type !== "message" || !("content" in entry.message)) return "";
-	const content = entry.message.content;
+	const source = entry.type === "message" ? entry.message : entry;
+	if (!("content" in source)) return "";
+	const content = source.content;
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
@@ -196,14 +202,14 @@ function callSource(args: Record<string, unknown>): string | undefined {
 }
 
 /**
- * Flatten a branch entry into records; collapsed tool results and non-message entries contribute
- * nothing. `callSources` maps tool call ids to the path they named so result images can cite it;
- * assistant entries add to it.
+ * Flatten a branch entry into records; collapsed tool results and non-message entries other than a
+ * parent agent's message contribute nothing. `callSources` maps tool call ids to the path they named
+ * so result images can cite it; assistant entries add to it.
  */
 function entryRecords(entry: SessionEntry, callSources: Map<string, string>): SmolscanRecord[] {
+	if (isInstructionEntry(entry)) return [makeRecord("user", entryText(entry))];
 	if (entry.type !== "message") return [];
 	const msg = entry.message;
-	if (msg.role === "user") return [makeRecord("user", entryText(entry))];
 	if (msg.role === "assistant") {
 		const records: SmolscanRecord[] = [];
 		const text = entryText(entry);
@@ -258,7 +264,8 @@ function groupSmolscanTurns(
 		const entry = entries[i];
 		const tokens = estimateShakeEntryTokens(entry, tokenizer);
 		tokensBefore += tokens;
-		const opensTurn = entry.type === "message" && entry.message.role === "user";
+		// Requests that arrive together stay in one turn: the newest turn is kept live, and none of them is answered yet.
+		const opensTurn = isInstructionEntry(entry) && current?.records.at(-1)?.kind !== "user";
 		if (opensTurn || !current) {
 			current = {
 				turn: opensTurn ? (turns.at(-1)?.turn ?? 0) + 1 : 0,

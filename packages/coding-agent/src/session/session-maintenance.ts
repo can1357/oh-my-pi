@@ -32,6 +32,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	isInstructionEntry,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
 	MANUAL_SHAKE_CONFIG,
@@ -6236,8 +6237,8 @@ export class SessionMaintenance {
 		);
 		if (tokensFreed === 0 || !this.#compactionCreatedRetryFit(tokensFreed)) return false;
 		const preparation = prepareCompaction(branch, this.#compactionSettings, this.#model, this.#tokenizer);
-		// The kept messages are the end of the branch, so any user message among them means the newest one is.
-		if (!preparation?.recentMessages.some(message => message.role === "user")) return true;
+		const newest = branch.findLast(isInstructionEntry);
+		if (!newest || !preparation?.recentEntryIds?.includes(newest.id)) return true;
 		const summarizedTokens =
 			this.#projectCurrentBranchContextTokens() -
 			this.#projectCompactedContextTokens({

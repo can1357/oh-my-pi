@@ -175,6 +175,40 @@ describe("smolscan compaction", () => {
 		expect(details.smolscan.artifactId).toBe("42");
 	});
 
+	it("summarizes a parent agent's message as a turn and keeps its newest ones live together", async () => {
+		const incoming = (text: string, details: Record<string, unknown>): SessionEntry => ({
+			type: "custom_message",
+			id: `smol-e-${++seq}`,
+			parentId: `smol-e-${seq - 1}`,
+			timestamp: new Date().toISOString(),
+			customType: "irc:incoming",
+			content: `<irc>\n${text}\n</irc>`,
+			display: true,
+			details,
+		});
+		const entries: SessionEntry[] = [
+			userMsg("List the sensors"),
+			assistantText("Listed."),
+			incoming("Check the pump driver, never touch valve 7", { from: "Main", fromParent: true }),
+			assistantText("Checked."),
+			incoming("Now write the report", { from: "Main", fromParent: true }),
+			incoming("List the open valves in it", { from: "Main", fromParent: true }),
+			assistantText("Writing."),
+			incoming("The peer is done", { from: "Peer" }),
+			assistantText("Noted."),
+		];
+
+		const result = await runSmolscanCompaction({
+			entries,
+			tokenizer,
+			smolModel: SMOL_MODEL,
+			completeImpl: async (_model, context) => fakeReply(cellKeys(promptOf(context)).join("\n")),
+		});
+
+		expect(result!.summary).toContain("never touch valve 7");
+		expect(result!.firstKeptEntryId).toBe(entries[4].id);
+	});
+
 	it("falls back deterministically when @smol marks no cell without failing compaction", async () => {
 		const entries: SessionEntry[] = [
 			userMsg("First turn with error"),

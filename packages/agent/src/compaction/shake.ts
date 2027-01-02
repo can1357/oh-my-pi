@@ -16,7 +16,8 @@
  *
  * Text the user typed is never trimmed; only large fenced/XML blocks inside
  * their older messages are. Their newest message loses such a block only in a
- * rescue pass or a manual shake (`ShakeConfig.newestUserBlocks`).
+ * rescue pass or a manual shake (`ShakeConfig.newestUserBlocks`). A parent agent's
+ * message to an idle subagent is treated the same way.
  *
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
@@ -40,9 +41,11 @@
  */
 
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	compactShakeText,
 	DEFAULT_PROSE_MIN_TOKENS,
+	IRC_TAG,
 	shakeBlockRanges,
 	shakeCompactFooter,
 	shakePlaceholder,
@@ -352,6 +355,22 @@ function toolResultText(
 	};
 }
 
+/**
+ * Whether `entry` opens a turn: a user message, or a parent agent's message to an idle subagent, which is
+ * stored as a custom entry. Peer messages, broadcasts and progress notes are not requests.
+ */
+export function isInstructionEntry(entry: SessionEntry): boolean {
+	if (entry.type === "message") return entry.message.role === "user";
+	return (
+		entry.type === "custom_message" &&
+		entry.customType === "irc:incoming" &&
+		isRecord(entry.details) &&
+		entry.details.fromParent === true &&
+		entry.details.broadcast !== true &&
+		entry.details.progress !== true
+	);
+}
+
 /** Estimate the token contribution of an entry for branch totals and the protect-recent window. */
 export function estimateShakeEntryTokens(entry: SessionEntry, tokenizer: Tokenizer): number {
 	if (entry.type === "message") {
@@ -472,7 +491,9 @@ function pushBlockAndProseRegions(
 	includeProse: boolean,
 	out: ShakeRegion[],
 ): void {
-	for (const range of shakeBlockRanges(text)) {
+	// A parent agent's message is a request inside an envelope: only blocks within it are eligible, as in a user message.
+	const envelopeTag = entry.type === "custom_message" && isInstructionEntry(entry) ? IRC_TAG : undefined;
+	for (const range of shakeBlockRanges(text, envelopeTag)) {
 		const slice = text.slice(range.start, range.end);
 		if (slice.length === 0) continue;
 		const tokens = tokenizer.countTokens(slice);
@@ -717,17 +738,15 @@ function scanBranchRegions(
 	const callOwnerById = new Map<string, { entry: SessionMessageEntry; entryIndex: number; call: ToolCall }>();
 	for (let i = 0; i < n; i++) {
 		const entry = entries[i];
-		if (entry.type === "message") {
-			if (entry.message.role === "user") {
-				currentTurn++;
-				lastUserEntryIndex = i;
-			} else if (entry.message.role === "assistant") {
-				lastAssistantEntryIndex = i;
-				if (i >= boundaryIndex) {
-					for (const block of entry.message.content) {
-						if (block.type === "toolCall") {
-							callOwnerById.set(block.id, { entry, entryIndex: i, call: block });
-						}
+		if (isInstructionEntry(entry)) {
+			currentTurn++;
+			lastUserEntryIndex = i;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			lastAssistantEntryIndex = i;
+			if (i >= boundaryIndex) {
+				for (const block of entry.message.content) {
+					if (block.type === "toolCall") {
+						callOwnerById.set(block.id, { entry, entryIndex: i, call: block });
 					}
 				}
 			}

@@ -17,6 +17,7 @@
 
 import {
 	collectAllShakeRegions,
+	isInstructionEntry,
 	planProgressiveShake,
 	type ProgressiveShakePlan,
 	type ShakeConfig,
@@ -26,7 +27,7 @@ import {
 	shakeRegionKey,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
 import { SpotlightError, type SpotlightReply, type SpotlightRequest } from "../../spotlight/client";
@@ -116,6 +117,8 @@ function extractEntryPlainText(entry: SessionEntry): string {
 		return parts.join("\n");
 	}
 	if (entry.type === "custom_message") {
+		// A parent agent's message: `content` adds the sender and reply directions around it.
+		if (isRecord(entry.details) && typeof entry.details.message === "string") return entry.details.message;
 		if (typeof entry.content === "string") return entry.content;
 		return entry.content
 			.filter(
@@ -146,13 +149,14 @@ export function extractSpotlightSessionContext(
 
 	for (let i = Math.max(0, boundaryIndex); i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry.type !== "message") continue;
+		const instructs = isInstructionEntry(entry);
+		if (!instructs && entry.type !== "message") continue;
 		const text = extractEntryPlainText(entry).trim();
 		if (!text) continue;
-		if (entry.message.role === "user") {
+		if (instructs) {
 			if (!firstUser) firstUser = text;
 			latestUser = text;
-		} else if (entry.message.role === "assistant") {
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			latestAssistant = text;
 		}
 	}
@@ -249,13 +253,14 @@ export function buildTurnBrief(
 	let curTurn = 0;
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry.type === "message" && entry.message.role === "user") curTurn++;
+		const instructs = isInstructionEntry(entry);
+		if (instructs) curTurn++;
 		if (i < boundaryIndex || curTurn !== turnIndex) continue;
-		if (entry.type !== "message") continue;
+		if (!instructs && entry.type !== "message") continue;
 		const text = collapseWhitespace(extractEntryPlainText(entry));
-		if (entry.message.role === "user" && text) {
+		if (instructs && text) {
 			userText = userText ? `${userText} ${text}` : text;
-		} else if (entry.message.role === "assistant" && text) {
+		} else if (entry.type === "message" && entry.message.role === "assistant" && text) {
 			assistantParts.push(text);
 		}
 	}

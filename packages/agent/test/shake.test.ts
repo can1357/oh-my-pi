@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { SessionMessageEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
+import type { CustomMessageEntry, SessionMessageEntry, ShakeConfig } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	applyShakeRegion,
@@ -402,6 +402,36 @@ describe("planProgressiveShake", () => {
 		expect(changed.has(entries[3])).toBe(true);
 	});
 
+	test("keeps a parent agent's text whole, older or newest, unlike peer messages, broadcasts and progress notes", () => {
+		const incoming = (id: string, details: Record<string, unknown>): CustomMessageEntry => ({
+			type: "custom_message",
+			id,
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			customType: "irc:incoming",
+			content: `<irc>\n${"Check the pump driver, and never touch valve 7. ".repeat(100)}\n</irc>`,
+			display: true,
+			details,
+		});
+		const entries = [
+			messageEntry({ role: "user", content: "List the sensors.", timestamp: Date.now() }),
+			incoming("older parent", { from: "Main", fromParent: true }),
+			incoming("parent", { from: "Main", fromParent: true }),
+			incoming("broadcast", { from: "Main", fromParent: true, broadcast: true }),
+			incoming("progress", { from: "Main", fromParent: true, progress: true }),
+			incoming("peer", { from: "Peer" }),
+			messageEntry(assistantText("Checked.")),
+		];
+
+		const regions = collectAllShakeRegions(entries, tokenizer, cfg());
+
+		expect(regions.map(region => [region.entry.id, region.turnIndex])).toEqual([
+			["broadcast", 3],
+			["progress", 3],
+			["peer", 3],
+		]);
+	});
+
 	test("keeps older typed messages whole while trimming long assistant text and pasted blocks", () => {
 		const typed = "Never water the garden after six, and ask me before changing the pump driver. ".repeat(60);
 		const user = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
@@ -445,6 +475,26 @@ describe("planProgressiveShake", () => {
 		const rewritten = ((entries[0].message as AssistantMessage).content[0] as TextContent).text;
 		expect(matchesShakenText(original, rewritten)).toBe(true);
 		expect(matchesShakenText(original, rewritten.replace("intro line", "tampered line"))).toBe(false);
+	});
+
+	test("matchesShakenText accepts a dropped block inside a parent agent's message and rejects edits around it", () => {
+		const original = `<irc>\nFind the error:\n${fencedBlock(700)}\nThen report.\n</irc>`;
+		const entry: CustomMessageEntry = {
+			type: "custom_message",
+			id: "parent",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			customType: "irc:incoming",
+			content: original,
+			display: true,
+			details: { from: "Main", fromParent: true },
+		};
+		const plan = planProgressiveShake([entry], tokenizer, RESCUE_SHAKE_CONFIG, { artifactId: "5" });
+		applyShakeRegions(plan.items);
+		const rewritten = entry.content as string;
+		expect(rewritten).toMatch(/^<irc>\nFind the error:\n\[shaken ~[^\n]+\]\nThen report\.\n<\/irc>$/);
+		expect(matchesShakenText(original, rewritten)).toBe(true);
+		expect(matchesShakenText(original, rewritten.replace("Then report", "Then stop"))).toBe(false);
 	});
 
 	test("collapses an oversized tool input with its exchange and never rewrites call arguments", () => {
