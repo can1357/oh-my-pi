@@ -13,7 +13,7 @@ import {
 	usageUnavailable,
 } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
-import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
+import { distinctOrg, formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
@@ -67,8 +67,8 @@ function metadataString(report: UsageReport, key: string): string | undefined {
 /** `identity` labelled with the report's organization when that adds information (Codex has its own labels). */
 function accountLabel(report: UsageReport, peers: readonly UsageReport[], identity: string, includeOrg = true): string {
 	if (report.provider === "openai-codex") return formatCodexUsageReportLabel(report, peers, identity);
-	const org = metadataString(report, "orgName") ?? metadataString(report, "orgId");
-	return includeOrg && org && org !== identity ? `${identity} (${org})` : identity;
+	const org = distinctOrg(metadataString(report, "orgName") ?? metadataString(report, "orgId"), identity);
+	return includeOrg && org ? `${identity} (${org})` : identity;
 }
 
 function formatUsageReportAccount(

@@ -27,6 +27,7 @@ import {
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../../session/usage-display";
+import { distinctOrg } from "../../../slash-commands/helpers/active-oauth-account";
 import "../../styles/panels/usage-dashboard";
 import { rowsRole } from "../sheet";
 import { ActionButton, segmentedVariant } from "./common";
@@ -659,8 +660,8 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 }
 
 /**
- * Account name of a report in Details: email, account, project, else `account N`, with its org unless
- * the org only repeats that name (Anthropic's default is `<email>'s Organization`).
+ * Account name of a report in Details: email, account, project, else `account N`, with its org when
+ * that adds to the name ({@link distinctOrg}).
  */
 function accountLabel(report: UsageReport, projectId: string | undefined, index: number): string {
 	const metadata = report.metadata;
@@ -671,9 +672,8 @@ function accountLabel(report: UsageReport, projectId: string | undefined, index:
 		pick(metadata?.projectId) ??
 		pick(projectId) ??
 		`account ${index + 1}`;
-	const org = pick(metadata?.orgName);
-	const adds = org && org !== identity && org !== `${identity}'s Organization`;
-	return sanitizeDisplayLine(adds ? `${identity} (${org})` : identity);
+	const org = distinctOrg(pick(metadata?.orgName), identity);
+	return sanitizeDisplayLine(org ? `${identity} (${org})` : identity);
 }
 
 const LIMIT_COLUMNS: TspTableColumn[] = [

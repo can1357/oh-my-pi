@@ -85,6 +85,7 @@ import {
 import type { SessionWorktree } from "../../worktree/backend";
 import {
 	codexUsagePlan,
+	distinctOrg,
 	formatActiveAccountLabel,
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
@@ -2540,6 +2541,8 @@ export class CommandController {
 
 const BAR_WIDTH_MAX = 24;
 const COLUMN_WIDTH_MIN = 4;
+/** Narrowest bar of a one-row-per-account list; fits `$123.45 used` for limits without a cap. */
+const ROW_BAR_WIDTH_MIN = 12;
 
 function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
 	const duration = formatDuration(Math.max(0, (job.endTime ?? now) - job.startTime));
@@ -2611,13 +2614,13 @@ function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme):
 	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
-/** ` (org · plan)` suffix for providers whose orgName is an organization. */
-function orgSuffix(report: UsageReport): string {
+/** `identity (org · plan)` for providers whose orgName is an organization. */
+function formatOrgLabel(report: UsageReport, identity: string): string {
 	const orgName = report.metadata?.orgName;
 	const orgId = report.metadata?.orgId;
 	const org = typeof orgName === "string" && orgName ? orgName : typeof orgId === "string" ? orgId : undefined;
-	const detail = [org, usageSubscriptionPlan(report)].filter(Boolean).join(" · ");
-	return detail ? ` (${detail})` : "";
+	const detail = [distinctOrg(org, identity), usageSubscriptionPlan(report)].filter(Boolean).join(" · ");
+	return detail ? `${identity} (${detail})` : identity;
 }
 
 /** Keep the existing TUI `(plan)` layout while using the live Codex usage plan. */
@@ -2636,12 +2639,12 @@ function formatAccountLabel(
 	const codex = report.provider === "openai-codex";
 	const email = report.metadata?.email;
 	if (typeof email === "string" && email)
-		return codex ? formatCodexTuiLabel(report, peers, email) : `${email}${orgSuffix(report)}`;
+		return codex ? formatCodexTuiLabel(report, peers, email) : formatOrgLabel(report, email);
 	const accountId =
 		typeof report.metadata?.accountId === "string" && report.metadata.accountId
 			? report.metadata.accountId
 			: limit.scope.accountId || undefined;
-	if (accountId) return codex ? formatCodexTuiLabel(report, peers, accountId) : `${accountId}${orgSuffix(report)}`;
+	if (accountId) return codex ? formatCodexTuiLabel(report, peers, accountId) : formatOrgLabel(report, accountId);
 	const projectId =
 		typeof report.metadata?.projectId === "string" && report.metadata.projectId
 			? report.metadata.projectId
@@ -2655,12 +2658,12 @@ function formatUnlimitedReportLabel(report: UsageReport, peers: readonly UsageRe
 	if (typeof email === "string" && email)
 		return report.provider === "openai-codex"
 			? formatCodexTuiLabel(report, peers, email)
-			: `${email}${orgSuffix(report)}`;
+			: formatOrgLabel(report, email);
 	const accountId = report.metadata?.accountId;
 	if (typeof accountId === "string" && accountId)
 		return report.provider === "openai-codex"
 			? formatCodexTuiLabel(report, peers, accountId)
-			: `${accountId}${orgSuffix(report)}`;
+			: formatOrgLabel(report, accountId);
 	const projectId = report.metadata?.projectId;
 	const base = typeof projectId === "string" && projectId ? projectId : `account ${index + 1}`;
 	return report.provider === "openai-codex" ? formatCodexTuiLabel(report, peers, base) : base;
@@ -2675,56 +2678,90 @@ function formatResetShort(limit: UsageLimit, nowMs: number): string | undefined 
 	return formatDuration(resetsAt - nowMs);
 }
 
-function formatAccountHeaderRow(
-	limits: UsageLimit[],
-	reports: UsageReport[],
+/** One account of a limit group, as its column or row names it. */
+interface AccountCell {
+	limit: UsageLimit;
+	/** Styled account label, with the active marker and Daybreak badge. */
+	label: string;
+	/** What the account has left, or empty when its bar says it or it is unknown. */
+	amount: string;
+	/** Styled `(1d3h)` until the window resets, or empty. */
+	reset: string;
+}
+
+function accountCell(
+	limit: UsageLimit,
+	report: UsageReport,
 	peers: readonly UsageReport[],
+	index: number,
 	nowMs: number,
-	columnWidth: number,
 	uiTheme: Theme,
-	activeAccount?: OAuthAccountIdentity,
-): string[] {
-	const parts = limits.map((limit, index) => {
-		const reset = formatResetShort(limit, nowMs);
-		const report = reports[index];
-		const active = report !== undefined && limitMatchesActiveAccount(report, limit, activeAccount);
-		const label = formatAccountLabel(limit, report, peers, index);
-		return {
-			label: active ? `● ${label}` : label,
-			suffix: reset ? `(${reset})` : "",
-			active,
-			daybreak: report?.metadata?.daybreak === true,
-		};
-	});
-	const maxSuffixWidth = parts.reduce((max, p) => Math.max(max, visibleWidth(p.suffix)), 0);
-	const gap = maxSuffixWidth > 0 ? 1 : 0;
-	const prefixBudget = columnWidth - maxSuffixWidth - gap;
+	activeAccount: OAuthAccountIdentity | undefined,
+): AccountCell {
+	const name = sanitizeText(formatAccountLabel(limit, report, peers, index).replace(/[\r\n\t]+/g, " "));
+	const label = limitMatchesActiveAccount(report, limit, activeAccount) ? uiTheme.fg("accent", `● ${name}`) : name;
+	const reset = formatResetShort(limit, nowMs);
+	return {
+		limit,
+		label: report.metadata?.daybreak === true ? `${label}${uiTheme.fg("success", " daybreak")}` : label,
+		amount: formatAllowance(limit) || (formatQuotaAmount([limit], uiTheme) ?? ""),
+		reset: reset ? uiTheme.fg("dim", `(${reset})`) : "",
+	};
+}
 
-	// If suffix can't share the cell with at least `x…`, fall back to whole-label truncation.
-	if (prefixBudget < 2) {
-		return parts.map(p => {
-			const full = `${p.label}${p.daybreak ? " daybreak" : ""}${p.suffix ? ` ${p.suffix}` : ""}`;
-			const cell = padColumn(truncateJobLabel(full, columnWidth), columnWidth);
-			return p.active ? uiTheme.fg("accent", cell) : cell;
+/** Widest of `texts` in terminal columns. */
+function widest(texts: readonly string[]): number {
+	return texts.reduce((max, text) => Math.max(max, visibleWidth(text)), 0);
+}
+
+/**
+ * A provider's accounts one per row (label, bar, amount, reset), for when their labels do not fit
+ * side by side. Every limit group goes through the returned renderer, so the rows align across groups.
+ * Where a row is too narrow for the bar, the label takes its own lines above it.
+ */
+function accountRowRenderer(
+	sectionCells: readonly AccountCell[],
+	availableWidth: number,
+	uiTheme: Theme,
+): (cells: readonly AccountCell[]) => string[] {
+	const inner = Math.max(1, availableWidth - 2);
+	const labelWidth = widest(sectionCells.map(cell => cell.label));
+	const amountWidth = widest(sectionCells.map(cell => cell.amount));
+	const resetWidth = widest(sectionCells.map(cell => cell.reset));
+	const tailWidth = (amountWidth > 0 ? amountWidth + 1 : 0) + (resetWidth > 0 ? resetWidth + 1 : 0);
+
+	const inlineRoom = inner - labelWidth - 1 - tailWidth;
+	const stacked = inlineRoom < ROW_BAR_WIDTH_MIN;
+	const barRoom = stacked ? inner - tailWidth : inlineRoom;
+	const tailBelow = barRoom < ROW_BAR_WIDTH_MIN;
+	const barWidth = Math.min(BAR_WIDTH_MAX, tailBelow ? inner : barRoom);
+
+	return cells =>
+		cells.flatMap(({ limit, label, amount, reset }) => {
+			const bar = padColumn(renderUsageBar(limit, uiTheme, barWidth), barWidth);
+			if (tailBelow) {
+				const tail = [amount, reset].filter(Boolean).join(" ");
+				return [
+					...wrapTextWithAnsi(label, inner),
+					bar.trimEnd(),
+					...(tail ? wrapTextWithAnsi(tail, inner) : []),
+				].map(line => `  ${line}`);
+			}
+			const amountCell = amountWidth > 0 ? ` ${padColumnStart(amount, amountWidth)}` : "";
+			const resetCell = reset ? ` ${padColumnStart(reset, resetWidth)}` : "";
+			const quota = `${bar}${amountCell}${resetCell}`.trimEnd();
+			return stacked
+				? [...wrapTextWithAnsi(label, inner), quota].map(line => `  ${line}`)
+				: [`  ${padColumn(label, labelWidth)} ${quota}`];
 		});
-	}
-
-	return parts.map(p => {
-		// Keep the full badge visible by taking its columns from the account label.
-		const badge = p.daybreak && prefixBudget >= 10 ? " daybreak" : "";
-		const label = truncateJobLabel(p.label, prefixBudget - visibleWidth(badge));
-		const prefix = `${p.active ? uiTheme.fg("accent", label) : label}${badge ? uiTheme.fg("success", badge) : ""}`;
-		const prefixCell = prefix + " ".repeat(prefixBudget - visibleWidth(prefix));
-		if (!p.suffix) return prefixCell + " ".repeat(maxSuffixWidth + gap);
-		const suffixPad = " ".repeat(maxSuffixWidth - visibleWidth(p.suffix));
-		return `${prefixCell} ${suffixPad}${uiTheme.fg("dim", p.suffix)}`;
-	});
 }
 
 function padColumn(text: string, width: number): string {
-	const visible = visibleWidth(text);
-	if (visible >= width) return text;
-	return `${text}${" ".repeat(Math.max(0, width - visible))}`;
+	return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+}
+
+function padColumnStart(text: string, width: number): string {
+	return " ".repeat(Math.max(0, width - visibleWidth(text))) + text;
 }
 
 type AggregateDisplayStatus = NonNullable<UsageLimit["status"]> | "neutral";
@@ -2743,7 +2780,8 @@ function resolveAggregateStatus(limits: UsageLimit[]): AggregateDisplayStatus {
 	return "exhausted";
 }
 
-function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
+/** What `limits` have left together (`42% free`, `$5 left`); empty when their bar says it, undefined when unknown. */
+function formatQuotaAmount(limits: UsageLimit[], uiTheme: Theme): string | undefined {
 	const fractions = limits
 		.map(limit => resolveUsedFraction(limit))
 		.filter((value): value is number => value !== undefined);
@@ -2770,8 +2808,13 @@ function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
 	// Prepaid balances have no total to divide by. `totalRemainingOnly`
 	// collapses account-wide pools seen once per stored key and sums only
 	// genuinely distinct ones, so a multi-key provider is never double-counted.
-	const remaining = formatRemainingOnlyTotal(limits);
-	if (remaining !== undefined) return remaining;
+	return formatRemainingOnlyTotal(limits);
+}
+
+/** {@link formatQuotaAmount} of a limit group, or how many accounts it has when that is unknown. */
+function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
+	const amount = formatQuotaAmount(limits, uiTheme);
+	if (amount !== undefined) return amount;
 
 	// Count unique accounts from limit scopes — not limits.length.
 	const uniqueAccountIds = new Set(
@@ -3001,12 +3044,14 @@ export function renderUsageReports(
 						: "account";
 			const orgName = report.metadata?.orgName;
 			const orgId = report.metadata?.orgId;
-			const orgLabel =
-				typeof orgName === "string" && orgName ? orgName : typeof orgId === "string" ? orgId : undefined;
+			const orgLabel = distinctOrg(
+				typeof orgName === "string" && orgName ? orgName : typeof orgId === "string" ? orgId : undefined,
+				identityLabel,
+			);
 			const rawLabel =
 				provider === "openai-codex"
 					? formatCodexTuiLabel(report, providerReports, identityLabel)
-					: orgLabel && orgLabel !== identityLabel
+					: orgLabel
 						? `${identityLabel} (${orgLabel})`
 						: identityLabel;
 			const label = sanitizeText(rawLabel.replace(/[\r\n\t]+/g, " "));
@@ -3091,6 +3136,9 @@ export function renderUsageReports(
 				group,
 				sortedLimits,
 				sortedReports,
+				cells: entries.map(({ limit, report }, index) =>
+					accountCell(limit, report, providerReports, index, nowMs, uiTheme, activeAccount),
+				),
 				amountText:
 					(sortedLimits.length === 1 && formatAllowance(sortedLimits[0]!)) ||
 					formatAggregateAmount(sortedLimits, uiTheme),
@@ -3101,13 +3149,23 @@ export function renderUsageReports(
 		const sectionTrailing = renderableGroups.reduce((max, g) => Math.max(max, visibleWidth(g.amountText)), 0);
 		const sectionColumnWidth = resolveColumnWidth(sectionCount, availableWidth, sectionTrailing);
 		const sectionBarWidth = Math.min(sectionColumnWidth, BAR_WIDTH_MAX);
+		const sectionCells = renderableGroups.flatMap(g => g.cells);
+		const fitsColumns = sectionCells.every(
+			({ label, reset }) => visibleWidth(reset ? `${label} ${reset}` : label) <= sectionColumnWidth,
+		);
+		const renderAccountRows =
+			fitsColumns || provider === "google-ai-ultra"
+				? undefined
+				: accountRowRenderer(sectionCells, availableWidth, uiTheme);
 
-		for (const { group, sortedLimits, sortedReports, amountText } of renderableGroups) {
+		for (const { group, sortedLimits, sortedReports, cells, amountText } of renderableGroups) {
 			const status = resolveAggregateStatus(sortedLimits);
 			const statusIcon = resolveStatusIcon(status, uiTheme);
 
 			const windowSuffix = formatWindowSuffix(group.label, group.windowLabel, uiTheme);
-			lines.push(`${statusIcon} ${bold(group.label)} ${windowSuffix}`.trim());
+			// Rows carry each account's own amount, so the group's moves up to the title.
+			const titleAmount = renderAccountRows && cells.length > 1 && amountText ? ` · ${amountText}` : "";
+			lines.push(`${`${statusIcon} ${bold(group.label)} ${windowSuffix}`.trim()}${titleAmount}`);
 			if (provider === "google-ai-ultra") {
 				for (const [index, limit] of sortedLimits.entries()) {
 					const report = sortedReports[index]!;
@@ -3131,20 +3189,18 @@ export function renderUsageReports(
 				}
 				continue;
 			}
-			const accountLabels = formatAccountHeaderRow(
-				sortedLimits,
-				sortedReports,
-				providerReports,
-				nowMs,
-				sectionColumnWidth,
-				uiTheme,
-				activeAccount,
-			);
-			lines.push(`  ${accountLabels.join(" ")}`.trimEnd());
-			const bars = sortedLimits.map(limit =>
-				padColumn(renderUsageBar(limit, uiTheme, sectionBarWidth), sectionColumnWidth),
-			);
-			lines.push(`  ${bars.join(" ")} ${amountText}`.trimEnd());
+			if (renderAccountRows) {
+				lines.push(...renderAccountRows(cells));
+			} else {
+				const labels = cells.map(
+					({ label, reset }) => label + padColumnStart(reset, sectionColumnWidth - visibleWidth(label)),
+				);
+				lines.push(`  ${labels.join(" ")}`.trimEnd());
+				const bars = sortedLimits.map(limit =>
+					padColumn(renderUsageBar(limit, uiTheme, sectionBarWidth), sectionColumnWidth),
+				);
+				lines.push(`  ${bars.join(" ")} ${amountText}`.trimEnd());
+			}
 			const resetText = sortedLimits.length <= 1 ? resolveResetRange(sortedLimits, nowMs) : null;
 			if (resetText) {
 				lines.push(`  ${uiTheme.fg("dim", resetText)}`.trimEnd());
