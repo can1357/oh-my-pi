@@ -124,6 +124,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
+import { hasPendingRefusal } from "./exit-diagnostics";
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -4629,7 +4630,14 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
+			if (
+				retryableAssistantTurnEnd(this.#retryTranscript()) === undefined &&
+				!(
+					messages[conversationEnd(messages) - 1]?.role === "user" &&
+					hasPendingRefusal(this.#host.sessionManager.getBranchView())
+				)
+			)
+				return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;

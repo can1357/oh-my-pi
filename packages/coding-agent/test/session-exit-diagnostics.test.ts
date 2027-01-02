@@ -408,6 +408,50 @@ describe("session exit diagnostics", () => {
 		expect(hasRestorableTurn(midTurn.getBranch())).toBe(true);
 	});
 
+	it("ignores an old synthetic abort after refusal but keeps later custom work", () => {
+		const sm = turn(null);
+		appendExit(sm);
+		const abort = createInterruptedTurnAbortMessage(sm.getBranch(), pendingAssistant)!;
+		sm.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		appendExit(sm);
+		const last = sm.getLeafId()!;
+		sm.appendMessage(abort);
+		expect(hasRestorableTurn(sm.getBranch())).toBe(false);
+		sm.branch(last);
+		sm.appendCustomMessageEntry("extension-trigger", "go", false);
+		sm.appendMessage({
+			role: "custom",
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "snapshot",
+			display: false,
+			timestamp: Date.now(),
+		});
+		appendExit(sm);
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+	});
+	it("does not replay a prompt that ended in a provider refusal", () => {
+		const sm = turn(null);
+		sm.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		appendExit(sm);
+
+		expect(hasRestorableTurn(sm.getBranch())).toBe(false);
+		expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
+	});
+
+	it("keeps a provider-refused prompt restorable when fallback switched models", () => {
+		const sm = turn(null);
+		sm.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		sm.appendModelChange("anthropic/claude-sonnet-4-5", "default", {
+			fallback: { from: "anthropic/mock", trigger: "request-error" },
+		});
+		appendExit(sm);
+
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+		expect(createInterruptedTurnAbortMessage(sm.getBranch(), pendingAssistant)).toMatchObject({
+			stopReason: "aborted",
+		});
+	});
+
 	it("reconstructs a first user-message tail with selected model metadata", () => {
 		const sm = turn(null);
 		appendExit(sm);
