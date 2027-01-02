@@ -260,6 +260,14 @@ export async function answerServerRequest(
 	}
 }
 
+/**
+ * Params of the `notifications/cancelled` that tells a server its request `requestId` has no caller
+ * any more. Never send one for `initialize`, the one request the handshake era forbids cancelling.
+ */
+export function cancelledParams(requestId: string | number): Record<string, unknown> {
+	return { requestId, reason: "Request cancelled by the client" };
+}
+
 /** What {@link StdioUpstream.adopt} needs besides the child to continue a stream across a daemon re-exec. */
 export interface StdioUpstreamState {
 	/** Stdout text received after the last complete line. */
@@ -509,14 +517,9 @@ export class StdioUpstream implements MCPTransport {
 		const onAbort = (): void => {
 			settle();
 			reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
-			// `initialize` is the one request the handshake era forbids cancelling.
 			if (method === "initialize" || !this.#connected) return;
 			child.write(
-				encodeJsonLine({
-					jsonrpc: "2.0",
-					method: "notifications/cancelled",
-					params: { requestId: id, reason: "Request cancelled by the client" },
-				}),
+				encodeJsonLine({ jsonrpc: "2.0", method: "notifications/cancelled", params: cancelledParams(id) }),
 			);
 		};
 		this.#pending.set(id, {

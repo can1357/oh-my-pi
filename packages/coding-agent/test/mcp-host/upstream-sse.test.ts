@@ -58,9 +58,12 @@ interface SseServer {
 /**
  * A 2024-11-05 server: its event stream announces the POST endpoint and
  * carries every answer. It completes the handshake itself; `answer` reacts to
- * every other request.
+ * every other request, `notified` to every notification.
  */
-function serveSse(answer: (request: Frame, server: SseServer) => void): SseServer {
+function serveSse(
+	answer: (request: Frame, server: SseServer) => void,
+	notified?: (notification: Frame) => void,
+): SseServer {
 	const endpoint = "/mcp/messages/?session_id=legacy-session";
 	let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 	const server = Bun.serve({
@@ -93,6 +96,8 @@ function serveSse(answer: (request: Frame, server: SseServer) => void): SseServe
 				});
 			} else if (body.id !== undefined) {
 				answer(body, handle);
+			} else {
+				notified?.(body);
 			}
 			return new Response(null, { status: 202 });
 		},
@@ -171,6 +176,42 @@ describe("HTTP+SSE upstream (2024-11-05)", () => {
 
 		expect(result).toEqual({ done: true, resultType: "complete" });
 		expect(progress).toEqual([{ progress: 1, message: "working" }]);
+	});
+
+	it("tells the server which call was cancelled, and says nothing about one it answered", async () => {
+		const hanging = Promise.withResolvers<unknown>();
+		const cancelled = Promise.withResolvers<void>();
+		const cancellations: Frame[] = [];
+		const server = serveSse(
+			(request, self) => {
+				if (request.method === "tools/call") hanging.resolve(request.id);
+				else self.send({ jsonrpc: "2.0", id: request.id, result: { tools: [] } });
+			},
+			notification => {
+				if (notification.method !== "notifications/cancelled") return;
+				cancellations.push(notification);
+				cancelled.resolve();
+			},
+		);
+		const peer = await legacyPeer(server);
+		const answered = new AbortController();
+		await peer.request("tools/list", { _meta: requestMeta() }, { signal: answered.signal });
+		answered.abort();
+		const caller = new AbortController();
+		const outcome = rejectionOf(peer.request("tools/call", { name: "crawl" }, { signal: caller.signal }));
+		const id = await hanging.promise;
+
+		caller.abort(new Error("private caller details must not reach the server"));
+
+		await withTimeout(outcome, SETTLE_MS, "the call outlived its caller");
+		await withTimeout(cancelled.promise, SETTLE_MS, "the server was never told");
+		expect(cancellations).toEqual([
+			{
+				jsonrpc: "2.0",
+				method: "notifications/cancelled",
+				params: { requestId: id, reason: "Request cancelled by the client" },
+			},
+		]);
 	});
 
 	it("fails the connect when no endpoint event arrives within the spec's bound", async () => {
