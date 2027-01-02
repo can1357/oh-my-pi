@@ -9,6 +9,7 @@ import {
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate as nextTask } from "node:timers/promises";
 import type { Api, AssistantMessage, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import type {
 	ResponseFileSearchToolCall,
@@ -1114,6 +1115,72 @@ describe("advisor", () => {
 				expect(h.sent()).toContain("### Session update\n");
 				expect(h.sent().includes("[in progress — more steps follow]")).toBe(willContinue);
 				expect(states).toEqual([willContinue]);
+			},
+		);
+
+		/** Records each `reviewing` change the host is told about. */
+		function reviewingLog() {
+			const changes: boolean[] = [];
+			return { changes, host: { notifyReviewing: (reviewing: boolean) => changes.push(reviewing) } };
+		}
+
+		it("reports one review span while more work arrives during a review", async () => {
+			const log = reviewingLog();
+			const gate = heldPrompt();
+			const h = advisorHarness({ prompt: gate.prompt, host: log.host });
+			expect(h.runtime.reviewing).toBe(false);
+			h.turn();
+			await gate.started;
+			h.turn("second");
+			expect(h.runtime.reviewing).toBe(true);
+			gate.release();
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.runtime.reviewing).toBe(false);
+			expect(log.changes).toEqual([true, false]);
+		});
+
+		it("stays reviewing across retries, and stops once the batch is dropped", async () => {
+			const log = reviewingLog();
+			const h = advisorHarness({
+				retryDelayMs: 0,
+				host: log.host,
+				prompt: () => {
+					throw new Error("overloaded: server is at capacity");
+				},
+			});
+			h.turn();
+			await settleUntil(() => h.failures.length === 1 && !h.runtime.reviewing);
+			expect(h.inputs).toHaveLength(3);
+			expect(log.changes).toEqual([true, false]);
+		});
+
+		it.each(["reset", "dispose"] as const)("stops reviewing on %s, without a late change", async stop => {
+			const log = reviewingLog();
+			const gate = heldPrompt();
+			const h = advisorHarness({ prompt: gate.prompt, host: log.host });
+			h.turn();
+			await gate.started;
+			h.runtime[stop]();
+			expect(h.runtime.reviewing).toBe(false);
+			expect(log.changes).toEqual([true, false]);
+			gate.release();
+			// The aborted drain unwinds in microtasks and announces nothing that could be awaited.
+			await nextTask();
+			expect(log.changes).toEqual([true, false]);
+		});
+
+		it.each([true, false])(
+			"stops reviewing when a rewrite leaves nothing to review (dispatch=%s)",
+			async dispatch => {
+				const log = reviewingLog();
+				const gate = heldPrompt();
+				const h = advisorHarness({ prompt: gate.prompt, host: log.host });
+				h.turn();
+				await gate.started;
+				h.runtime.onTurnEnd([], { dispatch });
+				expect(h.runtime.reviewing).toBe(false);
+				expect(log.changes).toEqual([true, false]);
+				gate.release();
 			},
 		);
 
@@ -2985,6 +3052,27 @@ describe("advisor", () => {
 			h.turn();
 			await settleUntil(() => h.inputs.length === 3 && h.failures.length === 1 && h.runtime.backlog === 0);
 			expect(h.runtime.quotaExhausted).toBe(false);
+		});
+
+		it("stops reviewing while quota-paused with a queued review, and starts again on recovery", async () => {
+			const ready = Promise.withResolvers<() => void>();
+			const changes: boolean[] = [];
+			const { h } = quotaAdvisor(call => (call === 1 ? QUOTA_ERROR : undefined), {
+				notifyReviewing: reviewing => changes.push(reviewing),
+				watchQuotaRecovery: resume => {
+					ready.resolve(resume);
+					return () => {};
+				},
+			});
+			h.turn();
+			const resume = await ready.promise;
+			await settleUntil(() => !h.runtime.reviewing);
+			expect(h.runtime.backlog).toBe(1);
+			expect(changes).toEqual([true, false]);
+
+			resume();
+			await settleUntil(() => h.runtime.backlog === 0 && !h.runtime.reviewing);
+			expect(changes).toEqual([true, false, true, false]);
 		});
 
 		it("retains the failed batch on quota error until reset, even across a session transition", async () => {
