@@ -5,7 +5,6 @@ import { type MessageFaceEnv, messageFace } from "../../../src/modes/interactive
 import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { nodeText } from "../../helpers/btw-ui";
-import { showInAsideCard } from "../../../src/ui/transcript/btw-aside";
 
 describe("a /btw request in main's transcript", () => {
 	it("reads as `btw → main` behind the side answer's rail, not as a user bubble", () => {
@@ -34,12 +33,15 @@ describe("a /btw request in main's transcript", () => {
 			display: true,
 			attribution: "user",
 			timestamp: 1,
+			details: { turn: "topic:1" },
 		};
 		let onScreen = true;
-		showInAsideCard(message, () => onScreen);
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeUndefined();
+		const env = { asides: { showsRequest: turn => turn === "topic:1" && onScreen } } as MessageFaceEnv;
+		expect(messageFace(message, env)).toBeUndefined();
+		// Rewind's copy of the chat has no cards.
+		expect(messageFace(message, {} as MessageFaceEnv)).toBeDefined();
 		// A rebuild dropped the card: the request must still show in main's transcript.
 		onScreen = false;
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeDefined();
+		expect(messageFace(message, env)).toBeDefined();
 	});
 });
