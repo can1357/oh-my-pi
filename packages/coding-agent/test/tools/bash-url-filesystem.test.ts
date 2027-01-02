@@ -11,6 +11,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import { $ } from "bun";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 let tempDir: string;
@@ -56,6 +57,25 @@ async function argvScript(): Promise<string> {
 }
 
 describe("bash internal URLs through the shell filesystem", () => {
+	it("reads the current Git HEAD after switching branches in one shell command", async () => {
+		await $`git init -q -b main`.cwd(tempDir).quiet();
+		await Bun.write(path.join(tempDir, "README.md"), "main branch\n");
+		await $`git add README.md`.cwd(tempDir).quiet();
+		await $`git -c user.name=Test -c user.email=test@example.com commit -qm main`.cwd(tempDir).quiet();
+		await $`git checkout -qb other`.cwd(tempDir).quiet();
+		await Bun.write(path.join(tempDir, "README.md"), "other branch\n");
+		await Bun.write(path.join(tempDir, "only-on-other.txt"), "other branch file\n");
+		await $`git add README.md only-on-other.txt`.cwd(tempDir).quiet();
+		await $`git -c user.name=Test -c user.email=test@example.com commit -qm other`.cwd(tempDir).quiet();
+		await $`git checkout -q main`.cwd(tempDir).quiet();
+
+		const { text, isError } = await run(
+			"cat git://show/HEAD:README.md && git checkout -q other && cat git://show/HEAD:README.md && cat git://show/HEAD:only-on-other.txt",
+		);
+		expect(isError).toBeUndefined();
+		expect(text).toContain("main branch\nother branch\nother branch file");
+	});
+
 	it("resolves variable-composed URLs and redirections at access time, leaving literal text alone", async () => {
 		const { text, isError } = await run(
 			`scheme=local; printf 'hi\\n' > "$scheme://out.txt"; printf 'more\\n' >> local://out.txt; cat local://out.txt; echo 'local://out.txt'`,

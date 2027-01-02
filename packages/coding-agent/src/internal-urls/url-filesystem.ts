@@ -37,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
@@ -58,6 +59,8 @@ const MAX_SYMLINK_HOPS = 40;
 const VIRTUAL_FILE_MODE = 0o444;
 const VIRTUAL_DIR_MODE = 0o555;
 const SINK_FILE_MODE = 0o222;
+const MAX_VIRTUAL_CACHE_ENTRIES = 128;
+const MAX_VIRTUAL_CACHE_BYTES = 16 * 1024 * 1024;
 const ERRNO_CODE_RE = /^E[A-Z0-9]+$/;
 const DENIED_MESSAGE_RE = /\b(?:not allowed|escapes|outside)\b/i;
 const INVALID_MESSAGE_RE = /\b(?:requires? an?|invalid|malformed|must be numeric)\b/i;
@@ -349,6 +352,11 @@ export class InternalUrlFilesystem {
 	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
 	readonly #toolCallId: string | undefined;
 	readonly #handles = new Map<number, VirtualNode | WriteSink>();
+	readonly #virtualCache = new LRUCache<string, VirtualNode>({
+		max: MAX_VIRTUAL_CACHE_ENTRIES,
+		maxSize: MAX_VIRTUAL_CACHE_BYTES,
+		sizeCalculation: node => Math.max(1, node.bytes.byteLength),
+	});
 	#nextHandle = 1;
 	/** Sandbox schemes whose session root this run has already created. */
 	readonly #sandboxRoots = new Set<string>();
@@ -438,7 +446,7 @@ export class InternalUrlFilesystem {
 			const node = await this.#node(input, true, false);
 			if (node.kind !== "virtual") return await Bun.file(node.path).slice(0, maxBytes).bytes();
 			if (node.directory) throw new UrlFsError("EISDIR", `Is a directory: ${node.url}`);
-			return node.bytes.subarray(0, maxBytes);
+			return new Uint8Array(node.bytes.subarray(0, maxBytes));
 		} catch (error) {
 			const { code, message } = this.#errno(error);
 			throw new UrlFsError(code, message);
@@ -491,7 +499,7 @@ export class InternalUrlFilesystem {
 				if (file.kind === "sink") throw new UrlFsError("EBADF", `File is not open for reading: ${file.url}`);
 				const start = Number(requireField(request.offset, "offset", op));
 				const end = Math.min(file.bytes.length, start + requireField(request.length, "length", op));
-				return { data: start >= end ? new Uint8Array() : file.bytes.subarray(start, end) };
+				return { data: start >= end ? new Uint8Array() : new Uint8Array(file.bytes.subarray(start, end)) };
 			}
 			case ShellFsOp.Write: {
 				const file = this.#handle(request.handle);
@@ -914,6 +922,8 @@ export class InternalUrlFilesystem {
 				return { kind: "virtual", url, spec, directory: true, bytes: new Uint8Array(), entries };
 			}
 		}
+		const cached = this.#context.snapshot === true ? this.#virtualCache.get(url) : undefined;
+		if (cached) return cached;
 		let resource: InternalResource<string | Buffer>;
 		try {
 			resource = await this.#router.resolve(url, this.#context);
@@ -923,24 +933,32 @@ export class InternalUrlFilesystem {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new UrlFsError(message.startsWith("MCP resource read error") ? "EIO" : "ENOENT", message);
 		}
-		if (resource.isDirectory) {
-			return {
-				kind: "virtual",
-				url,
-				spec,
-				directory: true,
-				bytes: new Uint8Array(),
-				sourcePath: resource.sourcePath,
-			};
+		const node: VirtualNode = resource.isDirectory
+			? {
+					kind: "virtual",
+					url,
+					spec,
+					directory: true,
+					bytes: new Uint8Array(),
+					sourcePath: resource.sourcePath,
+				}
+			: {
+					kind: "virtual",
+					url,
+					spec,
+					directory: false,
+					bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
+					...(resource.absent === true ? { absent: true } : {}),
+				};
+		if (
+			this.#context.snapshot === true &&
+			spec.backing === "virtual" &&
+			spec.write === undefined &&
+			resource.cacheable === true
+		) {
+			this.#virtualCache.set(url, node);
 		}
-		return {
-			kind: "virtual",
-			url,
-			spec,
-			directory: false,
-			bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
-			...(resource.absent === true ? { absent: true } : {}),
-		};
+		return node;
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {

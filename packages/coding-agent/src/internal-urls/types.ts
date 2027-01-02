@@ -243,6 +243,11 @@ export interface InternalResource<Content extends string | Buffer = string> {
 	 * resources. Mutable resources (e.g. local://) behave like editable files.
 	 */
 	immutable?: boolean;
+	/**
+	 * True when this render is a fixed snapshot (e.g. git://show in a snapshot context).
+	 * Independent of the immutable edit policy; never inherited from SchemeSpec.
+	 */
+	cacheable?: boolean;
 	/** Overrides {@link SchemeSpec.unbounded} for this resource (an MCP resource read through `skill://`). */
 	unbounded?: boolean;
 	/**
@@ -381,6 +386,12 @@ export interface ResolveContext {
 	 * content. Filesystem consumers list through `readDirectory` when needed.
 	 */
 	skipDirectoryListing?: boolean;
+	/**
+	 * Only enable for read-only traversals that do not mutate state during the call.
+	 * Virtual handlers and the URL filesystem may reuse repository handles, resolved
+	 * revisions, and immutable rendered resources for the lifetime of this context.
+	 */
+	snapshot?: boolean;
 }
 
 /**

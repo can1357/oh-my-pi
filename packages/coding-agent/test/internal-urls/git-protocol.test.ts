@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,7 +6,13 @@ import { pathToFileURL } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	GitProtocolHandler,
+	InternalUrlRouter,
+	listGitTags,
+	parseInternalUrl,
+	type ResolveContext,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
@@ -84,6 +90,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	InternalUrlRouter.resetForTests();
 	await removeWithRetries(tempDir);
 });
@@ -123,6 +130,74 @@ describe("listGitTags", () => {
 describe("GitProtocolHandler", () => {
 	const handler = new GitProtocolHandler();
 	const resolve = (url: string, cwd = repoDir) => InternalUrlRouter.instance().resolve(url, { cwd });
+
+	it("shares a show repository and pending revision across concurrent reads in one context", async () => {
+		const repo = vcs.requireGit(repoDir);
+		const open = vi.spyOn(vcs, "git").mockReturnValue(repo);
+		const ref = vi.spyOn(repo, "resolveRef");
+		const readDir = vi.spyOn(repo, "readTreeDir");
+		const context = { cwd: repoDir, skipDirectoryListing: true, snapshot: true };
+		const root = parseInternalUrl("git://show/HEAD:");
+		const file = parseInternalUrl("git://show/HEAD:README.md");
+		const [directory, blob, entries] = await Promise.all([
+			handler.resolve(root, context),
+			handler.resolve(file, context),
+			handler.readDirectory(root, context),
+		]);
+		expect(directory).toMatchObject({ isDirectory: true, content: "", size: 0 });
+		expect(blob.content).toBe("# Demo\nhello world\n");
+		expect(entries).toEqual([{ name: "README.md", fileType: ShellFsFileType.File }]);
+		expect((await handler.resolve(file, context)).content).toBe(blob.content);
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(ref).toHaveBeenCalledTimes(1);
+		expect(readDir).toHaveBeenCalledTimes(1);
+		const listing = await handler.resolve(root, { cwd: repoDir });
+		expect(listing.content).toContain("README.md");
+		expect(readDir).toHaveBeenCalledTimes(2);
+		const liveDirectory = await handler.resolve(root, { cwd: repoDir, skipDirectoryListing: true });
+		expect(liveDirectory).toMatchObject({ isDirectory: true, content: "", size: 0 });
+		expect(readDir).toHaveBeenCalledTimes(2);
+	});
+
+	it("pins HEAD in a snapshot context and sees new commits in live or fresh contexts", async () => {
+		const discover = vcs.git;
+		// Route context-free discovery into this test's repository without changing process.cwd().
+		const open = vi.spyOn(vcs, "git").mockImplementation(() => discover(repoDir));
+		const context = { cwd: repoDir, snapshot: true };
+		const liveContext = { cwd: repoDir };
+		const file = parseInternalUrl("git://show/HEAD:README.md");
+		const previous = "# Demo\nhello world\n";
+		expect((await handler.resolve(file, context)).content).toBe(previous);
+		expect((await handler.resolve(file, liveContext)).content).toBe(previous);
+		expect((await handler.resolve(file)).content).toBe(previous);
+		await Bun.write(path.join(repoDir, "README.md"), "new commit\n");
+		git(repoDir, "add", "README.md");
+		git(repoDir, "commit", "-m", "Advance HEAD");
+		expect((await handler.resolve(file, context)).content).toBe(previous);
+		expect((await handler.resolve(file, liveContext)).content).toBe("new commit\n");
+		expect((await handler.resolve(file, { cwd: repoDir, snapshot: true })).content).toBe("new commit\n");
+		expect((await handler.resolve(file)).content).toBe("new commit\n");
+		expect(open).toHaveBeenCalledTimes(6);
+		await handler.resolve(parseInternalUrl("git://status"), context);
+		expect(open).toHaveBeenCalledTimes(7);
+	});
+
+	it("retries missing and aborted show revisions in the same context", async () => {
+		const repo = vcs.requireGit(repoDir);
+		const open = vi.spyOn(vcs, "git").mockReturnValueOnce(null).mockReturnValue(repo);
+		const ref = vi
+			.spyOn(repo, "resolveRef")
+			.mockResolvedValueOnce(null)
+			.mockRejectedValueOnce(new DOMException("Aborted", "AbortError"));
+		const context: ResolveContext = { cwd: repoDir, snapshot: true };
+		const file = parseInternalUrl("git://show/HEAD:README.md");
+		await expect(handler.resolve(file, context)).rejects.toThrow("requires a git repository");
+		await expect(handler.resolve(file, context)).rejects.toThrow("Git revision not found: HEAD");
+		await expect(handler.resolve(file, context)).rejects.toThrow("Aborted");
+		expect((await handler.resolve(file, context)).content).toBe("# Demo\nhello world\n");
+		expect(open).toHaveBeenCalledTimes(2);
+		expect(ref).toHaveBeenCalledTimes(3);
+	});
 
 	it("resolves git://diff routes: uncommitted, staged vs unstaged split, and branch since base", async () => {
 		const clean = await resolve("git://diff");
