@@ -24,7 +24,7 @@ it("get_state reports an advisor that settings turn on by default, and follows /
 		await client.start();
 		const on = await client.getState();
 		expect(on.advisorEnabled).toBe(true);
-		expect(on.advisors).toMatchObject([{ status: "running" }]);
+		expect(on.advisors).toMatchObject([{ status: "running", reviewing: false }]);
 		// Only provider and id: transport fields such as credential headers stay off the wire.
 		expect(on.advisors[0]?.model).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5" });
 
@@ -42,7 +42,7 @@ it("get_state keeps an advisor without a live runtime in the roster, without a m
 		await client.start();
 		const state = await client.getState();
 		expect(state.advisorEnabled).toBe(true);
-		expect(state.advisors).toEqual([{ name: expect.any(String), status: "no_model" }]);
+		expect(state.advisors).toEqual([{ name: expect.any(String), status: "no_model", reviewing: false }]);
 	} finally {
 		await client.stop();
 	}
