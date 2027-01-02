@@ -284,6 +284,35 @@ describe("AgentSession shake", () => {
 			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
 		});
 
+		it.each([
+			["/shake", () => session.shake("elide")],
+			["/compact shake", () => session.compact(undefined, { mode: "shake" })],
+		])("%s drops a paste in the newest message that a large tool result follows", async (_command, run) => {
+			// `/compact shake` only trims down to this target.
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 20_000);
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage(userText(`Find the error:\n${paste}`, Date.now() - 3));
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "call_big", name: "bash", arguments: { command: "ls" } }], {
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_big",
+				toolName: "bash",
+				content: [{ type: "text", text: "listed file\n".repeat(5_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+
+			await run();
+			const text = JSON.stringify(branchUsers().at(-1)?.content);
+			expect(text).toContain("Find the error:");
+			// A shake down to a target may leave a short preview of the block.
+			expect(text.split("pasted log line").length).toBeLessThan(20);
+		});
+
 		it("does not commit an asynchronous shake to a different branch", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
