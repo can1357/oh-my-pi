@@ -25,6 +25,22 @@ const USAGE_LAST_GOOD_RETENTION_MS = 24 * 60 * 60_000;
  */
 export const USAGE_FAILURE_BACKOFF_MS = 10_000;
 /**
+ * Shortest cool-down after a usage endpoint rejects a credential (401/403);
+ * jitter only lengthens it, by up to a quarter. The same token is refused again
+ * on every poll, so it is asked once per window; a re-login or token refresh
+ * changes the token and probes at once.
+ */
+export const USAGE_AUTH_REJECTION_BACKOFF_MS = 60 * 60_000;
+/** A rejected usage read and the token the probe sent; used by UsageService. */
+export type UsageAuthRejection = { status: 401 | 403; secret: string };
+/** What a failure cooldown remembers: a rejection, or nothing for a transient failure. */
+export type UsageFailure = UsageAuthRejection | null;
+
+/** Fingerprint of the secret a usage probe sends, to tell a replaced token from a rejected one. */
+export function usageSecretFingerprint(credential: UsageCredential): string {
+	return Bun.hash(credential.apiKey ?? credential.accessToken ?? "").toString(16);
+}
+/**
  * A manual invalidation persists across the next CLI process and serializes
  * same-provider probes, avoiding a cold-account burst against IP-limited
  * upstream usage endpoints.

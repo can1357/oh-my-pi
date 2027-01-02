@@ -31,6 +31,10 @@
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- A login whose usage read is refused (401/403) is now asked again at most once an hour instead of on every poll, or at once after a re-login or token refresh. Claude logins refused with 403 are reported as `usage auth rejected` like other providers, and the `Claude usage fetch failed` log line names the account. ([#23728](https://github.com/can1357/oh-my-pi/pull/23728) by [@baekjosh](https://github.com/baekjosh))
+
 ### Fixed
 
 - Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).

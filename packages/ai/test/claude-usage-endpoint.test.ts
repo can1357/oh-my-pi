@@ -63,6 +63,23 @@ describe("claudeUsageProvider usage endpoint resolution", () => {
 		expect(report?.limits.find(limit => limit.id === "anthropic:7d")?.amount.usedFraction).toBe(0.75);
 	});
 
+	it("reports a refused login as a rejection and names the account in the failure log", async () => {
+		const { fetch, urls } = recordingFetch(() => jsonResponse(403, {}));
+		const warnings: Record<string, unknown>[] = [];
+		const logger = {
+			debug() {},
+			warn: (_message: string, meta?: Record<string, unknown>) => warnings.push(meta ?? {}),
+		};
+
+		const poll = claudeUsage(fetch, { logger });
+
+		await expect(poll).rejects.toMatchObject({ status: 403 });
+		expect(plainUsageUrls(urls)).toEqual([CANONICAL_USAGE_URL]);
+		expect(warnings).toEqual([
+			expect.objectContaining({ status: 403, accountId: "account_test", email: "user@example.com" }),
+		]);
+	});
+
 	it("keeps a custom baseUrl that serves usage and never probes the canonical endpoint", async () => {
 		const { fetch, urls } = recordingFetch(() => jsonResponse(200, USAGE_PAYLOAD));
 		const report = await claudeUsage(fetch, { baseUrl: "https://mirror.example.com/v1" });
