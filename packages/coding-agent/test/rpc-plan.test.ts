@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -77,6 +77,8 @@ describe("RPC plan mode", () => {
 			settings: Settings.isolated(),
 			sessionManager,
 			isStreaming: options.streaming === true,
+			isCompacting: false,
+			subscribe: () => () => {},
 			getEnabledToolNames: () => tools,
 			getMountedToolCommandNames: () => [],
 			getAllToolNames: () => tools,
@@ -102,6 +104,9 @@ describe("RPC plan mode", () => {
 			},
 			markPlanReferenceSent: () => {
 				referenceSent = true;
+			},
+			resetPlanReferenceSent: () => {
+				referenceSent = false;
 			},
 			getPlanModeState: () => planState,
 			setPlanModeState: state => {
@@ -139,12 +144,18 @@ describe("RPC plan mode", () => {
 			return promise;
 		});
 
+		/** Settles once the next approval is pending. */
+		function nextApproval(): Promise<PendingApproval> {
+			const shown = Promise.withResolvers<PendingApproval>();
+			requested = shown.resolve;
+			return shown.promise;
+		}
+
 		/** Calls `propose` the way the tool does; `shown` settles once its approval is pending. */
 		function startProposal(signal?: AbortSignal) {
 			if (!handler) throw new Error("no proposal handler installed");
-			const shown = Promise.withResolvers<PendingApproval>();
-			requested = shown.resolve;
-			return { result: handler("login", signal), shown: shown.promise };
+			const shown = nextApproval();
+			return { result: handler("login", signal), shown };
 		}
 
 		/** Calls `propose` and waits until its approval is pending. */
@@ -161,6 +172,7 @@ describe("RPC plan mode", () => {
 			planPath,
 			propose,
 			startProposal,
+			nextApproval,
 			tools: () => tools,
 			planning: () => planState?.enabled === true,
 			reference: () => referencePath,
@@ -236,6 +248,66 @@ describe("RPC plan mode", () => {
 		expect(planning()).toBe(true);
 		expect(awaitsUser()).toBe(true);
 		expect(reference()).toBeUndefined();
+	});
+
+	test("a review hands over the plan as approved, whatever happens to the file afterwards", async () => {
+		const { controller, session, planPath, releaseRestore, nextApproval } = await setup({
+			holdRestore: true,
+		});
+		await controller.setEnabled(true);
+		const execute = vi.fn(async (_approvedPrompt: string) => {});
+		const leaving = Promise.withResolvers<void>();
+		session.setPlanProposalHandler = () => leaving.resolve();
+		const shown = nextApproval();
+		const reviewed = controller.review(execute);
+		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
+		await leaving.promise;
+		await fs.writeFile(planPath, "changed after the approval");
+		releaseRestore();
+		await reviewed;
+
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute.mock.calls[0]![0]).toContain("step 20");
+		expect(execute.mock.calls[0]![0]).not.toContain("changed after the approval");
+	});
+
+	test("a prompt sent while an approved plan mode ends does not get its own copy of the plan", async () => {
+		const { controller, session, nextApproval, planning, referenceSent } = await setup();
+		await controller.setEnabled(true);
+		// The session adds the plan to a prompt once plan mode is off, unless it counts as delivered.
+		const due: boolean[] = [];
+		session.proposeHeadRefresh = async () => {
+			due.push(!planning() && !referenceSent());
+		};
+		const shown = nextApproval();
+		const reviewed = controller.review(async () => {});
+		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
+		await reviewed;
+		expect(planning()).toBe(false);
+		expect(due).toEqual([false]);
+	});
+
+	test("a review approved right before a session switch starts no work in the new transcript", async () => {
+		const { controller, session, releaseRestore, switchTranscript, nextApproval, planning, referenceSent } =
+			await setup({
+				holdRestore: true,
+			});
+		await controller.setEnabled(true);
+		const execute = vi.fn(async (_approvedPrompt: string) => {});
+		const leaving = Promise.withResolvers<void>();
+		session.setPlanProposalHandler = () => leaving.resolve();
+		const shown = nextApproval();
+		const reviewed = controller.review(execute);
+		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
+		// The transcript changes while leaving plan mode still restores the tools.
+		await leaving.promise;
+		await switchTranscript();
+		releaseRestore();
+		await expect(reviewed).rejects.toThrow("stopped before its work started");
+		// Nothing carried the plan, so it stays due.
+		expect(referenceSent()).toBe(false);
+		expect(execute).not.toHaveBeenCalled();
+		expect(planning()).toBe(false);
 	});
 
 	test("Stop closes the open approval and does not approve", async () => {

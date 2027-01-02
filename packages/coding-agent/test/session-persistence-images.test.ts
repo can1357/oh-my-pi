@@ -2,8 +2,9 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
@@ -111,6 +112,46 @@ describe("session image persistence", () => {
 			nativeData,
 			nativeData,
 		]);
+	});
+
+	it("restores oversized audio and images attached with an @ mention", async () => {
+		const store = newStore();
+		const audio: AudioContent = { type: "audio", data: b64(400_000, 8), mimeType: "audio/wav" };
+		const image = png(b64(400_000, 9));
+		const entry = messageEntry({
+			role: "fileMention",
+			files: [
+				{ path: "song.wav", content: "song details", audio },
+				{ path: "photo.png", content: "", image },
+			],
+			timestamp: 0,
+		});
+
+		const loaded = [JSON.parse(JSON.stringify(prepareEntryForPersistence(entry, store))) as SessionMessageEntry];
+		expect(JSON.stringify(loaded).length).toBeLessThan(2_000);
+		await resolveBlobRefsInEntries(loaded, store);
+
+		expect(loaded).toEqual([entry]);
+	});
+
+	it("drops mentioned media cut by older persistence versions and keeps the rest of the mention", async () => {
+		const cut = `${b64(400_000, 8).slice(0, 499_953)}\n\n[Session persistence truncated large content]`;
+		const intact: AudioContent = { type: "audio", data: b64(30, 8), mimeType: "audio/wav" };
+		const entry = messageEntry({
+			role: "fileMention",
+			files: [
+				{ path: "song.wav", content: "song details", audio: { ...intact, data: cut } },
+				{ path: "photo.png", content: "photo details", image: png(cut) },
+				{ path: "short.wav", content: "short details", audio: intact },
+			],
+			timestamp: 0,
+		});
+
+		await resolveBlobRefsInEntries([entry], newStore());
+
+		const sent = convertToLlm([entry.message]).flatMap(message => message.content as (Block | AudioContent)[]);
+		expect(sent.filter(block => block.type !== "text")).toEqual([intact]);
+		expect(textOf(sent.filter(block => block.type === "text"))).toContain("song details");
 	});
 
 	it("re-externalizes an image mutated in place, into each blob store, and after a forgotten write", () => {
