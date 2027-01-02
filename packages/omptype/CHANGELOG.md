@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `fromJsonSchema` now resolves `$ref`s to boolean documents supplied in `schemas`, treating `true` as always valid and `false` as always invalid instead of throwing `unresolved $ref` ([#24416](https://github.com/can1357/oh-my-pi/pull/24416) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Changed

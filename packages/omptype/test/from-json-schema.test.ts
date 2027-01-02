@@ -18,6 +18,20 @@ describe("fromJsonSchema", () => {
 		expectAllows(fromJsonSchema({ $ref: remote }, { schemas }), ["x"], [1]);
 	});
 
+	it("resolves boolean documents supplied as remote schemas", () => {
+		const yes = "https://example.com/yes";
+		const no = "https://example.com/no";
+		const schemas = { [yes]: true, [no]: false };
+		const values = [null, 0, "x", [], {}];
+		expectAllows(fromJsonSchema({ $ref: yes }, { schemas }), values);
+		expectAllows(fromJsonSchema({ $ref: `${yes}#` }, { schemas }), values);
+		expectAllows(fromJsonSchema({ $ref: no }, { schemas }), [], values);
+		expectAllows(fromJsonSchema({ $ref: `${no}#` }, { schemas }), [], values);
+		expect(() => fromJsonSchema({ $ref: "https://example.com/missing" }, { schemas })).toThrow(
+			"unresolved $ref: https://example.com/missing",
+		);
+	});
+
 	it("rejects malformed fragments and references to documents it was not given", () => {
 		const $defs = { "%E0%A4%A": { type: "string" }, value: { type: "string" } };
 		expect(() => fromJsonSchema({ $defs, $ref: "#/$defs/%E0%A4%A" })).toThrow("invalid $ref: #/$defs/%E0%A4%A");
