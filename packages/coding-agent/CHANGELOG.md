@@ -5,6 +5,7 @@
 ### Fixed
 
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
+- `$_` in `bash` is now the last argument of the previous command, so `mkdir -p dir && cd $_` enters the new directory instead of going home ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
 - Switching between main and a subagent no longer drops a `/btw` waiting to be sent, or sends a queued aside straight to the working agent ([#25266](https://github.com/can1357/oh-my-pi/pull/25266) by [@eggpeat](https://github.com/eggpeat)).
 - Messages marked "Not sent" and earlier answered asides stay in the transcript when you switch agent views or open `/btw`, and asides of a branch you rewound past no longer show on the other one ([#25267](https://github.com/can1357/oh-my-pi/pull/25267) by [@eggpeat](https://github.com/eggpeat)).
 - The fold key (`Alt+S`) works on main's newest `/btw` or aside again after you come back from a subagent ([#25268](https://github.com/can1357/oh-my-pi/pull/25268) by [@eggpeat](https://github.com/eggpeat)).
