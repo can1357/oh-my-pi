@@ -39,6 +39,8 @@ export interface AskDetails {
 	readonly notes?: unknown;
 	/** The deadline submitted the form's current values instead of the user. */
 	readonly timedOut?: boolean;
+	/** An active goal submitted the form's preselected values; the user was not asked. */
+	readonly goalActive?: boolean;
 }
 
 interface AskArgs {
@@ -60,7 +62,8 @@ export interface AskTerm {
 	/** No answers in the details (cancelled, an error): a warning head over this text. */
 	readonly fallback?: string;
 	readonly answers?: readonly AskTermAnswer[];
-	readonly timedOut?: boolean;
+	/** Why the answers are not the user's own; absent when they are. */
+	readonly autoNote?: string;
 	/** The form as streamed so far, drawn until the call runs. */
 	readonly draft?: HtmlForm;
 	/** The args still stream in. */
@@ -68,6 +71,7 @@ export interface AskTerm {
 }
 
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
+const GOAL_ACTIVE_NOTE = "auto-selected while a goal is active — not a user choice";
 const NO_ANSWER = "(no answer)";
 
 /** Model-authored text made safe for a row: no controls, tabs expanded. */
@@ -340,14 +344,18 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		}
 		const notes = detailsNotes(result.details);
 		const passwords = passwordNames(form);
-		const timedOut = result.details?.timedOut === true;
+		const autoNote = result.details?.timedOut
+			? TIMED_OUT_NOTE
+			: result.details?.goalActive
+				? GOAL_ACTIVE_NOTE
+				: undefined;
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {
 			head:
 				deckHead(form) ??
 				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
-			...(timedOut ? { tone: "warning" as const } : {}),
+			...(autoNote ? { tone: "warning" as const } : {}),
 			body: [
 				answers.map((answer, index) => (
 					<AnswerSection
@@ -357,11 +365,11 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 						notes={notesOf(answer)}
 					/>
 				)),
-				timedOut && <text spans={[{ t: TIMED_OUT_NOTE, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
+				autoNote && <text spans={[{ t: autoNote, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
 			],
 			term: {
 				look: "ask",
-				timedOut,
+				...(autoNote ? { autoNote } : {}),
 				answers: answers.map(answer => ({
 					question: oneLine(answer.question),
 					shown: answerShown(answer, passwords),

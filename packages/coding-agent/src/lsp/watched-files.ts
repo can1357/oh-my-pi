@@ -2,7 +2,7 @@
  * Client side of LSP file watching (`workspace/didChangeWatchedFiles`).
  *
  * OMP advertises dynamic registration for watched files, so language servers
- * hand watching to the client instead of running their own watchers (whose
+ * can hand watching to the client instead of running their own watchers (whose
  * failure modes, such as tsgo's re-arm loop on SMB drives, the client cannot
  * contain). A forwarder belongs to whoever owns the server process: the mux
  * for shared servers, the client for servers it spawned itself.
@@ -34,7 +34,7 @@ const WATCH_DELETE = 1 << (FileChangeType.Deleted - 1);
 /** Quiet time before a batch of changes is sent, and the longest a change waits. */
 const FLUSH_QUIET_MS = 50;
 const FLUSH_MAX_MS = 250;
-/** Delay before re-resolving watched directories after entries were created, removed or renamed. */
+/** Delay before re-resolving watched directories once a resync is scheduled (see `#scheduleResync`). */
 const RESYNC_MS = 100;
 /** After lost changes, files touched this long before the last delivered change are re-reported. */
 const RESCAN_SLACK_MS = 2_000;
@@ -499,8 +499,9 @@ export class WatchedFilesForwarder {
 
 	/**
 	 * Note a `workspace/didChangeWatchedFiles` the client sent for its own
-	 * writes: while the paths stay as they were then, the watcher's echo of
-	 * them is not sent again.
+	 * writes: for {@link ANNOUNCED_TTL_MS}, while each path's size and
+	 * modification time (or its absence) stay as they were then, the watcher's
+	 * echo of it is not sent again.
 	 */
 	announced(params: unknown): void {
 		if (this.#closed) return;

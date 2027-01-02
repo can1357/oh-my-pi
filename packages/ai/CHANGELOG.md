@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp usage` and `/usage` now report 5-hour and weekly quota for Zhipu Coding Plan (`zhipu-coding-plan`) accounts, and credential selection takes that quota into account ([#24694](https://github.com/can1357/oh-my-pi/pull/24694) by [@parkavenue9639](https://github.com/parkavenue9639)).
 - Added linear pace and run-out estimates for windowed usage limits (`computeUsagePace`, `enrichReportWithPace`) ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed

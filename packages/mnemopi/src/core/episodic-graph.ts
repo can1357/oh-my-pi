@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
+import { closeQuietly, type DatabasePath, decodeStringArray, openDatabase, transaction } from "../db";
 
 export interface Gist {
 	readonly id: string;
@@ -213,27 +213,12 @@ export function extractProperNouns(text: string): string[] {
 	);
 }
 
-function parseJsonStringArray(value: string | null): string[] {
-	if (value === null || value === "") return [];
-	try {
-		const parsed: unknown = JSON.parse(value);
-		if (!Array.isArray(parsed)) return [];
-		const strings: string[] = [];
-		for (const item of parsed) {
-			if (typeof item === "string") strings.push(item);
-		}
-		return strings;
-	} catch {
-		return [];
-	}
-}
-
 function rowToGist(row: GistRow): Gist {
 	return {
 		id: row.id,
 		text: row.text,
 		timestamp: row.timestamp ?? "",
-		participants: parseJsonStringArray(row.participants_json),
+		participants: decodeStringArray(row.participants_json),
 		location: row.location,
 		emotion: row.emotion,
 		timeScope: row.time_scope,

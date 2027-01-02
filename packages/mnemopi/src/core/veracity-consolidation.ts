@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type DatabasePath, openDatabase } from "../db";
+import { type DatabasePath, decodeStringArray, openDatabase } from "../db";
 
 export const VERACITY_WEIGHTS = Object.freeze({
 	stated: 1.0,
@@ -105,21 +105,6 @@ function sqliteInTransaction(db: Database): boolean {
 	return txDb.inTransaction === true || txDb.in_transaction === true || (txDb[TX_DEPTH] ?? 0) > 0;
 }
 
-function parseSources(raw: string | null): string[] {
-	if (raw === null || raw === "") return [];
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (!Array.isArray(parsed)) return [];
-		const out: string[] = [];
-		for (const item of parsed) {
-			if (typeof item === "string") out.push(item);
-		}
-		return out;
-	} catch {
-		return [];
-	}
-}
-
 function rowToConsolidatedFact(row: ConsolidatedFactRow): ConsolidatedFact {
 	return {
 		subject: row.subject,
@@ -129,7 +114,7 @@ function rowToConsolidatedFact(row: ConsolidatedFactRow): ConsolidatedFact {
 		mention_count: row.mention_count,
 		first_seen: row.first_seen,
 		last_seen: row.last_seen,
-		sources: parseSources(row.sources_json),
+		sources: decodeStringArray(row.sources_json),
 		veracity: row.veracity,
 		superseded: row.superseded_by !== null,
 		id: row.id,
@@ -278,7 +263,7 @@ export class VeracityConsolidator {
 			if (existing !== null) {
 				const newConfidence = this.bayesianUpdate(existing.confidence, veracity);
 				const newCount = existing.mention_count + 1;
-				const sources = parseSources(existing.sources_json);
+				const sources = decodeStringArray(existing.sources_json);
 				if (source !== undefined && source !== null && source !== "" && !sources.includes(source))
 					sources.push(source);
 				this.conn

@@ -4,7 +4,7 @@
  * inventory as rows grouped by kind (a kind column once filtered or scoped
  * to a provider), the inspector as the side preview, and Toggle / Expand /
  * Close actions. The terminal draws it as a box (role look
- * `omp.extensions`); the list and the inspector also draw alone.
+ * `omp.extensions`).
  */
 import * as os from "node:os";
 import { computed, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
@@ -22,7 +22,6 @@ import { shortenPath } from "../../../utils/render-utils";
 import "../../styles/panels/extensions";
 import { stableKey } from "../pickers/format";
 import type { ExtensionInspectorModel } from "./extension-inspector-model";
-import type { ExtensionListModel } from "./extension-list-model";
 import type { ExtensionDashboardModel, InspectorScrollRequest } from "./extensions-dashboard-model";
 import {
 	CATALOG_ITEMS,
@@ -496,26 +495,4 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 		</picker>
 	) as UiNode;
 	return root;
-}
-
-/** The inventory list drawn alone (its terminal face). */
-export function ExtensionListView(props: { readonly list: ExtensionListModel }): JSXNode {
-	return (
-		<col
-			term={() => ({ role: "omp.extensions.list", list: props.list, rev: props.list.rev() })}
-			onKey={key => {
-				props.list.key(key.id, key.text);
-				return true;
-			}}
-		/>
-	);
-}
-
-/** The inspector drawn alone (its terminal face). */
-export function ExtensionInspectorView(props: { readonly inspector: ExtensionInspectorModel }): JSXNode {
-	return (
-		<col
-			term={() => ({ role: "omp.extensions.inspector", inspector: props.inspector, rev: props.inspector.rev() })}
-		/>
-	);
 }

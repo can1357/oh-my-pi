@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { zaiRankingStrategy, zaiUsageProvider } from "@oh-my-pi/pi-ai/usage/zai";
+import { defaultRankingStrategy, defaultUsageProvider } from "@oh-my-pi/pi-ai/usage/registry";
+import {
+	zaiRankingStrategy,
+	zaiUsageProvider,
+	zhipuCodingPlanRankingStrategy,
+	zhipuCodingPlanUsageProvider,
+} from "@oh-my-pi/pi-ai/usage/zai";
 
 const API_KEY: UsageFetchParams["credential"] = { type: "api_key", apiKey: "zai-test-key" };
 const OAUTH: UsageFetchParams["credential"] = {
@@ -202,5 +208,173 @@ describe("zai usage provider", () => {
 		expect(await fetchUsage("您的coding plan已过期")).toBeNull();
 		expect(await fetchUsage("internal error")).toBeNull();
 		expect(warnings).toEqual(["ZAI usage response invalid", "ZAI usage response invalid"]);
+	});
+});
+
+describe("zhipu-coding-plan usage provider", () => {
+	it("resolves through the default registry and ranks a domestic Pro token window while ignoring zread", async () => {
+		const provider = defaultUsageProvider("zhipu-coding-plan");
+		const strategy = defaultRankingStrategy("zhipu-coding-plan");
+		expect(provider).toBeDefined();
+		expect(strategy).toBeDefined();
+
+		const fetch: FetchImpl = async input => {
+			const isModelUsage = String(input).includes("/api/monitor/usage/model-usage");
+			return Response.json(
+				isModelUsage
+					? { success: true, data: {} }
+					: {
+							success: true,
+							code: 200,
+							data: {
+								level: "pro",
+								limits: [
+									{
+										type: "TIME_LIMIT",
+										usage: 1000,
+										currentValue: 71,
+										remaining: 929,
+										percentage: 7,
+										unit: 5,
+										number: 1,
+										usageDetails: [
+											{ modelCode: "search-prime" },
+											{ modelCode: "web-reader" },
+											{ modelCode: "zread" },
+										],
+									},
+									{
+										type: "TOKENS_LIMIT",
+										percentage: 51,
+										unit: 3,
+										number: 5,
+									},
+								],
+							},
+						},
+			);
+		};
+
+		const report = await provider!.fetchUsage!(
+			{
+				provider: "zhipu-coding-plan",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				signal: undefined,
+			},
+			{ fetch },
+		);
+		expect(report).not.toBeNull();
+		expect(report!.metadata?.planType).toBe("pro");
+		expect(report!.limits.map(limit => [limit.id, limit.label, limit.scope.windowId, limit.scope.shared])).toEqual([
+			["zhipu-coding-plan:features:zread:1mo", "Zhipu Zread Quota", "1mo", false],
+			["zhipu-coding-plan:tokens:5h", "Zhipu 5 Hours Token Quota", "5h", true],
+		]);
+		expect(report!.limits[0]?.scope.tier).toBe("zread");
+		expect(report!.limits[1]?.amount.usedFraction).toBeCloseTo(0.51, 5);
+
+		const ranked = strategy!.findWindowLimits(report!);
+		expect([ranked.primary?.id, ranked.secondary?.id]).toEqual(["zhipu-coding-plan:tokens:5h", undefined]);
+		expect(strategy!.scopeLimits!(report!).map(limit => limit.id)).toEqual(["zhipu-coding-plan:tokens:5h"]);
+		expect(strategy!.healableBlockScopes!(report!).map(entry => entry.blockScope)).toEqual(["credits", ""]);
+	});
+
+	it("queries open.bigmodel.cn by default, normalizes coding base URLs, and ranks 5h + weekly credit windows", async () => {
+		const requestedUrls: string[] = [];
+		const headersSeen: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			requestedUrls.push(String(input));
+			const auth = new Headers(init?.headers).get("Authorization");
+			if (auth) headersSeen.push(auth);
+			const isModelUsage = String(input).includes("/api/monitor/usage/model-usage");
+			return Response.json(
+				isModelUsage
+					? { success: true, data: {} }
+					: {
+							success: true,
+							code: 200,
+							data: {
+								level: "max",
+								limits: [
+									{
+										type: "CREDIT_LIMIT",
+										unit: 3,
+										number: 5,
+										usage: 28000,
+										currentValue: 0,
+										remaining: 28000,
+										percentage: 0,
+									},
+									{
+										type: "CREDIT_LIMIT",
+										unit: 6,
+										number: 1,
+										usage: 140000,
+										currentValue: 68228,
+										remaining: 71771,
+										percentage: 48,
+										nextResetTime: 1798454275984,
+									},
+								],
+							},
+						},
+			);
+		};
+
+		expect(
+			zhipuCodingPlanUsageProvider.supports!({
+				provider: "zhipu-coding-plan",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				signal: undefined,
+			}),
+		).toBe(true);
+		expect(
+			zhipuCodingPlanUsageProvider.supports!({
+				provider: "zai",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				signal: undefined,
+			}),
+		).toBe(false);
+
+		const report = await zhipuCodingPlanUsageProvider.fetchUsage!(
+			{
+				provider: "zhipu-coding-plan",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+				signal: undefined,
+			},
+			{ fetch },
+		);
+		expect(report).not.toBeNull();
+		expect(requestedUrls[0]).toBe("https://open.bigmodel.cn/api/monitor/usage/quota/limit");
+		expect(headersSeen[0]).toBe("id.secret");
+		expect(report!.provider).toBe("zhipu-coding-plan");
+		expect(report!.metadata?.planType).toBe("max");
+		expect(report!.limits.map(limit => [limit.id, limit.label, limit.amount.unit, limit.status])).toEqual([
+			["zhipu-coding-plan:credits:5h", "Zhipu 5 Hours Credit Quota", "credits", "ok"],
+			["zhipu-coding-plan:credits:1w", "Zhipu Weekly Credit Quota", "credits", "ok"],
+		]);
+		expect(report!.limits[1]?.amount.usedFraction).toBeCloseTo(68228 / 140000, 5);
+
+		const ranked = zhipuCodingPlanRankingStrategy.findWindowLimits(report!);
+		expect([ranked.primary?.id, ranked.secondary?.id]).toEqual([
+			"zhipu-coding-plan:credits:5h",
+			"zhipu-coding-plan:credits:1w",
+		]);
+		expect(zhipuCodingPlanRankingStrategy.healableBlockScopes!(report!).map(entry => entry.blockScope)).toEqual([
+			"credits",
+			"",
+		]);
+
+		// Without explicit baseUrl, defaults to https://open.bigmodel.cn.
+		requestedUrls.length = 0;
+		await zhipuCodingPlanUsageProvider.fetchUsage!(
+			{
+				provider: "zhipu-coding-plan",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				signal: undefined,
+			},
+			{ fetch },
+		);
+		expect(requestedUrls[0]).toBe("https://open.bigmodel.cn/api/monitor/usage/quota/limit");
 	});
 });

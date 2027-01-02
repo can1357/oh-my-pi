@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { type RichText, flattenRichText } from "@oh-my-pi/pi-wire";
+import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { DEFAULT_FIGURE_CELL } from "../src/ui/transcript/figures";
 import { agentsThreadService } from "../src/thread/services/agents";
 import { identityThreadService } from "../src/thread/services/identity";
@@ -272,6 +273,39 @@ describe("/btw and asides per agent, on real sessions with mock models", () => {
 		expect(sees(main, "FIRST")).toBe(false);
 		expect(draft()).toEqual([]);
 		expect(errors).toEqual([]);
+	});
+
+	it("does not park a finished subagent while it works on a message sent as its run ended", async () => {
+		const worker = rig("Worker");
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			session: worker.session,
+			sessionFile: path.join(tempDir.path(), "worker.jsonl"),
+			status: "running",
+		});
+		cleanups.push(registry.syncSessionStatus("Worker", worker.session));
+		// The run that message opened is already under way when the task runner settles the one before it.
+		await worker.work();
+		await finalizeSubagentLifecycle({
+			id: "Worker",
+			session: worker.session,
+			aborted: false,
+			keepAlive: true,
+			isolated: false,
+			agentIdleTtlMs: 20,
+			maxIdleAgents: 0,
+			reviveSession: async () => worker.session,
+		});
+		expect(registry.get("Worker")?.status).toBe("running");
+		await Bun.sleep(80);
+		expect(registry.get("Worker")?.session).toBe(worker.session);
+		expect(worker.session.runStartedAt).toBeDefined();
+		worker.release();
+		await worker.run;
+		await waitFor(() => registry.get("Worker")?.status === "parked");
 	});
 
 	it("leaves an undecided message on its card, unsent, when the subagent is interrupted", async () => {

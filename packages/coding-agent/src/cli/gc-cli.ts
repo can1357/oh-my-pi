@@ -19,6 +19,7 @@ import {
 	getSessionsDir,
 	getStatsDbPath,
 	getTerminalSessionsDir,
+	getTinyModelsCacheDir,
 	hashPath,
 	isPidAlive,
 	normalizePathForComparison,
@@ -76,6 +77,13 @@ const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
 const JSONL_GZ_GLOB = new Bun.Glob("**/*.jsonl.gz");
 const JSONL_BACKUP_GLOB = new Bun.Glob("**/*.jsonl.*.bak");
 const SESSION_STAGING_GLOB = new Bun.Glob("**/.*.jsonl.*.tmp");
+/**
+ * Basename of a download transformers.js is still writing, or was when its
+ * process died: `<file>.tmp.<pid>.<random uint32 in base 36>` (`FileCache.put`).
+ * Group 1 is the writer's pid.
+ */
+const MODEL_DOWNLOAD_TEMP_RE = /^.+\.tmp\.([1-9]\d*)\.(?:0|[1-9a-z][0-9a-z]{0,6})$/;
+const MODEL_DOWNLOAD_TEMP_GLOB = new Bun.Glob("**/*.tmp.*.*");
 const ANY_FILE_GLOB = new Bun.Glob("**/*");
 const ACTIVE_STATUSES: ReadonlySet<SessionStatus> = new Set(["pending", "interrupted", "unknown"]);
 const DAY_MS = 86_400_000;
@@ -92,6 +100,14 @@ const HEADER_SNIFF_BYTES = 4096;
  * write grace.
  */
 const STALE_POINTER_GRACE_MS = DAY_MS;
+/**
+ * Minimum time since the last write before a model download temp is pruned. A
+ * writer on another host or in another container sharing the cache has a pid
+ * that looks dead here, so this age alone protects its download. Every received
+ * chunk refreshes the mtime; a week also outlasts a machine suspended over a
+ * long weekend.
+ */
+const MODEL_DOWNLOAD_TEMP_GRACE_MS = 7 * DAY_MS;
 /** Sessions (and archived transcripts) stripped at once, so one's reads overlap another's writes. */
 const STRIP_CONCURRENCY = 8;
 /** How long a WAL checkpoint waits on active readers/writers before reporting the database busy. */
@@ -176,6 +192,8 @@ export interface StaleGcResult {
 	expiredReports: number;
 	/** Collab guest replicas beyond the retention window. */
 	expiredReplicas: number;
+	/** Partial model downloads whose writer process is gone. */
+	abandonedDownloads: number;
 	wouldDelete: number;
 	deleted: number;
 	bytes: number;
@@ -688,7 +706,7 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 }
 
 interface StaleCandidate {
-	kind: "danglingMarkers" | "staleBreadcrumbs" | "expiredReports" | "expiredReplicas";
+	kind: "danglingMarkers" | "staleBreadcrumbs" | "expiredReports" | "expiredReplicas" | "abandonedDownloads";
 	/** Removed together; the first path is the entry itself. */
 	paths: string[];
 	bytes: number;
@@ -774,6 +792,25 @@ async function collectExpiredFiles(
 	return files.slice(options.staleRetainNewest).filter(entry => entry.mtimeMs < deleteBeforeMs);
 }
 
+/**
+ * Partial downloads in the model cache past {@link MODEL_DOWNLOAD_TEMP_GRACE_MS}
+ * whose writer is gone. transformers.js never resumes one: a retry starts a new
+ * temp. A reused pid reads as a live writer, which only keeps the file longer.
+ */
+async function collectAbandonedDownloads(cacheDir: string): Promise<StaleCandidate[]> {
+	const deleteBeforeMs = Date.now() - MODEL_DOWNLOAD_TEMP_GRACE_MS;
+	const candidates: StaleCandidate[] = [];
+	for await (const name of MODEL_DOWNLOAD_TEMP_GLOB.scan(cacheDir)) {
+		const pid = MODEL_DOWNLOAD_TEMP_RE.exec(path.basename(name))?.[1];
+		if (!pid || isPidAlive(Number(pid))) continue;
+		const file = path.join(cacheDir, name);
+		const stat = await statIfPresent(file);
+		if (!stat || stat.mtimeMs > deleteBeforeMs) continue;
+		candidates.push({ kind: "abandonedDownloads", paths: [file], bytes: stat.size });
+	}
+	return candidates;
+}
+
 async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 	const markersDir = getCustomSessionFilesDir(options.agentDir);
 	const breadcrumbDir = getTerminalSessionsDir(options.agentDir);
@@ -820,11 +857,19 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 		staleBreadcrumbs: 0,
 		expiredReports: 0,
 		expiredReplicas: 0,
+		abandonedDownloads: 0,
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
 		errors: [],
 	};
+	const modelsDir = getTinyModelsCacheDir(options.agentDir);
+	try {
+		candidates.push(...(await collectAbandonedDownloads(modelsDir)));
+	} catch (error) {
+		// An unreadable model cache must not keep the other stores from being pruned.
+		if (codeOf(error) !== "ENOENT") result.errors.push(`${modelsDir}: ${errorMessage(error)}`);
+	}
 	for (const candidate of options.track.each("Scanning stale entries", candidates)) {
 		const lease = candidate.ownedSession
 			? await tryAcquireSessionFileLease(candidate.ownedSession, getSessionsDir(options.agentDir))
@@ -2448,7 +2493,7 @@ function renderText(result: GcResult): string {
 	if (result.stale) {
 		const stale = result.stale;
 		lines.push(
-			`stale: ${stale.deleted}/${stale.wouldDelete} entries, ${formatBytes(stale.bytes)} (${stale.danglingMarkers} session markers, ${stale.staleBreadcrumbs} breadcrumbs, ${stale.expiredReports} reports, ${stale.expiredReplicas} collab replicas)`,
+			`stale: ${stale.deleted}/${stale.wouldDelete} entries, ${formatBytes(stale.bytes)} (${stale.danglingMarkers} session markers, ${stale.staleBreadcrumbs} breadcrumbs, ${stale.expiredReports} reports, ${stale.expiredReplicas} collab replicas, ${stale.abandonedDownloads} abandoned model downloads)`,
 		);
 		if (stale.errors.length > 0) lines.push(`stale errors: ${stale.errors.length}`);
 	}

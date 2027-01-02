@@ -4,21 +4,35 @@
 
 ### Changed
 
+- Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))
+- The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
+- While a goal is active, omp no longer stops to ask you questions: `ask` takes the agent's recommended answers at once, and the transcript marks them as not your choice. Pause the goal to be asked again.
 
 ### Fixed
 
+- One-shot Public Web searches such as `omp q --model web/public "query"` now exit as soon as their results print instead of about 5 seconds later ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
+- A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#24239](https://github.com/can1357/oh-my-pi/pull/24239) by [@jorgoose](https://github.com/jorgoose)).
+- OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
+- `omp gc --stale` now finds partial model downloads left behind when omp was killed mid-download, and removes them with `--apply` once they are a week old and the process that wrote them is gone ([#24150](https://github.com/can1357/oh-my-pi/pull/24150) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern, the usage line under `read` calls now matches the one under other answers (`18:05 · in 1.2K · out 340 · 59.8 tok/s`) instead of showing the terminal's full date and icons ([#24140](https://github.com/can1357/oh-my-pi/pull/24140) by [@deLiseLINO](https://github.com/deLiseLINO)).
+- Fixed a Tern startup warning while keeping the `/btw` steer action’s hover highlight sized to its label ([#24058](https://github.com/can1357/oh-my-pi/pull/24058) by [@bowe0145](https://github.com/bowe0145)).
+- The `lsp.shared` setting and its docs now say that a released language server stays warm for 5 minutes, also after the last omp session exits, instead of only while another omp runs in the project ([#25314](https://github.com/can1357/oh-my-pi/pull/25314) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed broken `docs/extensions.md` link in `examples/extensions/README.md` ([#25301](https://github.com/can1357/oh-my-pi/pull/25301) by [@kevin9327](https://github.com/kevin9327)).
+- The LSP docs now correctly describe how omp watches files for language servers and when `lsp reload` restarts a server ([#25318](https://github.com/can1357/oh-my-pi/pull/25318) by [@sjawhar](https://github.com/sjawhar)).
 - Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
 - `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
 - `$_` in `bash` is now the last argument of the previous command, so `mkdir -p dir && cd $_` enters the new directory instead of going home ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
+- A subagent working on a message sent just as its run ended, such as an undecided aside, is no longer shown as idle or cut off by the idle timeout
 - Switching between main and a subagent no longer drops a `/btw` waiting to be sent, or sends a queued aside straight to the working agent ([#25266](https://github.com/can1357/oh-my-pi/pull/25266) by [@eggpeat](https://github.com/eggpeat)).
 - Messages marked "Not sent" and earlier answered asides stay in the transcript when you switch agent views or open `/btw`, and asides of a branch you rewound past no longer show on the other one ([#25267](https://github.com/can1357/oh-my-pi/pull/25267) by [@eggpeat](https://github.com/eggpeat)).
 - The fold key (`Alt+S`) works on main's newest `/btw` or aside again after you come back from a subagent ([#25268](https://github.com/can1357/oh-my-pi/pull/25268) by [@eggpeat](https://github.com/eggpeat)).
 - An aside that steers a subagent shows its request once, in the aside's card ([#25274](https://github.com/can1357/oh-my-pi/pull/25274) by [@eggpeat](https://github.com/eggpeat)).
 - Retrying a failed aside after resuming a session sends it, with its images, to the subagent it was for instead of main. `Alt+I` retries the card you are in first ([#25280](https://github.com/can1357/oh-my-pi/pull/25280) by [@eggpeat](https://github.com/eggpeat)).
 - `lsp` code actions include a linter's fixes (Ruff, ESLint, Biome) when the file also has a language server ([#25360](https://github.com/can1357/oh-my-pi/pull/25360) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed a prompt getting ahead of an extension's message while that message's images were being prepared; the session now counts as busy from the start, and Esc during that time cancels the message
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
