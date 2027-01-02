@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,7 +31,7 @@ import {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { parseHtmlForm, spansText } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { assistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("mock", "test-key");
@@ -290,6 +291,49 @@ describe("yield-to-ask pure contracts", () => {
 		expect(formatted?.images).toHaveLength(1);
 
 		expect(formatYieldAskAnswer(rendered.form, { data: {} })).toBeUndefined();
+	});
+});
+
+describe("extractYieldAskForm", () => {
+	it.each([
+		{
+			when: "the smol model and its configured fallback fail",
+			roles: { default: "mine/main", smol: "mine/small:low" },
+			chains: { smol: ["mine/backup"] },
+			asked: ["mine/small:low", "mine/backup"],
+		},
+		{
+			// The default's `:high` stays behind: the form has a time limit.
+			when: "smol is not configured",
+			roles: { default: "mine/main:high" },
+			chains: {},
+			asked: ["mine/main"],
+		},
+	])("asks only models the user chose when $when", async ({ roles, chains, asked }) => {
+		// An available model from the built-in smol list that the user never chose.
+		const unchosen = createMockModel({ provider: "openrouter", id: "anthropic/claude-haiku-5.5" });
+		const chosen = ["main", "small", "backup"].map(id => createMockModel({ provider: "mine", id, reasoning: true }));
+		const requested: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+			requested.push(`${model.provider}/${model.id}${options?.reasoning ? `:${options.reasoning}` : ""}`);
+			return model.id === "main"
+				? assistantMessage('{"kind":"none"}')
+				: assistantMessage("", { stopReason: "error", errorMessage: "429 rate limited retry-after-ms=133200000" });
+		});
+
+		await yieldToAsk.extractYieldAskForm(
+			{ userRequest: "fix the bug", assistantReply: "Found it. Say the word and I will apply the fix." },
+			{
+				settings: Settings.isolated({ modelRoles: roles, "retry.fallbackChains": chains }),
+				registry: {
+					getAvailable: () => [unchosen, ...chosen],
+					getApiKey: async () => "test-key",
+					resolver: () => async () => "test-key",
+				} as never,
+			},
+		);
+
+		expect(requested).toEqual([...asked]);
 	});
 });
 

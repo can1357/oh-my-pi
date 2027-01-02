@@ -17,11 +17,10 @@ import {
 	retryTransientCompletion,
 	type TextContent,
 } from "@oh-my-pi/pi-ai";
-import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import { resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import type { ExtensionFormDialogResult } from "../extensibility/extensions";
 import { type JudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
@@ -464,29 +463,11 @@ function getSmolModelCandidates(
 	const availableModels = cfgOffline.get(settings)
 		? registry.getAvailable().filter(model => activeProvider !== undefined && model.provider === activeProvider)
 		: registry.getAvailable();
-	if (availableModels.length === 0) return [];
-
-	const candidates: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> = [];
-	const addCandidate = (model?: Model<Api>, thinkingLevel?: ThinkingLevel): void => {
-		if (!model) return;
-		if (candidates.some(c => c.model.provider === model.provider && c.model.id === model.id)) return;
-		candidates.push({ model, thinkingLevel });
-	};
-
-	const matchPreferences = getModelMatchPreferences(settings);
-	const configuredSmol = resolveModelRoleValue(settings.getModelRole("smol"), availableModels, {
-		settings,
-		matchPreferences,
-	});
-	addCandidate(configuredSmol.model, concreteThinkingLevel(configuredSmol.thinkingLevel));
-
-	for (const pattern of roleDefaultModels().smol) {
-		const needle = pattern.toLowerCase();
-		addCandidate(availableModels.find(m => m.id.toLowerCase() === needle));
-		addCandidate(availableModels.find(m => m.id.toLowerCase().includes(needle)));
-	}
-
-	return candidates;
+	return resolveRoleChain("smol", settings, availableModels).map(({ model, explicit, thinkingLevel }) => ({
+		model,
+		// Thinking at a level inherited from `default` could outlast the extraction timeout.
+		thinkingLevel: explicit ? concreteThinkingLevel(thinkingLevel) : undefined,
+	}));
 }
 
 /** Extract a succinct validated `ask` HTML form using `@smol`; `undefined` when nothing actionable or on failure. */
