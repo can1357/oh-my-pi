@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed file slices returning empty content when virtual filesystem metadata resolves asynchronously ([#24828](https://github.com/can1357/oh-my-pi/pull/24828) by [@eggpeat](https://github.com/eggpeat)).
 ### Breaking Changes
 
 - `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
