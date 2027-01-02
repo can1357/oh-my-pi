@@ -271,7 +271,13 @@ import {
 } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
-import { type GoalModeState, type GoalTokenUsage, isGoalActive } from "../goals/state";
+import {
+	GOAL_USAGE_ENTRY_TYPE,
+	goalUsageEntryData,
+	type GoalModeState,
+	type GoalTokenUsage,
+	isGoalActive,
+} from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -3897,6 +3903,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else if (state) {
 					this.sessionManager.appendModeChange(mode, { goal: state.goal });
 				}
+			},
+			persistUsage: goal => {
+				this.sessionManager.appendCustomEntry(GOAL_USAGE_ENTRY_TYPE, goalUsageEntryData(goal));
 			},
 			sendHiddenMessage: async message => {
 				await this.sendCustomMessage(

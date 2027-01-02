@@ -8,6 +8,7 @@
 - The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
 - While a goal is active, omp no longer stops to ask you questions: `ask` takes the agent's recommended answers at once, and the transcript marks them as not your choice. Pause the goal to be asked again.
+- `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 
