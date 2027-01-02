@@ -6,7 +6,7 @@
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgBrowserEnabled } from "../tools/browser/settings";
-import { cfgComputerEnabled } from "../tools/settings";
+import { cfgComputerEnabled, cfgMediaEnabled } from "../tools/settings";
 import type { EvalPreludeDefinition } from "./preludes";
 
 /** A prelude a mention switches on. */
@@ -44,8 +44,18 @@ const BROWSER_PRELUDE: MentionablePrelude = {
 	setting: cfgBrowserEnabled,
 };
 
+/** Images, speech and hosted media models. */
+const MEDIA_PRELUDE: MentionablePrelude = {
+	name: "media",
+	label: "Media generation",
+	description: "Images, speech, video, music and 3D models",
+	icon: "eye",
+	symbol: "icon.camera",
+	setting: cfgMediaEnabled,
+};
+
 /** Every mentionable prelude, in palette order. */
-export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE, BROWSER_PRELUDE];
+export const MENTIONABLE_PRELUDES: readonly MentionablePrelude[] = [COMPUTER_PRELUDE, BROWSER_PRELUDE, MEDIA_PRELUDE];
 
 /** The mention URL of `prelude`: its `help://eval/<name>` docs. */
 export function preludeMentionUrl(prelude: MentionablePrelude): string {

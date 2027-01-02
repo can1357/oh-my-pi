@@ -264,6 +264,53 @@ describe("auth-gateway scoped clients", () => {
 		]);
 	});
 
+	it.each(["/v1/pi/stream", "/v1/chat/completions"])(
+		"does not let a scoped caller's service tier choose a credential on %s",
+		async route => {
+			const callerToken = "unbound-token";
+			const granted = Object.assign(
+				createMockModel({
+					provider: "mock",
+					id: "granted",
+					handler: (_context, options) => ({ content: [`served:${options?.apiKey}`] }),
+				}),
+				{
+					accountAccess: {
+						"acc-a": { serviceTiers: [] },
+						"acc-b": { serviceTiers: [] },
+					},
+				},
+			);
+			await boot(
+				[granted],
+				[{ name: "unbound", tokenSha256: hashAuthGatewayToken(callerToken), models: ["mock/granted"] }],
+			);
+			const body = (token: string) =>
+				route === "/v1/pi/stream"
+					? {
+							modelId: "mock/granted",
+							context: { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+							options: { serviceTier: "priority", sessionId: token },
+							stream: false,
+						}
+					: {
+							model: "mock/granted",
+							messages: [{ role: "user", content: "hi" }],
+							service_tier: "priority",
+							prompt_cache_key: token,
+							stream: false,
+						};
+
+			const scoped = await send(callerToken, route, body(callerToken));
+			expect(scoped.status).toBe(200);
+			expect(granted.calls.at(-1)?.options?.apiKey).toMatch(/^access-/);
+
+			const unscoped = await send(GATEWAY_TOKEN, route, body(GATEWAY_TOKEN));
+			expect(unscoped.status).toBe(200);
+			expect(granted.calls.at(-1)?.options?.apiKey).toBe("stored-key");
+		},
+	);
+
 	it("serves a client only from its bound account, never a sibling account or API key", async () => {
 		let accountBExhausted = false;
 		const granted = createMockModel({

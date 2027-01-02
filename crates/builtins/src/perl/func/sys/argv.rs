@@ -326,6 +326,11 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 		if current.borrow().is_open() { let _ = handles::close(interp, &current); }
 		current.borrow_mut().set_line_no(line);
 	}
+	// The cancel signal, not `is_cancelled`, which lags it: a read the signal stopped looks like end of file.
+	if interp.host().stdin.is_cancelled() {
+		interp.argv_state().inplace = None;
+		return Err(Flow::Cancelled);
+	}
 	if let Some(inplace) = interp.argv_state().inplace.as_mut() {
 		if let Err(e) = inplace.finish() {
 			set_io_errno(interp, &e);
@@ -340,5 +345,9 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 	Ok(())
 }
 
-/// Publish pending `-i` edits and restore the normal default output handle.
-pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp) }
+/// End the `<>` loop of a program exiting with `status`. As in Perl, an unfinished `-i` edit is published
+/// only on success: a run that died, exited non-zero or was cancelled leaves its current file alone.
+pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>, status: i32) -> PResult<()> {
+	if status != 0 { interp.argv_state().inplace = None; }
+	finish_current(interp)
+}

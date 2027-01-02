@@ -225,23 +225,27 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		expect(bodies).toHaveLength(1);
 	});
 
-	it("stores the successful Responses fallback params on the stateful chain", async () => {
-		const { fetch } = bodyFetch((_body, attempt) =>
+	it("chains the turn after a Responses effort fallback on the params that succeeded", async () => {
+		const { fetch, bodies } = bodyFetch((_body, attempt) =>
 			attempt === 1 ? invalidValue("reasoning.effort", "xhigh") : responsesSse(),
 		);
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		await responses(responsesModel, fetch, {
+		const options: OpenAIResponsesOptions = {
+			apiKey: "test-key",
+			fetch,
 			reasoning: "xhigh",
 			statefulResponses: true,
 			sessionId: "reasoning-fallback-session",
 			providerSessionState,
-		});
-
-		const state = [...providerSessionState.values()][0] as unknown as {
-			chains: Map<string, { lastParams?: { reasoning?: { effort?: string } } }>;
 		};
-		expect([...state.chains.values()][0]?.lastParams?.reasoning?.effort).toBe("max");
+		const first = await streamOpenAIResponses(responsesModel, testContext, options).result();
+		const messages = [...testContext.messages, first, { role: "user" as const, content: "more", timestamp: 1 }];
+		await streamOpenAIResponses(responsesModel, { messages }, options).result();
+
+		expect(bodies.map(responsesEffort)).toEqual(["xhigh", "max", "max"]);
+		expect(first.responseId).toBeString();
+		expect(bodies[2]!.previous_response_id).toBe(first.responseId!);
 	});
 
 	it("does not apply a cached enabled-effort fallback to tool-suppressed Azure Astra requests", async () => {

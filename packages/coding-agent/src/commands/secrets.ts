@@ -1,4 +1,5 @@
 import { emitKeypressEvents, type Key } from "node:readline";
+import { CredentialVaultLockedError } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { secretsHelp } from "../cli/command-help";
 import { isUnsafeSecretName } from "../secrets/detect";
@@ -114,7 +115,9 @@ export default class Secrets extends Command {
 				process.stdout.write(`Renamed @s:${id} to @s:${newId}\n`);
 			}
 		} catch (error) {
-			if (error instanceof SecretStoreError) throw new CliUsageError(error.message);
+			if (error instanceof SecretStoreError || error instanceof CredentialVaultLockedError) {
+				throw new CliUsageError(error.message);
+			}
 			throw error;
 		} finally {
 			store.close();
