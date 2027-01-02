@@ -81,6 +81,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- Fixed the eval state reminder listing a released Python or JavaScript kernel as alive after `/new` then `/resume` ([#24024](https://github.com/can1357/oh-my-pi/issues/24024), [#24117](https://github.com/can1357/oh-my-pi/pull/24117) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

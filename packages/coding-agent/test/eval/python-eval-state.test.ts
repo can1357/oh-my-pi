@@ -2,48 +2,12 @@ import * as path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import type {
-	KernelExecuteResult,
-	KernelShutdownResult,
-	PythonKernel as PythonKernelInstance,
-} from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { formatEvalStateContext, getEvalState } from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-
-const OK_RESULT: KernelExecuteResult = {
-	status: "ok",
-	cancelled: false,
-	timedOut: false,
-	stdinRequested: false,
-};
-
-class FakeKernel {
-	readonly pythonPath = "/managed/bin/python";
-	readonly #death = Promise.withResolvers<void>();
-	alive = true;
-	execute = vi.fn(async () => OK_RESULT);
-	shutdown = vi.fn(async (): Promise<KernelShutdownResult> => {
-		this.die();
-		return { confirmed: true };
-	});
-
-	constructor(readonly id: string) {}
-
-	isAlive(): boolean {
-		return this.alive;
-	}
-
-	whenDead(): Promise<void> {
-		return this.#death.promise;
-	}
-
-	die(): void {
-		this.alive = false;
-		this.#death.resolve();
-	}
-}
+import { FakeKernel, OK_RESULT } from "../fixtures/fake-python-kernel";
 
 /** A session whose kernel starts return `kernels` in order, plus executor options for it. */
 function setup(name: string, ...kernels: FakeKernel[]) {
