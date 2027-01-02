@@ -8792,34 +8792,15 @@ export class SessionMaintenance {
 				);
 				return "fallback";
 			}
-			const measured = this.#measureSmolscan(result, branchEntries, liveTokensBefore);
-			if (!measured) {
-				const noReductionMessage =
-					"smolscan compaction would not reduce context; trying the next preferred compaction method.";
-				this.#host.emitNotice("warning", noReductionMessage, "compaction");
-				await emitAuto(
-					{
-						type: "auto_compaction_end",
-						action,
-						result: undefined,
-						aborted: false,
-						willRetry: false,
-						skipped: true,
-						errorMessage: noReductionMessage,
-					},
-					detachPostCommit,
-				);
-				return "fallback";
-			}
 			// A summarizer cannot follow a fresh compaction entry, so later methods get the original history.
 			if (laterUsable && reason !== "idle") {
 				const settings = this.#compactionSettings;
 				const projected = this.#projectCompactedContextTokens({
-					summary: measured.summary,
-					shortSummary: measured.shortSummary,
-					firstKeptEntryId: measured.firstKeptEntryId,
-					tokensBefore: measured.tokensBefore,
-					details: measured.details,
+					summary: result.summary,
+					shortSummary: result.shortSummary,
+					firstKeptEntryId: result.firstKeptEntryId,
+					tokensBefore: result.tokensBefore,
+					details: result.details,
 					preserveData: undefined,
 					method: "smolscan",
 				});
@@ -8842,8 +8823,28 @@ export class SessionMaintenance {
 						},
 						detachPostCommit,
 					);
-					return { held: measured };
+					return { held: result };
 				}
+			}
+			// A held result is the rescue's to trim, so the reduction check runs only before it can commit.
+			const measured = held ? result : this.#measureSmolscan(result, branchEntries, liveTokensBefore);
+			if (!measured) {
+				const noReductionMessage =
+					"smolscan compaction would not reduce context; trying the next preferred compaction method.";
+				this.#host.emitNotice("warning", noReductionMessage, "compaction");
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						skipped: true,
+						errorMessage: noReductionMessage,
+					},
+					detachPostCommit,
+				);
+				return "fallback";
 			}
 			return await this.#commitAutoCompactionResult({
 				summary: measured.summary,
