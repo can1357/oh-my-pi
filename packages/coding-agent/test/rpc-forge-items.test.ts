@@ -170,6 +170,102 @@ esac`,
 		expect((await client.getForgeItems({ state: "all" })).items.map(entry => entry.kind)).toEqual(["mr", "mr"]);
 	}, 30_000);
 
+	test("lists the new repository's items when a GitHub origin changes between calls", async () => {
+		const listForRepo = (kind: "pr" | "issue") => {
+			const number = kind === "pr" ? 7 : 9;
+			const updatedAt = kind === "pr" ? "2026-01-02T00:00:00Z" : "2026-01-03T00:00:00Z";
+			const noun = kind === "pr" ? "pull" : "issues";
+			return (
+				`"${kind} list") repo=""; prev=""; for arg in "$@"; do if [ "$prev" = "--repo" ]; then repo="$arg"; fi; prev="$arg"; done; ` +
+				`cat <<JSON\n[{"number":${number},"title":"${kind} in $repo","state":"OPEN","author":{"login":"octocat"},"updatedAt":"${updatedAt}","url":"https://github.com/$repo/${noun}/${number}"${kind === "pr" ? ',"isDraft":false' : ""}}]\nJSON\n;;`
+			);
+		};
+		git("remote", "set-url", "origin", "https://github.com/owner/first.git");
+		await fakeGh(`"repo view") url=$(git config --get remote.origin.url); echo "\${url%.git}" ;;
+${listForRepo("pr")}
+${listForRepo("issue")}`);
+		await client.start();
+
+		const first = await client.getForgeItems();
+		git("remote", "set-url", "origin", "https://github.com/owner/second.git");
+		const second = await client.getForgeItems();
+
+		expect(first).toMatchObject({ forge: "github", repo: "owner/first" });
+		expect(first.items.map(item => [item.title, item.url])).toEqual([
+			["issue in owner/first", "https://github.com/owner/first/issues/9"],
+			["pr in owner/first", "https://github.com/owner/first/pull/7"],
+		]);
+		expect(second).toMatchObject({ forge: "github", repo: "owner/second" });
+		expect(second.items.map(item => [item.title, item.url])).toEqual([
+			["issue in owner/second", "https://github.com/owner/second/issues/9"],
+			["pr in owner/second", "https://github.com/owner/second/pull/7"],
+		]);
+	}, 30_000);
+
+	test("lists the new repository's items when a self-managed GitLab origin moves to another host", async () => {
+		git("remote", "set-url", "origin", "https://gitlab-a.example/group/first.git");
+		await fakeCli("gh", GH_UNKNOWN_HOST);
+		await fakeCli(
+			"glab",
+			`case "$*" in
+"repo view"*)
+url=$(git config --get remote.origin.url)
+rest=\${url#https://}
+host=\${rest%%/*}
+projectPath=\${rest#*/}
+cat <<JSON
+{"web_url":"https://$host/\${projectPath%.git}"}
+JSON
+;;
+*merge_requests*|*issues*)
+host=$3
+origin=$(git config --get remote.origin.url)
+rest=\${origin#https://}
+originHost=\${rest%%/*}
+projectPath=\${rest#*/}
+projectPath=\${projectPath%.git}
+if [ "$host" != "$originHost" ]; then echo "queried $host, expected $originHost" >&2; exit 1; fi
+case "$*" in
+*merge_requests*) endpoint=merge_requests; iid=4; label=MR; updated=2026-01-02T00:00:00.000Z ;;
+*) endpoint=issues; iid=9; label=Issue; updated=2026-01-03T00:00:00.000Z ;;
+esac
+cat <<JSON
+[{"iid":$iid,"title":"$label in $projectPath","state":"opened","author":{"username":"tanuki"},"updated_at":"$updated","web_url":"https://$host/$projectPath/-/$endpoint/$iid"}]
+JSON
+;;
+esac`,
+		);
+		// GITLAB_TOKEN may go only to a trusted host; a self-managed checkout host is trusted from the current origin.
+		await client.stop();
+		client = new RpcClient({
+			command: [process.execPath, path.join(import.meta.dir, "fixtures", "fork-rpc-agent.ts"), temp.path()],
+			cwd: temp.path(),
+			env: {
+				PI_CODING_AGENT_DIR: temp.path(),
+				PI_NO_TITLE: "1",
+				PATH: bin,
+				GITLAB_TOKEN: "test-token",
+				GLAB_CONFIG_DIR: path.join(temp.path(), "glab-config"),
+			},
+		});
+		await client.start();
+
+		const first = await client.getForgeItems();
+		git("remote", "set-url", "origin", "https://gitlab-b.example/group/second.git");
+		const second = await client.getForgeItems();
+
+		expect(first).toMatchObject({ forge: "gitlab", repo: "gitlab-a.example/group/first" });
+		expect(first.items.map(item => [item.title, item.url])).toEqual([
+			["Issue in group/first", "https://gitlab-a.example/group/first/-/issues/9"],
+			["MR in group/first", "https://gitlab-a.example/group/first/-/merge_requests/4"],
+		]);
+		expect(second).toMatchObject({ forge: "gitlab", repo: "gitlab-b.example/group/second" });
+		expect(second.items.map(item => [item.title, item.url])).toEqual([
+			["Issue in group/second", "https://gitlab-b.example/group/second/-/issues/9"],
+			["MR in group/second", "https://gitlab-b.example/group/second/-/merge_requests/4"],
+		]);
+	}, 30_000);
+
 	test("says why there is no list", async () => {
 		await client.start();
 

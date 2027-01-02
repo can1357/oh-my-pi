@@ -564,6 +564,64 @@ it("reports a rejected agy sign-in as a retryable 401", async () => {
 	expect(AIError.isAuthRetryableError(error)).toBe(true);
 });
 
+describe("AgyHost turns without new input", () => {
+	it("rejects a resumed turn whose only new message is empty instead of waiting for a prompt", async () => {
+		const { host, started, dir } = await fixture();
+		const options = { geminiDir: dir };
+		const first = new StepWriter(model, new AssistantMessageEventStream());
+		const opening = host.step(model, { messages: [user("hello")] }, options, first);
+		const fake = await started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hi there.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await opening;
+		expect(first.output.stopReason).toBe("stop");
+
+		const promptSpy = vi.spyOn(fake.connection, "prompt");
+		const empty: Message = { role: "user", content: [], timestamp: 0 };
+		const resumed = new StepWriter(model, new AssistantMessageEventStream());
+		// Without the guard the host sends no prompt and this step waits for one that never comes.
+		const step = host.step(model, { messages: [user("hello"), first.output, empty] }, options, resumed);
+		const outcome = await Promise.race([
+			step.then(
+				() => "settled",
+				() => "rejected",
+			),
+			Bun.sleep(1_000).then(() => "pending"),
+		]);
+		expect(outcome).toBe("rejected");
+		await expect(step).rejects.toThrow("Antigravity CLI has nothing new to send for this request");
+		expect(promptSpy).not.toHaveBeenCalled();
+	});
+
+	it("delivers an empty tool result to the parked call instead of rejecting the turn", async () => {
+		const { host, started, dir } = await fixture();
+		const options = { geminiDir: dir };
+		const messages: Message[] = [user("read a.txt")];
+		const parked = new StepWriter(model, new AssistantMessageEventStream());
+		const opening = host.step(model, { messages, tools }, options, parked);
+		const fake = await started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Reading now.");
+		const held = fake.call();
+		await opening;
+		expect(parked.output.stopReason).toBe("toolUse");
+		const call = parked.output.content.find(block => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("step emitted no tool call");
+		messages.push(parked.output, toolResultMessage(call.id, "ok", { content: [], toolName: call.name }));
+
+		const continuation = new StepWriter(model, new AssistantMessageEventStream());
+		const step = host.step(model, { messages, tools }, options, continuation);
+		// An empty result is still the answer the parked call waits for, so it must reach agy.
+		expect(await held).toEqual({ content: [], isError: false });
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await step;
+		expect(continuation.output.stopReason).toBe("stop");
+		expect(continuation.output.content).toEqual([{ type: "text", text: "Done." }]);
+	});
+});
+
 describe("AgyHost managed binary resolution", () => {
 	it("keeps a slow managed install outside the ACP setup deadline", async () => {
 		const harness = new Harness();
