@@ -157,6 +157,22 @@ describe("agentPauseGate", () => {
 		expect(transitions).toEqual([true, false]);
 	});
 
+	it("reports the user pause apart from host holds", () => {
+		const transitions: boolean[] = [];
+		const unsubscribe = agentPauseGate.onUserPauseChange(paused => transitions.push(paused));
+		const release = agentPauseGate.hold();
+		expect([agentPauseGate.paused, agentPauseGate.userPaused]).toEqual([true, false]);
+		agentPauseGate.pause();
+		agentPauseGate.pause();
+		agentPauseGate.resume();
+		// Resumed by the user, still held by the host.
+		expect([agentPauseGate.paused, agentPauseGate.userPaused]).toEqual([true, false]);
+		release();
+		unsubscribe();
+		expect(agentPauseGate.paused).toBe(false);
+		expect(transitions).toEqual([true, false]);
+	});
+
 	it("acknowledges a provider-boundary pause before executing a returned tool", async () => {
 		const started = Promise.withResolvers<void>(),
 			release = Promise.withResolvers<void>();

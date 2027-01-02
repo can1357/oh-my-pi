@@ -13,33 +13,29 @@ import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
  * subprocess for every concurrent waiter on the same cwd. Each caller's
  * signal is honored at the wait point via `untilAborted` instead, so an abort
  * unwinds only that caller. Failures are not cached.
+ *
+ * A caller that has read the checkout's remotes passes them: an answer found
+ * under other remotes is looked up again, for later callers too.
  */
 export class CwdLookupMemo {
-	readonly #resolved = new Map<string, string>();
-	readonly #inflight = new Map<string, Promise<string>>();
+	readonly #lookups = new Map<string, { remotes: string | undefined; value: Promise<string> }>();
 
 	constructor(private readonly lookup: (cwd: string) => Promise<string>) {}
 
-	get(cwd: string, signal?: AbortSignal): Promise<string> {
+	get(cwd: string, signal?: AbortSignal, remotes?: string): Promise<string> {
 		const key = path.resolve(cwd);
-		const ready = this.#resolved.get(key);
-		if (ready) return Promise.resolve(ready);
-		let pending = this.#inflight.get(key);
-		if (!pending) {
-			pending = this.lookup(cwd).then(value => {
-				this.#resolved.set(key, value);
-				return value;
-			});
-			const settled = () => this.#inflight.delete(key);
-			void pending.then(settled, settled);
-			this.#inflight.set(key, pending);
-		}
-		return untilAborted(signal, pending);
+		const known = this.#lookups.get(key);
+		if (known && (remotes === undefined || remotes === known.remotes)) return untilAborted(signal, known.value);
+		const lookup = { remotes, value: this.lookup(cwd) };
+		this.#lookups.set(key, lookup);
+		lookup.value.catch(() => {
+			if (this.#lookups.get(key) === lookup) this.#lookups.delete(key);
+		});
+		return untilAborted(signal, lookup.value);
 	}
 
 	clear(): void {
-		this.#resolved.clear();
-		this.#inflight.clear();
+		this.#lookups.clear();
 	}
 }
 
@@ -52,11 +48,25 @@ export interface ForgeCliResult {
 	stdoutTruncated?: boolean;
 }
 
+/** Why a forge CLI has nothing to work with, when that is something the user can fix. */
+export type ForgeFailureCode = "no_repository" | "cli_missing" | "signed_out";
+
+/** A forge CLI failure whose reason callers act on; any other failure is a plain `ToolError`. */
+export class ForgeCliError extends ToolError {
+	constructor(
+		message: string,
+		readonly code: ForgeFailureCode,
+	) {
+		super(message);
+		this.name = "ForgeCliError";
+	}
+}
+
 /** Static description of a forge CLI binary and how to spawn it. */
 export interface ForgeCliSpec {
 	bin: string;
 	displayName: string;
-	/** Thrown as a `ToolError` when the binary is not on PATH. */
+	/** Message of the `cli_missing` failure when the binary is not on PATH. */
 	installMessage: string;
 	env: Record<string, string | undefined>;
 	timeoutMs: number;
@@ -113,7 +123,7 @@ export async function runForgeCli(
 	trimOutput: boolean,
 ): Promise<ForgeCliResult> {
 	throwIfAborted(signal);
-	if (!$which(spec.bin)) throw new ToolError(spec.installMessage);
+	if (!$which(spec.bin)) throw new ForgeCliError(spec.installMessage, "cli_missing");
 	const timeoutSignal = AbortSignal.timeout(spec.timeoutMs);
 	const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {

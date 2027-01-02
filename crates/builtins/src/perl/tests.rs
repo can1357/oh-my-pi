@@ -185,6 +185,30 @@ async fn signal_default_action_ends_the_program() {
 	assert_eq!(run(at_exit).await, (141, "END".into()));
 }
 
+/// As in Perl 5.38, the exit status decides whether an edit that stopped partway through its file is published.
+#[tokio::test]
+async fn unfinished_in_place_edit_is_published_only_on_success() {
+	let original = "one\ntwo\n";
+	for (stop, status, file, backup) in [
+		("die", 255, original, "old"),
+		("exit 3", 3, original, "old"),
+		("last", 0, "One\n", original),
+		("exec 'true'", 0, original, "old"),
+		("END { $? = 3 } last", 3, original, "old"),
+	] {
+		let cwd = tempfile::tempdir().unwrap();
+		fs::write(cwd.path().join("f"), original).unwrap();
+		fs::write(cwd.path().join("f.bak"), "old").unwrap();
+		let script = format!("s/o/O/; {stop} if $. == 2");
+		let env = [("OMP_PERL_FALLBACK", "0")];
+		let argv = ["perl", "-i.bak", "-pe", &script, "f"];
+		let (code, ..) = run_extra_cancellable(&argv, b"", cwd.path(), &env, None).await;
+		assert_eq!(code, status, "{stop}");
+		assert_eq!(fs::read_to_string(cwd.path().join("f")).unwrap(), file, "{stop}");
+		assert_eq!(fs::read_to_string(cwd.path().join("f.bak")).unwrap(), backup, "{stop}");
+	}
+}
+
 /// A run the shell cancels ends as perl killed by a signal does: status 130,
 /// and no END block, destructor or buffered output.
 #[tokio::test]
@@ -273,8 +297,17 @@ print from_env(), "\n";
 	}
 }
 
+/// The corpus on the evaluator that recursion past the native stack uses; it must agree with the direct one.
 #[tokio::test]
-async fn corpus() {
+async fn corpus_on_the_heap_evaluator() {
+	super::interp::direct::HEAP_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+	run_corpus().await;
+}
+
+#[tokio::test]
+async fn corpus() { run_corpus().await; }
+
+async fn run_corpus() {
 	// Cargo runs tests in the crate; Bazel stages the corpus under the workspace runfiles root.
 	let root = Path::new("src/perl/tests/corpus");
 	let root = if root.is_dir() { root } else { Path::new("crates/builtins/src/perl/tests/corpus") };

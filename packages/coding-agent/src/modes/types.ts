@@ -25,6 +25,7 @@ import type {
 	ExtensionWidgetOptions,
 	TranscriptEvent,
 } from "../extensibility/extensions";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import type {
 	CompactOptions,
 	ExtensionLiveSession,
@@ -74,6 +75,7 @@ import type {
 	WorkingSpec,
 } from "../ui/dock";
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -93,7 +95,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
-import type { BtwSpanMessage } from "./controllers/btw-controller";
+import type { BtwAsideStage, BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -288,6 +290,8 @@ export interface AssistantView {
 	readonly rewound: Signal<boolean>;
 	/** The turn-ending error is pinned above the composer (the inline copy is suppressed while it shows). */
 	readonly errorPinned: Signal<boolean>;
+	/** Session recovery owns the turn-ending error: nothing draws it until the outcome is known. */
+	readonly errorHeld: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
@@ -355,7 +359,7 @@ export interface PendingTool {
 	setArgsComplete(toolCallId: string): void;
 	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
 	setExecutionStarted(toolCallId: string, at?: number): void;
-	/** The call returned but its background job keeps sending frames into the card. */
+	/** Follow the job after the call returns, allowing only plain terminals to retire the card early. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
 	seal(): void;
@@ -695,7 +699,8 @@ export interface InteractiveModeContext {
 	 * thinking content.
 	 */
 	readonly effectiveHideThinkingBlock: boolean;
-	readonly assistantImagesVisible: boolean;
+	/** The view's settings for figures in answers. */
+	readonly figureDisplay: FigureDisplay;
 	/** Whether the viewed session's tables get charts: the main session's do, a focused subagent's do not. */
 	readonly tableChartsVisible: boolean;
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
@@ -849,7 +854,7 @@ export interface InteractiveModeContext {
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
-	flushPendingCommandOutput(): void;
+	flushPendingCommandOutput(withRuns?: boolean): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
 	/**
@@ -904,9 +909,14 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
-	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
-	maintenanceInterruptKey(): KeyId | undefined;
-	/** A click on a working row's stop control: the interrupt key's handler. */
+	/**
+	 * Take a viewed subagent's turn row down once that agent is idle: a prompt that ended before its run
+	 * started emits no `agent_end` to do it. The main session's view is left alone.
+	 */
+	clearIdleAgentRow(): void;
+	/** Interrupt key id a working row's stop control names; undefined while Esc would not cancel the run. */
+	viewInterruptKey(): KeyId | undefined;
+	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;
@@ -1180,6 +1190,8 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */
+	stageBtwAside?(message: BtwSpanMessage): BtwAsideStage | undefined;
 	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
@@ -1190,9 +1202,6 @@ export interface InteractiveModeContext {
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
 	dispatchTangent(work: string, start: number): TanDispatch;
-	handleBtwBranchKey(): Promise<boolean>;
-	canBranchBtw(): boolean;
-	handlesBtwBranchKey(): boolean;
 	canCopyBtw(): boolean;
 	handleBtwCopyKey(): Promise<boolean>;
 	canFollowUpBtw(): boolean;
@@ -1201,17 +1210,11 @@ export interface InteractiveModeContext {
 	handleBtwInjectKey(): boolean;
 	/** The fold key (`app.btw.fold`, Alt+S): fold the newest mid-turn aside or /btw note, or open it again. */
 	handleBtwFoldKey(): boolean;
-	/** Tab on an empty draft: fold the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
+	/** Tab on an empty draft: fold the newest open mid-turn aside (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
-	/** Fold and park a settled held aside at its query anchor (e.g. before ask/approval takes the tail). */
-	retireHeldAside?(): void;
-	handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void>;
+	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
+	foldAnsweredAside?(): void;
+	handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
 	handleOmfgEscape(): boolean;

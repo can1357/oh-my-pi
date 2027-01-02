@@ -63,10 +63,13 @@ export const cfgSessionWorktreeScope = register({
 });
 
 // Power assertions: macOS IOKit, Linux login1/ScreenSaver, Windows execution state.
+export const SLEEP_PREVENTION_MODES = ["off", "idle", "display", "system"] as const;
+export type SleepPreventionMode = (typeof SLEEP_PREVENTION_MODES)[number];
+
 export const cfgPowerSleepPrevention = register({
 	id: "power.sleepPrevention",
 	type: "enum",
-	values: ["off", "idle", "display", "system"] as const,
+	values: SLEEP_PREVENTION_MODES,
 	default: "idle",
 	ui: {
 		tab: "interaction",
@@ -1056,7 +1059,8 @@ export const cfgRetryFallbackRevertPolicy = register({
 			{
 				value: "cooldown-expiry",
 				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
+				description:
+					"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback",
 			},
 			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
 		],
@@ -1286,6 +1290,25 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 				label: "Smart",
 				description: "Mechanical + small-model classification of text-only stops",
 			},
+		],
+	},
+});
+
+export const cfgFeaturesYieldToAsk = register({
+	id: "features.yieldToAsk",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "interaction",
+		group: "Agent",
+		label: "Yield to Ask",
+		description:
+			"Detect when the assistant yields in prose asking for confirmation or a choice and open an interactive ask form before marking the turn complete.",
+		options: [
+			{ value: "auto", label: "Auto", description: "Enabled when a native judge is available (default)" },
+			{ value: "on", label: "On", description: "Always classify text-only stops in interactive TUI sessions" },
+			{ value: "off", label: "Off", description: "Disabled" },
 		],
 	},
 });

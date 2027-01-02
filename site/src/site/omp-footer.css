@@ -1,0 +1,81 @@
+/* Closing plate of omp.sh: one bare row of wall under it, the parting line at sign scale. */
+
+.os-foot {
+   padding-bottom: var(--u);
+}
+
+.os-foot-line {
+   display: flex;
+   align-items: center;
+   gap: 1.125rem;
+   margin: 0;
+   font-size: 4.5rem;
+   font-weight: 600;
+   line-height: 0.9;
+   letter-spacing: -0.055em;
+}
+
+.os-foot-line .os-foot-pi {
+   flex: none;
+   width: 0.95em;
+   height: 0.95em;
+   color: var(--blue);
+}
+
+.os-foot-credit {
+   max-width: 30rem;
+   margin: 0;
+   color: var(--ink-3);
+   font-size: var(--t-ui);
+   line-height: 1.5;
+}
+
+/* The legal strip: the Stencil lockup leads, the copyright closes the row. */
+.os-foot .site-footer-legal {
+   justify-content: flex-start;
+}
+
+.os-foot-stencil {
+   display: flex;
+   align-items: center;
+   gap: 0.4375rem;
+   margin-right: 0.5rem;
+   color: var(--ink);
+}
+
+.os-foot-stencil .os-foot-stencil-mark {
+   width: auto;
+   height: 1.25rem;
+}
+
+.os-foot-stencil b {
+   font-family: var(--font-sans);
+   font-size: var(--t-base);
+   font-weight: 600;
+   letter-spacing: -0.03em;
+   text-transform: none;
+}
+
+.os-foot-chip {
+   margin-left: auto;
+   padding: 0.3125rem 0.4375rem;
+   border: 1px solid var(--line-2);
+   border-radius: var(--r-tile);
+}
+
+@media (max-width: 1079px) {
+   .os-foot {
+      padding-bottom: 2rem;
+   }
+
+   .os-foot-line {
+      gap: 0.75rem;
+      font-size: 2.625rem;
+   }
+}
+
+@media (max-width: 480px) {
+   .os-foot-chip {
+      margin-left: 0;
+   }
+}

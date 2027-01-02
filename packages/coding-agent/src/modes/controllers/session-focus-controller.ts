@@ -8,7 +8,7 @@ import {
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "../../registry/agent-registry";
-import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { InteractiveModeContext } from "../types";
@@ -365,7 +365,7 @@ export class SessionFocusController {
 		const statusRead = arrivals();
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
 		// still active: its working row stays, not idle because nothing streams.
-		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
+		const runOpen = hasOpenRun(target);
 		this.ctx.eventController.retargetView(target, runOpen);
 		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
@@ -380,7 +380,7 @@ export class SessionFocusController {
 			if (tracked) {
 				this.ctx.showWorking(tracked.kind, {
 					...tracked.spec,
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 		}

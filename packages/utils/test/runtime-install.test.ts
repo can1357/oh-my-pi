@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	type EnsureRuntimeInstalledOptions,
 	ensureRuntimeInstalled,
@@ -234,20 +235,53 @@ test("times out an install while the package download is stalled", async () => {
 	}
 });
 
+/** Signal 0 still succeeds for an exited Linux child until its parent reaps it. */
+async function installerChild(pidFile: string): Promise<Process | null> {
+	const pid = Number(await Bun.file(pidFile).text());
+	expect(Number.isInteger(pid) && pid > 0).toBe(true);
+	return Process.fromPid(pid);
+}
+
 test("terminates descendant processes before returning on timeout", async () => {
 	const cwd = await tempDir();
 	const pidFile = path.join(cwd, "child.pid");
 	const script = [
 		'const fs = require("node:fs");',
 		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
-		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		// The deadline passes as soon as pidFile exists. Publish it only after the PID is fully written.
+		`const pidFile = ${JSON.stringify(pidFile)};`,
+		'fs.writeFileSync(pidFile + ".tmp", String(child.pid));',
+		'fs.renameSync(pidFile + ".tmp", pidFile);',
 		"setInterval(() => {}, 1000);",
 	].join("\n");
-	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 400 });
-	expect(result.timedOut).toBe(true);
-	const childPid = Number(await Bun.file(pidFile).text());
-	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	// Hold only the run's deadline until the descendant exists. Fake timers would also freeze the
+	// kill sweep's own sleeps, which start inside the deadline's callback.
+	const timeoutMs = 400;
+	const deadline = Promise.withResolvers<() => void>();
+	const schedule = globalThis.setTimeout;
+	const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
+		if (delay !== timeoutMs) return schedule(callback, delay, ...args);
+		deadline.resolve(() => callback(...args));
+		return schedule(() => {}, 0);
+	}) as typeof globalThis.setTimeout);
+	try {
+		const run = runAsBun(["-e", script], { cwd, timeoutMs });
+		const expire = await deadline.promise;
+		while (!(await Bun.file(pidFile).exists())) await Bun.sleep(5);
+		const child = await installerChild(pidFile);
+		const before = child?.status();
+		expire();
+		const result = await run;
+		expect(before).toBe(ProcessStatus.Running);
+		expect(result.timedOut).toBe(true);
+		expect(child?.status()).toBe(ProcessStatus.Exited);
+	} finally {
+		setTimeoutSpy.mockRestore();
+	}
 });
 
 test("terminates a running install's tree when the process quits", async () => {
@@ -274,10 +308,9 @@ test("terminates a running install's tree when the process quits", async () => {
 	await Bun.write(hostFile, host);
 	const child = Bun.spawn([process.execPath, hostFile], { stdout: "ignore", stderr: "pipe" });
 	await waitForReadyFile(pidFile, child);
+	const descendant = await installerChild(pidFile);
 	expect(await child.exited).toBe(0);
-	const childPid = Number(await Bun.file(pidFile).text());
-	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	expect(descendant?.status()).not.toBe(ProcessStatus.Running);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
@@ -388,9 +421,10 @@ describe("ensureRuntimeInstalled install lock", () => {
 	test("two concurrent callers install exactly once", async () => {
 		const { install } = await fixture();
 		const phases: Array<{ caller: number; phase: string }> = [];
+		// The caller that waits needs time for the other one's real install, which is slow on a busy machine.
 		const [a, b] = await Promise.all([
-			install({ onPhase: phase => phases.push({ caller: 1, phase }) }),
-			install({ onPhase: phase => phases.push({ caller: 2, phase }) }),
+			install({ lockAttempts: 300, onPhase: phase => phases.push({ caller: 1, phase }) }),
+			install({ lockAttempts: 300, onPhase: phase => phases.push({ caller: 2, phase }) }),
 		]);
 		expect(a).toBe(b);
 		expect(phases.filter(entry => entry.phase === "download")).toHaveLength(1);

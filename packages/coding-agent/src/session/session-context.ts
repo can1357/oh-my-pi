@@ -30,6 +30,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isReplacedAttempt,
 	isUserInterruptAbort,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
@@ -684,14 +685,14 @@ export function buildBranchContext(
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
 			if (!options?.transcript && entry.message.role === "assistant") {
-				const { retryRecovery, content } = entry.message;
+				const { content } = entry.message;
 				const discarded = discardedEntryIds.has(entry.id);
 				supersededCallIds = discarded
 					? new Set(content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])))
 					: undefined;
 				if (
 					discarded ||
-					retryRecovery ||
+					isReplacedAttempt(entry.message) ||
 					isEmptyErrorTurn(entry.message) ||
 					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true)
 				) {
@@ -1095,13 +1096,15 @@ export function buildBranchContext(
 	// Keep user-interrupted turns (live sends them; convertToLlm handles empty ones).
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
-	// continuity note instead.
+	// continuity note instead. Keep a partial turn the session continued from
+	// as well: the reply after it starts mid-sentence without it.
 	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
 			if (message?.role !== "assistant") continue;
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
 			if (message.stopReason === "aborted" && isUserInterruptAbort(message)) continue;
+			if (message.retryRecovery?.status === "continued") continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 			// A failed turn that emitted tool calls persists paired synthetic
