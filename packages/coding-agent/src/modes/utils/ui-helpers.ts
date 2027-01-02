@@ -5,6 +5,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
+import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
@@ -130,6 +131,12 @@ export type ReplayContext = Pick<SessionContext, "messages" | "cacheMissExplaine
 const NO_BLOCKS: ReadonlySet<TranscriptBlock> = new Set();
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
+/** Newest-first: terminal heights of transcript drawn before the first paint. */
+const NEWEST_SCREENS = 2;
+/** Newest-first: messages tried first; the count doubles until they fill {@link NEWEST_SCREENS}. */
+const NEWEST_MESSAGES = 16;
+/** Newest-first: a shorter older part is not worth a second pass. */
+const MIN_OLDER_MESSAGES = 64;
 /**
  * Upper bound on full-transcript replay restarts inside
  * {@link UiHelpers.renderInitialMessages}. Each restart discards the staged
@@ -143,9 +150,9 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 
 /** The assistant replies of `context` (their prose links resolve before a replay). */
-function assistantMessages(context: SessionContext, from = 0): AssistantMessage[] {
+function assistantMessages(context: SessionContext, from = 0, end = context.messages.length): AssistantMessage[] {
 	const replies: AssistantMessage[] = [];
-	for (let i = from; i < context.messages.length; i++) {
+	for (let i = from; i < end; i++) {
 		const message = context.messages[i]!;
 		if (message.role === "assistant") replies.push(message);
 	}
@@ -301,6 +308,40 @@ interface ParkedCursor {
 	readonly anchors: ParkedAnchors;
 }
 
+/**
+ * Where a newest-first replay of `messages` may be cut in two: a user message, or a visible reply
+ * right after tool results outside a run of `wait` calls, that no later tool result reaches across.
+ * Those end every read group and open card, and a reply that answers a prompt stays with it (its
+ * opening emoji shows on the prompt), so both parts draw as they would in one pass. 0: replay whole.
+ */
+function newestMessagesStart(
+	messages: readonly AgentMessage[],
+	newest: number,
+	toolName: (wireName: string) => string,
+): number {
+	const latest = messages.length - newest;
+	// Calls whose result was seen but not the call itself.
+	const open = new Set<string>();
+	for (let i = messages.length - 1; i >= MIN_OLDER_MESSAGES; i--) {
+		const message = messages[i]!;
+		if (message.role === "toolResult") open.add(message.toolCallId);
+		else if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") open.delete(block.id);
+		}
+		if (i > latest || open.size > 0) continue;
+		if (message.role === "user") return i;
+		if (message.role !== "assistant" || !assistantHasVisibleContent(message)) continue;
+		// A `wait` card stays open for the next `wait`, also when other calls returned beside it.
+		let previous = i - 1;
+		if (messages[previous]!.role !== "toolResult") continue;
+		let waited = false;
+		for (let result = messages[previous]; result?.role === "toolResult"; result = messages[--previous])
+			waited ||= toolName(result.toolName) === "wait";
+		if (!waited) return i;
+	}
+	return 0;
+}
+
 /** State that a replay of new messages must carry across the boundary with already-mounted history. */
 interface ReplayContinuation {
 	from: number;
@@ -349,6 +390,8 @@ export class UiHelpers {
 	#replayTail: Promise<void> = Promise.resolve();
 	/** Bumped by every replay request; a queued or in-flight replay is stale once it moves on. */
 	#replayGeneration = 0;
+	/** The latest {@link #renderOlder} pass; an earlier one stops at its next step. */
+	#olderPass = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
@@ -565,6 +608,9 @@ export class UiHelpers {
 		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
+		// Messages past the range are shown already and own the live state; this pass draws history above them.
+		const older = options.range !== undefined && options.range.end < sessionContext.messages.length;
+		const streaming = !older && ctx.viewSession.isStreaming;
 		const activeFrames = new Map(
 			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
 		);
@@ -585,7 +631,8 @@ export class UiHelpers {
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
-		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
+		const sharedContext =
+			replica || resume || (options.range?.from ?? 0) > 0 ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
 				jsx(SharedContextBlock, {
@@ -706,8 +753,18 @@ export class UiHelpers {
 		}
 		const native = ctx.shell.native();
 		const messages = sessionContext.messages;
-		const count = resume?.end ?? messages.length;
-		const from = resume?.from ?? 0;
+		const count = resume?.end ?? options.range?.end ?? messages.length;
+		const from = resume?.from ?? options.range?.from ?? 0;
+		// The turn and cache figures count the messages before the range too.
+		for (let i = 0; i < (options.range?.from ?? 0); i++) {
+			const message = messages[i]!;
+			if (message.role === "assistant") {
+				const { usage } = message;
+				if (usage.cacheRead + usage.cacheWrite + usage.input > 0) ctx.lastAssistantUsage = usage;
+				ctx.servedModelTracker.check(message);
+				turnUsage.add(message);
+			} else if (message.role !== "toolResult" && !isLiveTranscriptMessage(message)) turnUsage.observe(message);
+		}
 		let results: Map<string, ToolResultMessage | undefined> | undefined;
 		if (transcript.repairing) {
 			// A card may be borrowed only against its final authoritative result. Duplicate ids,
@@ -1036,7 +1093,20 @@ export class UiHelpers {
 		// compaction) seal it as final.
 		if (resume) {
 			resume.todo = todoSnapshot ?? undefined;
-		} else if (todoSnapshot && ctx.viewSession.isStreaming) {
+		} else if (older) {
+			// A later `todo` of the same turn, among the messages already shown, supersedes this one.
+			let superseded = false;
+			for (let i = count; i < messages.length && !superseded; i++) {
+				const message = messages[i]!;
+				if (message.role === "user") break;
+				superseded =
+					message.role === "toolResult" &&
+					!message.isError &&
+					Array.isArray((message.details as { phases?: unknown } | undefined)?.phases) &&
+					toolRenderName(message.toolName, ctx.viewSession.getToolByName(message.toolName)) === "todo";
+			}
+			resolveTodoSnapshot(superseded ? "todo" : undefined);
+		} else if (todoSnapshot && streaming) {
 			ctx.eventController?.inheritDisplaceableTodo(todoSnapshot);
 			todoSnapshot = null;
 		} else {
@@ -1044,7 +1114,7 @@ export class UiHelpers {
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
 		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
-		if (!resume && !ctx.viewSession.isStreaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+		if (!resume && !streaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps
@@ -1055,7 +1125,7 @@ export class UiHelpers {
 		// has not moved since it was recorded and the view still stands at that point.
 		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.
-		const tip = replica || resume || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
+		const tip = replica || resume || older || streaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
 			const [recap] = listSessionRecaps(
 				{ sessionIds: [sessionManager.getSessionId()], limit: 1 },
@@ -1077,7 +1147,7 @@ export class UiHelpers {
 		// the live events route into the rebuilt blocks; their args are final.
 		// Idle rebuilds have no result coming: seal so the blocks can retire as
 		// history, then forget them.
-		if (ctx.viewSession.isStreaming) {
+		if (streaming) {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
 				pending.setArgsComplete(toolCallId);
 				const startedAt = toolStarts.get(toolCallId);
@@ -1202,6 +1272,7 @@ export class UiHelpers {
 		const view: ParkedView = { session, key, irc };
 		this.#parking = view;
 		if (options?.optimistic || irc || !ctx.initialChatRendered || this.#replaysInFlight > 0) return;
+		if (ctx.shell.transcript.olderPending) return;
 		const anchors = ctx.eventController.parkAnchors();
 		if (!anchors) return;
 		const pendingTools = new Map(ctx.pendingTools);
@@ -1418,7 +1489,21 @@ export class UiHelpers {
 			}
 			let replayEntryCount = session.sessionManager.getEntries().length;
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
-			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+			let newest = NEWEST_MESSAGES;
+			const newestStart = (): number =>
+				options.newestFirst &&
+				!parked &&
+				!ctx.viewSession.isStreaming &&
+				// A multiplexer keeps its history through a clear: rebuilding it would show the rows twice.
+				// Tern places its cards by the rows shown when this resolves, so it gets them all at once.
+				!ctx.shell.native() &&
+				!insideMultiplexer(Bun.env)
+					? newestMessagesStart(context.messages, newest, name =>
+							toolRenderName(name, session.getToolByName(name)),
+						)
+					: 0;
+			let from = newestStart();
+			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context, from));
 			if (superseded()) return;
 
 			const stage = () => {
@@ -1449,6 +1534,8 @@ export class UiHelpers {
 					parked?.irc && parked.key.sessionId === ctx.session.sessionManager.getSessionId()
 						? parked.irc.beginReplay()
 						: undefined;
+				const replayOptions =
+					from > 0 ? { ...renderOptions, range: { from, end: context.messages.length } } : renderOptions;
 				// Live events mutate the same maps; keep their replay atomic so a delta cannot land
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
@@ -1457,32 +1544,38 @@ export class UiHelpers {
 						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
 					);
 				} else if (ctx.viewSession.isStreaming && !options.focus) {
-					ctx.renderSessionContext(context, renderOptions);
+					ctx.renderSessionContext(context, replayOptions);
 				} else {
-					await ctx.renderSessionContextIncrementally(context, renderOptions);
+					await ctx.renderSessionContextIncrementally(context, replayOptions);
 				}
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
-				replayAttempts++;
-				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
-					// A source keeps persisting entries faster than a full replay pass
-					// completes. Accept the transcript just replayed instead of
-					// restarting forever (see TRANSCRIPT_REPLAY_MAX_ATTEMPTS).
-					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
-						attempts: replayAttempts,
-						replayEntryCount,
-						currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
-					});
-					break;
+				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) {
+					if (from === 0 || ctx.shell.stagedFills(NEWEST_SCREENS)) break;
+					// Too few rows: draw again from further back. Doubling keeps the repeated work below one full pass.
+					newest = (context.messages.length - from) * 2;
+				} else {
+					replayAttempts++;
+					if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
+						// A source keeps persisting entries faster than a full replay pass
+						// completes. Accept the transcript just replayed instead of
+						// restarting forever (see TRANSCRIPT_REPLAY_MAX_ATTEMPTS).
+						logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
+							attempts: replayAttempts,
+							replayEntryCount,
+							currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
+						});
+						break;
+					}
+					// An extension persisted a display message, or the extension text renderer set
+					// changed, while the transcript replay yielded. The display callback stayed gated by
+					// initialChatRendered; discard the stale partial tree and replay the current session
+					// once more instead of letting a reentrant synchronous rebuild interleave.
+					context = buildContext();
+					replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 				}
-				// An extension persisted a display message, or the extension text renderer set
-				// changed, while the transcript replay yielded. The display callback stayed gated by
-				// initialChatRendered; discard the stale partial tree and replay the current session
-				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = buildContext();
-				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+				from = newestStart();
+				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context, from));
 				if (superseded()) return;
 				transcript.abort();
 				stage();
@@ -1515,6 +1608,7 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
+			if (from > 0) this.#renderOlder(context, from);
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1528,6 +1622,75 @@ export class UiHelpers {
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
 		}
+	}
+
+	/** Build `context.messages[0, end)` off-screen in the background, then show it above the messages drawn already. */
+	#renderOlder(context: SessionContext, end: number): void {
+		const { ctx } = this;
+		const { transcript } = ctx.shell;
+		const pass = ++this.#olderPass;
+		// A rebuild drops the older history when it takes over the transcript, not when it is asked for.
+		const dropped = () => pass !== this.#olderPass || !transcript.olderPending;
+		const target: ReplayTarget = {
+			shell: ctx.shell,
+			pendingTools: new Map(),
+			viewSession: ctx.viewSession,
+			lastAssistantUsage: undefined,
+			servedModelTracker: new ServedModelTracker(),
+			statusLine: ctx.statusLine,
+			updateEditorBorderColor: () => ctx.updateEditorBorderColor(),
+			settings: ctx.settings,
+			get toolActivity() {
+				return ctx.toolActivity;
+			},
+			transcriptBlocks: ctx.transcriptBlocks,
+			present: (factory, options) => ctx.present(factory, options),
+			presentAssistant: (message, options) => ctx.presentAssistant(message, options),
+			presentMessage: (message, options) => ctx.presentMessage(message, options),
+			presentToolCall: (spec, options) => ctx.presentToolCall(spec, options),
+			presentFileChanges: (toolCallId, toolName, details, at) =>
+				ctx.presentFileChanges(toolCallId, toolName, details, at),
+			presentReadGroup: options => ctx.presentReadGroup(options),
+			presentExecRun: (shellRun, options) => ctx.presentExecRun(shellRun, options),
+		};
+		const steps = this.#renderSessionContextSteps(context, { range: { from: 0, end } }, target);
+		let done = false;
+		/** Build until `deadline`; false when the older history was dropped. */
+		const build = (deadline: number): boolean =>
+			transcript.buildOlder(() => {
+				while (!done && performance.now() < deadline) done = steps.next().done === true;
+			});
+		transcript.beginOlder(() => {
+			try {
+				build(Number.POSITIVE_INFINITY);
+			} catch (error) {
+				logger.error("Drawing the rest of the older transcript failed", { error: String(error) });
+			}
+			transcript.commitOlder();
+		});
+		const run = async (): Promise<void> => {
+			// The newest messages get their frame first.
+			await ctx.shell.nextFrame();
+			const replies = assistantMessages(context, 0, end);
+			for (let at = 0; at < replies.length; at += TRANSCRIPT_RENDER_CHUNK_MESSAGES) {
+				if (dropped()) return;
+				await refreshAssistantMessageLinkTargets(ctx, replies.slice(at, at + TRANSCRIPT_RENDER_CHUNK_MESSAGES));
+				await waitForImmediate();
+			}
+			if (dropped()) return;
+			while (!done) {
+				if (!build(performance.now() + TRANSCRIPT_RENDER_CHUNK_MS)) return;
+				await waitForImmediate();
+				if (dropped()) return;
+			}
+			transcript.commitOlder();
+		};
+		run()
+			.catch((error: unknown) => {
+				logger.error("Drawing the older transcript failed; drawing it whole", { error: String(error) });
+				return dropped() ? undefined : ctx.renderInitialMessages({ clearTerminalHistory: true });
+			})
+			.catch((error: unknown) => logger.error("Redrawing the transcript failed", { error: String(error) }));
 	}
 
 	clearEditor(): void {

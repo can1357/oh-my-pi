@@ -1885,6 +1885,7 @@ export class SecretObfuscator {
 		const sanitizedSecretValue = sanitizeForCollisionCheck(secret);
 		if (sanitizedLabelCollidesWithSecret(sanitizedName, sanitizedSecretValue)) return true;
 		for (const entry of this.#regexEntries) {
+			if (entry.scanProbe !== null && !entry.scanProbe.test(rawName)) continue;
 			entry.regex.lastIndex = 0;
 			const matches = entry.regex.test(rawName);
 			entry.regex.lastIndex = 0;
@@ -1972,6 +1973,7 @@ export class SecretObfuscator {
 		if (regexMatches === undefined) {
 			regexMatches = false;
 			for (const entry of this.#regexEntries) {
+				if (entry.scanProbe !== null && !entry.scanProbe.test(prefix)) continue;
 				entry.regex.lastIndex = 0;
 				const matches = entry.regex.test(prefix);
 				entry.regex.lastIndex = 0;

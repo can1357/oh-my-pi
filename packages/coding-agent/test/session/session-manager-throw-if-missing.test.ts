@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -11,6 +12,9 @@ it("SessionManager.open with throwIfMissing fails closed on missing or empty fil
 	const open = (file: string) => SessionManager.open(file, undefined, undefined, { throwIfMissing: true });
 	await expect(open(missing)).rejects.toThrow(/ENOENT/);
 	expect(await Bun.file(missing).exists()).toBe(false);
+	const gone = path.join(root.path(), "gone");
+	await expect(open(path.join(gone, "session.jsonl"))).rejects.toThrow(/ENOENT/);
+	expect(await fs.exists(gone)).toBe(false);
 	await expect(open(empty)).rejects.toThrow(/holds no entries/);
 	expect(await Bun.file(empty).text()).toBe("");
 });

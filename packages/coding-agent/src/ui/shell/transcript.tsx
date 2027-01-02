@@ -178,6 +178,10 @@ export class Transcript {
 	);
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
+	/** History above the shown blocks, still being built off-screen ({@link beginOlder}). */
+	#older: ViewList<TranscriptBlock> | undefined;
+	/** Builds the rest of {@link #older} at once and shows it. */
+	#finishOlder: (() => void) | undefined;
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
@@ -189,6 +193,12 @@ export class Transcript {
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
+
+	/** {@link blocks} and the older history still being built: every block a redraw has to reach. */
+	builtBlocks(): readonly TranscriptBlock[] {
+		const older = this.#older;
+		return older ? [...older.peek(), ...this.blocks()] : this.blocks();
+	}
 
 	/** The committed blocks (reactive); consumers acting on the visible view never index an off-screen replay. */
 	readonly shownBlocks = this.#shown.entries;
@@ -205,11 +215,17 @@ export class Transcript {
 		return this.#target.peek() !== this.#shown;
 	}
 
+	/** The blocks edits go to: the staged ones while a rebuild is {@link staged}, else the shown ones. */
+	get targetBlocks(): readonly TranscriptBlock[] {
+		return this.#blocks.peek();
+	}
+
 	/**
 	 * Build the next transcript off-screen: until {@link commit} or {@link abort}, every edit goes
 	 * to an empty staged list while the shown blocks keep drawing.
 	 */
 	stage(): void {
+		this.dropOlder();
 		if (!this.staged) this.#target.set(new ViewList<TranscriptBlock>(this.#releaseStaged));
 	}
 
@@ -249,6 +265,7 @@ export class Transcript {
 	 * {@link staged}.
 	 */
 	repairInPlace(live: ReadonlySet<TranscriptBlock>, replay: () => void): void {
+		this.dropOlder();
 		batch(() => {
 			this.#nativeRuns.checkOrder = true;
 			const shown = this.#shown.take();
@@ -408,6 +425,72 @@ export class Transcript {
 		return retired;
 	}
 
+	/**
+	 * Start building the history above the shown blocks off-screen, while those stay in use. Any
+	 * rebuild of the whole transcript drops it: that rebuild draws the older history itself.
+	 * `finish` builds what is left in one go and commits it ({@link finishOlder}).
+	 */
+	beginOlder(finish: () => void): void {
+		this.dropOlder();
+		this.#older = new ViewList<TranscriptBlock>();
+		this.#finishOlder = finish;
+	}
+
+	/** Show the whole older history now, if it is still being built: the terminal is about to be handed back. */
+	finishOlder(): void {
+		if (this.#older) this.#finishOlder?.();
+	}
+
+	/** Whether older history is still being built ({@link beginOlder}). */
+	get olderPending(): boolean {
+		return this.#older !== undefined;
+	}
+
+	/** Whether edits go to the older history right now ({@link buildOlder}). */
+	get buildingOlder(): boolean {
+		return this.#older !== undefined && this.#target.peek() === this.#older;
+	}
+
+	/** Run `build` with every edit going to the older history; false when that was dropped. */
+	buildOlder(build: () => void): boolean {
+		const older = this.#older;
+		if (!older) return false;
+		const target = this.#target.peek();
+		const anchor = this.#insertionPoint;
+		batch(() => {
+			this.#target.set(older);
+			this.#insertionPoint = undefined;
+			try {
+				build();
+			} finally {
+				this.#target.set(target);
+				this.#insertionPoint = anchor;
+			}
+		});
+		return true;
+	}
+
+	/** Show the older history under the head blocks, above every other shown block, and rebuild scrollback. */
+	commitOlder(): void {
+		const older = this.#older;
+		if (!older) return;
+		this.#older = undefined;
+		this.#finishOlder = undefined;
+		if (older.length === 0) return;
+		batch(() => {
+			this.#swap(older.take(), "keep");
+			this.#host?.replayHistory({ preserveDock: true });
+		});
+	}
+
+	/** Dispose the older history being built. */
+	dropOlder(): void {
+		const older = this.#older;
+		this.#older = undefined;
+		this.#finishOlder = undefined;
+		older?.clear();
+	}
+
 	/** Drop the staged blocks; the shown ones stay. */
 	abort(): void {
 		const staged = this.#target.peek();
@@ -452,6 +535,7 @@ export class Transcript {
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
+		this.dropOlder();
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#nativeRuns.checkOrder = true;
@@ -565,6 +649,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
+		this.dropOlder();
 		this.#nativeRuns.checkOrder = true;
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();

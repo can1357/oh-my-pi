@@ -424,11 +424,21 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/**
+	 * Draw only `messages[from, end)`. With messages left after `end`, those are shown already: the
+	 * pass draws history above them.
+	 */
+	range?: { readonly from: number; readonly end: number };
 }
 
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	/**
+	 * Show the newest messages first and resolve; the older ones are built in the background and
+	 * then placed above them. For opening a long session, where the user waits for its end.
+	 */
+	newestFirst?: boolean;
 	/**
 	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
 	 * holding the old reading position.

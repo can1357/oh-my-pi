@@ -252,7 +252,7 @@ export class ExtensionUiController {
 	#rerenderAssistantMessage(timestamp: number): void {
 		if (!cfgExtensionAssistantTextRenderers.get(this.ctx.settings)) return;
 		this.ctx.rerenderInLinkBrowser(timestamp);
-		this.ctx.redrawTranscriptBlocks(this.ctx.shell.transcript.blocks(), (_block, entry) => {
+		this.ctx.redrawTranscriptBlocks(this.ctx.shell.transcript.builtBlocks(), (_block, entry) => {
 			if (entry?.kind !== "assistant") return false;
 			const message = entry.view.message.peek();
 			if (message?.timestamp !== timestamp) return false;

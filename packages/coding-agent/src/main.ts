@@ -126,6 +126,7 @@ import {
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
+import { warmSessionLeases } from "./session/lease-client";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -839,7 +840,7 @@ async function runInteractiveMode(
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
 		try {
 			await logger.time("InteractiveMode.renderInitialMessages", () =>
-				mode.renderInitialMessages({ preserveExistingChat: true }),
+				mode.renderInitialMessages({ preserveExistingChat: true, newestFirst: true }),
 			);
 		} finally {
 			// The resumed transcript is drawn: a pane Tern woke from hibernation shows it in place of the frozen one.
@@ -2081,6 +2082,7 @@ export async function runRootCommand(
 			}
 		};
 		const foreignSource = await exitOnSessionResolutionError(() => resolveForeignSessionSource(parsedArgs));
+		if (isInteractive && !parsedArgs.noSession) warmSessionLeases();
 		let sessionManager = await exitOnSessionResolutionError(() =>
 			foreignSource
 				? importForeignSession(foreignSource)

@@ -303,6 +303,18 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	return client;
 }
 
+/**
+ * Start the lease worker ahead of a launch's first session write, which waits synchronously for its
+ * reply. The worker claims nothing and connects to the daemon only once a request arrives.
+ */
+export function warmSessionLeases(): void {
+	try {
+		bridge();
+	} catch (error) {
+		logger.debug("Session lease worker did not start early", { error: String(error) });
+	}
+}
+
 export interface LeaseHandle {
 	assertHeld(): void;
 	release(): void;

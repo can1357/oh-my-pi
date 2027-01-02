@@ -46,14 +46,17 @@ const TOKENS: Record<string, string[]> = {
 	],
 };
 
-function withoutMetadata(entries: SecretEntry[]): SecretEntry[] {
-	return entries.map(entry => ({ ...entry, literalPrefixes: undefined }));
+/** The same rules with every literal gate off: no declared prefixes, and none can be read from a pattern that opens with a group. */
+function ungated(entries: SecretEntry[]): SecretEntry[] {
+	return entries.map(entry =>
+		entry.type === "regex" ? { ...entry, content: `(?:${entry.content})`, literalPrefixes: undefined } : entry,
+	);
 }
 
 describe("credential regex literal prefilter", () => {
 	it("redacts every alternative of every built-in pattern exactly as the unfiltered scan does", () => {
 		const gated = new SecretObfuscator(builtinCredentialSecretEntries(), KEY);
-		const full = new SecretObfuscator(withoutMetadata(builtinCredentialSecretEntries()), KEY);
+		const full = new SecretObfuscator(ungated(builtinCredentialSecretEntries()), KEY);
 		for (const [name, tokens] of Object.entries(TOKENS)) {
 			for (const token of tokens) {
 				const text = `prefix text ${token} suffix text`;
@@ -61,6 +64,41 @@ describe("credential regex literal prefilter", () => {
 				expect(expected, `${name}: ${token} must be redacted by the unfiltered scan`).not.toContain(token);
 				expect(gated.obfuscate(text), `${name}: ${token}`).toBe(expected);
 			}
+		}
+	});
+
+	it("drops a label that is itself a credential exactly as the unfiltered check does", () => {
+		const labelled = (entries: SecretEntry[], friendlyName: string) =>
+			new SecretObfuscator(
+				[...entries, { type: "plain", content: "hunter2-plain-secret", friendlyName }],
+				KEY,
+			).obfuscate("the value is hunter2-plain-secret");
+		const builtin = builtinCredentialSecretEntries();
+		for (const token of [...Object.values(TOKENS).flat(), "ORDINARY"]) {
+			expect(labelled(builtin, token), token).toBe(labelled(ungated(builtin), token));
+		}
+		expect(labelled(builtin, "ORDINARY")).toContain("ORDINARY");
+		expect(labelled(builtin, `AKIA${"A".repeat(16)}`)).not.toContain("AKIA");
+
+		// A custom pattern has no declared prefixes: its gate is read from the pattern.
+		const cases: Array<[pattern: string, flags: string | undefined, credential: string, ordinary: string]> = [
+			["ZQX[0-9]{6}", undefined, "ZQX123456", "ZQX12"],
+			["TOK_?ABC[0-9]{6}", undefined, "TOKABC123456", "TOKAB"],
+			["TOKX{0,2}Y[0-9]{8}", undefined, "TOKY12345678", "TOKY"],
+			["FOO[0-9]{8}|BAR[0-9]{8}", undefined, "BAR12345678", "FOOBAR"],
+			["key[a-z0-9]{10}", "i", "KEYABCDEFGHIJ", "KEY"],
+			["\\bSECRET[0-9]{8}", undefined, "SECRET12345678", "SECRET"],
+			["ABC+DEF[0-9]{8}", undefined, "ABCCCCDEF12345678", "ABDEF"],
+			// Matches only the name as configured, then only its sanitized label.
+			["tok_[0-9]{8}", undefined, "tok_12345678", "tok_"],
+			["ZQX[0-9]{6}", undefined, "zqx-123456", "zqx-12"],
+		];
+		for (const [content, flags, credential, ordinary] of cases) {
+			const custom: SecretEntry[] = [{ type: "regex", content, flags, mode: "obfuscate" }];
+			const unlabelled = labelled(ungated(custom), credential);
+			expect(unlabelled, content).not.toBe(labelled([], credential));
+			expect(labelled(custom, credential), content).toBe(unlabelled);
+			expect(labelled(custom, ordinary), content).toBe(labelled(ungated(custom), ordinary));
 		}
 	});
 

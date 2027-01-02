@@ -93,6 +93,7 @@
 
 - Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
 - Typing and rendering stay smoother while a bash command with a busy loop or a lot of output runs: its live view is prepared off the UI thread.
+- Resuming a long session in a plain terminal shows its latest messages much sooner; earlier history fills in above them right after ([#24931](https://github.com/can1357/oh-my-pi/pull/24931) by [@materemias](https://github.com/materemias))
 
 ### Fixed
 
