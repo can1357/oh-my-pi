@@ -339,6 +339,23 @@ describe("spotlight shaping hooks", () => {
 		expect(entry.error).toBeUndefined();
 	});
 
+	it.each([
+		{ cause: "transport", fail: (body: ReadableStreamDefaultController) => body.error(new Error("cut off")) },
+		{
+			cause: "timeout",
+			fail: (body: ReadableStreamDefaultController, signal: AbortSignal) =>
+				signal.addEventListener("abort", () => body.error(signal.reason)),
+		},
+	])("counts a $cause while the reply body is read as a failed ranking", async ({ cause, fail }) => {
+		const client = spotlightClient(
+			asGlobalFetch((_url, init) => new Response(new ReadableStream({ start: body => fail(body, init!.signal!) }))),
+			30,
+		);
+		const scorer = new RecordingScorer(client, "low");
+		expect(await scorer.score(["a"], buildCallContext([], "x", "./ingest.sh", undefined))).toBeNull();
+		expect(scorer.usage).toMatchObject({ failures: 1, failureCauses: { [cause]: 1 } });
+	});
+
 	it("reports a lost Stencil credential once per loss, not on access checks, and again after a re-sign-in", async () => {
 		const credential = new StencilCredential();
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
