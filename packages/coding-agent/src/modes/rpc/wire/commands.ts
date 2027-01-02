@@ -113,6 +113,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "enabled",
 	},
 	{
+		name: "set_paused",
+		doc: "Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.",
+		params: { paused: "boolean" },
+		result: { paused: "boolean" },
+		unwrap: "paused",
+	},
+	{
 		name: "goal",
 		doc: "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
 		params: { op: "GoalOp", "objective?": "string", "token_budget?": "number.integer" },
@@ -133,8 +140,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "get_entries",
-		doc: "Read the append-history; with `since`, only entries strictly after that durable entry id.",
-		params: { "since?": "string" },
+		doc: "Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.",
+		params: { "since?": "string", "before?": "string", "limit?": "number.integer" },
 		result: "SessionEntries",
 	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },
@@ -200,16 +207,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "live_start",
-		doc: "Start a live voice session bound to this session; returns the voice in use.",
+		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 		params: { "voice?": "string", "instructions?": "string" },
-		result: { voice: "string" },
+		result: { "voice?": "string" },
 		unwrap: "voice",
 	},
 	{
 		name: "live_connect",
 		doc: "Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
 		params: { sdpOffer: "string", "voice?": "string", "instructions?": "string" },
-		result: { voice: "string", sdpAnswer: "string" },
+		result: { "voice?": "string", sdpAnswer: "string" },
 	},
 	{ name: "live_stop", doc: "Stop the live voice session, if any." },
 	{
@@ -300,6 +307,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { mode: "CacheWarmingMode" },
 		unwrap: "mode",
 	},
+	{
+		name: "set_sleep_prevention",
+		doc: "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
+		params: { mode: "SleepPreventionMode" },
+		result: { mode: "SleepPreventionMode" },
+		unwrap: "mode",
+	},
 	{ name: "set_auto_retry", doc: "Enable or disable auto-retry.", params: { enabled: "boolean" } },
 	{ name: "abort_retry", doc: "Abort a pending auto-retry." },
 	{
@@ -312,10 +326,39 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{
+		name: "get_context_breakdown",
+		doc: "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+		result: "ContextCategoryBreakdown",
+	},
+	{
+		name: "get_forge_items",
+		doc: "Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.",
+		params: {
+			"query?": doc("string", "Search text in the forge's own syntax; blank lists without searching."),
+			"state?": doc("ForgeItemFilter", "Default `open`."),
+			"limit?": doc("number.integer", "Most items of each kind, 1 to 1000; default 50."),
+		},
+		result: "ForgeItemList",
+		timeoutMs: 75_000,
+	},
+	{
 		name: "get_session_lease",
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },
 		result: { held: "string[]", unknown: "string[]" },
+	},
+	{
+		name: "get_local_files",
+		doc: "The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.",
+		result: { files: "LocalFile[]" },
+		unwrap: "files",
+	},
+	{
+		name: "resolve_local_file",
+		doc: "The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.",
+		params: { target: doc("string", "A `local://` address, or a file name as the user typed it.") },
+		result: { path: "string" },
+		unwrap: "path",
 	},
 	{
 		name: "export_html",
@@ -374,8 +417,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
 		name: "handoff",
-		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
-		params: { "customInstructions?": "string" },
+		doc: "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
+		params: { "customInstructions?": "string", "local?": "boolean" },
 		result: "HandoffResult",
 		nullable: true,
 	},
@@ -444,7 +487,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"recordId?": "string",
 			"inject?": doc(
 				"boolean",
-				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
 			),
 		},
 		result: { record: "BtwHistoryRecord" },

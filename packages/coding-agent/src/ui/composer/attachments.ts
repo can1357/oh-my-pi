@@ -1,3 +1,4 @@
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
@@ -37,6 +38,24 @@ export interface AttachmentLoad {
 	/** The image is ready: the chip stands for `image` (`size` pixels, its file `link`) from now on. */
 	land(image: DraftImage, size: PixelSize | undefined, link: string | undefined): void;
 	/** There is no image after all: the chip leaves the draft. */
+	fail(): void;
+}
+
+/**
+ * An audio attachment whose chip is in the draft while probing/transcoding runs
+ * (`Composer.beginAudioAttachment`): the chip's card tracks progress until it lands or fails.
+ */
+export interface AudioAttachmentLoad {
+	/** How far along preparation is: 0–1, `undefined` while unknown. */
+	progress(fraction: number | undefined): void;
+	/** The audio is ready: the chip stands for `audio` (with optional duration, file `link`, and waveform peaks). */
+	land(
+		audio: AudioContent,
+		duration: number | undefined,
+		link: string | undefined,
+		waveform?: readonly number[],
+	): void;
+	/** Audio preparation failed: the chip leaves the draft. */
 	fail(): void;
 }
 

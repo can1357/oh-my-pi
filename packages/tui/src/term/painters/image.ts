@@ -80,7 +80,14 @@ export function pictureRows(
 	// Natural size when it fits; else the caps (the store scales to fit both, either way).
 	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
 	return cx.images.rows(
-		{ key: picture.blob, data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h },
+		{
+			key: picture.blob,
+			blob: picture.blob,
+			data: base64Of(entry),
+			mime: entry.mime,
+			widthPx: picture.w,
+			heightPx: picture.h,
+		},
 		{
 			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
 			fallback,

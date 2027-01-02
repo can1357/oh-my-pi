@@ -38,8 +38,6 @@ export interface BashToolDetails {
 	timedOut?: boolean;
 	/** True when the shell stopped delivering output before the command's output ended, so the output lacks its tail. */
 	outputIncomplete?: boolean;
-	/** Text the command wrote to `out://`, oldest first; transcripts draw each as a reply after the call. */
-	replies?: string[];
 	/**
 	 * The embedded shell's live trace of the command (omp-shell `RunTrace`): every frame carries the
 	 * latest snapshot and the final result the last one. Absent on the PTY and user-shell paths.
@@ -53,8 +51,10 @@ export interface BashToolDetails {
 	cwd?: string;
 	/** `;` when the hoisted leading cd was `cd <dir>;`, so the card redraws it as written; absent means `&&`. */
 	cdSeparator?: ";";
-	/** Tool command invocations of this run, in invocation order. */
+	/** Tool command invocations of this run, in invocation order; a card update carries only the latest. */
 	toolCommands?: ToolCommandRenderDispatch[];
+	/** Invocations before {@link toolCommands} that a card update leaves out; absent when it has them all. */
+	toolCommandsOmitted?: number;
 	/** What the run did through the embedded shell's filesystem; absent when it touched nothing or was not observed. */
 	access?: BashAccess;
 	/**
@@ -68,8 +68,11 @@ export interface BashToolDetails {
 	changesOmitted?: number;
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
-	/** Live ACP update only; completed results refer to released terminals. */
-	terminalId?: string;
+	/**
+	 * The job a live frame's run is while the call still waits on it (`async` names it once backgrounded):
+	 * the card follows the pipes and files it writes. Live frames only.
+	 */
+	job?: string;
 	service?: {
 		name: string;
 		state: string;
@@ -120,6 +123,11 @@ export function formatTimeoutClampNotice(requestedSec: number, effectiveSec: num
 	return `[timeout clamped: ${requestedSec}s → ${effectiveSec}s]`;
 }
 
+/** The user-facing line of a bash card whose run made `count` tool command calls before those it lists. */
+export function formatToolCommandsOmitted(count: number): string {
+	return `+${count} earlier tool command${count === 1 ? "" : "s"}`;
+}
+
 /** The user-facing line of a bash or eval card whose run changed `count` more files than it lists cards for. */
 export function formatChangesOmitted(count: number): string {
 	return `+${count} more file${count === 1 ? "" : "s"} changed`;
@@ -128,6 +136,11 @@ export function formatChangesOmitted(count: number): string {
 /** Formats the model-facing command exit status notice. */
 export function formatExitCodeNotice(exitCode: number): string {
 	return `[exit code ${exitCode}]`;
+}
+
+/** The model-facing text of a command that printed nothing: a clean exit says so, so it never reads as broken. */
+export function formatEmptyOutputNotice(exitCode: number | undefined): string {
+	return exitCode === 0 ? "(no output, exit code 0)" : "(no output)";
 }
 
 /** Shell arguments used to build a command preview. */

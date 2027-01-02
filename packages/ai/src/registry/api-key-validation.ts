@@ -1,6 +1,11 @@
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import systemOneQuestionsFile from "../prompts/judge/systemone.json" with { type: "json" };
+import { judgeQuestions } from "../judgment/question-file";
 import { OpenAIHttpError, ProviderHttpError } from "../error/classes";
 import type { FetchImpl } from "../types";
+
+const VALIDATION_QUESTIONS = judgeQuestions(systemOneQuestionsFile);
 
 type OpenAICompatibleValidationOptions = {
 	provider: string;
@@ -26,7 +31,18 @@ type ModelListValidationOptions = {
 	provider: string;
 	apiKey: string;
 	modelsUrl: string;
+	/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+	model?: string;
 	headers?: Record<string, string> | (() => Record<string, string> | undefined);
+	signal?: AbortSignal;
+	fetch?: FetchImpl;
+};
+
+type SystemOneValidationOptions = {
+	provider: string;
+	apiKey: string;
+	url: string;
+	model: string;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 };
@@ -64,7 +80,10 @@ async function readErrorEnvelope(response: Response): Promise<ErrorEnvelope> {
 		bodyJson = undefined;
 	}
 	const { code } = OpenAIHttpError.parseEnvelope(bodyJson, details);
-	return { details, code };
+	if (code) return { details, code };
+	const detail = isRecord(bodyJson) ? bodyJson.detail : undefined;
+	const systemOneCode = isRecord(detail) ? detail.error_type : undefined;
+	return { details, code: typeof systemOneCode === "string" ? systemOneCode : undefined };
 }
 
 async function createApiKeyValidationError(
@@ -78,6 +97,11 @@ async function createApiKeyValidationError(
 		? `${provider} API key validation failed (${response.status}): ${details}`
 		: `${provider} API key validation failed (${response.status})`;
 	return new ProviderHttpError(message, response.status, { headers: response.headers, code });
+}
+
+function modelsResponseListsModel(body: unknown, model: string): boolean {
+	if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) return false;
+	return body.data.some(row => row !== null && typeof row === "object" && "id" in row && row.id === model);
 }
 
 /**
@@ -149,10 +173,44 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
 }
 
 /**
+ * Validate an API key against a System One decisions endpoint.
+ *
+ * Model catalogs are often public, so a key check must exercise inference:
+ * one yes/no question.
+ */
+export async function validateSystemOneApiKey(options: SystemOneValidationOptions): Promise<void> {
+	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);
+	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+	const fetchImpl = options.fetch ?? fetch;
+
+	const response = await fetchImpl(options.url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${options.apiKey}`,
+		},
+		body: JSON.stringify({
+			model: options.model,
+			state: "API key validation.",
+			questions: { valid: VALIDATION_QUESTIONS.valid },
+		}),
+		signal,
+	});
+
+	if (response.ok) {
+		return;
+	}
+
+	throw await createApiKeyValidationError(options.provider, response);
+}
+
+/**
  * Validate an API key against a provider models endpoint.
  *
  * Useful for providers where access to specific models may vary by plan and
  * should not block key validation.
+ * When `model` is set, the roster must list it, so a valid key for another
+ * plan (whose roster lacks the model) is rejected.
  */
 export async function validateApiKeyAgainstModelsEndpoint(options: ModelListValidationOptions): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);
@@ -169,6 +227,22 @@ export async function validateApiKeyAgainstModelsEndpoint(options: ModelListVali
 	});
 
 	if (response.ok) {
+		if (options.model === undefined) return;
+		const body = await response.text();
+		let listed = false;
+		try {
+			listed = modelsResponseListsModel(JSON.parse(body), options.model);
+		} catch {
+			// An unparseable roster cannot prove entitlement. Body-read and
+			// abort failures above propagate instead of masquerading as 403.
+		}
+		if (!listed) {
+			throw new ProviderHttpError(
+				`${options.provider} API key validation failed: models endpoint does not list required model "${options.model}"; the key is not entitled to this login`,
+				403,
+				{ headers: response.headers },
+			);
+		}
 		return;
 	}
 

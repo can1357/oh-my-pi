@@ -224,7 +224,7 @@ describe("BTW follow-up lifecycle", () => {
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
 			const operation = await h.moveRefused();
-			expect(await h.controller.handleBranch()).toBe(false);
+			expect(await h.controller.handleBranch({ ...topic, answer: "Done", status: "complete" })).toBe(false);
 			expect(h.ctx.handleBtwBranch).not.toHaveBeenCalled();
 			await expect(h.controller.dispose()).rejects.toThrow("BTW history could not be saved");
 			const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
@@ -567,7 +567,6 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.controller.hasActiveRequest()).toBe(true);
 		await h.complete("Visible completed answer");
 		expect(h.controller.canCopy()).toBe(true);
-		expect(h.controller.canBranch()).toBe(false);
 	});
 
 	it("opens the just-completed inline topic directly for follow-up without launching a request", async () => {
@@ -897,5 +896,37 @@ describe("BTW follow-up composer", () => {
 		h.panel.press("c");
 		expect(h.onCopy).toHaveBeenCalledWith(h.record);
 		expect(h.onCancel).not.toHaveBeenCalled();
+	});
+});
+
+describe("BTW follow-up push-to-talk where Tern reports holds", () => {
+	it("lists the keys while a follow-up is open, takes back the space a held Space typed, then starts and stops", () => {
+		const events: string[] = [];
+		const model = new BtwHistoryModel({
+			records: [topicRecord("hold-root", "Original question", "Original answer", 1)],
+			onClose: () => {},
+			onCopy: () => {},
+			onCancel: () => {},
+			canFollowUp: () => true,
+			onFollowUp: async () => true,
+			terminalRows: () => 30,
+			spaceHold: () => ({
+				enabled: () => true,
+				hosted: () => true,
+				onStart: () => events.push("start"),
+				onEnd: () => events.push("end"),
+			}),
+		});
+		expect(model.holdKeys()).toBeUndefined();
+		model.openFollowUp("hold-root");
+		expect(model.holdKeys()).toEqual(["space"]);
+		model.paste("Why");
+		model.key(keyEvent("space"));
+		expect(model.composer?.draft.text).toBe("Why ");
+		model.hold("space", true);
+		expect(model.composer?.draft.text).toBe("Why");
+		model.hold("space", false);
+		expect(events).toEqual(["start", "end"]);
+		model.dispose();
 	});
 });

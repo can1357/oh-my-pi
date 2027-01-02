@@ -1,5 +1,6 @@
 auth "llama.cpp" {
 	name "llama.cpp (Local OpenAI-compatible)"
+	connected-name "llama.cpp"
 	env "LLAMA_CPP_API_KEY"
 	login "api-key" {
 		auth-url "https://github.com/ggml-org/llama.cpp#quick-start"

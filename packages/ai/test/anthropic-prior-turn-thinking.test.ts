@@ -81,7 +81,7 @@ function toolResultTexts(
 	target: Model<"anthropic-messages">,
 	opts: AnthropicConversionOptions = {},
 ): string[] {
-	const wire = convertAnthropicMessages(messages, target, false, { relocateDemotedReasoning: true, ...opts });
+	const wire = convertAnthropicMessages(messages, target, false, opts);
 	const texts: string[] = [];
 	for (const message of wire) {
 		if (message.role !== "user" || !Array.isArray(message.content)) continue;
@@ -115,7 +115,7 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		},
 	);
 
-	it("relocates structured foreign thinking into tool_result and drops redacted_thinking for official Anthropic", () => {
+	it("omits foreign thinking from assistant and tool result blocks for official Anthropic", () => {
 		const target = official();
 		const structured = "- `src/core.ts:12`: `parseHeader()` rejects zero-length frames";
 		const messages: Message[] = [
@@ -140,7 +140,7 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		expect(ofType(blocks, "text")).toEqual([]);
 		expect(ofType(blocks, "thinking")).toEqual([]);
 		expect(ofType(blocks, "redacted_thinking")).toEqual([]);
-		expect(toolResultTexts(messages, target).join("\n")).toContain(structured);
+		expect(toolResultTexts(messages, target).join("\n")).not.toContain(structured);
 	});
 
 	it.each(["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-fable-5", "claude-mythos-5"])(
@@ -221,16 +221,16 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		const resultFor = (messages: Message[], opts: AnthropicConversionOptions = {}) =>
 			toolResultTexts(messages, target, { credentialId: TARGET_CREDENTIAL, ...opts }).join("\n");
 
-		it("relocates another provider's structured reasoning past another credential or compaction into tool_result", () => {
-			expect(resultFor(toolConversation(codexTurn))).toContain(CODEX_SPEC);
-			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).toContain(KIMI_SPEC);
+		it("omits another provider's reasoning across credential and compaction boundaries", () => {
+			expect(resultFor(toolConversation(codexTurn))).not.toContain(CODEX_SPEC);
+			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).not.toContain(KIMI_SPEC);
 			const compacted = [
 				user("Compacted session summary", 100),
 				kimiTurn({ timestamp: 50 }),
 				toolResult,
 				user("Continue"),
 			];
-			expect(resultFor(compacted)).toContain(KIMI_SPEC);
+			expect(resultFor(compacted)).not.toContain(KIMI_SPEC);
 			// Assistant blocks carry only the visible answer and tool_use, never raw reasoning.
 			expect(
 				ofType(assistantBlocks(toolConversation(codexTurn), target, { credentialId: TARGET_CREDENTIAL }), "text"),
@@ -279,14 +279,6 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 				{ type: "text", text: "Answer" },
 			]);
 			expect(resultFor(msgs)).not.toContain(CODEX_SPEC);
-		});
-
-		it("leaves the relocated reasoning out under omitDemotedReasoning", () => {
-			const opts = { omitDemotedReasoning: true };
-			expect(resultFor(toolConversation(codexTurn), opts)).not.toContain(CODEX_SPEC);
-			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })), opts)).not.toContain(
-				KIMI_SPEC,
-			);
 		});
 	});
 
@@ -378,7 +370,7 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		const blocks = assistantBlocks(messages, target);
 		expect(ofType(blocks, "thinking")).toEqual([]);
 		expect(JSON.stringify(blocks)).not.toContain("sig_prior");
-		expect(toolResultTexts(messages, target).join("\n")).toContain(note);
+		expect(toolResultTexts(messages, target).join("\n")).not.toContain(note);
 	});
 });
 
@@ -390,7 +382,7 @@ describe("Latest-turn foreign thinking signatures (model switch mid tool-loop)",
 	const KIMI_SIG = "kimi-issued-foreign-signature";
 
 	it.each(["toolUse", "stop"] as const)(
-		"strips foreign signatures and relocates structured reasoning on latest tool-use turn (stopReason %s)",
+		"strips foreign signatures and reasoning on the latest tool-use turn (stopReason %s)",
 		stopReason => {
 			const note = "- `src/loop.ts:7`: `maxTurns = 8`";
 			const messages: Message[] = [
@@ -411,7 +403,7 @@ describe("Latest-turn foreign thinking signatures (model switch mid tool-loop)",
 			expect(JSON.stringify(blocks)).not.toContain(KIMI_SIG);
 			expect(ofType(blocks, "text").map(b => b.text)).toEqual(["visible nit"]);
 			expect(toolUseId(blocks)).toBe("toolu_prior");
-			expect(toolResultTexts(messages, fable).join("\n")).toContain(note);
+			expect(toolResultTexts(messages, fable).join("\n")).not.toContain(note);
 		},
 	);
 

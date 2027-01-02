@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	ConcatSink,
 	parseJsonlLenient,
+	parseJsonlLenientAsync,
 	readJsonl,
 	readLines,
 	readSseEvents,
@@ -150,6 +151,15 @@ describe("parseJsonlLenient", () => {
 		['{"x":42}', [{ x: 42 }]],
 	])("parses %j", (input, expected) => {
 		expect(parseJsonlLenient(input)).toEqual(expected);
+	});
+
+	it("retains multiline values across parse windows and reports an incomplete final value", async () => {
+		const part = "🌱".repeat(36_000);
+		const input = `{bad}\n{\n"a":"${part}",\n"b":"${part}"\n}\n\u00a0\n{"ok":1}\n{"tail":`;
+		let malformed = 0;
+		const entries = await parseJsonlLenientAsync(input, { onMalformedRecord: () => malformed++ });
+		expect(entries).toEqual([{ a: part, b: part }, { ok: 1 }]);
+		expect(malformed).toBe(2);
 	});
 
 	it("retains a large batch of records following a malformed line", () => {

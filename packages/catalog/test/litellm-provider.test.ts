@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import {
 	type FetchLiteLLMRichModelsOptions,
 	fetchLiteLLMRichModels,
@@ -254,6 +255,7 @@ describe("LiteLLM provider discovery", () => {
 			api: "openai-completions",
 			provider: "fireworks",
 			reasoning: true,
+			input: ["text"],
 			compat: {
 				wireModelIdMode: "fireworks",
 				toolSchemaFlavor: "moonshot-mfjs",
@@ -283,6 +285,17 @@ describe("LiteLLM provider discovery", () => {
 		expect(spec?.compat).not.toHaveProperty("supportsReasoningEffort");
 		expect(spec?.compat).toMatchObject({ reasoningEffortMap: { max: "max" } });
 		expect(buildModel(spec as ModelSpec<"openai-completions">).compat.wireModelIdMode).toBe("raw");
+	});
+
+	test("never borrows the base model's price for an unpriced TEE route", async () => {
+		const resolveReference = (id: string) => resolveModelReference(id, getBundledModelReferenceIndex());
+		// Closed weights never gain a bundled TEE row, so only the base model's matches: it is not the route's price.
+		expect(resolveReference("claude-opus-4-5:tee")?.cost.input).toBeGreaterThan(0);
+		const { models } = await rich(
+			{ [GROUP]: rows({ model_group: "claude-opus-4-5:tee", model_info: { max_input_tokens: 200_000 } }) },
+			{ referenceResolver: id => resolveReference(id) as ModelSpec<Api> | undefined },
+		);
+		expect(models?.[0]?.cost).toEqual(FREE);
 	});
 
 	test("preserves generic effort support when rich metadata and references omit it", async () => {

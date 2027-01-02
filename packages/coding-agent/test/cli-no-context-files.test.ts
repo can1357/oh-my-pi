@@ -135,7 +135,7 @@ describe("--no-context-files", () => {
 		const session = await createSession(["--no-context-files"]);
 		try {
 			for (const marker of MARKERS) expect(session.systemPrompt.join("\n")).not.toContain(marker);
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			for (const marker of MARKERS) expect(session.systemPrompt.join("\n")).not.toContain(marker);
 			const childPrompt = await subagentPrompt(session);
 			for (const marker of MARKERS) expect(childPrompt).not.toContain(marker);

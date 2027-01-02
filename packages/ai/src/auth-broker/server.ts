@@ -11,6 +11,7 @@
  */
 
 import { type Type, type } from "@oh-my-pi/omptype";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
@@ -23,6 +24,7 @@ import type {
 	CredentialBlocksDeleteResponse,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
+	CredentialAdoptResponse,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
 	HealthzResponse,
@@ -51,6 +53,7 @@ import {
 	credentialBlockRequestSchema,
 	credentialDisableIfMatchesRequestSchema,
 	credentialDisableRequestSchema,
+	credentialAdoptRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
@@ -191,6 +194,7 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/usage/stale": true,
 	"/v1/credentials/disabled": true,
 	"/v1/credential": true,
+	"/v1/credential/adopt": true,
 };
 
 /** Only known routes reach logs verbatim; unknown paths may carry caller-supplied secrets. */
@@ -892,11 +896,17 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// Credential selection only needs its own provider. Do not hold
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
-						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
-						// Drop the `raw` field — it's the provider-specific upstream body,
-						// large and unstable. Everything UI-relevant lives in `limits` and
-						// `metadata`.
-						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
+						// The client handles device-bound logins locally. Never probe the host's
+						// own on-demand account on its behalf or return a cached local report.
+						const reports =
+							(await opts.storage.usage.reports?.({ provider, signal: req.signal, background: true })) ?? [];
+						const trimmed = [];
+						for (const report of reports) {
+							if (authPolicyFor(report.provider)?.deviceBound) continue;
+							// The provider-specific upstream body is large and unstable.
+							const { raw: _raw, ...rest } = report;
+							trimmed.push(rest);
+						}
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
 						return json(200, { generatedAt: Date.now(), reports: trimmed });
 					} catch (error) {
@@ -1101,6 +1111,24 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						logger.warn("auth-broker credential blocks delete failed", { id, peer, error: message });
 						const status = message.includes("No credential with id") ? 404 : 500;
 						return json(status, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/adopt") {
+					const parsed = await parseBody(req, credentialAdoptRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credential, sourceLease } = parsed.data;
+					try {
+						const response: CredentialAdoptResponse = await opts.storage.oauth.adopt(
+							provider,
+							credential,
+							sourceLease,
+						);
+						logger.info("auth-broker credential adoption", { provider, peer, ...response });
+						return json(200, response);
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						logger.warn("auth-broker credential adoption undecided", { provider, peer, error: message });
+						return json(500, { error: message });
 					}
 				}
 				if (req.method === "POST" && pathname === "/v1/credential") {

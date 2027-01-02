@@ -16,7 +16,7 @@ use std::{
 	ffi::c_void,
 	io::{self, Read, Write},
 	os::{
-		fd::{AsRawFd, OwnedFd},
+		fd::OwnedFd,
 		unix::{net::UnixStream, process::CommandExt},
 	},
 	path::{Path, PathBuf},
@@ -30,7 +30,11 @@ use std::{
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 
 use super::release::{self, Input, Record, Route, Transition};
-use crate::desktop::{control, error::CoreResult, native_helper::HelperDirectory};
+use crate::desktop::{
+	control,
+	error::CoreResult,
+	native_helper::{HelperDirectory, socket_pair},
+};
 
 const HELPER: &[u8] = include_bytes!(env!("OMP_INPUT_RELEASE_HELPER"));
 /// How long a request on the shared HID route waits, as it starts, for the
@@ -440,24 +444,7 @@ fn spawn() -> io::Result<Helper> {
 /// ownership): a host that dies mid-input then keeps other hosts' input out
 /// until the helper has released what the host held and exited.
 fn spawn_at(executable: &Path, ownership: Option<OwnedFd>) -> io::Result<Helper> {
-	let (socket, theirs) = UnixStream::pair()?;
-	let enabled: libc::c_int = 1;
-	// SAFETY: `socket` owns a live descriptor; the option value outlives the
-	// call. A write to an exited helper then fails instead of raising SIGPIPE
-	// in the host.
-	if unsafe {
-		libc::setsockopt(
-			socket.as_raw_fd(),
-			libc::SOL_SOCKET,
-			libc::SO_NOSIGPIPE,
-			ptr::from_ref(&enabled).cast(),
-			size_of::<libc::c_int>() as libc::socklen_t,
-		)
-	} != 0
-	{
-		return Err(io::Error::last_os_error());
-	}
-	socket.set_write_timeout(Some(WRITE_TIMEOUT))?;
+	let (socket, theirs) = socket_pair(WRITE_TIMEOUT)?;
 	let child = Command::new(executable)
 		.stdin(Stdio::from(OwnedFd::from(theirs)))
 		.stdout(ownership.map_or_else(Stdio::null, Stdio::from))
@@ -472,6 +459,7 @@ mod tests {
 	use std::{
 		cell::Cell,
 		fs::{File, OpenOptions},
+		os::fd::AsRawFd,
 		panic::catch_unwind,
 	};
 

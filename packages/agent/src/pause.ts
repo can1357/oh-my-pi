@@ -26,9 +26,17 @@ export class AgentPauseGate {
 	/** Pending while paused; resolved and cleared on resume. */
 	#gate: PromiseWithResolvers<void> | undefined;
 	#pausedAt = 0;
+	#userPaused = false;
+	#holds = 0;
 	#listeners = new Set<AgentPauseListener>();
+	#userListeners = new Set<AgentPauseListener>();
 
-	/** True while the gate is engaged. */
+	/** True while the user pause is on, whatever host holds do. */
+	get userPaused(): boolean {
+		return this.#userPaused;
+	}
+
+	/** True while the gate is engaged, by the user pause or a host hold. */
 	get paused(): boolean {
 		return this.#gate !== undefined;
 	}
@@ -38,13 +46,33 @@ export class AgentPauseGate {
 		return this.#gate ? this.#pausedAt : undefined;
 	}
 
-	/** Engage the gate. Returns false (and does nothing) when already paused. */
+	/** Engage the user pause. Returns false when that pause (independent of host holds) already exists. */
 	pause(): boolean {
-		if (this.#gate) return false;
+		if (this.#userPaused) return false;
+		this.#userPaused = true;
+		this.#engage();
+		this.#notify(this.#userListeners, true);
+		return true;
+	}
+
+	/** Independently hold the gate (e.g. while relocating journals), without taking ownership of /pause. */
+	hold(): () => void {
+		this.#holds++;
+		this.#engage();
+		let held = true;
+		return () => {
+			if (!held) return;
+			held = false;
+			this.#holds--;
+			this.#releaseIfUnheld();
+		};
+	}
+
+	#engage(): void {
+		if (this.#gate) return;
 		this.#gate = Promise.withResolvers<void>();
 		this.#pausedAt = Date.now();
-		this.#notify(true);
-		return true;
+		this.#notify(this.#listeners, true);
 	}
 
 	/**
@@ -52,18 +80,32 @@ export class AgentPauseGate {
 	 * ms, or undefined when the gate was not engaged.
 	 */
 	resume(): number | undefined {
-		const gate = this.#gate;
-		if (!gate) return undefined;
-		this.#gate = undefined;
-		gate.resolve();
-		this.#notify(false);
-		return Date.now() - this.#pausedAt;
+		if (!this.#userPaused) return undefined;
+		this.#userPaused = false;
+		const duration = Date.now() - this.#pausedAt;
+		this.#releaseIfUnheld();
+		this.#notify(this.#userListeners, false);
+		return duration;
 	}
 
-	/** Subscribe to pause/resume transitions. Returns an unsubscribe function. */
+	#releaseIfUnheld(): void {
+		if (!this.#gate || this.#holds || this.#userPaused) return;
+		const gate = this.#gate;
+		this.#gate = undefined;
+		gate.resolve();
+		this.#notify(this.#listeners, false);
+	}
+
+	/** Subscribe to the gate engaging and releasing. Returns an unsubscribe function. */
 	onChange(listener: AgentPauseListener): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Subscribe to the user pause alone; host holds do not notify. Returns an unsubscribe function. */
+	onUserPauseChange(listener: AgentPauseListener): () => void {
+		this.#userListeners.add(listener);
+		return () => this.#userListeners.delete(listener);
 	}
 
 	/**
@@ -92,8 +134,8 @@ export class AgentPauseGate {
 		}
 	}
 
-	#notify(paused: boolean): void {
-		for (const listener of this.#listeners) {
+	#notify(listeners: ReadonlySet<AgentPauseListener>, paused: boolean): void {
+		for (const listener of listeners) {
 			try {
 				listener(paused);
 			} catch {

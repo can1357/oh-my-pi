@@ -1,0 +1,18 @@
+# Candle 0.9.2, upstream e53310dd1d313157da610d9b934fc392742c52ac.
+# Backports huggingface/candle#4220 and propagates shader compilation errors.
+[package]
+name = "candle-metal-kernels"
+version = "0.9.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Metal kernels for Candle"
+repository = "https://github.com/huggingface/candle"
+
+[lints]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+half = { version = "2.5.0", features = ["num-traits", "use-intrinsics", "rand_distr"] }
+thiserror = "2"
+objc2-metal = "0.3.2"
+objc2 = "0.6.3"
+objc2-foundation = "0.3.2"

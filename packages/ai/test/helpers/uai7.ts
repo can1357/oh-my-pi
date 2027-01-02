@@ -49,7 +49,8 @@ export function userMessage(content: UserMessage["content"], timestamp = 0): Use
 	return { role: "user", content, timestamp };
 }
 
-interface CapturedRequest {
+/** One request recorded by {@link captureRequests}. */
+export interface CapturedRequest {
 	url: string;
 	method: string;
 	headers: Headers;

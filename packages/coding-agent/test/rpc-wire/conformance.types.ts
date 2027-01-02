@@ -14,9 +14,17 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
+import type { RpcLoopState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-loop";
+import type {
+	LoopConditionConfig,
+	LoopLimitRuntime,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/loop";
+import type { RpcEntriesResult, RpcTruncatedEntry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -47,7 +55,10 @@ import type {
 	RpcLiveLevelsFrame,
 	RpcLivePhaseFrame,
 	RpcLiveTranscriptFrame,
+	RpcLoopUpdatedFrame,
+	RpcLocalFile,
 	RpcOpenSessionResult,
+	RpcPausedChangedFrame,
 	RpcPromptError,
 	RpcPromptResultFrame,
 	RpcReadyFrame,
@@ -63,8 +74,15 @@ import type {
 import type * as Wire from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { SavedBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type {
+	ContextCategoryBreakdown,
+	ContextCategoryId,
+	ContextCategoryUsage,
+} from "@oh-my-pi/pi-coding-agent/session/context-view-model";
+import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
+import type { ForgeItem, ForgeItemFilter, ForgeItemList } from "@oh-my-pi/pi-coding-agent/tools/forge-items";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
@@ -220,6 +238,8 @@ export type Frames = Assert<
 		dictationEnd: Outbound<RpcDictationEndFrame, Wire.DictationEndEvent>;
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
+		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;
+		pausedChanged: Outbound<RpcPausedChangedFrame, Wire.PausedChangedEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
 		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
 		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;
@@ -256,7 +276,12 @@ export type State = Assert<
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
+		advisorInfo: Outbound<RpcSessionState["advisors"][number], Wire.AdvisorInfo>;
+		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
+		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
+		modelPresets: Outbound<RpcSessionState["modelPresets"], Wire.ModelPresetsState>;
+		compactionBoundaries: Outbound<CompactionBoundaries, Wire.CompactionBoundaries>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;
@@ -266,6 +291,10 @@ export type State = Assert<
 		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;
 		goalModeState: Outbound<GoalModeState, Wire.GoalModeState>;
 		goalResult: Outbound<RpcGoalResult, Wire.GoalResult>;
+		loopState: Outbound<RpcLoopState, Wire.LoopState>;
+		loopIterationsLimit: Outbound<Extract<LoopLimitRuntime, { kind: "iterations" }>, Wire.LoopIterationsLimit>;
+		loopDurationLimit: Outbound<Extract<LoopLimitRuntime, { kind: "duration" }>, Wire.LoopDurationLimit>;
+		loopCondition: Outbound<LoopConditionConfig, Wire.LoopCondition>;
 		usageLimitLowPriority: Outbound<Extract<UsageLimitState, { stage: "low_priority" }>, Wire.UsageLimitLowPriority>;
 		usageLimitWrapUp: Outbound<Extract<UsageLimitState, { stage: "wrap_up" }>, Wire.UsageLimitWrapUp>;
 		usageLimitStages: Same<UsageLimitState["stage"], Wire.UsageLimitState["stage"]>;
@@ -274,7 +303,17 @@ export type State = Assert<
 		sessionStats: Outbound<SessionStats, Wire.SessionStats>;
 		sessionStatsTokens: Outbound<SessionStats["tokens"], Wire.TokenUsage>;
 		sessionCredits: Outbound<NonNullable<SessionStats["credits"]>, Wire.SessionCredits>;
+		contextBreakdown: Outbound<ContextCategoryBreakdown, Wire.ContextCategoryBreakdown>;
+		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
+		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
+		localFile: Outbound<RpcLocalFile, Wire.LocalFile>;
+		forgeItemList: Outbound<ForgeItemList, Wire.ForgeItemList>;
+		forgeItem: Outbound<ForgeItem, Wire.ForgeItem>;
+		forgeItemFilter: Same<ForgeItemFilter, Wire.ForgeItemFilter>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
+		sessionEntriesFlags: Outbound<Omit<RpcEntriesResult, "entries">, Omit<Wire.SessionEntries, "entries">>;
+		// A cut entry must not pass for a complete one: clients narrow on `truncated` first.
+		truncatedEntryIsPartial: RpcTruncatedEntry extends SessionEntry ? false : true;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;
 		restoredQueuedMessage: Outbound<RestoredQueuedMessage, Wire.RestoredQueuedMessage>;
@@ -283,13 +322,14 @@ export type State = Assert<
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
 		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
-		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;
+		btwHistoryTurn: Outbound<SavedBtwTurn, Wire.BtwHistoryTurn>;
 		logoutAccount: Outbound<LogoutAccount, Wire.LogoutAccount>;
-		btwStatuses: Same<BtwHistoryTurn["status"], Wire.BtwStatus>;
+		btwStatuses: Same<SavedBtwTurn["status"], Wire.BtwStatus>;
 		model: OutboundSubset<Model, Wire.ModelInfo>;
 		modelCost: OutboundSubset<Model["cost"], Wire.ModelCost>;
 		thinkingConfig: OutboundSubset<NonNullable<Model["thinking"]>, Wire.ThinkingConfig>;
-		usage: Outbound<Usage, Wire.Usage>;
+		// OMP uses the occupancy source internally; open RPC usage records do not declare it.
+		usage: Outbound<Omit<Usage, "contextTokensSource">, Wire.Usage>;
 		image: Outbound<ImageContent, Wire.ImageContent>;
 	}>
 >;

@@ -73,6 +73,13 @@ it.each([
 });
 
 describe("write fallback", () => {
+	it("preserves UTF-8 across a chunk boundary when creating a missing parent", async () => {
+		const dst = path.join(root, "new", "note.txt");
+		const content = `${"x".repeat(256 * 1024 - 1)}\u{1D400}終\n`;
+		await writeFileWithFallback(dst, content, Bun.file(dst));
+		expect(await fs.readFile(dst)).toEqual(Buffer.from(content));
+	});
+
 	it("sends the resolved path and session when scoped, and no session otherwise", async () => {
 		const dst = path.join(root, "note.txt");
 		const { spy } = watchWrite();

@@ -8,14 +8,15 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage, cfgDisplayStepSummaries } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayStepSummaries, cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
+import { STEP_SUMMARY_MARKER } from "@oh-my-pi/pi-coding-agent/utils/caption";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
-import { STEP_SUMMARY_MARKER } from "../../../src/ui/overlays/panels/usage-row";
 import { initTheme } from "../../../src/ui/theme/service";
 import {
 	type ContextOverrides,
@@ -87,7 +88,7 @@ function createContext(overrides: ContextOverrides = {}) {
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	cfgDisplayShowTokenUsage.set(settings, true);
+	cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 	cfgDisplayStepSummaries.set(settings, true);
 	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 	vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});

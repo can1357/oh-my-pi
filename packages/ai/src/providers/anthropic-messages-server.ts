@@ -328,7 +328,11 @@ function walkSystemMessage(message: AnthropicMessage, timestamp: number): Develo
 		for (const block of message.content) {
 			if (block.type === "text") {
 				if (block.text.length > 0) text.push({ type: "text", text: block.text });
-			} else if (block.type === "tool_addition" || block.type === "tool_removal") {
+			} else if (
+				(block.type === "tool_addition" || block.type === "tool_removal") &&
+				// The schema admits no inline definitions: only an Anthropic upstream could honor one.
+				block.tool.type === "tool_reference"
+			) {
 				toolChanges.push({ type: block.type, name: block.tool.name });
 			}
 		}
@@ -619,7 +623,9 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
 }
 
 function encodeUsage(message: AssistantMessage): Record<string, unknown> {
+	const tier = message.provider === "stencil" ? message.serviceTier : undefined;
 	return {
+		...(tier === "priority" || tier === "default" ? { speed: tier === "priority" ? "fast" : "standard" } : {}),
 		input_tokens: message.usage.input,
 		output_tokens: message.usage.output,
 		cache_read_input_tokens: message.usage.cacheRead,

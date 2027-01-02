@@ -8,6 +8,7 @@
  * persisted messages missing newer fields still decode. The conformance test
  * pins the discriminator sets.
  */
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
@@ -37,8 +38,24 @@ export const messageDefs = {
 			"detail?": "'auto' | 'low' | 'high' | 'original'",
 			"url?": "string",
 			"providerFile?": JSON_OBJECT,
+			"original?": doc(
+				"string",
+				"Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store.",
+			),
 		},
 		"Inline image; also the shape hosts send with prompts.",
+	),
+	AudioContent: doc(
+		{
+			type: "'audio'",
+			data: doc("string", "Base64-encoded audio bytes."),
+			mimeType: "string",
+			"format?": "string",
+			"sampleRate?": "number",
+			"durationSeconds?": "number",
+			"sourcePath?": "string",
+		},
+		"Inline audio attachment carried in user or tool-result messages.",
 	),
 	ToolCall: {
 		type: "'toolCall'",
@@ -56,7 +73,7 @@ export const messageDefs = {
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
 	),
 	AnthropicServerToolContent: { type: "'anthropicServerTool'", block: JSON_OBJECT },
-	UserContent: "TextContent | ImageContent",
+	UserContent: "TextContent | ImageContent | AudioContent",
 	MessageContent: doc("string | UserContent[]", "Message content: plain text or content blocks."),
 	AssistantContent:
 		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall",
@@ -83,6 +100,7 @@ export const messageDefs = {
 		"credits?": JSON_OBJECT,
 		"aiu?": JSON_OBJECT,
 		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
+		"cacheReadMissing?": doc("boolean", "The provider omitted the cache-read count. Zero is not an observed miss."),
 		"tokensMissing?": doc("boolean", "The provider reported no token counts: they and `cost` are unknown, not zero."),
 		cost: "UsageCost",
 	},
@@ -274,15 +292,15 @@ export const messageDefs = {
 	),
 } satisfies WireDefs;
 
+const effort = THINKING_EFFORTS.map(level => `'${level}'`).join(" | ");
+const thinkingLevel = `'inherit' | 'off' | ${effort}`;
+
 /** Model and thinking descriptors. */
 export const modelDefs = {
-	Effort: "'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-	ThinkingLevel: doc(
-		"'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
-		"Thinking selector; `inherit` defers to a higher-level selector.",
-	),
+	Effort: effort,
+	ThinkingLevel: doc(thinkingLevel, "Thinking selector; `inherit` defers to a higher-level selector."),
 	ConfiguredThinkingLevel: doc(
-		"'auto' | 'inherit' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
+		`'auto' | ${thinkingLevel}`,
 		"User-configured thinking selector, including automatic selection.",
 	),
 	ModelCost: doc(

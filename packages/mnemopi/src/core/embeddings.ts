@@ -66,7 +66,7 @@ let providerOverride: EmbeddingProvider | null = null;
 // in one process configured with different local models must each load their own
 // encoder instead of reusing whichever model happened to initialize first. A failed
 // init evicts only that model's entry so other models' encoders stay warm.
-const localModelPromises = new Map<string, Promise<LocalEmbeddingModel>>();
+const localModelPromises = new Map<string, Promise<LocalEmbeddingModel | null>>();
 const readyLocalModels = new Set<string>();
 let localModelInitializer: LocalModelInitializer = defaultLocalModelInitializer;
 let apiCallCount = 0;
@@ -212,6 +212,27 @@ function effectiveMaxInputChars(): number {
 	const envValue = Number.parseInt($env.MNEMOPI_EMBEDDING_MAX_INPUT_CHARS ?? "", 10);
 	if (Number.isFinite(envValue) && envValue >= 0) return envValue;
 	return DEFAULT_INPUT_CHARS;
+}
+
+/** Dense-cosine floor by model family: Qwen3 and Harrier embedders score relevant memories lower. */
+export function denseMinCosineForModel(model: string): number {
+	return /qwen3|harrier/i.test(model) ? 0.5 : 0.65;
+}
+
+/**
+ * Cosine a stored memory needs to count as a dense hit for `model`. Reads (in order): the active
+ * runtime scope's `embeddings.denseMinCosine`, then `MNEMOPI_DENSE_MIN_COSINE`, then the model
+ * family default. A value that is not finite or not positive is ignored and the next source is
+ * read; a finite positive value is capped at 1.
+ */
+export function effectiveDenseMinCosine(model: string): number {
+	const usable = (value: number | undefined): value is number =>
+		value !== undefined && Number.isFinite(value) && value > 0;
+	const override = activeEmbeddingOptions()?.denseMinCosine;
+	if (usable(override)) return Math.min(1, override);
+	const envValue = Number.parseFloat($env.MNEMOPI_DENSE_MIN_COSINE ?? "");
+	if (usable(envValue)) return Math.min(1, envValue);
+	return denseMinCosineForModel(model);
 }
 
 /**
@@ -391,24 +412,28 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 
 	const cacheDir = getFastembedCacheDir();
 	mkdirSync(cacheDir, { recursive: true });
-	const loading = localModelInitializer({
+	// The failure becomes `null` inside the shared promise: concurrent callers await this one init
+	// and must all fall back to FTS-only recall, not inherit its rejection.
+	const loading: Promise<LocalEmbeddingModel | null> = localModelInitializer({
 		model: modelName,
 		cacheDir,
 		showDownloadProgress: false,
-	});
+	}).then(
+		model => {
+			if (localModelPromises.get(modelName) === loading) readyLocalModels.add(modelName);
+			return model;
+		},
+		error => {
+			logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: local embedding model failed to load", {
+				model: modelName,
+				error: String(error),
+			});
+			if (localModelPromises.get(modelName) === loading) localModelPromises.delete(modelName);
+			return null;
+		},
+	);
 	localModelPromises.set(modelName, loading);
-	try {
-		const model = await loading;
-		if (localModelPromises.get(modelName) === loading) readyLocalModels.add(modelName);
-		return model;
-	} catch (error) {
-		logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: local embedding model failed to load", {
-			model: modelName,
-			error: String(error),
-		});
-		if (localModelPromises.get(modelName) === loading) localModelPromises.delete(modelName);
-		return null;
-	}
+	return loading;
 }
 
 const DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE = 8;

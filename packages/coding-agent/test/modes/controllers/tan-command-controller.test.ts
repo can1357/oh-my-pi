@@ -9,6 +9,7 @@ import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -71,7 +72,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
+		agent: { appendMessage, state: { messages } },
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getTodoPhases: vi.fn(() => overrides.todoPhases ?? []),
@@ -158,6 +159,9 @@ function createContext(overrides: ContextOptions = {}) {
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
 		sessionId: "parent-session",
+		transcriptEpoch: 0,
+		isSessionTransitioning: false,
+		getPlanModeState: vi.fn((): PlanModeState | undefined => undefined),
 		configuredThinkingLevel: vi.fn(() => undefined),
 		systemPrompt: ["system prompt"],
 		getActiveToolNames: vi.fn(() => activeToolNames),
@@ -176,6 +180,7 @@ function createContext(overrides: ContextOptions = {}) {
 	};
 	const getArtifactsDir = vi.fn(() => parentArtifactsDir);
 	const getSessionId = vi.fn(() => "parent-local-session");
+	const parentArtifactManager = { dir: path.join(parentArtifactsDir, "local"), sessionDir: parentArtifactsDir };
 	const sessionManager = {
 		getHeader: vi.fn(() => undefined),
 		getSessionFile: vi.fn(() => parentFile),
@@ -183,6 +188,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionDir: vi.fn(() => tempDir.path()),
 		getArtifactsDir,
 		getSessionId,
+		getArtifactManager: vi.fn(() => parentArtifactManager),
 		ensureOnDisk: vi.fn(async () => {}),
 		flush: vi.fn(async () => {}),
 	};
@@ -190,6 +196,8 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionId: vi.fn(() => "tan-clone-session"),
 		getSessionFile: vi.fn(() => path.join(parentArtifactsDir, "clone.jsonl")),
 		appendCustomEntry: vi.fn(),
+		adoptArtifactManager: vi.fn(),
+		close: vi.fn(async () => {}),
 	} as unknown as SessionManager;
 	const eventBus = new EventBus();
 	const ctx = {
@@ -201,6 +209,7 @@ function createContext(overrides: ContextOptions = {}) {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 	} as unknown as InteractiveModeContext;
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
@@ -270,6 +279,46 @@ describe("TanCommandController", () => {
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
 	});
 
+	it("is refused in plan mode, whose write guard the clone would not have", async () => {
+		const harness = createContext();
+		harness.session.getPlanModeState.mockReturnValue({ enabled: true, planFilePath: "local://x-plan.md" });
+		expect(await new TanCommandController(harness.ctx).start("edit a file")).toBe(false);
+		expect(harness.fork).not.toHaveBeenCalled();
+		expect(harness.ctx.showError).toHaveBeenCalledWith("/tan is not available in plan mode.");
+	});
+
+	it("still removes the clone and refuses when closing its transcript fails", async () => {
+		const naming = Promise.withResolvers<string | null>();
+		const harness = createContext({ generateTitle: () => naming.promise });
+		const cloneFile = Promise.withResolvers<string>();
+		harness.fork.mockImplementation(async (...args) => {
+			const file = args[4]!.sessionFile!;
+			await Bun.write(file, "{}\n");
+			cloneFile.resolve(file);
+			return harness.cloneManager;
+		});
+		vi.spyOn(harness.cloneManager, "close").mockRejectedValue(new Error("disk full"));
+		const started = new TanCommandController(harness.ctx).start("write the release note");
+		harness.session.transcriptEpoch++;
+		naming.resolve(null);
+		expect(await started).toBe(false);
+		expect(await Bun.file(await cloneFile.promise).exists()).toBe(false);
+	});
+
+	it.each(["cleared", "switched"])(
+		"does not start when the session was %s while the agent was being named",
+		async change => {
+			const naming = Promise.withResolvers<string | null>();
+			const harness = createContext({ generateTitle: () => naming.promise });
+			const started = new TanCommandController(harness.ctx).start("write the release note");
+			if (change === "cleared") harness.session.transcriptEpoch++;
+			else harness.getSessionId.mockReturnValue("other-session");
+			naming.resolve(null);
+			expect(await started).toBe(false);
+			expect(harness.register).not.toHaveBeenCalled();
+		},
+	);
+
 	it("forks with breadcrumb suppression, registers under Main, and dispatches after receiving the job id", async () => {
 		const { harness } = await dispatch("write the release note");
 		const sessionFile = path.join(harness.parentArtifactsDir, `${harness.agentId}.jsonl`);
@@ -291,16 +340,19 @@ describe("TanCommandController", () => {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.any(String) as unknown as string,
 			request: "write the release note",
+			startTime: expect.any(Number) as unknown as number,
 		});
 		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
 		expect(harness.session.sendCustomMessage).toHaveBeenCalledWith(
 			expect.objectContaining({
 				customType: "background-tan-dispatch",
 				excludeFromContext: true,
-				details: { jobId: "job-123", work: "write the release note", sessionFile },
+				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
 		);
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
+			kind: "state",
+		});
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {

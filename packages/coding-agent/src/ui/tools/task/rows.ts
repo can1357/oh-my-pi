@@ -9,8 +9,7 @@
  * sends them as spans (identity colours are terminal-only). Widths are
  * cells; `Infinity` leaves rows whole.
  */
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type {
@@ -30,6 +29,7 @@ import {
 	shortenToolArgumentPaths,
 } from "../../../utils/render-utils";
 import { feedModel, feedModelBadge } from "../agent-common";
+import { formatArgValue } from "../args";
 import {
 	COLLAPSED_AGENT_LIMIT,
 	MAX_NESTED_DEPTH,
@@ -40,6 +40,7 @@ import {
 	resultOutcome,
 	type ReviewVerdict,
 	reviewVerdict,
+	standingYields,
 	type RunTally,
 	taskFirstLine,
 	yieldLabels,
@@ -353,13 +354,7 @@ function jsonTreeLines(cx: RowContext, value: unknown): { lines: Line[]; truncat
 
 /** A scalar for a one-line summary. */
 function inlineScalar(value: unknown, max: number): string {
-	if (value === null) return "null";
-	if (value === undefined) return "undefined";
-	if (typeof value === "string")
-		return `"${truncate(sanitizeText(value).replace(/\n/g, "\\n").replace(/\t/g, "\\t"), max)}"`;
-	if (Array.isArray(value)) return `[${value.length} items]`;
-	if (typeof value === "object") return `{${Object.keys(value).length} keys}`;
-	return String(value);
+	return formatArgValue(typeof value === "string" ? sanitizeText(value) : value, max);
 }
 
 /** `Output: a=1, b=[2 items]`: a JSON output on one row. */
@@ -533,7 +528,7 @@ function findingRows(cx: RowContext, findings: readonly FindingDetails[], cp: Li
 
 /** `yield[label]: preview` rows of a structured agent's typed yields (the last three while collapsed). */
 function typedYieldRows(cx: RowContext, value: unknown, cp: Line): Line[] {
-	const typed = yieldRecords(value)
+	const typed = standingYields(yieldRecords(value))
 		.map(item => ({ item, labels: yieldLabels(item.type) }))
 		.filter(entry => entry.labels.length > 0);
 	const shown = cx.expanded ? typed.length : 3;

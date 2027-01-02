@@ -2,18 +2,22 @@
  * Local answer cache for native System One judgments (TypeSafe jev, directly
  * or through OpenRouter).
  *
- * Every request decomposes into its parts: the state it evaluated, one oracle
+ * Every request decomposes into its parts: the state it evaluated, one answer
  * row per question answered about that state, and one usage row per billed
  * provider request. Questions are answered independently of their siblings,
  * so a later request that re-asks any question about an identical state under
  * the same model is answered locally for free, and only its unanswered
- * questions reach the provider.
+ * questions reach the provider. The daemon keeps the newest `JUDGMENT_SAMPLES_PER_QUESTION`
+ * answers for each question across all models. Once a journaled state's last answer ages out, its hash may no longer
+ * resolve. Billed requests for retained states keep their original `results`, even when some
+ * referenced answers have been pruned.
  *
  * ```text
- * states  (id = sha256(canonical state JSON), state)
- * oracle  (id, state → states.id, model, name, type, instruction, criteria, answer)
- *         UNIQUE (state, model, name, type, instruction, criteria)
- * usage   (id, state → states.id, results = JSON [oracle.id…], provider, model, tokens, price)
+ * judgment_state    (id, hash = sha256(canonical state), content = zstd(canonical state), created_at)
+ * judgment_model    (id, name)
+ * judgment_question (id, name, type, instruction, criteria)
+ * judgment_answer   (id, state, model, question, answer, created_at), UNIQUE(state, model, question)
+ * judgment_usage    (id, state, results = JSON [judgment_answer.id…], provider, model, tokens, price)
  * ```
  */
 import type { Database, Statement } from "bun:sqlite";
@@ -31,48 +35,21 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import {
 	checkpointWal,
+	getDbBusyTimeoutMs,
 	getJudgmentCacheDbPath,
 	isBunTestRuntime,
+	isSqliteBusyError,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
 	stableStringifyJson,
 } from "@oh-my-pi/pi-utils";
 
-const SCHEMA = `
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS states (
-	id TEXT PRIMARY KEY,
-	state TEXT NOT NULL,
-	created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS oracle (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	state TEXT NOT NULL REFERENCES states(id),
-	model TEXT NOT NULL,
-	name TEXT NOT NULL,
-	type TEXT NOT NULL,
-	instruction TEXT NOT NULL,
-	criteria TEXT NOT NULL,
-	answer TEXT NOT NULL,
-	created_at INTEGER NOT NULL,
-	UNIQUE (state, model, name, type, instruction, criteria)
-);
-CREATE TABLE IF NOT EXISTS usage (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	state TEXT NOT NULL REFERENCES states(id),
-	results TEXT NOT NULL,
-	provider TEXT NOT NULL,
-	model TEXT NOT NULL,
-	input_tokens INTEGER NOT NULL,
-	output_tokens INTEGER NOT NULL,
-	price REAL NOT NULL,
-	created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_usage_state ON usage(state);
-`;
+import { pingJudgmentDaemon } from "../daemon/modules/judgment";
+import { initializeJudgmentCache } from "./cache-schema";
+
+const NO_LOCK_WAIT = "PRAGMA busy_timeout = 0";
+let maintenancePinged = false;
 
 /** Cached answers for one request, plus the state identity {@link JudgmentCache.record} reuses. */
 export interface CachedAnswers {
@@ -84,22 +61,41 @@ export interface CachedAnswers {
 	answers: Record<string, Answer>;
 }
 
-interface QuestionKey {
-	name: string;
-	type: string;
-	instruction: string;
-	criteria: string;
-}
+type QuestionKey = [name: string, type: string, instruction: string, criteria: string];
 
 function questionKey(name: string, question: Question): QuestionKey {
-	return {
+	// `null`, not SQL NULL: NULLs never collide under UNIQUE. A box question's local `image` isn't a key.
+	return [
 		name,
-		type: question.type,
-		instruction: question.instructions,
-		// `null`, not SQL NULL: NULLs never collide under UNIQUE, which would let duplicates in. A box
-		// question's `image` stays local (answers are cached as measured on the sent image), so it is no key.
-		criteria: stableStringifyJson(question.type === "box" ? null : (question.criteria ?? null)),
-	};
+		question.type,
+		question.instructions,
+		stableStringifyJson(question.type === "box" ? null : (question.criteria ?? null)),
+	];
+}
+
+/** Resolve dimension IDs inside the current transaction: maintenance can remove an unused question. */
+class InternedIds<Parts extends string[]> {
+	readonly #find: Statement<{ id: number }, string[]>;
+	readonly #insert: Statement<{ id: number }, string[]>;
+
+	constructor(db: Database, table: string, columns: string[]) {
+		this.#find = db.prepare<{ id: number }, string[]>(
+			`SELECT id FROM ${table} WHERE ${columns.map(c => `${c}=?`).join(" AND ")}`,
+		);
+		this.#insert = db.prepare<{ id: number }, string[]>(
+			`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")}) RETURNING id`,
+		);
+	}
+
+	/** The id of `parts`, or undefined when no row holds them yet. */
+	find(...parts: Parts): number | undefined {
+		return this.#find.get(...parts)?.id;
+	}
+
+	/** The id of `parts`, inserting their row when none holds them. */
+	intern(...parts: Parts): number {
+		return (this.#find.get(...parts) ?? this.#insert.get(...parts)!).id;
+	}
 }
 
 function cacheStateIdentity(request: JudgmentRequest): string {
@@ -120,14 +116,14 @@ function cacheStateIdentity(request: JudgmentRequest): string {
 	return `multimodal-judgment-cache-v1:${stableStringifyJson({ state, images })}`;
 }
 
-/** `request`'s state identity text and its `sha256`, the `states.id` its answers are cached under. */
+/** `request`'s state identity text and its `sha256`, the `judgment_state.hash` its answers are cached under. */
 function stateKey(request: JudgmentRequest): Pick<CachedAnswers, "state" | "stateId"> {
 	const state = cacheStateIdentity(request);
 	return { state, stateId: new Bun.CryptoHasher("sha256").update(state).digest("hex") };
 }
 
 /**
- * The `states.id` `request`'s answers are cached under: the reference a journaled judgment keeps
+ * The `judgment_state.hash` `request`'s answers are cached under: the reference a journaled judgment keeps
  * instead of the state text.
  * @throws {AIError.ValidationError} when an image is not valid embedded image content.
  */
@@ -166,27 +162,57 @@ export function sharedJudgmentCache(): JudgmentCache | undefined {
 /** SQLite store of native judgment answers and the billed requests that produced them. */
 export class JudgmentCache {
 	readonly #db: Database;
-	readonly #answer: Statement<{ answer: string }, [string, string, string, string, string, string]>;
-	readonly #insertState: Statement<unknown, [string, string, number]>;
-	readonly #upsertOracle: Statement<{ id: number }, [string, string, string, string, string, string, string, number]>;
-	readonly #insertUsage: Statement<unknown, [string, string, string, string, number, number, number, number]>;
+	readonly #writeBusyTimeout = `PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`;
+	readonly #models: InternedIds<[string]>;
+	readonly #questions: InternedIds<QuestionKey>;
+	readonly #state: Statement<{ id: number }, [string]>;
+	readonly #readAnswers: (
+		stateId: string,
+		model: string,
+		questions: Questions,
+		answers: Record<string, Answer>,
+	) => void;
+	readonly #insertState: Statement<{ id: number }, [string, Uint8Array, number]>;
+	readonly #upsertAnswer: Statement<{ id: number }, [number, number, number, string, number]>;
+	readonly #insertUsage: Statement<unknown, [number, string, string, string, number, number, number, number]>;
 
 	private constructor(db: Database) {
 		this.#db = db;
-		db.run(SCHEMA);
-		this.#answer = db.prepare(
-			"SELECT answer FROM oracle WHERE state = ? AND model = ? AND name = ? AND type = ? AND instruction = ? AND criteria = ?",
+		initializeJudgmentCache(db);
+		this.#models = new InternedIds(db, "judgment_model", ["name"]);
+		this.#questions = new InternedIds(db, "judgment_question", ["name", "type", "instruction", "criteria"]);
+		this.#state = db.prepare("SELECT id FROM judgment_state WHERE hash=unhex(?)");
+		const answer = db.prepare<
+			{ answer: string },
+			[number, number, ...QuestionKey]
+		>(`SELECT answer FROM judgment_answer
+ WHERE state=? AND model=? AND question=(SELECT id FROM judgment_question WHERE (name,type,instruction,criteria)=(?,?,?,?))`);
+		// A maintenance batch can prune a state or question (and its rowid can be reused).
+		// Resolve every ID and its answers in the same read snapshot.
+		this.#readAnswers = db.transaction(
+			(stateId: string, model: string, questions: Questions, answers: Record<string, Answer>) => {
+				const state = this.#state.get(stateId);
+				const modelId = state && this.#models.find(model);
+				if (!state || modelId == null) return;
+				for (const name in questions) {
+					const row = answer.get(state.id, modelId, ...questionKey(name, questions[name]));
+					if (row) answers[name] = JSON.parse(row.answer);
+				}
+			},
 		);
-		this.#insertState = db.prepare("INSERT OR IGNORE INTO states (id, state, created_at) VALUES (?, ?, ?)");
-		this.#upsertOracle = db.prepare(`
-INSERT INTO oracle (state, model, name, type, instruction, criteria, answer, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (state, model, name, type, instruction, criteria)
-DO UPDATE SET answer = excluded.answer, created_at = excluded.created_at
+		this.#insertState = db.prepare(
+			"INSERT INTO judgment_state (hash,content,created_at) VALUES (unhex(?),?,?) RETURNING id",
+		);
+		this.#upsertAnswer = db.prepare(`
+INSERT INTO judgment_answer (state, model, question, answer, created_at) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (state, model, question) DO UPDATE SET answer=excluded.answer, created_at=excluded.created_at
 RETURNING id`);
 		this.#insertUsage = db.prepare(`
-INSERT INTO usage (state, results, provider, model, input_tokens, output_tokens, price, created_at)
+INSERT INTO judgment_usage (state, results, provider, model, input_tokens, output_tokens, price, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+		// SQLite's busy handler sleeps on the calling thread. An optional cache hit isn't worth
+		// freezing the UI; retain the normal contention timeout only while recording billed answers.
+		db.run(NO_LOCK_WAIT);
 	}
 
 	/**
@@ -195,7 +221,20 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 */
 	static open(dbPath: string = getJudgmentCacheDbPath()): JudgmentCache {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-		return openSqliteDatabaseSync(dbPath, db => new JudgmentCache(db), { recoverCorruption: true });
+		return openSqliteDatabaseSync(
+			dbPath,
+			db => {
+				const cache = new JudgmentCache(db);
+				if (!maintenancePinged && !isBunTestRuntime()) {
+					maintenancePinged = true;
+					pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
+						logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
+					);
+				}
+				return cache;
+			},
+			{ recoverCorruption: true },
+		);
 	}
 
 	/**
@@ -207,56 +246,57 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 		const { state, stateId } = stateKey(request);
 		const answers: Record<string, Answer> = idMap();
 		try {
-			for (const name in request.questions) {
-				const key = questionKey(name, request.questions[name]);
-				const row = this.#answer.get(stateId, model, key.name, key.type, key.instruction, key.criteria);
-				if (row) answers[name] = JSON.parse(row.answer);
-			}
+			this.#readAnswers(stateId, model, request.questions, answers);
 		} catch (error) {
-			logger.warn("judgment cache lookup failed", { error: String(error) });
+			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
+			else logger.warn("judgment cache lookup failed", { error: String(error) });
 			return { stateId, state, answers: idMap() };
 		}
 		return { stateId, state, answers };
 	}
 
 	/**
-	 * Record one billed request: its state, one oracle row per question it
+	 * Record one billed request: its state, one answer row per question it
 	 * answered, and a usage row linking them to the price paid. Best-effort:
 	 * failures are logged and never surface to the judgment.
 	 */
 	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
 		const now = unixSeconds();
 		try {
-			this.#db.transaction(() => {
-				this.#insertState.run(cached.stateId, cached.state, now);
-				const results: number[] = [];
-				for (const name in questions) {
-					const key = questionKey(name, questions[name]);
-					const row = this.#upsertOracle.get(
-						cached.stateId,
-						model,
-						key.name,
-						key.type,
-						key.instruction,
-						key.criteria,
-						JSON.stringify(result.answers[name]),
+			this.#db.run(this.#writeBusyTimeout);
+			this.#db
+				.transaction(() => {
+					const state =
+						this.#state.get(cached.stateId) ??
+						this.#insertState.get(cached.stateId, Bun.zstdCompressSync(cached.state, { level: 3 }), now)!;
+					const modelId = this.#models.intern(model);
+					const results: number[] = [];
+					for (const name in questions) {
+						const row = this.#upsertAnswer.get(
+							state.id,
+							modelId,
+							this.#questions.intern(...questionKey(name, questions[name])),
+							JSON.stringify(result.answers[name]),
+							now,
+						);
+						if (row) results.push(row.id);
+					}
+					this.#insertUsage.run(
+						state.id,
+						JSON.stringify(results),
+						result.provider,
+						result.model,
+						result.usage.input,
+						result.usage.output,
+						result.usage.cost.total,
 						now,
 					);
-					if (row) results.push(row.id);
-				}
-				this.#insertUsage.run(
-					cached.stateId,
-					JSON.stringify(results),
-					result.provider,
-					result.model,
-					result.usage.input,
-					result.usage.output,
-					result.usage.cost.total,
-					now,
-				);
-			})();
+				})
+				.immediate();
 		} catch (error) {
 			logger.warn("judgment cache write failed", { error: String(error) });
+		} finally {
+			this.#db.run(NO_LOCK_WAIT);
 		}
 	}
 

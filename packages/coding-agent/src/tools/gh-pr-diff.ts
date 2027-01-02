@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { patchSectionStarts } from "../utils/git-diff-paths";
 import { github } from "../utils/github";
 import { appendRepoFlag, ghApiHostArgs, parseRepoRef } from "./gh-common";
 import type { ViewLookupResult } from "./gh-view";
@@ -51,34 +52,15 @@ export interface PrDiffLookupOptions {
 	cacheAuthKey?: string | null;
 }
 /**
- * Split `gh pr diff` output on `^diff --git ` boundaries and parse per-file
+ * Split `gh pr diff` output on its `diff --git ` headers and parse per-file
  * metadata. The unified diff is preserved verbatim so callers can slice it by
  * byte offsets without re-running gh.
  */
 export function parsePrUnifiedDiff(text: string): PrDiffPayload {
-	const files: PrDiffFile[] = [];
-	if (text.length === 0) {
-		return { unified: text, files };
-	}
-
-	// Walk match positions manually so we capture each section's byte range.
-	const sectionStarts: number[] = [];
-	const re = /^diff --git /gm;
-	let m: RegExpExecArray | null = re.exec(text);
-	while (m !== null) {
-		sectionStarts.push(m.index);
-		// Avoid zero-length match infinite loop (regex has fixed prefix, but
-		// be explicit).
-		if (re.lastIndex === m.index) re.lastIndex += 1;
-		m = re.exec(text);
-	}
-
-	for (let i = 0; i < sectionStarts.length; i += 1) {
-		const startOffset = sectionStarts[i] ?? 0;
-		const endOffset = sectionStarts[i + 1] ?? text.length;
-		const section = text.slice(startOffset, endOffset);
-		files.push(parsePrDiffSection(section, startOffset, endOffset));
-	}
+	const files = patchSectionStarts(text).map((start, index, starts) => {
+		const end = starts[index + 1] ?? text.length;
+		return parsePrDiffSection(text.slice(start, end), start, end);
+	});
 	return { unified: text, files };
 }
 
@@ -434,7 +416,7 @@ export async function fetchPrDiffFresh(
 	appendRepoFlag(args, repo, String(number));
 	let text: string;
 	try {
-		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false });
+		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false, readOnly: true });
 	} catch (err) {
 		if (!isPrDiffTooLargeError(err)) throw err;
 		logger.debug("gh pr diff exceeded GitHub's aggregate line limit; falling back to per-file API", {

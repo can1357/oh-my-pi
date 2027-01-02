@@ -7,7 +7,18 @@ const custom = (name: string, description: string, path?: string, source = "proj
 	command: { name, description },
 });
 
-async function build(session: Record<string, unknown>, fileCommands: FileCommand[] = []) {
+async function build(
+	session: Record<string, unknown>,
+	fileCommands: FileCommand[] = [],
+	hostFeatures = {
+		setPlanMode: true,
+		reviewPlan: true,
+		runLoopCommand: true,
+		runGoalCommand: true,
+		startGuidedGoal: true,
+		runTanCommand: true,
+	},
+) {
 	const loaded: FileCommand[][] = [];
 	const commands = await buildAvailableSlashCommands(
 		{
@@ -15,8 +26,10 @@ async function build(session: Record<string, unknown>, fileCommands: FileCommand
 			skills: [],
 			sessionManager: { getCwd: () => process.cwd() },
 			setSlashCommands: (commands: FileCommand[]) => loaded.push(commands),
+			isSpotlightCompactionAvailable: () => false,
 			...session,
 		} as never,
+		hostFeatures,
 		async () => fileCommands,
 	);
 	return { byName: Object.fromEntries(commands.map(command => [command.name, command])), loaded };
@@ -52,7 +65,7 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.usage.subcommands).toContainEqual({
 			name: "reset",
 			description: "Spend a saved provider rate-limit reset",
-			usage: "[provider/credential-id|provider/active]",
+			usage: "[provider/credential-id|provider/active][:credit-id]",
 		});
 		expect(byName["reset-usage"]).toBeUndefined();
 		expect(byName["extended-context"].description).toBe("Toggle extended context");
@@ -86,6 +99,16 @@ describe("buildAvailableSlashCommands", () => {
 		});
 	});
 
+	test("advertises /compact spotlight only where Spotlight may serve the session", async () => {
+		const off = (await build({ isSpotlightCompactionAvailable: () => false })).byName.compact;
+		expect(off.input?.hint).not.toContain("spotlight");
+		expect(off.input?.hint).toContain("shake");
+		expect(off.subcommands?.map(mode => mode.name)).not.toContain("spotlight");
+		const on = (await build({ isSpotlightCompactionAvailable: () => true })).byName.compact;
+		expect(on.input?.hint).toContain("spotlight");
+		expect(on.subcommands?.map(mode => mode.name)).toContain("spotlight");
+	});
+
 	test("does not advertise custom or file commands shadowed by a builtin alias", async () => {
 		// ACP resolves builtin aliases before custom/file commands run, so advertising them would mislead.
 		const { byName } = await build({ customCommands: [custom("plugin", "My plugin helper")] }, [
@@ -95,5 +118,30 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.models).toBeUndefined();
 		expect(byName.plugins.source).toBe("builtin");
 		expect(byName.plugins.aliases).toEqual(["plugin"]);
+	});
+
+	test("lists a builtin only where the host runs its feature, and leaves its name to other commands elsewhere", async () => {
+		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
+		const extensionRunner = {
+			getRegisteredCommands: (reserved: ReadonlySet<string>) =>
+				[{ name: "tan" }, { name: "tan:notes" }, { name: "plan" }].filter(command => !reserved.has(command.name)),
+		};
+		const full = await build({ extensionRunner }, loopFile);
+		expect(full.byName.loop.source).toBe("builtin");
+		expect(full.byName.tan.source).toBe("builtin");
+		expect(full.byName["tan:notes"]).toBeUndefined();
+
+		const { byName } = await build({ extensionRunner }, loopFile, {
+			setPlanMode: true,
+			reviewPlan: true,
+			runLoopCommand: false,
+			runGoalCommand: true,
+			startGuidedGoal: true,
+			runTanCommand: false,
+		});
+		expect(byName.loop.source).toBe("file");
+		expect(byName.tan.source).toBe("extension");
+		expect(byName["tan:notes"].source).toBe("extension");
+		expect(byName.plan.source).toBe("builtin");
 	});
 });

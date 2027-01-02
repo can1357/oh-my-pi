@@ -12,7 +12,7 @@ import { parseMentionQuery } from "./parse";
 import { ChatMentionSource } from "./sources/chat";
 import { FilesMentionSource } from "./sources/files";
 import { GitMentionSource } from "./sources/git";
-import { McpMentionSource } from "./sources/mcp";
+import { IntegrationsMentionSource } from "./sources/integrations";
 import { ModelsMentionSource, type ModelsMentionHost } from "./sources/models";
 import { SecretsMentionSource, type SecretsMentionHost } from "./sources/secrets";
 import { SshMentionSource } from "./sources/ssh";
@@ -30,6 +30,16 @@ import {
 } from "./types";
 
 const COALESCE_MS = 16;
+
+/** The text accepting `item` inserts, with its thinking level replaced by `effortOverride`. */
+export function mentionInsertText(item: MentionItem, effortOverride?: Effort | "auto"): string {
+	if (!item.modelEffort || effortOverride === undefined) return item.insertText;
+	const { selector, speed } = item.modelEffort;
+	const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
+	const tagged = withMentionModifiers(selector, { effort, speed });
+	// A slash command's model argument (`/model opus`) takes the bare selector, a mention its `^` token.
+	return item.insertText.startsWith("^") ? modelMentionToken(tagged) : tagged;
+}
 
 export interface UnifiedMentionSnapshot {
 	readonly items: readonly MentionItem[];
@@ -102,7 +112,7 @@ export class UnifiedMentionEngine {
 		sources.push(
 			chatSource,
 			gitSource,
-			new McpMentionSource(),
+			new IntegrationsMentionSource(),
 			new SshMentionSource({ getCwd: options.getBasePath }),
 		);
 		if (options.secrets) {
@@ -299,14 +309,7 @@ export class UnifiedMentionEngine {
 		const livePrefix = liveQuery?.prefix ?? prefix;
 		const prefixStart = Math.max(0, cursorCol - livePrefix.length);
 
-		let insertText = item.insertText;
-		if (item.modelEffort && effortOverride !== undefined) {
-			const { selector, speed } = item.modelEffort;
-			const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
-			const tagged = withMentionModifiers(selector, { effort, speed });
-			// A slash command's model argument (`/model opus`) takes the bare selector, a mention its `^` token.
-			insertText = insertText.startsWith("^") ? modelMentionToken(tagged) : tagged;
-		}
+		const insertText = mentionInsertText(item, effortOverride);
 		const suffix = item.appendSpace === false || item.isDirectory || item.isNamespaceShortcut ? "" : " ";
 		const replacement = `${insertText}${suffix}`;
 		const newLines = [...lines];

@@ -1,18 +1,32 @@
 import { describe, expect, it, vi } from "bun:test";
-import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import {
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleThresholdTokens,
+	cfgCompactionSpotlightTargetTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
-import { nativeShell } from "../helpers/native-shell";
-import { useModeHarness } from "../helpers/tcodingagen19";
+import { appendTrimmableTurn, assistantMessage, stubTool, toolCallResponse } from "../helpers/agent-session-8";
 import { createModeTerminal } from "../helpers/mode-terminal";
+import { nativeShell } from "../helpers/native-shell";
+import { toolEnd } from "../helpers/tcodingagen17";
+import { createModeHarness, useModeHarness } from "../helpers/tcodingagen19";
 
 const USAGE = {
 	input: 0,
@@ -49,6 +63,89 @@ const reminder: TranscriptEvent = {
 	attempt: 1,
 	maxAttempts: 3,
 };
+
+it("only plans a cold-resume preview after the run settles", async () => {
+	const usage = { ...USAGE, input: 12_000, totalTokens: 12_000 };
+	const mock = createMockModel({
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
+		responses: [
+			{ ...toolCallResponse("pause", {}, "pause-1"), usage },
+			{ ...toolCallResponse("pause", {}, "pause-2"), usage },
+			{ content: ["done"], usage },
+		],
+	});
+	const live = await createModeHarness({
+		agent: { streamFn: mock.stream },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		session: () => ({
+			autoTitle: false,
+			cacheWarmer: new CacheWarmer({
+				stream: mock.stream,
+				getMode: () => "off",
+				getPromptTokens: () => 0,
+			}),
+		}),
+	});
+	try {
+		const { mode, session } = live;
+		const timestamp = Date.now() - 86_400_000;
+		appendTrimmableTurn(session.sessionManager, timestamp);
+		session.sessionManager.appendMessage(
+			assistantMessage("Previous cache hit", {
+				timestamp,
+				usage: { ...USAGE, cacheRead: 4_000, totalTokens: 4_000 },
+			}),
+		);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 8_000);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+
+		const steps = Array.from({ length: 2 }, () => ({
+			started: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		}));
+		let next = 0;
+		session.agent.setTools([
+			stubTool("pause", async () => {
+				const step = steps[next++]!;
+				step.started.resolve();
+				await step.release.promise;
+				return { content: [{ type: "text", text: "released" }], details: {} };
+			}),
+		]);
+		mode.eventController.subscribeToAgent();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+		const mark = expect.objectContaining({ act: "compaction.cancel" });
+		const marks = () => ui.node("meter", "context").p.marks ?? [];
+		expect(session.getPromptCacheStatus()?.reason?.kind).toBe("expired");
+		expect(marks()).not.toContainEqual(mark);
+
+		const planner = vi.spyOn(compaction, "planProgressiveShake");
+		const run = session.prompt("continue the old task");
+		try {
+			const previews = [];
+			for (const step of steps) {
+				await withTimeout(step.started.promise, 2_000, "tool did not start");
+				mode.syncComposerState();
+				previews.push(marks());
+				step.release.resolve();
+			}
+			expect(planner).not.toHaveBeenCalled();
+			for (const marks of previews) expect(marks).not.toContainEqual(mark);
+		} finally {
+			for (const step of steps) step.release.resolve();
+			await run;
+		}
+		await session.waitForIdle();
+		expect(marks()).toContainEqual(mark);
+	} finally {
+		await live.dispose();
+	}
+});
 
 describe("turn states", () => {
 	const harness = useModeHarness({
@@ -96,8 +193,11 @@ describe("turn states", () => {
 		}
 	});
 
-	it("keeps filling a returned background card with its job’s frames", async () => {
+	it("patches a returned background card in place and settles it with its last job frame", async () => {
 		const { mode } = harness;
+		await using ui = await nativeShell(mode.shell);
+		// The harness already started the native shell. Don't renegotiate on the mode's plain terminal.
+		mode.isInitialized = true;
 		const card = mode.presentToolCall({
 			name: "bash",
 			args: { command: "sleep 30" },
@@ -107,13 +207,28 @@ describe("turn states", () => {
 		});
 		card.setArgsComplete("job1");
 		card.setExecutionStarted("job1");
-		card.updateResult({ content: [{ type: "text", text: "started" }] }, true, "job1");
-		card.parkAsBackground();
-		mode.shell.transcript.settle(card.block);
-		await using ui = await nativeShell(mode.shell);
-		expect(ui.node("tool").p.status).toBe("running");
-		card.updateResult({ content: [{ type: "text", text: "late output" }] }, false, "job1");
-		expect(ui.node("tool").p.status).toBe("done");
+		mode.pendingTools.set("job1", card);
+		const job = { jobId: "job1", type: "bash" };
+		await mode.eventController.handleEvent(
+			toolEnd("job1", "bash", "started", { details: { async: { ...job, state: "running" } } }),
+		);
+		const { id } = ui.node("tool");
+		const from = ui.tern.frames.length;
+		const progress = (text: string, state: "running" | "completed") =>
+			mode.eventController.handleEvent({
+				type: "tool_execution_update",
+				toolCallId: "job1",
+				toolName: "bash",
+				args: card.call?.args,
+				partialResult: { content: [{ type: "text", text }], details: { async: { ...job, state } } },
+			});
+		await progress("late output", "running");
+		expect(ui.get(id).p.status).toBe("running");
+		expect(JSON.stringify(ui.tree(id))).toContain("late output");
+		await progress("finished", "completed");
+		expect(ui.get(id).p.status).toBe("done");
+		expect(ui.tern.opsSince(from)).not.toContainEqual(["del", id]);
+		expect(ui.tern.doc(ui.sf).settled.has(id)).toBe(true);
 	});
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {
@@ -180,7 +295,8 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor.btw-ask");
 		const chip = ui.get(line.c[0]!);
 		expect(chip.p).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(ui.get(chip.c[0]!).p.spans).toEqual([{ s: "btwMode", t: "btw" }]);
+		expect(ui.get(chip.c[0]!).k).toBe("icon");
+		expect(ui.get(chip.c[0]!).p).toMatchObject({ name: "question" });
 		// The chip stands in for the sigil; the question stays prose.
 		expect(editor.p.decor).toEqual([{ from: 0, to: 2, s: "hide" }]);
 		expect(editor.p.lang).toBeUndefined();
@@ -188,5 +304,83 @@ describe("turn states", () => {
 		mode.updateEditorBorderColor();
 		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
+	});
+
+	it("reports manual snapcompaction once, in the token divider", async () => {
+		const { mode, session } = harness;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Earlier work", timestamp: 1 });
+		manager.appendMessage(message);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "Continue", timestamp: 11 });
+		vi.spyOn(session, "compact").mockImplementation(async () => {
+			const summary = "Earlier work summarized";
+			const tokensBefore = 692_000;
+			manager.appendCompaction(summary, undefined, firstKeptEntryId, tokensBefore, {
+				method: "snapcompact",
+				tokensAfter: 98_000,
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return { summary, firstKeptEntryId, tokensBefore, details: { method: "snapcompact" } };
+		});
+		await using ui = await nativeShell(mode.shell);
+		expect(await mode.handleCompactCommand()).toBe("ok");
+		const rows = ui.surface().main.filter(node => JSON.stringify(ui.tree(node.id)).includes("Snapcompacted"));
+		expect(rows.map(node => node.p.role)).toEqual(["omp.compaction"]);
+	});
+
+	it("marks a cancellable compaction on the context meter on cold resume and model switch, cancelled by Backspace at offset 0 or a click", async () => {
+		const { mode, session } = harness;
+		appendTrimmableTurn(session.sessionManager, 1);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		mode.eventController.subscribeToAgent();
+		new InputController(mode).setupKeyHandlers();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+
+		const meter = () => ui.node("meter", "context");
+		const cancelling = expect.objectContaining({ act: "compaction.cancel" });
+		// Old resumed session (timestamp: 10) is already marked before any model switch; the draft's line holds no chip.
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "idle-timeout",
+			targetTokens: 1_000,
+		});
+		expect(meter().p.marks).toContainEqual({
+			at: expect.any(Number),
+			icon: "context.shrink",
+			tone: "accent",
+			title: "Shake to <1k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			act: "compaction.cancel",
+		});
+		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
+
+		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the mark.
+		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
+
+		// Switching models afterwards re-arms it as a model-switch compaction; a click on the mark cancels that.
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await Promise.resolve();
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "model-switch",
+			targetTokens: 1_000,
+		});
+		expect(meter().p.marks).toContainEqual(
+			expect.objectContaining({
+				title: "Shake to <1k tokens on send (model switch) · ⌫ at start or click to cancel",
+				act: "compaction.cancel",
+			}),
+		);
+		ui.send({ ev: "action", sf: ui.sf, id: meter().id, act: "compaction.cancel" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
 	});
 });

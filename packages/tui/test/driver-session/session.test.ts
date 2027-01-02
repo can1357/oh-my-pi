@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	activeTerminalDriver,
 	emergencyTerminalRestore,
@@ -66,8 +67,10 @@ describe("terminal identity and capabilities", () => {
 describe("ordered terminal handoff", () => {
 	const ack = '\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":3}\x1b\\';
 	const da1 = "\x1b[?62c";
+	// A real Tern answers the hello ahead of the batch's DA1; without the reply the pane is an inherited TERM_PROGRAM.
+	const helloReply = '\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\';
 	const startTern = (clock: FakeClock) =>
-		startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock });
+		startProcessDriver({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\", clock }, helloReply);
 
 	it("consumes pending Tern acks in raw mode behind the last probe, without dispatching them", async () => {
 		const clock = new FakeClock();
@@ -82,7 +85,7 @@ describe("ordered terminal handoff", () => {
 			const output = term.output.join("");
 			expect(output).toContain("\x1b[?2004l");
 			expect(output.endsWith("\x1b[c")).toBe(true);
-			await Promise.resolve(); // The sink flushed; the terminal has not answered yet.
+			await setImmediate(); // The sink flushed; the terminal has not answered yet.
 			term.feed(da1);
 			clock.advance(200);
 			term.feed(ack.slice(0, 13));
@@ -116,7 +119,7 @@ describe("ordered terminal handoff", () => {
 		term.driver.onInput(input);
 		const stopped = term.driver.stop();
 		try {
-			await Promise.resolve();
+			await setImmediate();
 			clock.advance(49);
 			term.feed(da1 + "x");
 			clock.advance(49);
@@ -141,7 +144,10 @@ describe("ordered terminal handoff", () => {
 		if (mode === "emergency") {
 			emergencyTerminalRestore();
 			expect(term.raw()).toBe(false);
-		} else clock.advance(1000);
+		} else {
+			await setImmediate();
+			clock.advance(1000);
+		}
 		await stopped;
 		expect(term.raw()).toBe(false);
 		expect(activeTerminalDriver()).toBeNull();

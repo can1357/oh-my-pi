@@ -6,7 +6,15 @@
  */
 import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage, Model, SimpleStreamOptions, Tool, ToolChoice, UserMessage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Model,
+	providerHasInFlightLimit,
+	type SimpleStreamOptions,
+	type Tool,
+	type ToolChoice,
+	type UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -59,8 +67,8 @@ export interface SideRequest {
 	 */
 	localBoundary?: boolean;
 	/**
-	 * Skip candidates on a provider `providers.maxInFlightRequests` caps: a request that only decorates the
-	 * transcript never takes a rationed slot the session's own next request could be waiting for.
+	 * Skip candidates on a provider `providers.maxInFlightRequests` or its plan caps: a request that only decorates
+	 * the transcript never takes a rationed slot the session's own next request could be waiting for.
 	 */
 	avoidCappedProviders?: boolean;
 }
@@ -110,8 +118,8 @@ export async function completeSideRequest(
 	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	for (const { model } of candidates) {
-		if (capped && (capped[model.provider] ?? 0) > 0) {
-			logger.debug("side request: skipping a provider capped by providers.maxInFlightRequests", {
+		if (capped && providerHasInFlightLimit(model.provider, capped)) {
+			logger.debug("side request: skipping a provider with an in-flight request limit", {
 				kind: request.oneshotKind,
 				provider: model.provider,
 				model: model.id,

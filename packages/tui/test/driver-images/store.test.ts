@@ -1,10 +1,19 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { type Accessor, computed, createRoot, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
-import { kittyDelete, kittyDeleteAll, kittyTransmit, kittyVirtualPlace } from "@oh-my-pi/pi-tui/driver/images/kitty";
+import {
+	kittyDelete,
+	kittyDeleteAll,
+	kittyTransmit,
+	kittyTransmitFile,
+	kittyVirtualPlace,
+} from "@oh-my-pi/pi-tui/driver/images/kitty";
 import {
 	type ImageRequest,
 	type ImageRows,
@@ -13,6 +22,7 @@ import {
 	type TerminalImagesOptions,
 } from "@oh-my-pi/pi-tui/driver/images/store";
 
+import { type BlobFiles, blobId, registerBlob, setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
 const capabilities = (overrides: Partial<TerminalCapabilities> = {}) =>
@@ -45,11 +55,24 @@ function rig(overrides: Partial<TerminalCapabilities> = {}, options: Partial<Ter
 	return { caps, placeholders, images };
 }
 
-/** One frame: paint every block, settle (repainting while the budget moves), then take the sequences. */
+/** The sequences of a write drawing `rows` on `screen`, uploads first. */
+function take(images: TerminalImages, screen: "main" | "alternate", rows: readonly string[]): string {
+	const { uploads, commands } = images.takeSequences(screen, rows);
+	return uploads + commands;
+}
+
+/** One frame: paint every block, settle (repainting while the budget moves), then take the sequences for its rows. */
 function frame(images: TerminalImages, blocks: readonly Painted[]): { rows: ImageRows[]; sequences: string } {
 	let rows = blocks.map(b => b.block());
 	for (let i = 0; i < 4 && images.settle(); i++) rows = blocks.map(b => b.block());
-	return { rows, sequences: images.takeSequences() };
+	return {
+		rows,
+		sequences: take(
+			images,
+			"main",
+			rows.flatMap(r => r.rows),
+		),
+	};
 }
 
 const ids = (sequences: string, action: string) =>
@@ -168,19 +191,41 @@ describe("TerminalImages: kitty", () => {
 		}
 	});
 
-	it("tracks transmits per screen: the alternate screen starts with an empty store", () => {
+	it("sends an image to a screen only with a write that draws it, once per screen", () => {
 		const { images } = rig();
 		const block = paint(images, image("a"), { maxColumns: 2, fallback: "[a]" });
-		const [id] = ids(frame(images, [block]).sequences, "t");
-		const transmit = kittyTransmit(PNG_1PX, id!);
+		const { rows, sequences } = frame(images, [block]);
+		const drawn = rows[0]!.rows;
+		const transmit = kittyTransmit(PNG_1PX, ids(sequences, "t")[0]!);
+		// A resize borrow showing only text sends nothing, though the image stays referenced.
+		expect(take(images, "alternate", ["text"])).toBe("");
 		// Drawn on the alternate screen: sent there once, the main screen keeps its copy.
-		expect(images.takeSequences("alternate")).toBe(transmit);
-		expect(images.takeSequences("alternate")).toBe("");
-		expect(images.takeSequences("main")).toBe("");
+		expect(take(images, "alternate", drawn)).toBe(transmit);
+		expect(take(images, "alternate", drawn)).toBe("");
+		expect(take(images, "main", drawn)).toBe("");
 		// Every switch to the alternate screen empties its store.
 		images.enteredAlternate();
-		expect(images.takeSequences("alternate")).toBe(transmit);
-		expect(images.takeSequences("main")).toBe("");
+		expect(take(images, "alternate", drawn)).toBe(transmit);
+		expect(take(images, "main", drawn)).toBe("");
+	});
+
+	it("places only the placeholder grids the rows show, for the images they name", () => {
+		const { images, placeholders } = rig();
+		placeholders.set(true);
+		const a = paint(images, image("a"), { maxColumns: 2, fallback: "[a]" });
+		const b = paint(images, image("b"), { maxColumns: 2, fallback: "[b]" });
+		const { rows, sequences } = frame(images, [a, b]);
+		const [, idB] = ids(sequences, "t");
+		const row = rows[1]!.rows[0]!;
+		// A compositor may restate the colors in the other SGR forms, inside a border.
+		const restyled = row
+			.replace(/\x1b\[38;2;(\d+);(\d+);(\d+)m/, "\x1b[1;38:2::$1:$2:$3m")
+			.replace(/\x1b\[58:2::(\d+):(\d+):(\d+)m/, "\x1b[58;2;$1;$2;$3m");
+		expect(restyled).not.toBe(row);
+		images.enteredAlternate();
+		const sent = take(images, "alternate", [`│ ${restyled} │`, "plain"]);
+		expect(ids(sent, "t")).toEqual([idB!]);
+		expect(ids(sent, "p")).toEqual([idB!]);
 	});
 
 	it("keeps kitty rows reserved and transmits nothing until the terminal is ready", () => {
@@ -201,8 +246,9 @@ describe("TerminalImages: kitty", () => {
 		const [id] = ids(frame(images, [block]).sequences, "t");
 		images[change]();
 		const prefix = change === "cleared" ? kittyDeleteAll() : "";
-		expect(frame(images, [block]).sequences).toBe(prefix + kittyDelete(id!) + kittyTransmit(PNG_1PX, id!));
-		expect(images.takeSequences("main")).toBe("");
+		const { rows, sequences } = frame(images, [block]);
+		expect(sequences).toBe(prefix + kittyDelete(id!) + kittyTransmit(PNG_1PX, id!));
+		expect(take(images, "main", rows[0]!.rows)).toBe("");
 		expect(images.purge()).toBe(kittyDelete(id!));
 		expect(images.purge()).toBe("");
 	});
@@ -404,4 +450,112 @@ it("fits against a 9x18 cell until the terminal reports one", () => {
 it("requires a reactive owner", () => {
 	const { images } = rig();
 	expect(() => images.rows(image("a"), { fallback: "x" })).toThrow(/reactive owner/);
+});
+
+describe("TerminalImages: kitty file transfer", () => {
+	interface Seam {
+		readonly files: BlobFiles;
+		readonly calls: { id: string; mime: string; bytes: Uint8Array }[];
+		readonly dir: string;
+	}
+
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	/** Blob files in a temp dir, named by id, recording every lookup. */
+	function seam(): Seam {
+		const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-tui-kitty-files-")));
+		dirs.push(dir);
+		const calls: Seam["calls"] = [];
+		return {
+			dir,
+			calls,
+			files: {
+				async file(id, bytes, mime) {
+					calls.push({ id, mime, bytes });
+					const file = path.join(dir, id);
+					await Bun.write(file, bytes);
+					return file;
+				},
+			},
+		};
+	}
+
+	const PNG_BYTES = Buffer.from(PNG_1PX, "base64");
+
+	/** Paint `source` frame after frame until it draws (conversion, file lookup); that frame's rows and sequences. */
+	async function drawn(images: TerminalImages, source: ImageSource) {
+		const block = paint(images, source, { maxColumns: 2, fallback: "[a]" });
+		let drawing = frame(images, [block]);
+		for (let i = 0; i < 4 && drawing.rows[0]!.state === "pending"; i++) {
+			await images.whenEncoded();
+			drawing = frame(images, [block]);
+		}
+		return { rows: drawing.rows[0]!, sequences: drawing.sequences };
+	}
+
+	it("keeps rows reserved until the file is known, then sends the path of the blob's file", async () => {
+		const { files, calls, dir } = seam();
+		const { images } = rig({}, { kittyFiles: signal(true), files });
+		const blob = registerBlob(PNG_BYTES, "image/png");
+		const block = paint(images, { ...image(blob), blob }, { maxColumns: 2, fallback: "[a]" });
+		expect(frame(images, [block]).rows[0]!.state).toBe("pending");
+		await images.whenEncoded();
+		const { rows, sequences } = frame(images, [block]);
+		expect(rows[0]!.state).toBe("image");
+		expect(calls.map(call => [call.id, call.mime])).toEqual([[blob, "image/png"]]);
+		expect(sequences).toBe(kittyTransmitFile(path.join(dir, blob), ids(sequences, "t")[0]!)!);
+	});
+
+	it("names an unregistered PNG by its content address", async () => {
+		const { files, calls } = seam();
+		const { images } = rig({}, { kittyFiles: signal(true), files });
+		await drawn(images, image("a"));
+		expect(calls.map(call => call.id)).toEqual([blobId(PNG_BYTES)]);
+	});
+
+	it("sends the data when the terminal does not read files, or no blob files exist", async () => {
+		const off = seam();
+		const disabled = rig({}, { kittyFiles: signal(false), files: off.files });
+		const first = await drawn(disabled.images, image("a"));
+		expect(first.rows.state).toBe("image");
+		expect(first.sequences).toBe(kittyTransmit(PNG_1PX, ids(first.sequences, "t")[0]!));
+		expect(off.calls).toEqual([]);
+
+		setBlobFiles(null);
+		const absent = rig({}, { kittyFiles: signal(true) });
+		const second = await drawn(absent.images, image("a"));
+		expect(second.sequences).toBe(kittyTransmit(PNG_1PX, ids(second.sequences, "t")[0]!));
+	});
+
+	it.each([
+		["is gone", (file: string) => fs.rmSync(file)],
+		["changed size", (file: string) => fs.writeFileSync(file, Buffer.concat([PNG_BYTES, Buffer.from([0])]))],
+	])("sends the data for an upload whose file %s", async (_name, change) => {
+		const { files, dir } = seam();
+		const { images } = rig({}, { kittyFiles: signal(true), files });
+		const { rows, sequences } = await drawn(images, image("a"));
+		const id = ids(sequences, "t")[0]!;
+		const file = path.join(dir, blobId(PNG_BYTES));
+		expect(sequences).toBe(kittyTransmitFile(file, id)!);
+		change(file);
+		images.enteredAlternate();
+		expect(take(images, "alternate", rows.rows)).toBe(kittyTransmit(PNG_1PX, id));
+	});
+
+	it("persists a converted image's PNG once and sends it by path on every upload", async () => {
+		const { files, calls, dir } = seam();
+		const { images } = rig({}, { kittyFiles: signal(true), files, convertPng: async () => PNG_1PX });
+		const jpeg = { ...image("j", "/9j/AA=="), mime: "image/jpeg" };
+		const { rows, sequences } = await drawn(images, jpeg);
+		const transmit = kittyTransmitFile(path.join(dir, blobId(PNG_BYTES)), ids(sequences, "t")[0]!)!;
+		expect(sequences).toBe(transmit);
+		images.enteredAlternate();
+		expect(take(images, "alternate", rows.rows)).toBe(transmit);
+		expect(calls.map(call => [call.id, call.mime, Buffer.from(call.bytes).equals(PNG_BYTES)])).toEqual([
+			[blobId(PNG_BYTES), "image/png", true],
+		]);
+	});
 });

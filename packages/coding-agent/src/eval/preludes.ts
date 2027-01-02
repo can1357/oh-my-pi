@@ -34,6 +34,8 @@ export interface EvalPreludeContext {
 	 * times out or loses its kernel keeps it. Absent when the call comes from no cell.
 	 */
 	print?: (text: string) => void;
+	/** Show a saved file on the cell's card without adding its bytes to the model's context. */
+	onMedia?: (path: string) => void;
 	/**
 	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
 	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
@@ -71,11 +73,8 @@ export interface EvalPreludeDefinition {
 	 * the global by name alone. MCP eval namespaces set a model-written hint here.
 	 */
 	summary?: string;
-	/**
-	 * Render `documentation` in the eval tool description instead of linking it
-	 * as an `help://eval/<name>` topic, so the first call needs no `read`.
-	 */
-	inlineDocumentation?: boolean;
+	/** Extra doc topics served as `help://eval/<name>.<key>`; may be a lazy getter. */
+	topics?: Readonly<Record<string, string>>;
 	/**
 	 * Short guide the session sends as a hidden message after the tool batch
 	 * holding this prelude's first call, so the model can start without reading
@@ -84,6 +83,8 @@ export interface EvalPreludeDefinition {
 	 * longer holds it. Sessions that cannot send it list the prelude as read-first.
 	 */
 	firstCallDocumentation?: string;
+	/** The first-call guide is always nonblank; listings need not render a live getter just to check that. */
+	hasFirstCallGuide?: true;
 	/** JavaScript source installed into an ordinary JavaScript eval realm. */
 	javascript: string;
 	/** Python source installed into a Python eval kernel. */
@@ -149,6 +150,13 @@ export function evalPreludeSummary(
 	return doc ? doc.split("\n", 1)[0] : undefined;
 }
 
+/** Whether a first call should trigger a guide, without rendering an unconditionally present guide. */
+export function hasEvalPreludeGuide(
+	definition: Pick<EvalPreludeDefinition, "firstCallDocumentation" | "hasFirstCallGuide">,
+): boolean {
+	return definition.hasFirstCallGuide === true || Boolean(definition.firstCallDocumentation?.trim());
+}
+
 /** Resolve a prelude from the session's live enabled set. Captured stale VM functions therefore fail closed. */
 export function findEnabledEvalPrelude(session: ToolSession, name: string): EvalPreludeDefinition | undefined {
 	const definition = session.getEvalPreludes?.().find(candidate => candidate.name === name);
@@ -170,7 +178,7 @@ export function noteEvalPreludesNamed(code: string, language: "py" | "js", sessi
 	if (!session.noteEvalPreludeCall) return;
 	const bare = code.replace(STRINGS_AND_COMMENTS[language], '""');
 	for (const definition of getEnabledEvalPreludes(session.getEvalPreludes?.() ?? [])) {
-		if (!definition.firstCallDocumentation?.trim()) continue;
+		if (!hasEvalPreludeGuide(definition)) continue;
 		const named =
 			new RegExp(`(?<![\\w$./-])(?:globalThis\\s*\\.\\s*)?${definition.name}(?![\\w$/-]|\\s*:)`).test(bare) ||
 			new RegExp(`\\{[^{}]*\\b${definition.name}\\s*[:,}=][^{}]*\\}\\s*=\\s*globalThis\\b`).test(bare);
@@ -209,9 +217,14 @@ async function approvePreludeInvocation(
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, {
-			reason: resolved.reason,
+	// The prompt, extensions and the journal get the redacted parameters; the prelude runs with the originals.
+	const secrets = context.context?.toolSecrets;
+	const input = secrets ? secrets.sanitizeArguments({ parameters }, definition.name).parameters : parameters;
+	const requestReason = resolved.reason && (secrets?.sanitizeText(resolved.reason) ?? resolved.reason);
+	const { answer, by, reason } = await untilAborted(context.signal, () =>
+		requestApproval(ui, subject, input, {
+			reason: requestReason,
+			sanitizeText: secrets?.sanitizeText,
 			signal: context.signal,
 			broker: broker
 				? {
@@ -222,8 +235,11 @@ async function approvePreludeInvocation(
 							toolCallId: context.toolCallId,
 							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 							toolName: definition.name,
-							...(resolved.reason ? { reason: resolved.reason } : {}),
+							...(requestReason ? { reason: requestReason } : {}),
 							approvalMode: mode,
+							source: resolved.source,
+							input,
+							masked: input !== parameters,
 							safetyChecks: false,
 						},
 						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
@@ -238,7 +254,9 @@ async function approvePreludeInvocation(
 		);
 	}
 	if (answer === "deny") {
-		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+		throw new Error(
+			`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}${reason ? `\nReason: ${reason}` : ""}`,
+		);
 	}
 }
 
@@ -272,6 +290,6 @@ export async function invokeEvalPrelude(
 	}
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
-	if (definition.firstCallDocumentation?.trim()) context.session.noteEvalPreludeCall?.(definition.name);
+	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
 	return definition.invoke(parameters, context);
 }

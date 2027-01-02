@@ -8,7 +8,7 @@
  * click. The terminal draws the deck from the model (`../../styles/forms/swipe-deck.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -346,7 +346,6 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 		<col
 			role="omp.ask.card"
 			gap="md"
-			reveal="start"
 			term={look}
 			onKey={key => {
 				restart();
@@ -358,10 +357,6 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<row key="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-				{() => <text role="omp.ask.card.progress" spans={[{ s: "muted", t: model.progress() }]} />}
-			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
 				{() => {
 					const media = props.media?.();

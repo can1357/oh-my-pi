@@ -108,6 +108,7 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 				throw new Error(message);
 			},
 			showWarning: () => {},
+			dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		await new TanCommandController(context).start("Check the deploy host");

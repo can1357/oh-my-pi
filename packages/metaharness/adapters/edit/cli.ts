@@ -126,7 +126,7 @@ Usage:
 Options:
   --model <id>               Provider/model ID, e.g. anthropic/claude-sonnet-4 (required)
   --provider <id>            Override provider (auto-detected from model prefix)
-  --thinking <level>         Thinking level: off, minimal, low, medium, high, xhigh, max
+  --thinking <level>         Thinking level: off, ${THINKING_EFFORTS.join(", ")}
   --runs <n>                 Runs per task (default: 1)
   --timeout <ms>             Timeout per run in ms (default: 120000)
   --connection-timeout <ms>  Timeout for first event before fast-retry (default: 30000)

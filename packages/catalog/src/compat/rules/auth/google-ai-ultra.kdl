@@ -9,7 +9,7 @@ auth "google-ai-ultra" {
 	name "Sign in with Google (AI Ultra)"
 	logo "google"
 	// Google's branding: the CTA above before sign-in, the plan name once linked.
-	connected-name "Google AI Ultra plan"
+	connected-name "Google AI Ultra"
 	// Google asks for an indicator while the plan serves the session.
 	active-notice "Using your Google AI Ultra plan"
 	// Partner terms: the sign-in instructions (the hook's) and a one-time notice after

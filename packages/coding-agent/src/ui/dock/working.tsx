@@ -6,7 +6,7 @@
  * - Natively (role `omp.working`): a `starburst` spinner (a countdown ring
  *   while a retry waits), the elapsed time, a `·`, the label shimmering, a
  *   spacer, an indeterminate bar while compacting, and the stop control
- *   (`kbd` + Stop/Cancel) whose click sends `interrupt`.
+ *   (Stop/Cancel, after its `kbd` when a key interrupts too) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
  *   spins) and the label shimmering; maintenance runs (compaction, a retry
@@ -43,6 +43,8 @@ export type WorkingVariant =
 			readonly delayMs: number;
 			/** Why the last attempt failed (one line), if known. */
 			readonly reason?: string;
+			/** Epoch ms the account's usage limit resets: the reason ends with a live `resets in …`. */
+			readonly resetAt?: number;
 	  }
 	| { readonly kind: "compaction" };
 
@@ -62,8 +64,10 @@ export interface WorkingSpec {
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
-	/** Key that interrupts (`escape`); undefined hides the stop control and the cancel hint. */
+	/** Key that interrupts (`escape`); undefined hides the key and the cancel hint, and the stop control unless {@link stoppable}. */
 	readonly interruptKey?: string;
+	/** Offer the stop control to the pointer even with no {@link interruptKey}. */
+	readonly stoppable?: boolean;
 	/** The session accent; an accessor follows a rename or an accent toggle mid-run. */
 	readonly accent?: Reactive<WorkingAccent | undefined>;
 	/** Default `classic`. */
@@ -94,12 +98,20 @@ function oneRow(text: string): string {
 	return end < 0 ? text : text.slice(0, end);
 }
 
-/** The intent the native row shows. */
-export function workingLabel(spec: WorkingSpec): string {
+/** A retry's reason at wall time `now`, its usage-limit reset counted down. */
+function retryReason(variant: Extract<WorkingVariant, { kind: "retry" }>, now: number): string | undefined {
+	if (variant.resetAt === undefined) return variant.reason;
+	const reset = `resets in ${formatDuration(Math.max(0, variant.resetAt - now))}`;
+	return variant.reason ? `${variant.reason}; ${reset}` : reset;
+}
+
+/** The intent the native row shows at wall time `now`. */
+export function workingLabel(spec: WorkingSpec, now: number): string {
 	const variant = spec.variant;
 	if (variant?.kind === "retry") {
 		const attempt = `Retrying · attempt ${variant.attempt} of ${variant.max}`;
-		return variant.reason ? `${attempt} · ${variant.reason}` : attempt;
+		const reason = retryReason(variant, now);
+		return reason ? `${attempt} · ${reason}` : attempt;
 	}
 	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 }
@@ -113,7 +125,8 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
 		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;
-		return `${variant.reason ? `${wait} · ${variant.reason}` : `${wait}…`}${cancel}`;
+		const reason = retryReason(variant, now);
+		return `${reason ? `${wait} · ${reason}` : `${wait}…`}${cancel}`;
 	}
 	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 	return variant?.kind === "compaction" ? `${label}${cancel}` : label;
@@ -135,7 +148,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	}
 	const label = computed(() => {
 		tick();
-		return workingLabel(spec);
+		return workingLabel(spec, untrack(now));
 	});
 	const age = Math.max(0, untrack(now) - spec.startedAt);
 	const countdown: Accessor<number> = computed(() => {
@@ -184,16 +197,16 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			)}
 			<row key="fill" grow={1} />
 			{variant?.kind === "compaction" && <progress key="progress" value={null} />}
-			{spec.interruptKey !== undefined && (
+			{(spec.interruptKey !== undefined || spec.stoppable) && (
 				<row
 					key="stop"
 					role="omp.working.stop"
 					gap="xs"
 					align="center"
-					title={`${verb}  ${formatTooltipKey(spec.interruptKey)}`}
+					title={spec.interruptKey === undefined ? verb : `${verb}  ${formatTooltipKey(spec.interruptKey)}`}
 					actions={{ click: "interrupt" }}
 				>
-					<kbd keys={kbdKeys(spec.interruptKey)} />
+					{spec.interruptKey !== undefined && <kbd keys={kbdKeys(spec.interruptKey)} />}
 					<text text={verb} />
 				</row>
 			)}

@@ -11,13 +11,16 @@ import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
-import { formatProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCodexUsageReportLabel } from "../../../slash-commands/helpers/active-oauth-account";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
+	type UsageCreditsSummary,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
@@ -39,6 +42,8 @@ export type LimitStatus = UsageLimit["status"];
 /** One quota bucket of a provider: the mean across its accounts. */
 export interface QuotaRow {
 	readonly label: string;
+	/** Account-level pooled allowance, never averaged across credentials. */
+	readonly allowance?: UsageLimit;
 	/** Short window tag (`5h`, `7d`, `mo`), kept only when sibling rows share the label. */
 	readonly windowTag?: string;
 	/** Mean used fraction (0..1, above 1 = overage); undefined when no account reports one. */
@@ -72,7 +77,14 @@ export interface ProviderCard {
 	/** Nothing used anywhere: collapses into the "untouched" line. */
 	readonly idle: boolean;
 	readonly resetCredits?: ResetCredits;
+	/** Purchased credits per account, for accounts where they pay or a cap stops them. */
+	readonly credits?: readonly AccountCredits[];
 	readonly daybreakAccounts?: readonly string[];
+}
+
+export interface AccountCredits {
+	readonly account: string;
+	readonly summary: UsageCreditsSummary;
 }
 
 /** Quota rows a card shows before "+N more". */
@@ -142,7 +154,20 @@ export function bucketKey(label: string, limit: UsageLimit): string {
 function accountIdentity(report: UsageReport, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-	return pick(metadata?.email) ?? pick(metadata?.accountId) ?? `account ${index + 1}`;
+	return (
+		pick(metadata?.email) ?? pick(metadata?.accountId) ?? report.limits[0]?.scope.accountId ?? `account ${index + 1}`
+	);
+}
+
+/**
+ * Whose credits a row names, on the card and in Details alike: Codex workspaces
+ * sharing an email carry their workspace, as `/usage` labels them.
+ */
+export function creditAccountLabel(report: UsageReport, peers: readonly UsageReport[], index: number): string {
+	const identity = accountIdentity(report, index);
+	return report.provider === "openai-codex"
+		? formatCodexUsageReportLabel(report, peers, identity, undefined, false)
+		: identity;
 }
 
 function resetCreditsOf(reports: readonly UsageReport[], nowMs: number): ResetCredits | undefined {
@@ -188,9 +213,16 @@ export function buildProviderCards(
 	for (const [provider, providerReports] of byProvider) {
 		const missing = unavailable.filter(account => account.provider === provider).map(account => account.label);
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
-		for (const report of providerReports) {
+		for (const [index, report] of providerReports.entries()) {
 			for (const limit of report.limits) {
 				const label = formatLimitTitle(limit);
+				if (provider === "google-ai-ultra") {
+					buckets.set(String(index), {
+						label: `${label} · ${accountIdentity(report, index)}`,
+						limits: [limit],
+					});
+					continue;
+				}
 				const key = bucketKey(label, limit);
 				let bucket = buckets.get(key);
 				if (!bucket) buckets.set(key, (bucket = { label, limits: [] }));
@@ -210,6 +242,7 @@ export function buildProviderCards(
 				tag: fullest.window ? windowTag(fullest.window) : undefined,
 				fraction,
 				status: aggregateStatus(limits),
+				allowance: provider === "google-ai-ultra" ? fullest : undefined,
 				resetMs: resetsAt !== undefined && resetsAt > nowMs ? resetsAt - nowMs : undefined,
 				amount: fraction === undefined ? absoluteAmount(limits) : undefined,
 			};
@@ -226,23 +259,33 @@ export function buildProviderCards(
 		const daybreak = providerReports.flatMap((report, index) =>
 			report.metadata?.daybreak === true ? [accountIdentity(report, index)] : [],
 		);
+		const credits = providerReports.flatMap((report, index) => {
+			const summary = summarizeUsageCredits(report);
+			return summary?.tone ? [{ account: creditAccountLabel(report, providerReports, index), summary }] : [];
+		});
 		const card: ProviderCard = {
 			provider,
-			name: formatProviderName(provider),
+			name: providerDisplayName(provider),
 			accounts: providerReports.length + missing.length,
 			unavailableAccounts: missing,
 			windows,
 			unlimited: windows.length === 0 && missing.length === 0,
 			notes: [...new Set(providerReports.flatMap(report => report.notes ?? []))],
 			idle:
+				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
+				credits.length === 0 &&
 				daybreak.length === 0 &&
 				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
 			resetCredits,
+			...(credits.length > 0 ? { credits } : {}),
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
-		cards.push({ card, fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)) });
+		cards.push({
+			card,
+			fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)),
+		});
 	}
 	cards.sort((a, b) => (a.fullest !== b.fullest ? b.fullest - a.fullest : a.card.name.localeCompare(b.card.name)));
 	return cards.map(entry => entry.card);
@@ -354,7 +397,11 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	for (let back = MONTH_DAYS - 1; back >= 0; back--) {
 		const date = addDays(calendar.today, -back);
 		const point = byDay.get(localIso(date));
-		month.push({ date, cost: point?.cost ?? 0, requests: point?.requests ?? 0 });
+		month.push({
+			date,
+			cost: point?.cost ?? 0,
+			requests: point?.requests ?? 0,
+		});
 	}
 	let busiest: ActivityDay | undefined;
 	let activeDays = 0;
@@ -382,8 +429,13 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	};
 }
 
-const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-export const COMPACT_COUNT = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
+	maximumFractionDigits: 0,
+});
+export const COMPACT_COUNT = new Intl.NumberFormat("en-US", {
+	notation: "compact",
+	maximumFractionDigits: 1,
+});
 
 /** `$1,234 · 5.6K requests`. */
 export function activityTotals(calendar: Calendar): string {
@@ -475,7 +527,10 @@ export class UsageDashboardModel {
 	readonly loaded: Promise<void>;
 
 	constructor(readonly options: UsageDashboardOptions) {
-		this.data = { reports: options.reports, unavailableAccounts: options.unavailableAccounts };
+		this.data = {
+			reports: options.reports,
+			unavailableAccounts: options.unavailableAccounts,
+		};
 		this.#setData(this.data);
 		this.loaded = this.#load();
 	}
@@ -525,7 +580,10 @@ export class UsageDashboardModel {
 
 	detailLines(width: number): string[] {
 		if (this.#detail?.width !== width) {
-			this.#detail = { width, lines: this.options.renderDetail(width, this.data).split("\n") };
+			this.#detail = {
+				width,
+				lines: this.options.renderDetail(width, this.data).split("\n"),
+			};
 		}
 		return this.#detail.lines;
 	}
@@ -576,7 +634,13 @@ export class UsageDashboardModel {
 	key(id: string): boolean {
 		const key = listKeyId(id);
 		const rows = this.viewportRows;
-		const scroll: Record<string, number> = { up: -1, down: 1, pageUp: -rows, pageDown: rows, home: -Infinity };
+		const scroll: Record<string, number> = {
+			up: -1,
+			down: 1,
+			pageUp: -rows,
+			pageDown: rows,
+			home: -Infinity,
+		};
 		if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
 		else if (key === "end") this.scrollBy(Number.MAX_SAFE_INTEGER);
 		else if (key === "escape" || key === "q") this.back();

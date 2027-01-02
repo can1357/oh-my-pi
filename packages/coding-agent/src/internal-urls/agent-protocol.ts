@@ -152,6 +152,8 @@ interface ProgressSource {
 	status: string;
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
+	/** Another omp instance's agent, which `history://` cannot address. */
+	remote?: true;
 }
 
 /** How a progress view is framed. */
@@ -553,7 +555,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (target.segments.length > 0) throw new Error(`agent://${pid} is a main agent; it has no JSON output.`);
 			return this.#resolveProgress(
 				url,
-				{ id: String(pid), status: peer.status, session: null, sessionFile },
+				{ id: String(pid), status: peer.status, session: null, sessionFile, remote: true },
 				{ main: true },
 			);
 		}
@@ -576,6 +578,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 					status: agent?.status ?? "not registered",
 					session: null,
 					sessionFile: exists ? transcript : null,
+					remote: true,
 				};
 			},
 		});
@@ -623,9 +626,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
+		// `history://` reads this instance's agents only; a peer's id there names another agent or none.
+		const transcript = !target.remoteProgress;
 		let content = rawContent.trim()
 			? rawContent
-			: `${outputId} published an empty output. Transcript: history://${outputId}\n`;
+			: `${outputId} published an empty output.${transcript ? ` Transcript: history://${outputId}` : ""}\n`;
 		// A published file belongs to a finished run. If the agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
@@ -634,6 +639,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
 				age: formatDuration(Math.max(0, Date.now() - publishedAt)),
+				transcript,
 			})}${rawContent}`;
 			notes.push(`Superseded: ${outputId} is running a newer turn`);
 		}
@@ -732,6 +738,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			empty: sections.length === 0 && !lastText,
 			main,
 			publishedEmpty,
+			transcript: !ref.remote,
 		})}\n`;
 		return {
 			url: url.href,

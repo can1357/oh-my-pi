@@ -13,9 +13,12 @@ import {
 	type SnapshotEntry,
 	type SnapshotResponse,
 	startAuthBroker,
+	type UsageResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
+import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type {
 	UsageAmount,
@@ -202,6 +205,37 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		return { client, store, fetchUsage };
 	}
 
+	test("dispatches cold and pinned credentials while the broker quota request is pending", async () => {
+		const accounts = ["first", "second"].map(id =>
+			oauth({ accountId: id, email: `${id}@example.com`, access: id, expires: Date.now() + 3_600_000 }),
+		);
+		const { store, fetchUsage } = offlineStore({
+			initialSnapshot: snapshot(accounts.map((account, index) => entry(index + 1, account))),
+		});
+		const pending = Promise.withResolvers<UsageResponse>();
+		fetchUsage.mockReturnValue(pending.promise);
+		const storage = track(new AuthStorage(store));
+		await storage.credentials.reload();
+		try {
+			const selected = await storage.keys.get("anthropic", "session");
+			expect(selected === "first" || selected === "second").toBe(true);
+			expect(await storage.keys.get("anthropic", "session")).toBe(selected);
+			expect(fetchUsage).toHaveBeenCalledTimes(1);
+			pending.resolve({
+				generatedAt: Date.now(),
+				reports: accounts.map(account =>
+					report("anthropic", { accountId: account.accountId, email: account.email }, [
+						limit("anthropic:5h", account.access === selected ? 100 : 10, { scope: { shared: true } }),
+					]),
+				),
+			});
+			await store.fetchUsageReports(undefined, "anthropic");
+			expect(await storage.keys.get("anthropic", "session")).toBe(selected === "first" ? "second" : "first");
+		} finally {
+			pending.resolve({ generatedAt: Date.now(), reports: [] });
+		}
+	});
+
 	async function freshenServerCredential() {
 		const [row] = serverStore.listAuthCredentials("anthropic");
 		if (row?.credential.type !== "oauth") throw new Error("expected OAuth credential");
@@ -234,6 +268,58 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(overrideCalls).toBe(1);
 		// The local oauth refresh helper was used exactly once — by the broker server.
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	test.each([
+		{ status: 401, removed: false },
+		{ status: 403, removed: false },
+		{ status: 401, removed: true },
+	])("retries a sibling API key after $status (removed: $removed)", async ({ status, removed }) => {
+		await serverStorage.credentials.set("custom-host", [
+			{ type: "api_key", key: "key-a", source: "login" },
+			{ type: "api_key", key: "key-b", source: "login" },
+		]);
+		// Keep the client's original snapshot even if a peer removes the key during the request.
+		const { store, storage } = await brokerStorage({ streamSnapshots: false, backgroundIdleMs: 0 });
+		const refresh = vi.spyOn(store.client, "refreshCredential");
+		const block = vi.spyOn(store.client, "upsertCredentialBlock");
+		const resolver = storage.keys.resolver("custom-host", { sessionId: "session" });
+		const first = await storage.keys.getWithCredential("custom-host", "session");
+		if (first?.credentialId === undefined) throw new Error("expected stored API key");
+		const id = first.credentialId;
+		const attempts: string[] = [];
+		const result = await withAuth(resolver, async key => {
+			attempts.push(key);
+			if (key !== first.apiKey) return "ok";
+			if (removed) expect(await serverStorage.credentials.removeById("custom-host", id)).toBe(true);
+			throw new ProviderHttpError("authentication_error", status);
+		});
+
+		expect(result).toBe("ok");
+		expect(attempts).toEqual([first.apiKey, first.apiKey === "key-a" ? "key-b" : "key-a"]);
+		expect(refresh).not.toHaveBeenCalled();
+		const write = block.mock.results[0]!.value;
+		if (removed) {
+			await expect(write).rejects.toMatchObject({ status: 404 });
+		} else {
+			await write;
+			expect(serverStore.getCredentialBlock(id, "custom-host:api_key", "auth")).toBeGreaterThan(Date.now());
+		}
+	});
+
+	test("a rejected API key with no sibling surfaces the provider error without an OAuth refresh", async () => {
+		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "only", source: "login" });
+		const { store, storage } = await brokerStorage();
+		const refresh = vi.spyOn(store.client, "refreshCredential");
+		const [row] = store.listAuthCredentials("custom-host");
+		const refused = new ProviderHttpError("authentication_error", 401);
+		const attempt = vi.fn(async () => {
+			throw refused;
+		});
+		await expect(withAuth(storage.keys.resolver("custom-host"), attempt)).rejects.toBe(refused);
+		expect(attempt).toHaveBeenCalledTimes(1);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(store.getCredentialBlock(row!.id, "custom-host:api_key", "auth")).toBeGreaterThan(Date.now());
 	});
 
 	test("suspect credential refresh updates the client snapshot from the broker response", async () => {

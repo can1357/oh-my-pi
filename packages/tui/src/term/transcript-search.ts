@@ -1,8 +1,9 @@
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { InputEvent } from "../driver/contract";
 import type { TextEdit } from "../events";
 import { UiNode } from "../node";
 import { batch, createRoot, signal } from "../reactive";
-import { flattenLine, singleLine, stripControl } from "../text/sanitize";
+import { singleLine, stripControl } from "../text/sanitize";
 import { padTo, truncate } from "../text/width";
 import { widgetKeyMatches, widgetKeys } from "./keymap";
 import { type PaintEnvironment, paintNode } from "./paint";

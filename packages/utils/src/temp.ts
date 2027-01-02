@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isFsError } from "./fs-error";
 
 /**
  * Owned temporary directory, removed via `remove()` or `using`/`await using`.
@@ -119,15 +120,39 @@ export function removeSyncWithRetries(target: string): void {
 }
 
 function shouldRetryRemove(err: unknown, attempt: number): boolean {
-	return attempt < kRemoveRetries && process.platform === "win32" && isRetryableRemoveError(err);
-}
-
-function isRetryableRemoveError(err: unknown): boolean {
 	return (
-		typeof err === "object" &&
-		err !== null &&
-		"code" in err &&
-		typeof err.code === "string" &&
+		attempt < kRemoveRetries &&
+		process.platform === "win32" &&
+		isFsError(err) &&
 		kRetryableRemoveErrorCodes.has(err.code)
 	);
+}
+
+// A just-written directory can stay locked on Windows for a few seconds while an
+// antivirus scanner (such as Microsoft Defender) or the search indexer reads its
+// new files. Renaming the directory then fails with EPERM, EACCES, or EBUSY.
+// The delays back off to an 8.5 s total window; a fresh `git clone` of a small
+// repository was measured locked for about 2 s.
+const kRenameRetryDelaysMs = [100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000, 1000, 1000] as const;
+const kRetryableRenameErrorCodes = new Set(["EACCES", "EBUSY", "EPERM"]);
+
+/** Renames a path, retrying the transient lock failures of Windows with a bounded backoff. */
+export async function renameWithRetries(from: string, to: string): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await fsPromises.rename(from, to);
+			return;
+		} catch (err) {
+			const delay = kRenameRetryDelaysMs[attempt];
+			if (
+				delay === undefined ||
+				process.platform !== "win32" ||
+				!isFsError(err) ||
+				!kRetryableRenameErrorCodes.has(err.code)
+			) {
+				throw err;
+			}
+			await Bun.sleep(delay);
+		}
+	}
 }

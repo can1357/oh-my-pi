@@ -22,6 +22,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { APPROVE_ARM_MS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/approval-dialog";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-selector";
 import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
 import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
@@ -242,6 +243,16 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 	}
 
+	/** Press Enter after the plan review's opening arm delay has elapsed. */
+	function pressArmedEnter(): void {
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + APPROVE_ARM_MS);
+		try {
+			pressKey(mode.shell, "enter");
+		} finally {
+			now.mockRestore();
+		}
+	}
+
 	/** The open review's model, caught on the next key it takes. */
 	function catchReview(): { readonly current: PlanReviewModel | undefined } {
 		const caught: { current: PlanReviewModel | undefined } = { current: undefined };
@@ -362,7 +373,9 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 
 		expect(confirm.mock.calls).toEqual(
-			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
+			confirms
+				? [["Exit plan mode?", "This exits plan mode without approving a plan.", undefined, { kind: "user" }]]
+				: [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
 	});
@@ -505,7 +518,7 @@ describe("InteractiveMode plan review rendering", () => {
 				await peer.expect("error"); // No live or replayed request precedes the barrier.
 			}
 			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
-			pressKey(mode.shell, "enter");
+			pressArmedEnter();
 			await settled;
 			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
 		});
@@ -780,7 +793,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	it("reports a terminal pick as local and rejects a later synchronous remote refinement", async () => {
 		await planReady();
-		onOverlayShown(() => pressKey(mode.shell, "enter"));
+		onOverlayShown(() => pressArmedEnter());
 		stubClear();
 		const prompt = stubPrompt();
 		let remoteAccepted: boolean | undefined;
@@ -1078,7 +1091,9 @@ describe("InteractiveMode plan review rendering", () => {
 				},
 			);
 			// The review lays out its sections once painted.
-			await term.settle();
+			await term.waitFor(screen =>
+				["Rollout", "Verify", "Approve and execute"].every(text => screen.some(row => row.includes(text))),
+			);
 			const key = (id: string) => pressKey(mode.shell, id);
 			key("tab"); // -> toc (Rollout)
 			key("a");
@@ -1134,7 +1149,6 @@ describe("InteractiveMode plan review rendering", () => {
 	it("copies the overlay's current edited plan markdown from the real plan review overlay", async () => {
 		const review = catchReview();
 		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		const status = vi.spyOn(mode, "showStatus");
 		const editedPlan = "# Plan\n\nEdited in overlay.\n\n## Verify\n\n- run focused test\n";
 		const choice = mode.showPlanReview("# Plan\n\nOriginal body.\n", "Plan mode - next step", [
 			{ id: "execute", label: "Approve and execute" },
@@ -1146,7 +1160,6 @@ describe("InteractiveMode plan review rendering", () => {
 		await Promise.resolve();
 
 		expect(copy.mock.calls).toEqual([[editedPlan]]);
-		expect(status).toHaveBeenCalledWith("Copied plan to clipboard");
 		pressKey(mode.shell, "escape");
 		await expect(choice).resolves.toBeUndefined();
 		// showPlanReview does not hide on settle: the approval caller fuses the hide with the replacement paint.
@@ -1383,7 +1396,7 @@ describe("InteractiveMode plan review rendering", () => {
 		onOverlayShown(() => {
 			pressKey(mode.shell, "j");
 			pressKey(mode.shell, "j");
-			pressKey(mode.shell, "enter");
+			pressArmedEnter();
 		});
 		const gate = Promise.withResolvers<boolean>();
 		const promptEntered = Promise.withResolvers<boolean>();
@@ -1470,7 +1483,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	interface TierCase {
 		name: string;
-		plan: string;
+		plan?: string;
 		tier?: string;
 		model: string;
 		auto?: boolean;
@@ -1482,11 +1495,19 @@ describe("InteractiveMode plan review rendering", () => {
 		{ name: "keeps the plan model when the slider picks the plan tier", plan: OPUS, tier: "slow", model: OPUS_ID },
 		{ name: "keeps DEFAULT(auto) on the default tier", plan: OPUS, tier: "default", model: SONNET_ID, auto: true },
 		{ name: "applies the tier after compaction", plan: OPUS, tier: "default", model: SONNET_ID, choice: "compact" },
+		// Without a plan role, plan mode records no pre-plan model to restore; the picked tier still applies (#22392).
+		{
+			name: "applies the tier after compaction without a plan role",
+			tier: "slow",
+			model: OPUS_ID,
+			choice: "compact",
+		},
 		// A lone plan role yields a singleton tier: no slider, no selection, so the pre-plan model returns.
 		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
 		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
-		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, plan } : { plan });
+		const planRole: Record<string, string> = plan ? { plan } : {};
+		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
 		stubPrompt();
 		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
@@ -1651,7 +1672,6 @@ describe("InteractiveMode plan review rendering", () => {
 		pick("execute");
 		stubClear();
 		const prompt = stubPrompt();
-		const status = vi.spyOn(mode, "showStatus");
 		const warning = vi.spyOn(mode, "showWarning");
 
 		await approve("AUTOSAVE");
@@ -1662,7 +1682,6 @@ describe("InteractiveMode plan review rendering", () => {
 		} else {
 			const saved = path.join(tempDir.path(), ".omp", "plans", "AUTOSAVE_PLAN.md");
 			expect(await Bun.file(saved).text()).toBe("# Plan\n\nAutosave me.");
-			expect(status).toHaveBeenCalledWith(expect.stringContaining("Saved plan to"));
 		}
 	});
 

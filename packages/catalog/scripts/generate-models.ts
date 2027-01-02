@@ -92,8 +92,12 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
+	"neuralwatt",
 	"devin",
+	"fireworks-nexus",
 	"sambanova",
+	"subq",
+	"stencil",
 	"otari",
 	"modal",
 	"refuseless",
@@ -106,7 +110,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
  * return as a previous-snapshot zombie. `local` lists exactly the on-device
  * workers this build ships, so a replaced one (Kokoro → Phonon) drops out.
  */
-const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local"]);
+const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "coralbricks-subscription", "local"]);
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes
@@ -813,6 +817,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.inputConfig;
 	delete spec.accountAccess;
 	return buildModel(spec);
 }

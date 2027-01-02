@@ -96,6 +96,8 @@ export interface ArchiveMessage {
 /** An {@link ArchiveScope}, plus the subagent transcripts of its sessions when `subagents`. */
 export interface ActivityScope extends ArchiveScope {
 	subagents: boolean;
+	/** Whether the model reading this activity can receive reasoning quoted as tool output. */
+	includeThinking?: boolean;
 }
 
 /** What {@link readTranscript} reads of one transcript: the newest `limit` records of `kinds` (all when omitted). */
@@ -137,7 +139,7 @@ export async function archiveCalls(
 		result: call.result ?? null,
 		resultChars: call.resultChars ?? null,
 		isError: call.isError ?? null,
-		reasoning: call.reasoning ?? null,
+		reasoning: scope.includeThinking === false ? null : (call.reasoning ?? null),
 		model: call.model ?? null,
 		version: call.version ?? null,
 	}));
@@ -166,6 +168,8 @@ export async function archiveGrep(
 	scope: ActivityScope,
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveGrepHit[]>> {
+	if (!options.sources.length)
+		return { text: `No matches of ${JSON.stringify(pattern)} ${scopeLabel(scope)}.`, records: [] };
 	const transcripts = await transcriptsInScope(scope);
 	const found = await transcriptGrep({
 		...transcripts,
@@ -312,6 +316,7 @@ export async function readTranscript(
 		if (isEnoent(error)) throw new ToolError(`Not a readable session file: ${shortenPath(file)}`);
 		throw error;
 	}
+	if (options.kinds?.length === 0) return { file, records: [] };
 	const records = await transcriptMessages({
 		path: file,
 		// The native string enum's values are these names.

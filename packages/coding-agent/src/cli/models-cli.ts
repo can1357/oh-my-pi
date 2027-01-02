@@ -5,6 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -107,6 +108,7 @@ const MODEL_COLUMNS: readonly { header: string; right?: boolean }[] = [
 	{ header: "max-out", right: true },
 	{ header: "thinking" },
 	{ header: "images" },
+	{ header: "audio" },
 ];
 
 /** Box-drawing table of plain-text (ANSI-free) cells; bold header and dim borders are no-ops off a TTY. */
@@ -164,7 +166,8 @@ export function renderProviderModels(
 			: available.filter(
 					model =>
 						`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
-						model.name.toLowerCase().includes(needle),
+						model.name.toLowerCase().includes(needle) ||
+						providerDisplayName(model.provider).toLowerCase().includes(needle),
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
@@ -196,7 +199,7 @@ export function renderProviderModels(
 	for (const [provider, models] of Map.groupBy(sorted, model => model.provider)) {
 		if (!firstProvider) writeLine();
 		firstProvider = false;
-		writeLine(`${chalk.bold.cyan(provider)} ${chalk.dim(`(${models.length})`)}`);
+		writeLine(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`(${models.length})`)}`);
 		const rows = models.map(model => [
 			model.id,
 			formatLimit(model.contextWindow),
@@ -205,6 +208,7 @@ export function renderProviderModels(
 			// Wire truth, not the declared `input`: the transport drops image parts for
 			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
 			sendsImageInputOnWire(model) ? "yes" : "no",
+			model.input.includes("audio") ? "yes" : "no",
 		]);
 		for (const line of boxTable(rows)) writeLine(line);
 	}

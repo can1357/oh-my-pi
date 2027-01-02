@@ -22,7 +22,7 @@ import {
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
+import { getEditStore, recordUnseenSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -33,9 +33,10 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
-import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { materializeSearchUrl, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
+import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import { findHintVisible } from "./jfind";
 import {
@@ -43,31 +44,25 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
-	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
-	probeLiteralPathExistsSync,
 	relativeSearchResultPath,
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
-	resolveToCwd,
 	searchPathTier,
+	searchResultName,
 	splitPathAndSelPreferringLiteral,
-	splitPathAndSelPreferringLiteralSync,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
-import {
-	APPROVAL_ROOT_DELIMITERS,
-	approvalRootCandidates,
-	searchApprovalCacheTargets,
-	searchApprovalDetails,
-} from "./search-approval-targets";
+import { searchApprovalDetails } from "./search-approval-targets";
+import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
-import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
-import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -370,15 +365,6 @@ async function resolveArchiveSearchPaths(
 	return { resolvedPaths, displayMap, displaySet, unreadable, cleanup };
 }
 
-function isImmutableSourcePath(filePath: string, immutableSourcePaths: ReadonlySet<string>): boolean {
-	for (const immutablePath of immutableSourcePaths) {
-		if (filePath === immutablePath || filePath.startsWith(`${immutablePath}${path.sep}`)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 /** Grouped-output header naming an internal URL (`## local://notes/a.md (2 matches)`). */
 const URL_HEADER_RE = /^#+\s+([a-z][a-z0-9+.-]*:\/\/.*)$/i;
 const HEADER_SUFFIX_RE = /\s+\([^)]*\)\s*$/;
@@ -416,7 +402,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return store.recordSnapshotFile(filePath);
+			return recordUnseenSnapshot(store, filePath);
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -429,7 +415,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		) {
 			return prior.tag;
 		}
-		const tag = store.recordSnapshotFile(filePath);
+		const tag = recordUnseenSnapshot(store, filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
 		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
@@ -468,72 +454,6 @@ function formatCappedFiles(paths: readonly string[]): string {
 	return rest > 0 ? `${shown} and ${rest} more ${rest === 1 ? "file" : "files"}` : shown;
 }
 
-/**
- * Whether a path entry is a `!glob` exclusion rather than a path to search: it
- * starts with `!` and is confirmed missing on disk once a `:selector` is split
- * off the way `read` splits it, so `!notes.txt:1-2` still reads a real
- * `!notes.txt`, and a dangling `!link` or an inconclusive probe stays a path
- * whose error the search reports. Approval and execution both classify entries
- * through this.
- */
-function isExclusionEntry(entry: string, cwd: string): boolean {
-	if (!entry.startsWith("!")) return false;
-	return probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(entry, cwd).path, cwd) === "missing";
-}
-
-/** One exclusion with Windows separators and trailing separators normalized away. */
-function normalizeExclusion(pattern: string): string {
-	return pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-/**
- * Where an anchored exclusion points: one with a `/` that does not start with
- * `**`, resolved against cwd like any tool path. `undefined` for a pattern that
- * matches at any depth, `null` for one that resolves to no filesystem path.
- */
-function anchoredExclusionPath(pattern: string, cwd: string): string | null | undefined {
-	if (!pattern.includes("/") || pattern.startsWith("**")) return undefined;
-	try {
-		return resolveToCwd(pattern, cwd);
-	} catch {
-		return null;
-	}
-}
-
-/** `target` relative to `root` with `/` separators, or `undefined` unless it lies strictly inside `root`. */
-function relativeInside(root: string, target: string): string | undefined {
-	const relative = path.relative(root, target);
-	// Across Windows drives `path.relative` returns an absolute path.
-	if (relative === "" || path.isAbsolute(relative)) return undefined;
-	const posix = relative.split(path.sep).join("/");
-	return posix === ".." || posix.startsWith("../") ? undefined : posix;
-}
-
-/**
- * Rebase `!glob` exclusions, written relative to cwd, onto one search root for
- * native grep, which matches them against root-relative paths. A pattern with
- * no `/` (or starting with `**`) matches at any depth and passes through; any
- * other is anchored to the root with a leading `/` (`!./gen` must not drop
- * `sub/gen`); one naming a place outside this root has nothing to exclude there.
- */
-function exclusionsForRoot(patterns: readonly string[], cwd: string, root: string): string[] | undefined {
-	const rebased: string[] = [];
-	const internalRoot = InternalUrlRouter.instance().canHandle(root);
-	for (const raw of patterns) {
-		const pattern = normalizeExclusion(raw);
-		if (!pattern) continue;
-		const target = anchoredExclusionPath(pattern, cwd);
-		if (target === undefined) {
-			rebased.push(pattern);
-			continue;
-		}
-		if (internalRoot || target === null) continue;
-		const relative = relativeInside(root, target);
-		if (relative !== undefined) rebased.push(`/${relative}`);
-	}
-	return rebased.length > 0 ? rebased : undefined;
-}
-
 type SearchParams = typeof searchSchema.infer;
 
 /**
@@ -564,41 +484,14 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	 * file shares that file's read grant. Roots are split the way `execute` splits
 	 * them (`splitPathAndSel` peels a line-range selector, `parseSearchPath` finds
 	 * the walkable base of a glob) and each costs a single stat; see
-	 * {@link searchApprovalCacheTargets}.
+	 * {@link exclusionAwareApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
-		const cwd = this.session.cwd;
-		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
-		const roots = toPathList(a?.path ?? a?.paths);
-		const exclusionParts = (list: string) =>
-			approvalRootCandidates(list)
-				.slice(1)
-				.filter(part => isExclusionEntry(part, cwd));
-		// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
-		// it is a real path (execution then searches it literally); its other parts key as usual.
-		const skipCandidate = (candidate: string, wholeList: boolean) =>
-			wholeList
-				? exclusionParts(candidate).length > 0 &&
-					probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
-				: isExclusionEntry(candidate, cwd);
-		// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
-		// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
-		// any exclusion in a list keys cwd too: over-keying only adds a prompt, under-keying auto-allows a
-		// recursive cwd read.
-		const hasExclusion = roots.some(root => {
-			const list = normalizePathLikeInput(root);
-			return (
-				isExclusionEntry(list, cwd) ||
-				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
-			);
-		});
-		return searchApprovalCacheTargets(
-			hasExclusion ? [...roots, "."] : roots,
-			cwd,
-			splitBase,
-			undefined,
-			skipCandidate,
+		return exclusionAwareApprovalCacheTargets(
+			toPathList(a?.path ?? a?.paths),
+			this.session.cwd,
+			entry => parseSearchPath(splitPathAndSel(entry).path).basePath,
 		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
@@ -698,27 +591,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			const rawEntries = searchEntries.length > 0 ? searchEntries : ["."];
 			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd);
 			const filesystem = urlFilesystem.shellFilesystem();
-			const materializedExternalPaths = new Map<string, string>();
-			const materializeExternalUrlForSearch = async (rawPath: string) => {
-				const target = parseReadUrlTarget(rawPath);
-				if (!target) return undefined;
-				const materialized = await materializeReadUrlToFile(
-					this.session,
-					{ path: target.path, raw: isRawSelector(target.sel) },
-					signal,
-				);
-				// An error page or a blocked fetch has no content to search; "no matches" would hide why.
-				const { method, notes } = materialized.details;
-				if (method === "failed" || method === "blocked") {
-					throw new ToolError(`Cannot search ${rawPath}: ${notes.join("; ") || "the fetch failed"}`);
-				}
-				materializedExternalPaths.set(rawPath, materialized.path);
-				return { sourcePath: materialized.path, immutable: true };
-			};
 			const {
 				resolvedPaths,
-				displayMap: archiveDisplayMap,
-				displaySet: archiveDisplaySet,
+				displayMap,
+				displaySet,
 				unreadable: archiveUnreadable,
 				cleanup: cleanupArchiveScratch,
 			} = await resolveArchiveSearchPaths(pathSpecs, this.session.cwd);
@@ -747,14 +623,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					cwd: this.session.cwd,
 					internalUrlAction: "search",
 					filesystem: urlFilesystem,
-					resolveExternalUrl: materializeExternalUrlForSearch,
-					trackImmutableSources: true,
+					resolveExternalUrl: rawPath => materializeSearchUrl(this.session, rawPath, signal),
 					surfaceExactFilePaths: true,
 					fanOutFileTargets: true,
 					multipathStatHint: " (`path` list entries must each exist relative to cwd)",
+					missingPathHint: paths => snapcompactRecoveryHint(this.session, paths),
 				});
 				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, globFilter } = scope;
-				const immutableSourcePaths = scope.immutableSourcePaths;
 				// Build the per-file line-range filter after URL materialization has run:
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
@@ -764,19 +639,20 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (!spec.ranges) continue;
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
-					const materializedExternalPath = materializedExternalPaths.get(spec.clean);
-					if (materializedExternalPath) {
-						mergeRangesInto(rangesByAbsPath, path.resolve(materializedExternalPath), spec.ranges);
+					const urlFile = scope.urlFiles.get(spec.clean);
+					if (urlFile) {
+						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
 						continue;
 					}
-					if (resolved === spec.clean && !archiveDisplayMap.has(resolved)) {
+					if (resolved === spec.clean && !displayMap.has(resolved)) {
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved
 							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
 						if (!stats) {
-							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);
+							const hint = router.canHandle(resolved) ? "" : snapcompactRecoveryHint(this.session, [resolved]);
+							throw new ToolError(`Path not found for line-range selector: ${spec.original}${hint}`);
 						}
 						if (stats.type !== "file") {
 							throw new ToolError(`Line-range selector requires a single file: ${spec.original} is a directory`);
@@ -789,16 +665,19 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// When the only input was an archive selector, surface that selector instead
 				// of the temp scratch path the resolver substituted in.
 				const scopePath =
-					resolvedPaths.length === 1 && archiveDisplayMap.get(searchPath)
-						? (archiveDisplayMap.get(searchPath) as string)
-						: scope.scopePath;
+					(resolvedPaths.length === 1 ? searchResultName(displayMap, searchPath) : undefined) ?? scope.scopePath;
+				for (const [file, name] of scope.pageNames) {
+					displayMap.set(file, name);
+					displaySet.add(name);
+				}
 				if (missingPaths.length > 0 && missingPaths.length === resolvedPaths.length) {
 					const archiveHint =
 						archiveUnreadable.length > 0
 							? ` (archive members were not searchable: ${archiveUnreadable.join(", ")})`
 							: "";
+					const hint = snapcompactRecoveryHint(this.session, missingPaths);
 					throw new ToolError(
-						`Path not found: ${missingPaths.join(", ")}; list each target in the semicolon-delimited \`path\`${archiveHint}`,
+						`Path not found: ${missingPaths.join(", ")}; list each target in the semicolon-delimited \`path\`${archiveHint}${hint}`,
 					);
 				}
 				const baseDisplayMode = resolveFileDisplayMode(this.session);
@@ -841,6 +720,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						let limitReached = false;
 						let totalMatches = 0;
 						let filesSearched = 0;
+						let literalFallback: string | undefined;
 						const targets = exactFilePaths
 							? exactFilePaths.map(filePath => ({
 									basePath: filePath,
@@ -874,6 +754,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								},
 								undefined,
 							);
+							literalFallback ??= targetResult.literalFallback;
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
 							for (const binaryPath of targetResult.binaryMatches ?? []) {
 								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
@@ -903,6 +784,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							filesWithMatches: new Set(matches.map(match => match.path)).size,
 							filesSearched: exactFilePaths ? exactFilePaths.length : filesSearched,
 							limitReached,
+							literalFallback,
 						};
 					} else {
 						result = await grep(
@@ -989,7 +871,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								projected.matches.map(match => ({ ...match, path: notebookPath })),
 							);
 							const tag = baseDisplayMode.hashLines
-								? getEditStore(this.session).recordSnapshot(absolute, text)
+								? recordUnseenSnapshot(getEditStore(this.session), absolute, text)
 								: null;
 							projectedNotebooks.set(notebookPath, { tag, path: absolute });
 						}
@@ -1043,22 +925,21 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						rangesByMatch.set(kept, ranges);
 					}
 					result = {
+						...result,
 						matches: filteredMatches,
 						totalMatches: filteredMatches.length,
 						filesWithMatches: new Set(filteredMatches.map(match => match.path)).size,
-						filesSearched: result.filesSearched,
-						limitReached: result.limitReached,
 					};
 				}
-				if (archiveDisplayMap.size > 0) {
+				if (displayMap.size > 0) {
 					for (const match of result.matches) {
-						const display = archiveDisplayMap.get(resolveSearchResultPath(searchPath, match.path));
+						const display = searchResultName(displayMap, searchPath, match.path);
 						if (display) match.path = display;
 					}
 				}
 
 				const formatPath = (filePath: string): string =>
-					archiveDisplaySet.has(filePath)
+					displaySet.has(filePath)
 						? filePath
 						: formatResultPath(filePath, isDirectory, searchPath, this.session.cwd);
 
@@ -1159,7 +1040,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							try {
 								const st = await urlFilesystem.stat(target);
 								if (st.type === "file" && st.size > NATIVE_GREP_MAX_FILE_BYTES) {
-									oversized.push(formatPathRelativeToCwd(target, this.session.cwd));
+									oversized.push(
+										searchResultName(displayMap, target) ?? formatPathRelativeToCwd(target, this.session.cwd),
+									);
 								}
 							} catch {
 								// Stat failures here are surfaced by other code paths.
@@ -1193,8 +1076,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const missingPathsForNote = missingPaths.filter(p => !archiveUnreadablePaths.has(p));
 				const missingPathsNote =
 					missingPathsForNote.length > 0 ? `Skipped missing paths: ${missingPathsForNote.join(", ")}` : undefined;
+				const literalFallbackNote = result.literalFallback
+					? `[Invalid regex (${sanitizeText(result.literalFallback)}); searched as literal text]`
+					: undefined;
 				const warningNote =
-					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
+					[literalFallbackNote, missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
 						.filter((s): s is string => Boolean(s))
 						.join("\n") || undefined;
 				if (selectedMatches.length === 0) {
@@ -1268,12 +1154,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					matchesByFile.get(relativePath)!.push(match);
 				}
 				const displayLines: string[] = [];
-				const hashContexts = new Map<string, { tag: string; path: string }>();
+				const hashContexts = new Map<string, { tag: string; path: string; cutLines?: Set<number> }>();
 				if (baseDisplayMode.hashLines) {
 					// Notebook JSON lines never anchor an edit; projected notebooks got their tag above.
 					const candidates = fileList.filter(
-						relativePath =>
-							!archiveDisplaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
+						relativePath => !displaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
 					);
 					for (const [notebookPath, { tag, path: snapshotPath }] of projectedNotebooks) {
 						if (tag) hashContexts.set(formatPath(notebookPath), { tag, path: snapshotPath });
@@ -1285,7 +1170,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const editable: Array<{ relativePath: string; snapshotPath: string }> = [];
 					for (let index = 0; index < candidates.length; index++) {
 						const snapshotPath = snapshotPaths[index];
-						if (snapshotPath === undefined || isImmutableSourcePath(snapshotPath, immutableSourcePaths)) continue;
+						if (snapshotPath === undefined) continue;
 						editable.push({ relativePath: candidates[index], snapshotPath });
 					}
 					// Mint a whole-file content tag so any anchor validates while the
@@ -1300,14 +1185,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
-				// Rows count as seen only once the byte cap below has kept them.
-				const seenSections: Array<{
-					relativePath: string;
-					path: string;
-					tag: string;
-					rows: string[];
-					cutLines: Set<number> | undefined;
-				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
@@ -1370,15 +1247,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						}
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
-					if (hashContext?.tag) {
-						seenSections.push({
-							relativePath,
-							path: hashContext.path,
-							tag: hashContext.tag,
-							rows: modelOut,
-							cutLines,
-						});
-					}
+					if (hashContext) hashContext.cutLines = cutLines;
 					return { model: modelOut, display: displayOut, tag: hashContext?.tag };
 				};
 				const matchOutput = formatFileMatches(fileList, isDirectory || isMultiScope, renderMatchesForFile);
@@ -1424,25 +1293,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// Fewer files named can still mean longer names; re-cut until the notice fits its room.
 					if (Buffer.byteLength(suffix) <= reserved) break;
 				}
-				// The byte cap keeps whole lines from the top: record only the rows of each file it kept.
-				const editStore = getEditStore(this.session);
-				for (const section of seenSections) {
-					const end = matchOutput.modelEnds.get(section.relativePath);
-					if (end === undefined) continue;
-					const firstRow = end - section.rows.length;
-					// Dropped with its header: this output never showed the tag.
-					if (keptLines < firstRow) continue;
-					const keptRows = section.rows.slice(0, keptLines - firstRow);
-					if (keptRows.length === 0) {
-						// Only the header survived: it shows the tag, so record provenance that anchors no line.
-						editStore.recordSeenLines(section.path, section.tag, [NO_FULL_LINE]);
-					} else {
-						recordFullySeenRows(editStore, section.path, section.tag, keptRows.join("\n"), section.cutLines);
-					}
-				}
 				const output = truncation.content + suffix;
 				const displayText = displayLines.join("\n");
 				let displayTargets: Record<string, string> | undefined;
+				for (const [file, name] of scope.pageNames) (displayTargets ??= {})[name] = file;
 				// Only grouped headers start with `#`; code-frame rows start with their gutter.
 				for (const line of displayLines) {
 					if (line.charCodeAt(0) !== 35 /* # */) continue;
@@ -1491,7 +1345,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (truncation.truncated) {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
-				return resultBuilder.done();
+				const capped = resultBuilder.done();
+				const rows = groupedOutputRows(matchOutput, hashContexts, keptLines);
+				creditOutputRows(this, capped, getEditStore(this.session), rows);
+				return capped;
 			} finally {
 				await cleanupArchiveScratch();
 			}

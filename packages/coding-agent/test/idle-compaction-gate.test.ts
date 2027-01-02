@@ -128,10 +128,12 @@ describe("idle compaction gate", () => {
 			shouldRun: false,
 			reason: "not-user-turn",
 		});
-		expect(evaluateIdleCompactionGate({ ...resume, promptCacheStatus: warm })).toEqual({
-			shouldRun: false,
-			reason: "cache-warm",
-		});
+		for (const inferred of [false, true]) {
+			expect(evaluateIdleCompactionGate({ ...resume, promptCacheStatus: { ...warm, inferred } })).toEqual({
+				shouldRun: false,
+				reason: "cache-warm",
+			});
+		}
 	});
 
 	for (const reason of [{ kind: "expired", at: nowMs }, { kind: "refresh-missed" }] as const) {
@@ -146,9 +148,102 @@ describe("idle compaction gate", () => {
 		});
 	}
 
+	it("runs a switched submission below the idle threshold once the model's own compaction trigger is crossed", () => {
+		const under = { ...resume, contextTokens: 99, compactionTriggerTokens: 50 };
+		expect(evaluateIdleCompactionGate({ ...under, modelSwitched: true })).toMatchObject({
+			shouldRun: true,
+			methods: ["shake"],
+			coldReason: "model-switch",
+			thresholdTokens: 50,
+		});
+		expect(evaluateIdleCompactionGate(under)).toEqual({ shouldRun: false, reason: "below-threshold" });
+	});
+
+	it("runs only prefix-free methods on a switched user submission, even before a persistent target has cached anything", () => {
+		const switched = { ...resume, model: persistent, lastAssistantTimestamp: nowMs, modelSwitched: true };
+		expect(evaluateIdleCompactionGate(switched)).toMatchObject({
+			shouldRun: true,
+			methods: ["shake"],
+			coldReason: "model-switch",
+		});
+		expect(evaluateIdleCompactionGate({ ...switched, promptCacheStatus: warm })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+		expect(evaluateIdleCompactionGate({ ...switched, promptCacheStatus: { ...warm, inferred: true } })).toMatchObject(
+			{
+				shouldRun: true,
+				coldReason: "model-switch",
+			},
+		);
+		expect(evaluateIdleCompactionGate({ ...switched, contextTokens: 99 })).toEqual({
+			shouldRun: false,
+			reason: "below-threshold",
+		});
+		expect(evaluateIdleCompactionGate({ ...switched, model: undefined, isUserTurn: false })).toEqual({
+			shouldRun: false,
+			reason: "not-user-turn",
+		});
+		expect(
+			evaluateIdleCompactionGate({ ...switched, settings: { ...settings, idleMethodOrder: ["handoff"] } }),
+		).toEqual({ shouldRun: false, reason: "no-eligible-methods" });
+	});
+
+	it("drops shake and spotlight when a trim would not pay off, planning one only after every other check", () => {
+		const asked: number[] = [];
+		const wasteful = {
+			...resume,
+			spotlightAvailable: true,
+			settings: { ...settings, idleMethodOrder: ["spotlight", "shake", "smolscan"] },
+			trimPaysOff: (tokens: number) => {
+				asked.push(tokens);
+				return false;
+			},
+		} satisfies Parameters<typeof evaluateIdleCompactionGate>[0];
+		expect(evaluateIdleCompactionGate({ ...wasteful, promptCacheStatus: warm })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+		expect(evaluateIdleCompactionGate({ ...wasteful, lastAssistantTimestamp: nowMs })).toEqual({
+			shouldRun: false,
+			reason: "below-timeout",
+		});
+		expect(asked).toEqual([]);
+		expect(evaluateIdleCompactionGate(wasteful)).toMatchObject({ shouldRun: true, methods: ["smolscan"] });
+		expect(
+			evaluateIdleCompactionGate({
+				...wasteful,
+				settings: { ...settings, idleMethodOrder: ["spotlight", "shake"] },
+			}),
+		).toEqual({ shouldRun: false, reason: "low-savings" });
+		expect(asked).toEqual([100, 100]);
+	});
+
+	it("lets a warm entry veto a switch back only while the context added since stays under the threshold", () => {
+		const back = { ...resume, promptCacheStatus: warm, modelSwitched: true };
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 199 })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 200 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "model-switch",
+		});
+		// The target's own lower trigger sets the limit when its threshold pass would compact anyway.
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 150, compactionTriggerTokens: 50 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "model-switch",
+		});
+		// Without a switch the entry is the conversation's own, so it keeps the resume warm.
+		expect(evaluateIdleCompactionGate({ ...back, modelSwitched: false, contextTokens: 200 })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+	});
+
 	const modelSwitch: PromptCacheStatus = { ...warm, state: "cold", reason: { kind: "model", from: "old", to: "new" } };
 	for (const promptCacheStatus of [modelSwitch, undefined]) {
-		it(`${promptCacheStatus ? "a cold model switch" : "an unknown cache status"} requires a full idle interval`, () => {
+		it(`${promptCacheStatus ? "a stale model cache mismatch" : "an unknown cache status"} alone requires a full idle interval`, () => {
 			const input = { ...resume, promptCacheStatus };
 			expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: undefined })).toEqual({
 				shouldRun: false,

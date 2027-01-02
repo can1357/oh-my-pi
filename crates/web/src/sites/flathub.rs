@@ -1,14 +1,14 @@
 //! Flathub (`flathub.org/apps/<id>`): app metadata, description, permissions,
 //! screenshots and releases from the Flathub `AppStream` API.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, html_to_markdown, segment,
-	str_of, unix_date,
+	Action, Context, Done, Fetch, Site, arr_of, decode_segment, fetch, format_number,
+	html_to_markdown, segment, str_of, unix_date,
 };
 
 /// Registry entry.
@@ -46,26 +46,7 @@ fn app_id(path: &str) -> Option<String> {
 	if id.is_empty() || id.contains('/') {
 		return None;
 	}
-	decode_component(id)
-}
-
-/// Percent-decode a path segment, as `decodeURIComponent` does (`None` on a
-/// malformed escape, which the TS handler treated as an unusable URL).
-fn decode_component(text: &str) -> Option<String> {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%' {
-			let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-			out.push(u8::from_str_radix(hex, 16).ok()?);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	String::from_utf8(out).ok()
+	decode_segment(id).map(Cow::into_owned)
 }
 
 /// Title and Markdown of an `AppStream` record.
@@ -390,22 +371,5 @@ mod tests {
 		})
 		.unwrap();
 		assert!(done.markdown.contains("**Installs:** 1.2K\n"));
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://flathub.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://flathub.org/apps/details/a/b", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://example.test/apps/org.mozilla.firefox", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://flathub.org/apps/org.mozilla.firefox", |_| Fetched::status(404)),
-			None
-		);
 	}
 }

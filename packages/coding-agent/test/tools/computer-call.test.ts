@@ -23,6 +23,7 @@ it.each<[Chain, boolean]>([
 	[[method("type", "x")], false],
 	[[method("clipboard.read")], true],
 	[[window, method("ax")], true],
+	[[window, method("canvasBasis")], true],
 	[[window, method("raise")], false],
 	[[ref, method("bounds")], true],
 	[[ref, method("press")], false],
@@ -37,6 +38,8 @@ it.each<[Chain, string]>([
 	[[method("toString")], 'Unknown desktop method "toString"'],
 	[[method("windows"), method("click", 1, 2)], "got desktop.windows()"],
 	[[window, method("setValue", "x")], 'Unknown window method "setValue"'],
+	[[method("display", "display-1"), method("canvasBasis")], 'Unknown display method "canvasBasis"'],
+	[[method("canvasBasis")], 'Unknown desktop method "canvasBasis"'],
 	[[window, method("toString")], 'Unknown window method "toString"'],
 	[[ref, method("raise")], 'Unknown element method "raise"'],
 ])("rejects invalid chain %j", (chain, message) => {

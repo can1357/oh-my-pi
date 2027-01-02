@@ -170,6 +170,8 @@ interface PendingWritethrough {
 	 * back to these when that read is denied.
 	 */
 	content: string;
+	/** The batch's {@link LspWritethroughBatchRequest.onFormatted} of the call that wrote this entry. */
+	onFormatted?: WritethroughFormatHook;
 }
 
 interface RunLspWritethroughOptions {
@@ -177,9 +179,18 @@ interface RunLspWritethroughOptions {
 	onCommitted?: WritethroughCommitHook;
 }
 
+/**
+ * Reports a batch flush's formatting of a file whose call already returned the unformatted bytes, so the
+ * rewrite can be journaled as that call's own (as a single formatted write journals its final bytes).
+ * Receives the bytes the flush formatted and the bytes it committed.
+ */
+export type WritethroughFormatHook = (before: string, after: string) => void;
+
 interface LspWritethroughBatchRequest {
 	id: string;
 	flush: boolean;
+	/** Runs when a flush other than this call's own formats this call's file. */
+	onFormatted?: WritethroughFormatHook;
 }
 
 interface LspWritethroughBatchState {
@@ -555,10 +566,7 @@ async function runLspWritethrough(
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
 				}
 
-				// 1. Sync original content to LSP servers
-				await syncFileContent(documentPath, content, cwd, lspServers, operationSignal);
-
-				// 2. Format in-memory via LSP
+				// Formatting synchronizes the input and uses that same client and revision.
 				if (enableFormat) {
 					const formatted = await formatContent(documentPath, content, cwd, lspServers, operationSignal);
 					finalContent = formatted.content;
@@ -569,14 +577,16 @@ async function runLspWritethrough(
 					} else {
 						formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
 					}
+				} else {
+					await syncFileContent(documentPath, content, cwd, lspServers, operationSignal);
 				}
 
-				// 3. If formatted, sync formatted content to LSP servers
+				// If formatted, sync the final content to LSP servers.
 				if (finalContent !== content) {
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal);
 				}
 
-				// 4. Write to disk. A formatter-altered body is the only thing left to
+				// A formatter-altered body is the only thing left to
 				// commit when the create already landed above; the hook runs either way.
 				await commitFinalWrite();
 				await notifyWriteCommitted(operationSignal);
@@ -710,8 +720,10 @@ async function flushWritethroughBatch(
 			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
 		);
 		finalContents.set(entry.dst, diag.finalContent);
-		if (entry.dst === requestedDst && diag.formatted) {
-			requestedFormatted = true;
+		if (diag.formatted) {
+			// The requested entry's caller journals its own final bytes from the returned result.
+			if (entry.dst === requestedDst) requestedFormatted = true;
+			else entry.onFormatted?.(content, diag.finalContent);
 		}
 		bundle?.finalize(diag.diagnostics);
 		results.push(diag.diagnostics);
@@ -798,7 +810,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		}
 
 		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, { dst, file, changeType, content });
+		state.entries.set(dst, { dst, file, changeType, content, onFormatted: batch.onFormatted });
 		if (!batch.flush) {
 			// The flush formats and diagnoses this entry after this call returns, so
 			// these bytes are the call's result: run its hook on them now.

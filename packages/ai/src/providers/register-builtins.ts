@@ -163,7 +163,7 @@ function forwardStream<TApi extends Api>(
 			}
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
-			const message = createProviderStreamError(model, error, stopReason);
+			const message = createProviderStreamError(model, error, stopReason, options.signal);
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		} finally {
@@ -176,7 +176,14 @@ function createProviderStreamError<TApi extends Api>(
 	model: Model<TApi>,
 	error: unknown,
 	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
+	callerSignal?: AbortSignal,
 ): AssistantMessage {
+	const abortReason = stopReason === "aborted" ? AIError.callerAbortReason(callerSignal) : undefined;
+	let errorId: number | undefined;
+	if (stopReason === "error") errorId = AIError.classify(error, model.api) || undefined;
+	else
+		errorId =
+			AIError.classify(callerSignal?.reason) || (abortReason ? undefined : AIError.create(AIError.Flag.Abort));
 	return {
 		role: "assistant",
 		content: [],
@@ -192,9 +199,13 @@ function createProviderStreamError<TApi extends Api>(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason,
-		errorId: stopReason === "error" ? AIError.classify(error, model.api) || undefined : undefined,
+		errorId,
 		errorMessage:
-			stopReason === "aborted" ? "Request was aborted" : error instanceof Error ? error.message : String(error),
+			stopReason === "aborted"
+				? (abortReason ?? "Request was aborted")
+				: error instanceof Error
+					? error.message
+					: String(error),
 		timestamp: Date.now(),
 	};
 }

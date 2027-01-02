@@ -17,21 +17,24 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
-import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { getRoleInfo } from "../config/model-roles";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
-	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ModelLookupRegistry,
+	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelFromString,
 	resolveModelOverride,
@@ -40,6 +43,8 @@ import {
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { Semaphore } from "../task/parallel";
+import { registerLocalInferenceApi } from "../tiny/local-inference-api";
+import { COMPLETION_MAX_NEW_TOKENS } from "../tiny/title-client";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import {
@@ -212,10 +217,23 @@ interface FallbackExpansion {
  * Where completion models resolve: the registry, or with offline mode
  * (`models.offline`) only the active model provider's models, none without an active model.
  */
-function completionModelLookup(session: ToolSession, registry: ModelRegistry): ModelLookupRegistry {
-	if (!cfgOffline.get(session.settings)) return registry;
-	const provider = session.getActiveModel?.()?.provider;
-	const models = provider ? registry.getAvailableForProviders(new Set([provider])) : [];
+function completionModelLookup(session: ToolSession, registry: ModelRegistry, role?: string): ModelLookupRegistry {
+	const offline = cfgOffline.get(session.settings);
+	const provider = offline ? session.getActiveModel?.()?.provider : undefined;
+	if (offline && !provider) return { getAvailable: () => [] };
+
+	if (!role && !provider) return registry;
+	const available = provider
+		? registry.getAvailableForProviders(new Set([provider]), role ? "all" : "chat")
+		: registry.getAvailable("all");
+	if (!role) return { getAvailable: () => available };
+
+	// Keep chat candidates and admit role-compatible tiny models, never native runners such as judges.
+	const { accepts } = getRoleInfo(role, session.settings);
+	const models = available.filter(model => {
+		const kind = modelKind(model);
+		return kind === "chat" || (kind === "tiny" && accepts(model));
+	});
 	return { getAvailable: () => models };
 }
 
@@ -282,25 +300,29 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 		pattern: string | undefined,
 	): { model: Model<Api>; selector: string; configuredEffort?: ConfiguredThinkingLevel } | undefined => {
 		if (!pattern) return undefined;
-		const selector = expandRoleAlias(pattern, session.settings);
-		const model = resolveModelFromString(selector, available, matchPreferences);
-		if (!model) return undefined;
-		const configuredEffort =
-			tier === "slow"
-				? extractExplicitThinkingSelector(selector, session.settings, {
-						isLiteralModelId: (provider, id) => {
-							const normalizedProvider = provider?.trim().toLowerCase();
-							const normalizedId = id.trim().toLowerCase();
-							return available.some(
-								candidate =>
-									(normalizedProvider === undefined ||
-										candidate.provider.trim().toLowerCase() === normalizedProvider) &&
-									candidate.id.trim().toLowerCase() === normalizedId,
-							);
-						},
-					})
-				: undefined;
-		return { model, selector, configuredEffort };
+		// A role expands to its whole chain: the first available entry wins, so an unavailable
+		// preferred default (a provider the user has no login for) falls through to the next.
+		for (const selector of resolveConfiguredModelPatterns(pattern, session.settings)) {
+			const model = resolveModelFromString(selector, available, matchPreferences);
+			if (!model) continue;
+			const configuredEffort =
+				tier === "slow"
+					? extractExplicitThinkingSelector(selector, session.settings, {
+							isLiteralModelId: (provider, id) => {
+								const normalizedProvider = provider?.trim().toLowerCase();
+								const normalizedId = id.trim().toLowerCase();
+								return available.some(
+									candidate =>
+										(normalizedProvider === undefined ||
+											candidate.provider.trim().toLowerCase() === normalizedProvider) &&
+										candidate.id.trim().toLowerCase() === normalizedId,
+								);
+							},
+						})
+					: undefined;
+			return { model, selector, configuredEffort };
+		}
+		return undefined;
 	};
 	const primary =
 		tier === "default"
@@ -323,10 +345,16 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
  * Resolve a configured model role (`@<role>`, optionally with a `:level` suffix) to its first
  * available listed model, plus the role's retry-fallback candidates.
  */
-function resolveRoleCandidates(requested: string, role: string, session: ToolSession): CompletionCandidate[] {
+function resolveRoleCandidates(
+	requested: string,
+	role: string,
+	session: ToolSession,
+	structured: boolean,
+): CompletionCandidate[] {
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) return [];
-	const lookup = completionModelLookup(session, modelRegistry);
+	// Structured requests carry the schema in the respond tool. Tiny workers only receive text.
+	const lookup = completionModelLookup(session, modelRegistry, structured ? undefined : role);
 	const resolved = resolveModelRoleValue(requested, lookup.getAvailable(), {
 		settings: session.settings,
 		matchPreferences: getModelMatchPreferences(session.settings),
@@ -396,7 +424,7 @@ function appendRetryFallbacks(
  */
 function reasoningForTier(tier: CompletionTier, model: Model<Api>): Effort | undefined {
 	if (tier !== "slow" || !model.reasoning) return undefined;
-	const efforts = getSupportedEfforts(model);
+	const efforts = getSupportedStandardEfforts(model);
 	if (efforts.length === 0) return undefined;
 	return efforts.includes(Effort.High) ? Effort.High : efforts[efforts.length - 1];
 }
@@ -502,6 +530,9 @@ async function executeCompletion(
 				);
 				continue;
 			}
+			// Standalone EvalTool callers don't go through CLI or createAgentSession setup.
+			const local = model.api === "local-inference";
+			if (local && !getCustomApi(model.api)) registerLocalInferenceApi();
 			if (index > 0) retriesUsed += 1;
 			response = await instrumentedCompleteSimple(
 				model,
@@ -513,6 +544,7 @@ async function executeCompletion(
 				{
 					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
+					...(local && { maxTokens: COMPLETION_MAX_NEW_TOKENS }),
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
@@ -613,7 +645,7 @@ export async function runEvalCompletion(
 		: roleRequested
 			? role === undefined
 				? []
-				: resolveRoleCandidates(requested, role, options.session)
+				: resolveRoleCandidates(requested, role, options.session, Boolean(schema))
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
 		if (roleRequested && requested.includes(",")) {
@@ -621,6 +653,11 @@ export async function runEvalCompletion(
 		}
 		if (roleRequested) {
 			const name = role ?? splitThinkingSuffix(requested.slice(1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+			if (schema && role) {
+				throw new ToolError(
+					`completion() structured output requires an available chat model in modelRoles.${role}.`,
+				);
+			}
 			throw new ToolError(
 				`completion() could not resolve model role "${name}". Configure modelRoles.${name} with a model that is available.`,
 			);

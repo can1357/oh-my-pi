@@ -274,6 +274,14 @@ export const cfgMnemopiEmbeddingInputType = register({
 	},
 });
 
+export const cfgMnemopiDenseMinCosine = register({
+	id: "mnemopi.denseMinCosine",
+	type: "number",
+	default: undefined,
+	// Undefined leaves the dense-cosine floor to Mnemopi's family default.
+	env: { name: "MNEMOPI_DENSE_MIN_COSINE", fallback: "blank" },
+});
+
 export const cfgMnemopiLlmMode = register({
 	id: "mnemopi.llmMode",
 	type: "enum",

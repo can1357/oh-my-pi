@@ -1,33 +1,26 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
- * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
+ * ttft 0.9s · 42.1 tok/s`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  * A step caption (`display.stepSummaries`) takes its own line above the metrics once it lands.
  */
-import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
+import { STEP_CAPTION_MAX_WIDTH, STEP_SUMMARY_MARKER } from "../../../utils/caption";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
+import {
+	billedCacheRead,
+	billedInput,
+	billedOutput,
+	type RequestUsage,
+} from "../../../modes/view-model/overlays/usage-row";
+import { outputRate } from "../../../utils/token-rate";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import "../../styles/panels/usage-row";
 
-/** Below this a rate means nothing (cached or instant responses). */
-const MIN_RATE_DURATION_MS = 100;
-
-export type UsageRowUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">;
-
-export interface UsageRowProps {
-	readonly usage: UsageRowUsage;
-	/** Whole-request duration (throughput). */
-	readonly durationMs?: number;
-	/** Time to first token. */
-	readonly ttftMs?: number;
-	/** When the turn ended (ms). */
-	readonly timestamp?: number;
-	/** Prompt→yield wall time. */
-	readonly turnElapsedMs?: number;
+export interface UsageRowProps extends RequestUsage {
 	/** The terminal's clock; 24-hour when unset. */
 	readonly hour12?: Reactive<boolean | undefined>;
 	/** The step's caption (`display.stepSummaries`), set once the caption model answers. */
@@ -53,42 +46,51 @@ function stamp(ms: number, hour12: boolean | undefined): string {
 	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${time}`;
 }
 
-/** Output tokens per second over the request; undefined when too short to mean anything. */
-function throughput(props: UsageRowProps): number | undefined {
-	const { durationMs } = props;
-	if (!durationMs || durationMs <= MIN_RATE_DURATION_MS || props.usage.output <= 0) return undefined;
-	return (props.usage.output / durationMs) * 1000;
+/** Output tokens per second over the request; undefined when unselected or too short to mean anything. */
+function throughput(props: RequestUsage): number | undefined {
+	if (!props.items.has("request.rate")) return undefined;
+	return outputRate(props.usage.output, props.durationMs) ?? undefined;
 }
 
-function stamped(props: UsageRowProps): props is UsageRowProps & { timestamp: number } {
-	return props.timestamp !== undefined && Number.isFinite(props.timestamp) && props.timestamp > 0;
+function stamped<T extends RequestUsage>(props: T): props is T & { timestamp: number } {
+	return (
+		props.items.has("request.stamp") &&
+		props.timestamp !== undefined &&
+		Number.isFinite(props.timestamp) &&
+		props.timestamp > 0
+	);
 }
 
 /** Turn time, tokens and ttft in display order: the native line prefixes `label`, the terminal strip shows `icon`. */
-function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: string })[] {
-	const { usage, turnElapsedMs, ttftMs } = props;
+function sharedMetrics(props: RequestUsage): (UsageMetric & { readonly label?: string })[] {
+	const { usage, turnElapsedMs, ttftMs, items } = props;
 	const metrics: (UsageMetric & { readonly label?: string })[] = [];
-	if (turnElapsedMs !== undefined && turnElapsedMs > 0)
+	if (items.has("request.delta") && turnElapsedMs !== undefined && turnElapsedMs > 0)
 		metrics.push({ value: `Δ ${formatDuration(Math.round(turnElapsedMs))}` });
-	metrics.push({ label: "in", icon: "icon.input", value: formatNumber(usage.input + usage.cacheWrite) });
-	metrics.push({ label: "out", icon: "icon.output", value: formatNumber(usage.output) });
-	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });
-	if (ttftMs && ttftMs > 0)
+	if (items.has("request.duration") && props.durationMs !== undefined && props.durationMs > 0)
+		metrics.push({ value: `took ${formatDuration(Math.round(props.durationMs))}` });
+	if (items.has("request.input"))
+		metrics.push({ label: "in", icon: "icon.input", value: formatNumber(billedInput(usage)) });
+	if (items.has("request.output"))
+		metrics.push({ label: "out", icon: "icon.output", value: formatNumber(billedOutput(usage)) });
+	const cacheRead = billedCacheRead(usage);
+	if (items.has("request.cache") && cacheRead > 0)
+		metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(cacheRead) });
+	if (items.has("request.ttft") && ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
+	const cost = usage.cost?.total;
+	if (items.has("request.cost") && cost !== undefined && cost > 0) metrics.push({ value: formatCost(cost) });
 	return metrics;
 }
 
-/** The terminal strip's metrics. */
-export function usageMetrics(props: UsageRowProps): UsageMetric[] {
+/** The terminal strip's metrics: the request's selected facts in display order. */
+export function usageMetrics(props: RequestUsage): UsageMetric[] {
 	const metrics: UsageMetric[] = stamped(props) ? [{ value: stamp(props.timestamp, false) }] : [];
 	for (const { icon, value } of sharedMetrics(props)) metrics.push(icon ? { icon, value } : { value });
 	const rate = throughput(props);
 	if (rate !== undefined) metrics.push({ icon: "icon.throughput", value: `${rate.toFixed(1)}/s` });
 	return metrics;
 }
-
-/** Leads a step caption in the accent color so the italic caption reads apart from transcript prose. */
-export const STEP_SUMMARY_MARKER = "›";
 
 /**
  * A caption made display-safe: control sequences and line breaks stripped, cut to
@@ -122,6 +124,8 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 					: stamp(props.timestamp, false).slice(11, 16),
 			);
 		}
+		// Keep throughput in the same wrapping text run as TTFT, not a competing baseline widget.
+		if (rate !== undefined) parts.push(`${rate.toFixed(1)} tok/s`);
 		return parts.join(" · ");
 	};
 	return (
@@ -133,10 +137,6 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 			term={{ metrics }}
 		>
 			<text spans={() => [{ s: "dim", t: line() }]} />
-			{rate !== undefined && [
-				<text spans={[{ s: "dim", t: " · " }]} />,
-				<rate value={Math.round(rate * 10) / 10} unit="tok/s" />,
-			]}
 		</row>
 	);
 }

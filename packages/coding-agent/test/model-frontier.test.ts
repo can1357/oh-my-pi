@@ -136,10 +136,20 @@ describe("frontierModels", () => {
 		expect(keys("amazon-bedrock/us.deepseek.r1-v1:0", "deepinfra/deepseek-ai/deepseek-r1")).toEqual(["deepseek-r1"]);
 		expect(keys("relay/deepseek-v4-pro-20260423-thinking", "deepseek/deepseek-v4-pro")).toEqual(["deepseek-v4-pro"]);
 		expect(keys("openrouter/openai/gpt-5.5:batch", "openai/gpt-5.5")).toEqual(["gpt-5-5"]);
+		expect(keys("openrouter/qwen/qwen4-35b-a3b:tee", "openrouter/qwen/qwen4-35b-a3b")).toEqual(["qwen4-35b-a3b"]);
+		expect(keys("chutes/Qwen/Qwen3.8-27B-TEE", "openrouter/qwen/qwen3.8-27b")).toEqual(["qwen3-8-27b"]);
+		expect(
+			keys(
+				"google-vertex/deepseek-ai/deepseek-v4.1-flash-1017-maas",
+				"deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+			),
+		).toEqual(["deepseek-v4-1-flash"]);
 		// The taxonomy reads `kimi-k2-thinking` as K2's thinking variant on some hosts only: it folds on every host.
 		expect(keys("openrouter/moonshotai/kimi-k2-thinking", "moonshot/kimi-k2-thinking")).toEqual(["kimi-k2"]);
 		// Snapshots fold, version-numbered siblings do not.
 		expect(keys("x/deepseek-v3", "x/deepseek-v4")).toEqual(["deepseek-v3", "deepseek-v4"]);
+		// A reference-only marker outside the frontier-fold set names a distinct model.
+		expect(keys("perplexity/sonar-pro-search", "perplexity/sonar-pro")).toEqual(["sonar-pro-search", "sonar-pro"]);
 	});
 
 	test("models without a priced route or an Int are left out; a free route borrows the list price", () => {

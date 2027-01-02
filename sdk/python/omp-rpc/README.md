@@ -274,10 +274,12 @@ off) raise `RpcCommandError`.
 
 ## History, Commands, and Thinking Levels
 
-- `get_entries(since=None)` returns `SessionEntries`: OMP-native `SessionEntry`
-  objects (raw dicts) in append order plus `leaf_id`. With `since`, only entries
-  strictly after that entry id; an unknown id raises `RpcCommandError` with
-  `code == "unknown_since"`.
+- `get_entries(since=None, *, before=None, limit=None)` returns `SessionEntries`:
+  OMP-native `SessionEntry` objects (raw dicts) in append order plus `leaf_id`.
+  With `since`, only entries strictly after that entry id; an unknown id raises
+  `RpcCommandError` with `code == "unknown_since"`. With `before` or `limit`, one
+  page of the newest entries before that id: while `has_more` is true, pass the
+  first entry's id as `before`, and keep the first page's `leaf_id`.
 - `get_tree()` returns the raw session tree as `SessionTree`.
 - `get_available_commands()` returns typed `AvailableSlashCommand`s;
   `on_available_commands_update()` receives the same catalog at startup and
@@ -320,8 +322,9 @@ be parsed).
 - `get_logout_accounts(provider_id)` lists a provider's stored credentials, active
   first; `logout(provider_id, credential_id)` removes one and returns a
   `LogoutResult` whose `remaining_source` names auth that still applies.
-- `handoff(custom_instructions=None)` returns a `HandoffResult`, or `None` when
-  no handoff was produced.
+- `handoff(*, custom_instructions=None, local=None)` returns a `HandoffResult`,
+  or `None` when no handoff was produced; `local=True` saves the model-free
+  `/handoff --local` brief and leaves the session unchanged.
 - `predict_word(text, cursor)` returns ghost text for a host-rendered composer
   (`cursor` is a UTF-16 offset) or `None`; report shown suggestions with
   `predict_word_feedback(text, cursor, suggestion, accepted=...)`. It waits up to

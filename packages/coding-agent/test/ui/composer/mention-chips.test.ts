@@ -28,7 +28,10 @@ describe("structured mention tokens", () => {
 			["git://diff", `${g("diff")} uncommitted`],
 			["git://diff/staged", `${g("diff")} staged`],
 			["git://diff/main", `${g("diff")} vs main`],
-			["mcp://test://notes/today", `${g("mcp")} today`],
+			["mcp://test://notes/today", `${g("integration")} today`],
+			["help://eval/computer", `${currentTheme().symbols.symbol("cmd.computer")} Computer use`],
+			["help://eval/browser", `${currentTheme().symbols.symbol("cmd.globe")} Browser use`],
+			["help://eval/media", `${currentTheme().symbols.symbol("icon.camera")} Media generation`],
 			["ssh://prod-db/", `${g("ssh")} prod-db`],
 			["ssh://prod-db/var/log", `${g("ssh")} prod-db:var/log`],
 			["issue://99", `${g("issue")} #99`],
@@ -50,5 +53,9 @@ describe("structured mention tokens", () => {
 
 	it.each(["!echo pr://3164 ", "$ print('git://branch/main') "])("skips local-execution draft %p", text => {
 		expect(chips(text)).toEqual([]);
+	});
+
+	it("leaves help docs that switch nothing on as text", () => {
+		expect(chips("read help://eval/judge and help://eval/computer/extra")).toEqual([]);
 	});
 });

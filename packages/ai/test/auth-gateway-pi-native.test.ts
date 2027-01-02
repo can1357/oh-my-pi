@@ -1,16 +1,29 @@
 import { describe, expect, it, vi } from "bun:test";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
+import { TUNNEL_MIN_BUN_VERSION } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
-	AssistantMessageEventStream,
 	Context,
+	FetchImpl,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { assistant, eventsFor, rawStream, readSse, startGateway, startMockGateway, usage } from "./helpers/tai7";
+import { getAppName } from "@oh-my-pi/pi-utils";
+import {
+	assistant,
+	eventsFor,
+	GW_TOKEN,
+	rawStream,
+	readSse,
+	startGateway,
+	startMockGateway,
+	usage,
+} from "./helpers/tai7";
 
 const context: Context = {
 	systemPrompt: ["you are helpful"],
@@ -195,6 +208,53 @@ describe("pi-native gateway route", () => {
 		expect(gw.calls).toHaveLength(3);
 	});
 
+	// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+	const itTunnel = it.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0);
+	itTunnel("streams pi-native turns through the gateway's delta tunnel under the client's attribution", async () => {
+		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-tunnel" });
+		const recorded: Array<{ client?: { app?: string } }> = [];
+		vi.spyOn(gw.storage.usage, "observe").mockImplementation(entry => {
+			recorded.push(entry);
+		});
+		const model = buildModel({
+			id: "pi-native-tunnel",
+			name: "pi-native tunnel",
+			api: "openai-completions",
+			provider: "gateway",
+			baseUrl: gw.url,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1_024,
+			transport: "pi-native",
+		});
+		let httpPosts = 0;
+		const http: FetchImpl = (input, init) => {
+			httpPosts++;
+			return fetch(input, init);
+		};
+		const messages: Context["messages"] = [{ role: "user", content: "hi", timestamp: 0 }];
+		try {
+			for (const text of ["one", "two"]) {
+				gw.mock.push({ content: [text], usage: { input: 10, output: 2 } });
+				const reply = await streamSimple(
+					model,
+					{ messages },
+					{ apiKey: GW_TOKEN, sessionId: "pi-native-tunnel", deltaTunnel: true, fetch: http },
+				).result();
+				expect(reply.content).toEqual([{ type: "text", text }]);
+				messages.push(reply, { role: "user", content: "again", timestamp: 0 });
+			}
+			expect(httpPosts).toBe(0);
+			expect(gw.mock.calls.map(call => call.context.messages.length)).toEqual([1, 3]);
+			// The x-omp-* identity rode the upgrade: without it the gateway books the turns to itself.
+			expect(recorded.map(entry => entry.client?.app)).toEqual([getAppName(), getAppName()]);
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("records observed usage under the caller's x-omp-* identity, host-fallback when absent", async () => {
 		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-usage" });
 		const recorded: Array<{ client?: { installId: string; app?: string } }> = [];
@@ -306,6 +366,114 @@ describe("pi-native encodeStream", () => {
 		expect(rest).toBe(
 			`data: ${JSON.stringify({ type: "done", reason: "stop", message: final })}\n\ndata: [DONE]\n\n`,
 		);
+	});
+
+	describe("with a reader slower than the provider", () => {
+		const reply = () => {
+			const block = { type: "text" as const, text: "" };
+			const partial = assistant([block]);
+			const events = new AssistantMessageEventStream();
+			const say = (delta: string) => {
+				block.text += delta;
+				events.push({ type: "text_delta", contentIndex: 0, delta, partial });
+			};
+			return { partial, events, say };
+		};
+
+		it("sends the deltas that waited as one frame instead of a full snapshot each", async () => {
+			const { partial, events, say } = reply();
+			events.push({ type: "text_start", contentIndex: 0, partial });
+			for (let i = 0; i < 200; i++) say(`${i},`);
+			const text = Array.from({ length: 200 }, (_, i) => `${i},`).join("");
+			events.push({ type: "text_end", contentIndex: 0, content: text, partial });
+			events.push({ type: "done", reason: "stop", message: partial });
+
+			expect(await wire(events)).toMatchObject([
+				{ type: "text_start" },
+				{ type: "text_delta", contentIndex: 0, delta: text, partial: { content: [{ text }] } },
+				{ type: "text_end", content: text },
+				{ type: "done" },
+				"[DONE]",
+			]);
+		});
+
+		it("never merges deltas across blocks or event types, and keeps their order", async () => {
+			const { partial, events } = reply();
+			const push = (type: "text_delta" | "thinking_delta" | "toolcall_delta", contentIndex: number, delta: string) =>
+				events.push({ type, contentIndex, delta, partial });
+			push("thinking_delta", 0, "a");
+			push("thinking_delta", 0, "b");
+			push("text_delta", 0, "c");
+			push("text_delta", 1, "d");
+			push("text_delta", 1, "e");
+			push("toolcall_delta", 2, "{");
+			push("toolcall_delta", 2, "}");
+			push("toolcall_delta", 3, "[]");
+			events.push({ type: "done", reason: "stop", message: partial });
+
+			expect(await wire(events)).toMatchObject([
+				{ type: "thinking_delta", contentIndex: 0, delta: "ab" },
+				{ type: "text_delta", contentIndex: 0, delta: "c" },
+				{ type: "text_delta", contentIndex: 1, delta: "de" },
+				{ type: "toolcall_delta", contentIndex: 2, delta: "{}" },
+				{ type: "toolcall_delta", contentIndex: 3, delta: "[]" },
+				{ type: "done" },
+				"[DONE]",
+			]);
+		});
+
+		it("delivers waiting text before the error envelope when the provider fails", async () => {
+			const { events, say } = reply();
+			say("so ");
+			say("far");
+			events.fail(new Error("connection reset"));
+			expect(await wire(events)).toMatchObject([
+				{ type: "text_delta", delta: "so far" },
+				{ type: "error", errorMessage: "connection reset" },
+				"[DONE]",
+			]);
+		});
+
+		it("cancels upstream and closes the source while the reader is stalled", async () => {
+			const { promise: closed, resolve: markClosed } = Promise.withResolvers<string>();
+			const source = (async function* () {
+				try {
+					for (;;) {
+						yield { type: "text_delta", contentIndex: 0, delta: "x", partial: assistant() } as const;
+					}
+				} finally {
+					markClosed("closed");
+				}
+			})();
+			const reasons: unknown[] = [];
+			const reader = encodeStream(rawStream(source, assistant()), undefined, undefined, {
+				onCancel: reason => reasons.push(reason),
+			}).getReader();
+			await reader.read();
+			await reader.read();
+			await reader.cancel("client gone");
+			expect(reasons).toEqual(["client gone"]);
+			expect(await closed).toBe("closed");
+		});
+
+		it("keeps a silent connection alive without queueing keepalives nobody reads", async () => {
+			vi.useFakeTimers();
+			try {
+				const { partial, events } = reply();
+				const reader = encodeStream(events).getReader();
+				const read = async () => new TextDecoder().decode((await reader.read()).value);
+				// Unread: the opening keepalive is still waiting, so no more join it.
+				vi.advanceTimersByTime(60_000);
+				expect(await read()).toBe(": keepalive\n\n");
+				const next = read();
+				vi.advanceTimersByTime(15_000);
+				expect(await next).toBe(": keepalive\n\n");
+				events.push({ type: "done", reason: "stop", message: partial });
+				expect(await read()).toStartWith('data: {"type":"done"');
+			} finally {
+				vi.useRealTimers();
+			}
+		});
 	});
 
 	it("error envelope emits { error: { type, message } } with the given status", async () => {

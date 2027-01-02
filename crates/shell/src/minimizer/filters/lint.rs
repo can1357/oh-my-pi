@@ -447,7 +447,7 @@ fn is_js_frame_noise(program: &str, trimmed: &str) -> bool {
 			// `│ ...` continuation rows (no leading number) and the post-fix
 			// success summary. `Checked N files` is already covered by the
 			// lowercase `checked ` rule in is_lint_noise.
-			trimmed.starts_with('│') || trimmed.to_ascii_lowercase().starts_with("fixed ")
+			trimmed.starts_with('│') || crate::ascii::starts_with_ignore_case(trimmed, "fixed ")
 		},
 		"oxlint" => {
 			// Box-drawing closers and progress/summary chatter that carries no

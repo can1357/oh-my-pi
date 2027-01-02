@@ -8,12 +8,15 @@ import { createRoot, isUiNode, type JSXNode, signal, type UiNode } from "@oh-my-
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
-import { STEP_SUMMARY_MARKER, UsageRow } from "../../../../src/ui/overlays/panels/usage-row";
+import { UsageRow } from "../../../../src/ui/overlays/panels/usage-row";
+import { STEP_SUMMARY_MARKER } from "../../../../src/utils/caption";
+import { USAGE_ITEMS } from "../../../../src/modes/view-model/overlays/usage-row";
 import { nodeText } from "../../../helpers/transcript-text";
 
 const env = staticEnvironment(loadThemeSync("dark"), { now: 0 });
 const USAGE = { input: 100, output: 500, cacheRead: 0, cacheWrite: 0 };
 const STAMP = new Date(2026, 0, 1, 18, 5, 9).getTime();
+const ALL_USAGE = new Set(USAGE_ITEMS);
 
 interface Tree {
 	readonly k: string;
@@ -26,7 +29,20 @@ function mount() {
 	const holder = createRoot(
 		() =>
 			(
-				<col>{(<UsageRow usage={USAGE} durationMs={2000} timestamp={STAMP} summary={summary} />) as JSXNode}</col>
+				<col>
+					{
+						(
+							<UsageRow
+								usage={USAGE}
+								durationMs={2000}
+								ttftMs={900}
+								timestamp={STAMP}
+								summary={summary}
+								items={ALL_USAGE}
+							/>
+						) as JSXNode
+					}
+				</col>
 			) as unknown,
 	) as UiNode;
 	const block = (): UiNode => {
@@ -38,6 +54,14 @@ function mount() {
 }
 
 describe("usage row step caption", () => {
+	test("TTFT and throughput share a wrapping text run when the metrics exceed a narrow pane", () => {
+		const { native } = mount();
+		const spans = native().c?.[0]?.p?.spans;
+		const text = spans?.map(span => span.t).join("") ?? "";
+		expect(Bun.stringWidth(text)).toBeGreaterThan(50);
+		expect(text).toContain("ttft 0.9s · 250.0 tok/s");
+	});
+
 	test("a late caption sits on its own line above the unchanged metrics", () => {
 		const { summary, block, native } = mount();
 		const metrics = native();

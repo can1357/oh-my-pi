@@ -9,7 +9,7 @@
  * This replaces the old single hardwired `onJobComplete` closure that routed
  * every completion — regardless of owner — into the first top-level session.
  */
-import { prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
@@ -68,6 +68,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
+	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
+	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -142,12 +144,14 @@ export function commandIdentity(command: string): string {
  * its owner's session, which never ran that work: a breadcrumb the user sees,
  * kept out of the model's context, and a hidden record linking the clone's
  * output. Neither asks the owner to act, and the record carries no report
- * body, so the owner neither resumes the tangent nor follows its next steps.
+ * body, so the owner neither resumes the tangent nor follows its next steps;
+ * the breadcrumb carries the report in full, and `usage` (the clone's spend).
  */
 export function buildTanResultMessages(
 	jobId: string,
 	job: AsyncJob,
 	request: string,
+	usage?: Pick<TanResultDetails, "cost" | "tokens">,
 ): {
 	breadcrumb: NormalizedCustomMessagePayload<TanResultDetails>;
 	record: NormalizedCustomMessagePayload<TanResultDetails>;
@@ -174,7 +178,7 @@ export function buildTanResultMessages(
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details,
+			details: { ...details, report: (failed ? job.errorText : job.resultText) ?? "", ...usage },
 		},
 		record: { customType: TAN_RESULT_MESSAGE_TYPE, content: record, display: false, attribution: "agent", details },
 	};
@@ -222,6 +226,7 @@ export function buildAsyncResultBatchMessage(
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
@@ -243,6 +248,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.intent ? { intent: job.intent } : {}),
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
@@ -261,4 +267,51 @@ export function buildAsyncResultBatchMessage(
 		details,
 		timestamp: Date.now(),
 	};
+}
+
+/**
+ * The reports of an `async-result` or `async-notify` notice, one per job or service, without the notice's wrapper
+ * and its instruction to resume. Reverses `async-result.md` and `async-notify.md`, so it changes with them. The
+ * order `details` records bounds the split, since job output can itself hold such headings; a notice it cannot
+ * split, such as an older one without `details`, is one report.
+ */
+export function deliveredReports(message: CustomMessage): string[] {
+	const { content, details } = message;
+	const text =
+		typeof content === "string" ? content : content.map(block => (block.type === "text" ? block.text : "")).join("");
+	if (!text.startsWith("<system-notice>\n")) return [text];
+	const result = message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+	let body = text.slice("<system-notice>\n".length).replace(/\n<\/system-notice>\s*$/, "");
+	if (result) {
+		body = body
+			.replace(/^\d+ background jobs have completed\. Resume your work using the results below\.\n+/, "")
+			.replace(/^(Background job [\s\S]*? has completed\.)[ \n]Resume your work using the result below\.\n/, "$1\n");
+	}
+	const sources = isRecord(details) ? (result ? details.jobs : details.reports) : undefined;
+	if (!Array.isArray(sources) || sources.length === 0) return [body];
+	const reports: string[] = [];
+	let start = 0;
+	for (const [i, source] of sources.entries()) {
+		const next = sources[i + 1];
+		let end = body.length;
+		if (i + 1 < sources.length) {
+			if (!isRecord(next)) return [body];
+			const id = result ? next.jobId : next.id;
+			if (typeof id !== "string") return [body];
+			const label = result ? "── Job" : next.type === "service" ? "Supervised process" : "Background job";
+			end = body.indexOf(`\n${label} ${id} `, start);
+			if (end < 0) return [body];
+		}
+		let report = body.slice(start, end).trimEnd();
+		if (result && isRecord(source)) {
+			const status = source.status;
+			if (status === "completed" || status === "failed" || status === "cancelled") {
+				const exit = typeof source.exitCode === "number" ? `, exit ${source.exitCode}` : "";
+				report = `[${status}${exit}] ${report}`;
+			}
+		}
+		reports.push(report);
+		start = end + 1;
+	}
+	return reports;
 }

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -6,7 +6,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage, cfgDisplayShowTurnTime } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -62,6 +63,7 @@ const elapsedRows = (text: string): string[] => text.match(/Δ [^\s]+/g) ?? [];
 const transcriptText = (ctx: InteractiveModeContext): string => renderTranscript(ctx).join("\n");
 
 describe("usage row turn elapsed", () => {
+	const ALL_USAGE = new Set(USAGE_ITEMS);
 	const { usage } = assistantMessage();
 
 	it("puts the bare-delta prompt→yield time right after the timestamp, apart from the ttft", () => {
@@ -71,13 +73,14 @@ describe("usage row turn elapsed", () => {
 			ttftMs: 6_700,
 			timestamp: PROMPT_AT,
 			turnElapsedMs: 60_000,
+			items: ALL_USAGE,
 		});
 		expect(metrics.slice(0, 2)).toEqual([{ value: "2026-01-02 03:04:05" }, { value: TURN_ELAPSED_LABEL }]);
 		expect(metrics).toContainEqual({ icon: "icon.time", value: "6.7s" });
 	});
 
 	it("omits the delta when no elapsed is supplied", () => {
-		expect(usageMetrics({ usage }).some(metric => metric.value.includes("Δ"))).toBe(false);
+		expect(usageMetrics({ usage, items: ALL_USAGE }).some(metric => metric.value.includes("Δ"))).toBe(false);
 	});
 
 	it("rounds fractional elapsed so the label never prints a raw float", () => {
@@ -86,6 +89,7 @@ describe("usage row turn elapsed", () => {
 		const values = usageMetrics({
 			usage,
 			turnElapsedMs: 347.28381699998863,
+			items: ALL_USAGE,
 		}).map(metric => metric.value);
 		expect(values).toContain("Δ 347ms");
 		expect(values.join(" ")).not.toContain("347.28381699998863");
@@ -97,8 +101,7 @@ describe("transcript replay turn elapsed", () => {
 	function replay(messages: AgentMessage[], turnTime = true): string {
 		const ctx = createInteractiveModeContext({
 			settings: Settings.isolated({
-				"display.showTokenUsage": true,
-				"display.showTurnTime": turnTime,
+				"display.usage.items": USAGE_ITEMS.filter(item => turnTime || item !== "request.delta"),
 			}),
 		});
 		const helpers = new UiHelpers(ctx);
@@ -148,8 +151,7 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-		cfgDisplayShowTurnTime.set(settings, true);
+		cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 	});
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -202,6 +204,20 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
+	it("times no prompt-less run from the prompt of an idle view shown again", async () => {
+		const { ctx, controller } = createFixture();
+		controller.resetTranscriptAnchors();
+		await driveAssistantTurn(controller, userMessage());
+		await controller.handleEvent({ type: "agent_end", messages: [] });
+		const anchors = controller.parkAnchors();
+		if (!anchors) throw new Error("an idle view parks its anchors");
+		controller.resetTranscriptAnchors();
+		controller.restoreParkedAnchors(anchors);
+		await controller.handleEvent({ type: "agent_start" });
+		await driveAssistantTurn(controller);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("seeds the delta from a user-invoked skill prompt in the live path", async () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
@@ -226,11 +242,11 @@ describe("AgentSession synthetic follow-up marking", () => {
 		await dir.remove();
 	});
 
-	function createSession(delay = 0) {
+	function createSession(onRequest?: () => void) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
 			handler: async () => {
-				if (delay) await Bun.sleep(delay);
+				onRequest?.();
 				return { content: ["Done"] };
 			},
 		});
@@ -272,8 +288,9 @@ describe("AgentSession synthetic follow-up marking", () => {
 	});
 	it("persists a user-attributed custom prompt with its original submission timestamp", async () => {
 		// Separate the submission instant from the post-provider emission.
-		const { session, sessionManager } = createSession(150);
-		const submittedAt = Date.now();
+		const submittedAt = PROMPT_AT;
+		const { session, sessionManager } = createSession(() => setSystemTime(submittedAt + 150));
+		setSystemTime(submittedAt);
 		try {
 			await session.promptCustomMessage({
 				customType: "collab-prompt",
@@ -285,8 +302,9 @@ describe("AgentSession synthetic follow-up marking", () => {
 			const entry = sessionManager.getEntries().find(entry => entry.type === "custom_message");
 			const entryMs = Date.parse(entry?.timestamp ?? "");
 			// The entry carries the submission instant, not the post-run emission.
-			expect(entryMs - submittedAt).toBeLessThan(50);
+			expect(entryMs).toBe(submittedAt);
 		} finally {
+			setSystemTime();
 			await session.dispose();
 		}
 	});

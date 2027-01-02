@@ -197,6 +197,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_paused",
+				"doc": "Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.",
+				"params": "SetPausedParams",
+				"result": "SetPausedResult",
+				"nullable": false,
+				"unwrap": "paused",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "goal",
 				"doc": "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
 				"params": "GoalParams",
@@ -231,7 +242,7 @@
 			},
 			{
 				"name": "get_entries",
-				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id.",
+				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.",
 				"params": "GetEntriesParams",
 				"result": "SessionEntries",
 				"nullable": false,
@@ -354,7 +365,7 @@
 			},
 			{
 				"name": "live_start",
-				"doc": "Start a live voice session bound to this session; returns the voice in use.",
+				"doc": "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 				"params": "LiveStartParams",
 				"result": "LiveStartResult",
 				"nullable": false,
@@ -562,6 +573,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_sleep_prevention",
+				"doc": "Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.",
+				"params": "SetSleepPreventionParams",
+				"result": "SetSleepPreventionResult",
+				"nullable": false,
+				"unwrap": "mode",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "set_auto_retry",
 				"doc": "Enable or disable auto-retry.",
 				"params": "SetAutoRetryParams",
@@ -617,12 +639,56 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_context_breakdown",
+				"doc": "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+				"params": null,
+				"result": "ContextCategoryBreakdown",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_forge_items",
+				"doc": "Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.",
+				"params": "GetForgeItemsParams",
+				"result": "ForgeItemList",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": 75000,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_session_lease",
 				"doc": "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 				"params": "GetSessionLeaseParams",
 				"result": "GetSessionLeaseResult",
 				"nullable": false,
 				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_local_files",
+				"doc": "The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.",
+				"params": null,
+				"result": "GetLocalFilesResult",
+				"nullable": false,
+				"unwrap": "files",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "resolve_local_file",
+				"doc": "The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.",
+				"params": "ResolveLocalFileParams",
+				"result": "ResolveLocalFileResult",
+				"nullable": false,
+				"unwrap": "path",
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -739,7 +805,7 @@
 			},
 			{
 				"name": "handoff",
-				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
+				"doc": "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
 				"params": "HandoffParams",
 				"result": "HandoffResult",
 				"nullable": true,
@@ -980,6 +1046,10 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"original": {
+					"type": "string",
+					"description": "Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store."
 				}
 			},
 			"required": [
@@ -988,6 +1058,40 @@
 				"mimeType"
 			],
 			"description": "Inline image; also the shape hosts send with prompts.",
+			"x-open": true
+		},
+		"AudioContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "audio"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded audio bytes."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"format": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"sourcePath": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline audio attachment carried in user or tool-result messages.",
 			"x-open": true
 		},
 		"ToolCall": {
@@ -1083,6 +1187,9 @@
 				},
 				{
 					"$ref": "#/$defs/ImageContent"
+				},
+				{
+					"$ref": "#/$defs/AudioContent"
 				}
 			]
 		},
@@ -1211,6 +1318,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"cacheReadMissing": {
+					"type": "boolean",
+					"description": "The provider omitted the cache-read count. Zero is not an observed miss."
 				},
 				"tokensMissing": {
 					"type": "boolean",
@@ -2104,7 +2215,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string"
 		},
@@ -2117,7 +2229,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "Thinking selector; `inherit` defers to a higher-level selector."
@@ -2132,7 +2245,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "User-configured thinking selector, including automatic selection."
@@ -2346,6 +2460,16 @@
 			],
 			"type": "string"
 		},
+		"SleepPreventionMode": {
+			"enum": [
+				"off",
+				"idle",
+				"display",
+				"system"
+			],
+			"type": "string",
+			"description": "Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it."
+		},
 		"MessageUpdates": {
 			"enum": [
 				"full",
@@ -2481,6 +2605,31 @@
 				"contextWindow",
 				"percent"
 			]
+		},
+		"CompactionBoundaries": {
+			"type": "object",
+			"properties": {
+				"thresholdPercent": {
+					"type": "number",
+					"description": "Where automatic compaction runs."
+				},
+				"speculationPercent": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where omp starts preparing the summary in the background; null when it prepares none."
+				}
+			},
+			"required": [
+				"thresholdPercent",
+				"speculationPercent"
+			],
+			"description": "Automatic compaction positions, in percent (0-100) of the context window."
 		},
 		"QueuedMessagesState": {
 			"type": "object",
@@ -2625,6 +2774,96 @@
 			],
 			"description": "Outcome of every `goal` op; both fields are null when the session has no goal."
 		},
+		"LoopIterationsLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "iterations"
+				},
+				"initial": {
+					"type": "integer"
+				},
+				"remaining": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"initial",
+				"remaining"
+			],
+			"description": "A loop bounded by a count of automatic iterations."
+		},
+		"LoopDurationLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "duration"
+				},
+				"durationMs": {
+					"type": "integer"
+				},
+				"deadlineMs": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"durationMs",
+				"deadlineMs"
+			],
+			"description": "A loop bounded by time; `deadlineMs` is epoch milliseconds."
+		},
+		"LoopLimit": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/LoopIterationsLimit"
+				},
+				{
+					"$ref": "#/$defs/LoopDurationLimit"
+				}
+			],
+			"description": "A loop's budget, discriminated by `kind`: iterations left, or a deadline."
+		},
+		"LoopCondition": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"until": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"command",
+				"until"
+			],
+			"description": "`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds."
+		},
+		"LoopState": {
+			"type": "object",
+			"properties": {
+				"state": {
+					"enum": [
+						"waiting",
+						"running",
+						"paused"
+					],
+					"type": "string"
+				},
+				"limit": {
+					"$ref": "#/$defs/LoopLimit"
+				},
+				"condition": {
+					"$ref": "#/$defs/LoopCondition"
+				}
+			},
+			"required": [
+				"state"
+			],
+			"description": "Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt."
+		},
 		"SlowModeScope": {
 			"enum": [
 				"session",
@@ -2685,6 +2924,84 @@
 				}
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
+		},
+		"AdvisorStatus": {
+			"enum": [
+				"running",
+				"paused",
+				"quota_exhausted",
+				"error",
+				"no_model"
+			],
+			"type": "string",
+			"description": "`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."
+		},
+		"AdvisorModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id"
+			],
+			"description": "The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."
+		},
+		"AdvisorInfo": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/AdvisorStatus"
+				},
+				"model": {
+					"$ref": "#/$defs/AdvisorModel",
+					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				},
+				"reviewing": {
+					"type": "boolean",
+					"description": "A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.",
+					"default": false
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			],
+			"description": "One configured advisor: its name, runtime status, resolved model, and whether it is reviewing."
+		},
+		"ModelPresetsState": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"active": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"names",
+				"active"
+			],
+			"description": "Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."
 		},
 		"SessionState": {
 			"type": "object",
@@ -2754,6 +3071,34 @@
 					"type": "boolean",
 					"default": false
 				},
+				"planModeEnabled": {
+					"type": "boolean",
+					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"default": false
+				},
+				"fastModeSupported": {
+					"type": "boolean",
+					"description": "Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."
+				},
+				"extendedContextEnabled": {
+					"type": "boolean",
+					"description": "Larger context windows are on (`/extended-context`).",
+					"default": false
+				},
+				"computerActive": {
+					"type": "boolean",
+					"description": "Computer use is loaded in this session (`/computer`).",
+					"default": false
+				},
+				"dictationAvailable": {
+					"type": "boolean",
+					"description": "`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+					"default": false
+				},
+				"sleepPrevention": {
+					"$ref": "#/$defs/SleepPreventionMode",
+					"description": "Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it."
+				},
 				"slowModeSupported": {
 					"type": "boolean",
 					"description": "`/slow` applies to the active model.",
@@ -2771,6 +3116,19 @@
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
+				},
+				"advisorEnabled": {
+					"type": "boolean",
+					"description": "The advisor setting is on for this session, even when no advisor model resolved.",
+					"default": false
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AdvisorInfo"
+					},
+					"description": "Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+					"default": []
 				},
 				"tokensPerSecond": {
 					"anyOf": [
@@ -2835,6 +3193,26 @@
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
 				},
+				"modelPresets": {
+					"$ref": "#/$defs/ModelPresetsState",
+					"description": "Saved model presets and the active one; `active` is `null` when none.",
+					"default": {
+						"names": [],
+						"active": null
+					}
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
+					"default": null
+				},
 				"goal": {
 					"anyOf": [
 						{
@@ -2846,6 +3224,23 @@
 					],
 					"description": "Current goal mode; null when the session has no goal.",
 					"default": null
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Loop mode; null when off. `/loop` switches it.",
+					"default": null
+				},
+				"paused": {
+					"type": "boolean",
+					"description": "The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.",
+					"default": false
 				}
 			},
 			"required": [
@@ -3289,6 +3684,12 @@
 					"items": {
 						"$ref": "#/$defs/ImageContent"
 					}
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					}
 				}
 			},
 			"required": [
@@ -3517,6 +3918,204 @@
 				"cost"
 			]
 		},
+		"ForgeItemFilter": {
+			"enum": [
+				"open",
+				"all"
+			],
+			"type": "string"
+		},
+		"ForgeItemKind": {
+			"enum": [
+				"pr",
+				"mr",
+				"issue"
+			],
+			"type": "string",
+			"description": "`pr` on GitHub, `mr` on GitLab, `issue` on both."
+		},
+		"ForgeItemState": {
+			"enum": [
+				"open",
+				"closed",
+				"merged"
+			],
+			"type": "string"
+		},
+		"Forge": {
+			"enum": [
+				"github",
+				"gitlab"
+			],
+			"type": "string"
+		},
+		"ForgeItem": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"$ref": "#/$defs/ForgeItemKind"
+				},
+				"number": {
+					"type": "integer"
+				},
+				"title": {
+					"type": "string"
+				},
+				"state": {
+					"$ref": "#/$defs/ForgeItemState"
+				},
+				"isDraft": {
+					"type": "boolean"
+				},
+				"updatedAt": {
+					"type": "string",
+					"description": "ISO 8601 time of the last update."
+				},
+				"url": {
+					"type": "string",
+					"description": "Web page of the item."
+				},
+				"author": {
+					"type": "string",
+					"description": "Login of the author; absent when the forge names none."
+				}
+			},
+			"required": [
+				"kind",
+				"number",
+				"title",
+				"state",
+				"isDraft",
+				"updatedAt",
+				"url"
+			],
+			"description": "One issue, pull request or merge request."
+		},
+		"ForgeItemList": {
+			"type": "object",
+			"properties": {
+				"forge": {
+					"$ref": "#/$defs/Forge"
+				},
+				"repo": {
+					"type": "string",
+					"description": "`[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take."
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ForgeItem"
+					},
+					"description": "Newest update first."
+				}
+			},
+			"required": [
+				"forge",
+				"repo",
+				"items"
+			],
+			"description": "Issues and pull (or merge) requests of the session's repository."
+		},
+		"ContextCategory": {
+			"enum": [
+				"system-prompt",
+				"instruction-files",
+				"skills",
+				"built-in-tools",
+				"custom-tools",
+				"user-messages",
+				"assistant-messages",
+				"assistant-thinking",
+				"tool-calls",
+				"tool-output"
+			],
+			"type": "string"
+		},
+		"ContextCategoryUsage": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ContextCategory"
+				},
+				"label": {
+					"type": "string"
+				},
+				"tokens": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id",
+				"label",
+				"tokens"
+			]
+		},
+		"ContextCategoryBreakdown": {
+			"type": "object",
+			"properties": {
+				"contextWindow": {
+					"type": "integer"
+				},
+				"usedTokens": {
+					"type": "integer"
+				},
+				"autoCompactBufferTokens": {
+					"type": "integer",
+					"description": "Tokens kept free above the configured compaction threshold."
+				},
+				"freeTokens": {
+					"type": "integer",
+					"description": "What is left of the window after the used tokens and the buffer."
+				},
+				"categories": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextCategoryUsage"
+					},
+					"description": "Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."
+				},
+				"thresholdTokens": {
+					"type": "integer",
+					"description": "The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."
+				}
+			},
+			"required": [
+				"contextWindow",
+				"usedTokens",
+				"autoCompactBufferTokens",
+				"freeTokens",
+				"categories"
+			],
+			"description": "Context usage by the categories of the `/context` panel."
+		},
+		"LocalFile": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"description": "Path inside the session's `local://` folder, separated by `/`."
+				},
+				"url": {
+					"type": "string",
+					"description": "Its `local://` address, encoded for `resolve_local_file`."
+				},
+				"size": {
+					"type": "integer",
+					"description": "Bytes."
+				},
+				"mtimeMs": {
+					"type": "number",
+					"description": "Last change, in epoch milliseconds."
+				}
+			},
+			"required": [
+				"name",
+				"url",
+				"size",
+				"mtimeMs"
+			],
+			"description": "A file in the session's `local://` folder."
+		},
 		"MessagesPage": {
 			"type": "object",
 			"properties": {
@@ -3617,6 +4216,14 @@
 							"type": "null"
 						}
 					]
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "Older entries remain before this page; set only on paged reads."
+				},
+				"truncated": {
+					"type": "boolean",
+					"description": "The page's only entry was too large for one response, so its content was cut."
 				}
 			},
 			"required": [
@@ -3691,6 +4298,17 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "Raw `AgentProgress` record."
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Latest positions from the subagent's progress frames; absent until its session reports."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -4577,6 +5195,27 @@
 				"type"
 			]
 		},
+		"AdvisorReviewingChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_reviewing_changed"
+				},
+				"name": {
+					"type": "string",
+					"description": "The advisor's name, as listed in the session state's `advisors`."
+				},
+				"reviewing": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"name",
+				"reviewing"
+			],
+			"description": "An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."
+		},
 		"AdvisorCatchupStartEvent": {
 			"type": "object",
 			"properties": {
@@ -4666,6 +5305,25 @@
 			"required": [
 				"type"
 			]
+		},
+		"TodoUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_updated"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			],
+			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."
 		},
 		"IrcMessageEvent": {
 			"type": "object",
@@ -4862,6 +5520,9 @@
 					"$ref": "#/$defs/AdvisorYieldedEvent"
 				},
 				{
+					"$ref": "#/$defs/AdvisorReviewingChangedEvent"
+				},
+				{
 					"$ref": "#/$defs/AdvisorCatchupStartEvent"
 				},
 				{
@@ -4875,6 +5536,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoAutoClearEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"
@@ -5124,6 +5788,17 @@
 				"assignment": {
 					"type": "string"
 				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."
+				},
 				"sessionFile": {
 					"type": "string"
 				},
@@ -5344,6 +6019,26 @@
 			],
 			"description": "Full accumulated draft preview; replaces the previous preview for this capture."
 		},
+		"DictationLevelsEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "dictation_levels"
+				},
+				"captureId": {
+					"type": "string"
+				},
+				"level": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type",
+				"captureId",
+				"level"
+			],
+			"description": "Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."
+		},
 		"DictationEndEvent": {
 			"type": "object",
 			"properties": {
@@ -5422,6 +6117,45 @@
 				"text"
 			],
 			"description": "Output of a builtin slash command."
+		},
+		"LoopUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "loop_updated"
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"type",
+				"loop"
+			],
+			"description": "Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."
+		},
+		"PausedChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "paused_changed"
+				},
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"paused"
+			],
+			"description": "The user pause went on or off; the new value of `paused` in the session state."
 		},
 		"SessionInfoUpdateEvent": {
 			"type": "object",
@@ -5596,6 +6330,22 @@
 				"markableCount": {
 					"type": "integer",
 					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
+				},
+				"approval": {
+					"type": "boolean",
+					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
+				},
+				"toolCallId": {
+					"type": "string",
+					"description": "On a tool approval: the id of the tool call it gates."
+				},
+				"parentToolCallId": {
+					"type": "string",
+					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
+				},
+				"planFilePath": {
+					"type": "string",
+					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
 				},
 				"timeout": {
 					"type": "integer"
@@ -6530,6 +7280,9 @@
 					"$ref": "#/$defs/DictationTranscriptEvent"
 				},
 				{
+					"$ref": "#/$defs/DictationLevelsEvent"
+				},
+				{
 					"$ref": "#/$defs/DictationEndEvent"
 				},
 				{
@@ -6546,6 +7299,12 @@
 				},
 				{
 					"$ref": "#/$defs/ConfigUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/LoopUpdatedEvent"
+				},
+				{
+					"$ref": "#/$defs/PausedChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"
@@ -6776,6 +7535,28 @@
 				"enabled"
 			]
 		},
+		"SetPausedParams": {
+			"type": "object",
+			"properties": {
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"paused"
+			]
+		},
+		"SetPausedResult": {
+			"type": "object",
+			"properties": {
+				"paused": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"paused"
+			]
+		},
 		"GoalParams": {
 			"type": "object",
 			"properties": {
@@ -6834,6 +7615,12 @@
 			"properties": {
 				"since": {
 					"type": "string"
+				},
+				"before": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
 				}
 			}
 		},
@@ -7073,10 +7860,7 @@
 				"voice": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"voice"
-			]
+			}
 		},
 		"LiveConnectParams": {
 			"type": "object",
@@ -7098,15 +7882,14 @@
 		"LiveConnectResult": {
 			"type": "object",
 			"properties": {
-				"voice": {
+				"sdpAnswer": {
 					"type": "string"
 				},
-				"sdpAnswer": {
+				"voice": {
 					"type": "string"
 				}
 			},
 			"required": [
-				"voice",
 				"sdpAnswer"
 			]
 		},
@@ -7301,6 +8084,28 @@
 				"mode"
 			]
 		},
+		"SetSleepPreventionParams": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"$ref": "#/$defs/SleepPreventionMode"
+				}
+			},
+			"required": [
+				"mode"
+			]
+		},
+		"SetSleepPreventionResult": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"$ref": "#/$defs/SleepPreventionMode"
+				}
+			},
+			"required": [
+				"mode"
+			]
+		},
 		"SetAutoRetryParams": {
 			"type": "object",
 			"properties": {
@@ -7325,6 +8130,23 @@
 			"required": [
 				"command"
 			]
+		},
+		"GetForgeItemsParams": {
+			"type": "object",
+			"properties": {
+				"query": {
+					"type": "string",
+					"description": "Search text in the forge's own syntax; blank lists without searching."
+				},
+				"state": {
+					"$ref": "#/$defs/ForgeItemFilter",
+					"description": "Default `open`."
+				},
+				"limit": {
+					"type": "integer",
+					"description": "Most items of each kind, 1 to 1000; default 50."
+				}
+			}
 		},
 		"GetSessionLeaseParams": {
 			"type": "object",
@@ -7359,6 +8181,43 @@
 			"required": [
 				"held",
 				"unknown"
+			]
+		},
+		"GetLocalFilesResult": {
+			"type": "object",
+			"properties": {
+				"files": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/LocalFile"
+					}
+				}
+			},
+			"required": [
+				"files"
+			]
+		},
+		"ResolveLocalFileParams": {
+			"type": "object",
+			"properties": {
+				"target": {
+					"type": "string",
+					"description": "A `local://` address, or a file name as the user typed it."
+				}
+			},
+			"required": [
+				"target"
+			]
+		},
+		"ResolveLocalFileResult": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"path"
 			]
 		},
 		"ExportHtmlParams": {
@@ -7497,6 +8356,9 @@
 			"properties": {
 				"customInstructions": {
 					"type": "string"
+				},
+				"local": {
+					"type": "boolean"
 				}
 			}
 		},
@@ -7679,7 +8541,7 @@
 				},
 				"inject": {
 					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn."
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [

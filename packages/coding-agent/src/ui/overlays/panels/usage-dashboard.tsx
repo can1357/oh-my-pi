@@ -9,7 +9,7 @@
  * (`styles/panels/usage-dashboard.ts`): provider cards in columns, a
  * width-fitted calendar, the classic report under Details.
  */
-import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, type UsageModelShare, type UsageReport } from "@oh-my-pi/pi-ai";
 import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wire";
@@ -18,9 +18,14 @@ import { formatAiuCredits } from "../../../session/aiu-billing";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
+	formatAllowance,
 	formatLimitTitle,
+	formatModelShare,
+	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
+	usageUnavailable,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
 import { rowsRole } from "../sheet";
@@ -36,6 +41,7 @@ import {
 	bucketKey,
 	buildCalendar,
 	CARD_MAX_WINDOWS,
+	creditAccountLabel,
 	type Calendar,
 	COMPACT_COUNT,
 	cardStatus,
@@ -105,11 +111,13 @@ function StatTile(props: {
 	readonly title?: string;
 	readonly chart?: JSXNode;
 }): JSXNode {
+	// Beside a chart the value keeps its full width and the chart wraps below it.
+	const fit = props.chart ? ({ shrink: 0, wrap: "none" } as const) : ({ truncate: "end" } as const);
 	return (
 		<col key={props.id} role="omp.usage.stat" gap="xs" title={props.title}>
 			<text role="omp.usage.stat.label" spans={[{ t: props.label }]} truncate="end" />
-			<row key="figure" gap="md" align="end">
-				<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} truncate="end" />
+			<row key="figure" gap="md" align="end" wrap={props.chart !== undefined}>
+				<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} {...fit} />
 				{props.chart}
 			</row>
 			<text role="omp.usage.stat.sub" spans={props.sub as TspSpan[]} truncate="end" />
@@ -193,7 +201,11 @@ function Stats(props: {
 			<StatTile
 				id="quota"
 				label="Tightest quota"
-				value={leftSpans(tightest.fraction, tightest.row.status)}
+				value={
+					tightest.row.allowance
+						? allowanceSpans(tightest.row.allowance)
+						: leftSpans(tightest.fraction, tightest.row.status)
+				}
 				sub={dim(where)}
 				title={reset ? `${where} · ${reset.title}` : where}
 			/>
@@ -224,12 +236,19 @@ function Stats(props: {
 	];
 	const counted = (requests: number) =>
 		figures.priced ? requestsText(requests) : `request${requests === 1 ? "" : "s"}`;
+	const statTitle = (cost: number, requests: number, date?: Date) => {
+		const exactRequests = `${requests.toLocaleString("en-US")} request${requests === 1 ? "" : "s"}`;
+		const parts = figures.priced ? [formatCost(cost), exactRequests] : [exactRequests];
+		if (date) parts.push(shortDate(date));
+		return parts.join(" · ");
+	};
 	const spark =
 		figures.monthCost > 0 || figures.monthRequests > 0 ? (
 			<chart
 				key="spark"
 				kind="spark"
 				token="accent"
+				shrink={1}
 				series={figures.month.map(day => ({
 					value: figures.priced ? day.cost : day.requests,
 					title: `${shortDate(day.date)} · ${formatCost(day.cost)} · ${requestsText(day.requests)}`,
@@ -245,12 +264,14 @@ function Stats(props: {
 				label="Past year"
 				value={amount(calendar.totalCost, calendar.totalRequests)}
 				sub={dim(counted(calendar.totalRequests))}
+				title={statTitle(calendar.totalCost, calendar.totalRequests)}
 			/>
 			<StatTile
 				id="month"
 				label="Last 30 days"
 				value={amount(figures.monthCost, figures.monthRequests)}
 				sub={dim(counted(figures.monthRequests))}
+				title={statTitle(figures.monthCost, figures.monthRequests)}
 				chart={spark}
 			/>
 			{busiest ? (
@@ -263,6 +284,7 @@ function Stats(props: {
 							? `${shortDate(busiest.date)} · ${requestsText(busiest.requests)}`
 							: `requests · ${shortDate(busiest.date)}`,
 					)}
+					title={statTitle(busiest.cost, busiest.requests, busiest.date)}
 				/>
 			) : (
 				<StatTile id="busiest" label="Busiest day" value={dim("—")} sub={dim("No activity yet")} />
@@ -271,8 +293,38 @@ function Stats(props: {
 	);
 }
 
+function allowanceSpans(limit: NonNullable<QuotaRow["allowance"]>): TspSpan[] {
+	const color = isCriticalAllowance(limit) ? "error" : (pressureTone(limit.status) ?? "success");
+	return [{ s: color, t: formatAllowance(limit)! }];
+}
+
+const SHARE_COLORS = ["accent", "info", "success", "user", "muted"];
+
+/** The track spans usage so far, not the monthly cap. */
+function ModelShares(props: { readonly shares: readonly UsageModelShare[] }): JSXNode {
+	const total = props.shares.reduce((sum, share) => sum + share.usedPercentage, 0);
+	if (!total) return null;
+	const parts = props.shares.map((share, index) => ({
+		value: share.usedPercentage / total,
+		token: SHARE_COLORS[index % SHARE_COLORS.length],
+		label: formatModelShare(share),
+	}));
+	return (
+		<col gap="xs">
+			<text spans={dim("Share of monthly usage by model")} />
+			<meter value={1} parts={parts} style="bar" size="sm" aria="Share of monthly usage by model" />
+			<row gap="sm" wrap>
+				{parts.map(part => (
+					<text spans={[{ s: part.token, t: "● " }, { t: part.label }]} wrap="word" />
+				))}
+			</row>
+		</col>
+	);
+}
+
 function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row: QuotaRow; readonly index: number }) {
 	const { row } = props;
+	const critical = row.allowance && isCriticalAllowance(row.allowance);
 	const label: TspSpan[] = [{ t: sanitizeDisplayLine(row.label) }];
 	if (row.windowTag) label.push({ s: "dim", t: ` ${sanitizeDisplayLine(row.windowTag)}` });
 	const reset = row.resetMs === undefined ? undefined : resetLabel(props.model.nowMs, row.resetMs);
@@ -282,7 +334,12 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 			{row.fraction === undefined ? (
 				<text
 					role="omp.usage.amount"
-					spans={[{ s: pressureTone(row.status) ?? "muted", t: amountText(row.amount, row.status, true) }]}
+					spans={[
+						{
+							s: pressureTone(row.status) ?? "muted",
+							t: amountText(row.amount, row.status, true),
+						},
+					]}
 					truncate="end"
 				/>
 			) : (
@@ -291,9 +348,13 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 						value={Math.min(Math.max(row.fraction, 0), 1)}
 						style="bar"
 						size="md"
-						tone={meterTone(row.status)}
+						tone={critical ? "error" : meterTone(row.status)}
 					/>,
-					<text role="omp.usage.pct" spans={leftSpans(row.fraction, row.status)} />,
+					row.allowance ? (
+						<text spans={allowanceSpans(row.allowance)} />
+					) : (
+						<text role="omp.usage.pct" spans={leftSpans(row.fraction, row.status)} />
+					),
 					reset && <text role="omp.usage.reset" spans={dim(reset.text)} title={reset.title} />,
 				]
 			)}
@@ -322,6 +383,20 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 			/>,
 		);
 	}
+	for (const { account, summary } of card.credits ?? []) {
+		const owner = card.accounts > 1 ? ` · ${sanitizeDisplayLine(account)}` : "";
+		who.push(
+			<text
+				role="omp.usage.provider.meta"
+				spans={[
+					{ s: summary.tone ?? "muted", t: summary.short },
+					{ s: "muted", t: owner },
+				]}
+				wrap="word"
+				title={`Purchased credits · ${summary.text}${owner}`}
+			/>,
+		);
+	}
 	for (const account of card.daybreakAccounts ?? []) {
 		const name = sanitizeDisplayLine(account);
 		who.push(
@@ -334,7 +409,7 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 		);
 	}
 	for (const account of card.unavailableAccounts) {
-		const line = `${sanitizeDisplayLine(account)}: no usage data`;
+		const line = `${sanitizeDisplayLine(account)}: ${usageUnavailable(card.provider)}`;
 		who.push(
 			<text role="omp.usage.provider.meta" spans={[{ s: "warning", t: line }]} truncate="middle" title={line} />,
 		);
@@ -472,7 +547,11 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const unreported: ProviderCard[] = [];
 	const unmetered: ProviderCard[] = [];
 	for (const card of model.cards) {
-		const shown = card.windows.length > 0 || card.resetCredits !== undefined || card.daybreakAccounts !== undefined;
+		const shown =
+			card.windows.length > 0 ||
+			card.resetCredits !== undefined ||
+			card.credits !== undefined ||
+			card.daybreakAccounts !== undefined;
 		if (!shown) (card.unavailableAccounts.length > 0 ? unreported : unmetered).push(card);
 		else (card.idle ? untouched : framed).push(card);
 	}
@@ -579,7 +658,10 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	];
 }
 
-/** Account name of a report in Details: email, account, project, else `account N`, with its org. */
+/**
+ * Account name of a report in Details: email, account, project, else `account N`, with its org unless
+ * the org only repeats that name (Anthropic's default is `<email>'s Organization`).
+ */
 function accountLabel(report: UsageReport, projectId: string | undefined, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
@@ -590,12 +672,14 @@ function accountLabel(report: UsageReport, projectId: string | undefined, index:
 		pick(projectId) ??
 		`account ${index + 1}`;
 	const org = pick(metadata?.orgName);
-	return sanitizeDisplayLine(org && org !== identity ? `${identity} (${org})` : identity);
+	const adds = org && org !== identity && org !== `${identity}'s Organization`;
+	return sanitizeDisplayLine(adds ? `${identity} (${org})` : identity);
 }
 
 const LIMIT_COLUMNS: TspTableColumn[] = [
 	{ id: "limit", head: "Limit", grow: 1, priority: 4 },
-	{ id: "account", head: "Account", truncate: "middle", priority: 1 },
+	// `grow` makes Tern shorten a long account name; a fixed column that does not fit is hidden.
+	{ id: "account", head: "Account", truncate: "middle", grow: 1, priority: 1 },
 	{ id: "left", head: "Left", align: "end", priority: 3 },
 	{ id: "reset", head: "Resets", align: "end", priority: 2 },
 ];
@@ -609,7 +693,19 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	const unavailable = card.unavailableAccounts;
 	const facts: { k: TspText; v: TspText }[] = [];
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
-	if (notes.length > 0) facts.push({ k: [{ s: "muted", t: "Notes" }], v: sanitizeDisplayLine(notes.join(" • ")) });
+	if (notes.length > 0)
+		facts.push({
+			k: [{ s: "muted", t: "Notes" }],
+			v: sanitizeDisplayLine(notes.join(" • ")),
+		});
+	for (const [index, report] of reports.entries()) {
+		const credits = summarizeUsageCredits(report);
+		if (!credits) continue;
+		facts.push({
+			k: [{ s: "muted", t: `Credits · ${sanitizeDisplayLine(creditAccountLabel(report, reports, index))}` }],
+			v: [{ s: credits.tone ?? "muted", t: credits.text }],
+		});
+	}
 	for (const [index, report] of reports.entries()) {
 		const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 		if (!resets || resets.bankedCount <= 0) continue;
@@ -630,23 +726,36 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			});
 		}
 		if (resets.redeemableCount === 0 && resets.unavailableReason)
-			value.push({ s: "muted", t: ` · unavailable: ${sanitizeDisplayLine(resets.unavailableReason)}` });
+			value.push({
+				s: "muted",
+				t: ` · unavailable: ${sanitizeDisplayLine(resets.unavailableReason)}`,
+			});
 		const first = report.limits[0];
 		facts.push({
-			k: [{ s: "muted", t: `Resets · ${accountLabel(report, first?.scope.projectId, index)}` }],
+			k: [
+				{
+					s: "muted",
+					t: `Resets · ${accountLabel(report, first?.scope.projectId, index)}`,
+				},
+			],
 			v: value,
 		});
 	}
 	const buckets = new Map<string, { label: string; window?: string; rows: Record<string, TspText>[] }>();
 	const limitNotes = new Set<string>();
 	for (const [index, report] of reports.entries()) {
+		if (card.provider === "google-ai-ultra") continue;
 		for (const limit of report.limits) {
 			const label = sanitizeDisplayLine(formatLimitTitle(limit));
 			const key = bucketKey(label, limit);
 			let bucket = buckets.get(key);
 			if (!bucket) {
 				const window = shownWindowLabel(label, limit.window?.label ?? limit.window?.id ?? limit.scope.windowId);
-				bucket = { label, window: window === undefined ? undefined : sanitizeDisplayLine(window), rows: [] };
+				bucket = {
+					label,
+					window: window === undefined ? undefined : sanitizeDisplayLine(window),
+					rows: [],
+				};
 				buckets.set(key, bucket);
 			}
 			const fraction = resolveUsedFraction(limit);
@@ -686,15 +795,30 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				{card.accounts > 1 && <text role="omp.usage.provider.meta" spans={dim(`${card.accounts} accounts`)} />}
 			</row>
 			{unavailable.map(label => (
-				<text spans={[{ s: "muted", t: `${sanitizeDisplayLine(label)}: no usage data` }]} wrap="word" />
+				<text
+					spans={[
+						{
+							s: "muted",
+							t: `${sanitizeDisplayLine(label)}: ${usageUnavailable(card.provider)}`,
+						},
+					]}
+					wrap="word"
+				/>
 			))}
 			{facts.length > 0 && <kv key="facts" items={facts} layout="grid" role="omp.usage.facts" />}
-			{buckets.size > 0
-				? [
-						<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
-						[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
-					]
-				: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
+			{card.provider === "google-ai-ultra"
+				? card.windows.map((row, index) => (
+						<col key={`account${index}`}>
+							<QuotaWindow model={model} row={row} index={index} />
+							{row.allowance?.modelUsages && <ModelShares shares={row.allowance.modelUsages} />}
+						</col>
+					))
+				: buckets.size > 0
+					? [
+							<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
+							[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
+						]
+					: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
 		</col>
 	);
 }

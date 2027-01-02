@@ -616,6 +616,46 @@ const hasCustom = (manager: SessionManager, type: string) =>
 	manager.getEntries().some(entry => entry.type === "custom" && entry.customType === type);
 
 describe("SessionManager atomic entry batches", () => {
+	it("rolls back a shake whose append reached storage but reported failure", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage({
+			...assistant("answer"),
+			content: [
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "answer" },
+			],
+		});
+		await manager.ensureOnDisk();
+		const file = fileOf(manager);
+		const original = await storage.readText(file);
+		const delta = { at: Date.now(), ops: [{ kind: "thinking" as const, entryId: last }] };
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, text) => {
+			append(file, text);
+			throw new Error("could not confirm append");
+		});
+		try {
+			await expect(manager.appendShakeDelta(delta)).rejects.toThrow("could not confirm append");
+			expect(manager.getLeafId()).toBe(last);
+			expect(await storage.readText(file)).toEqual(original);
+
+			await manager.appendShakeDelta(delta);
+			expect(manager.buildSessionContext().messages[0]).toMatchObject({
+				content: [{ type: "text", text: "answer" }],
+			});
+			expect(manager.buildSessionContext({ transcript: true }).messages[0]).toMatchObject({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "text", text: "answer" },
+				],
+			});
+			expect((await storage.readText(file)).startsWith(original)).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("restores the exact active branch when an atomic batch publish fails", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root", "abandoned-tail");
 		manager.branch(ids[0]);
@@ -762,6 +802,26 @@ describe("SessionManager atomic entry batches", () => {
 		await manager.recoverPersistenceFromCurrentState();
 		expect(await storage.readText(sessionFile)).not.toContain(custom("possibly-durable-terminal"));
 		await manager.close();
+	});
+
+	it("names the first failure in every later failed repair instead of nesting the previous report", async () => {
+		const { storage, manager } = await batchManager("root");
+		storage.behaviors.push(
+			{ commit: true, error: new Error("batch committed but acknowledgement failed") },
+			{ commit: false, error: new Error("authoritative repair failed before commit") },
+			{ commit: false, error: new Error("second repair failed") },
+			{ commit: false, error: new Error("third repair failed") },
+		);
+		const first = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("possibly-durable-terminal"))
+			.catch(error => error);
+		expect(first).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		for (const repair of ["second", "third"]) {
+			const failure = await manager.recoverPersistenceFromCurrentState().catch(error => error);
+			expect(failure, repair).toBeInstanceOf(SessionPersistenceIndeterminateError);
+			expect(failure.message, repair).toBe(first.message);
+		}
+		await expect(manager.close()).rejects.toMatchObject({ message: first.message });
 	});
 });
 

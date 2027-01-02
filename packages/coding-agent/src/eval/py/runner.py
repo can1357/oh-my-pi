@@ -246,6 +246,11 @@ _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None
 _CURRENT_VIEW_SITES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
     "omp_view_sites", default=None
 )
+# Per run: values prelude helpers printed themselves or were told to keep quiet; the
+# trailing-expression echo leaves them out (matched by identity).
+_CURRENT_ECHO_SKIPS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "omp_echo_skips", default=None
+)
 
 
 _STATE = _RunnerState()
@@ -323,6 +328,8 @@ def _quote_arg(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)
 
 
+_OPEN_TO_CLOSE_BRACKET = {"(": ")", "[": "]", "{": "}"}
+_CLOSE_BRACKETS = frozenset(_OPEN_TO_CLOSE_BRACKET.values())
 _STRING_START_TOKENS = {
     getattr(tokenize, name, -1) for name in ("FSTRING_START", "TSTRING_START")
 }
@@ -332,37 +339,58 @@ _STRING_END_TOKENS = {
 
 
 def _magic_line_indices(lines: list[str]) -> set[int]:
-    """Find command lines outside Python strings without lexing shell payloads."""
+    """Find command lines at statement boundaries outside strings and continuations."""
     indices: set[int] = set()
     offset = 0
     while offset < len(lines):
         # A synthetic enclosing expression suppresses indentation checks when
-        # restarting in the middle of a suite; this pass only identifies tokens.
+        # restarting in the middle of a suite; track continuation state from
+        # the submitted lines between those synthetic parentheses only.
         stream = itertools.chain(
             ("(\n",),
             (line + "\n" for line in itertools.islice(lines, offset, None)),
             (")\n",),
         )
-        last_row = -1
+        bracket_stack: list[str] = []
+        at_statement_start = True
+        last_nl_row = offset - 1
         string_depth = 0
         try:
             for item in tokenize.generate_tokens(lambda: next(stream, "")):
                 if item.type in _STRING_START_TOKENS:
                     string_depth += 1
-                elif item.type in _STRING_END_TOKENS:
+                    at_statement_start = False
+                    continue
+                if item.type in _STRING_END_TOKENS:
                     string_depth -= 1
                     continue
                 if string_depth or item.type in (
-                    tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
-                    tokenize.DEDENT, tokenize.ENDMARKER, tokenize.COMMENT,
+                    tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER, tokenize.COMMENT,
                 ) or (item.type == tokenize.ERRORTOKEN and item.string.isspace()):
                     # Python < 3.12 emits indentation before `!` as one
                     # whitespace ERRORTOKEN per column.
                     continue
                 row = offset + item.start[0] - 2
-                if row < offset or row >= len(lines) or row == last_row:
+                if row < offset or row >= len(lines):
                     continue
-                last_row = row
+                if item.type in (tokenize.NL, tokenize.NEWLINE):
+                    if not bracket_stack:
+                        at_statement_start = True
+                        last_nl_row = row
+                    continue
+                is_statement_start = (
+                    at_statement_start and not bracket_stack and last_nl_row == row - 1
+                )
+                at_statement_start = False
+                if item.type == tokenize.OP:
+                    if item.string in _OPEN_TO_CLOSE_BRACKET:
+                        bracket_stack.append(_OPEN_TO_CLOSE_BRACKET[item.string])
+                    elif item.string in _CLOSE_BRACKETS:
+                        if not bracket_stack or bracket_stack[-1] != item.string:
+                            return indices
+                        bracket_stack.pop()
+                if not is_statement_start:
+                    continue
                 stripped = lines[row].lstrip()
                 if item.start[1] != len(lines[row]) - len(stripped):
                     continue
@@ -422,9 +450,10 @@ def transform_cell(source: str) -> str:
       (cell magic must be the first non-whitespace token of a top-level line and
       consumes the remainder of the cell)
 
-    Python tokenization identifies command lines outside strings and comments.
-    Real command payloads are skipped before resuming lexical scanning so shell
-    quoting cannot change how subsequent Python source is interpreted.
+    Python tokenization identifies command lines at logical statement
+    boundaries outside strings, comments, and line continuations. Real command
+    payloads are skipped before resuming lexical scanning so shell quoting
+    cannot change how subsequent Python source is interpreted.
 
     A leading ``//`` / ``/* */`` comment preamble is blanked first; see
     :func:`_strip_c_comment_preamble`.
@@ -1287,7 +1316,7 @@ def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
 
 
 def _emit_image(image: dict) -> None:
-    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?}``."""
+    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?, original?}``."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
@@ -1304,14 +1333,14 @@ def _image_base64(data: Any) -> str | None:
 
 
 def _image_payload(value: Any) -> dict | None:
-    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?}`` dict."""
+    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?, original?}`` dict."""
     if not isinstance(value, dict) or not isinstance(value.get("mimeType"), str):
         return None
     data = _image_base64(value.get("data"))
     if data is None:
         return None
     image = {"mimeType": value["mimeType"], "data": data}
-    for key in ("detail", "url", "providerFile"):
+    for key in ("detail", "url", "providerFile", "original"):
         if key in value:
             image[key] = value[key]
     return image
@@ -1799,8 +1828,18 @@ def _rich_print(
 builtins.print = _rich_print
 
 
+def _skip_echo(value: Any) -> Any:
+    """Return ``value``, kept out of this run's trailing-expression echo."""
+    skips = _CURRENT_ECHO_SKIPS.get()
+    if skips is not None:
+        skips.append(value)
+    return value
+
+
 def _echo_value(value: Any) -> None:
-    """Echo a cell's trailing value like printing its repr."""
+    """Echo a cell's trailing value like printing its repr, unless a helper kept it out."""
+    if any(value is skipped for skipped in _CURRENT_ECHO_SKIPS.get() or ()):
+        return
     text, parts = _rich_value(value, repr)
     stream = sys.stdout
     stream.write(f"{text}\n")
@@ -1858,6 +1897,19 @@ def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
         _SYNC_HELPERS[helper.__name__] = helper
 
 
+def _current_run_id() -> str | None:
+    """The executing cell or tool call a bridge call belongs to, if any.
+
+    A task keeps the id of the cell that started it after that cell ended. Plain
+    threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back to the
+    request currently executing, the same target fd-1 capture uses.
+    """
+    rid = _CURRENT_RID.get()
+    if rid is None:
+        return _STATE.capture_rid
+    return rid if rid in _STATE.executing_tasks or rid in _TOOL_CALLS else None
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
@@ -1866,9 +1918,8 @@ def _install_builtins(ns: dict) -> None:
     ns["__omp_magic_async"] = __omp_magic_async
     ns["__omp_magic_cell"] = __omp_magic_cell
     ns["__omp_shell"] = __omp_shell
-    # Plain threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back
-    # to the request currently executing, the same target fd-1 capture uses.
-    ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
+    ns["__omp_current_run_id__"] = _current_run_id
+    ns["__omp_skip_echo__"] = _skip_echo
 
 
 _install_builtins(_STATE.user_ns)
@@ -2495,21 +2546,28 @@ def _start_parent_watchdog() -> None:
     state. Poll ``os.getppid()`` instead and ``os._exit`` the moment we get
     reparented \u2014 covers POSIX hosts. Windows has no reliable ppid
     equivalent; there we still bail out on the next stdin read.
+
+    Cells run in this process and may monkeypatch shared modules, so the loop
+    waits on a private ``threading.Event`` and binds ``os.getppid`` and
+    ``os._exit`` once: a patched ``time.sleep`` (e.g. a no-op) would otherwise
+    turn the poll into a busy loop pinning a core.
     """
     if os.name != "posix":
         return
-    original_ppid = os.getppid()
+    getppid = os.getppid
+    exit_now = os._exit
+    original_ppid = getppid()
     if original_ppid <= 1:
         return
+    stop = threading.Event()  # never set; only a timer the user's cells cannot reach
 
     def watch() -> None:
-        while True:
+        while not stop.wait(10):
             try:
-                if os.getppid() != original_ppid:
-                    os._exit(0)
+                if getppid() != original_ppid:
+                    exit_now(0)
             except Exception:
                 return
-            time.sleep(10)
 
     thread = threading.Thread(target=watch, name="omp-parent-watchdog", daemon=True)
     thread.start()
@@ -2848,6 +2906,7 @@ async def _handle_request_async(req: dict) -> None:
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
     view_sites_token = _CURRENT_VIEW_SITES.set({})
+    echo_skips_token = _CURRENT_ECHO_SKIPS.set([])
     _STATE.capture_rid = rid
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
@@ -2957,6 +3016,7 @@ async def _handle_request_async(req: dict) -> None:
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
         _CURRENT_VIEW_SITES.reset(view_sites_token)
+        _CURRENT_ECHO_SKIPS.reset(echo_skips_token)
 
 
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:

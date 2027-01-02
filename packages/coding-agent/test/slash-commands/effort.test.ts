@@ -17,7 +17,14 @@ import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-com
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
+function harness(
+	options: {
+		reasoning?: boolean;
+		efforts?: readonly Effort[];
+		effortMap?: Partial<Record<Effort, string>>;
+		ceiling?: Effort;
+	} = {},
+) {
 	const outputs: string[] = [];
 	const events: string[] = [];
 	let configured: ConfiguredThinkingLevel | undefined;
@@ -26,7 +33,10 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		provider: "test",
 		id: "test-model",
 		reasoning: options.reasoning ?? true,
-		thinking: { efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High] },
+		thinking: {
+			efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High],
+			...(options.effortMap ? { effortMap: options.effortMap } : {}),
+		},
 	} as unknown as Model;
 	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
@@ -35,10 +45,9 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
-			clearInheritedProviderPromptCacheKey: () => {},
+			notePromptShapeChanging: () => {},
 			clearActiveRetryFallback: () => {},
 			emit: () => {},
-			emitNotice: () => {},
 		} as unknown as ModelControlsHost,
 		{ thinkingLevelCeiling: options.ceiling },
 	);
@@ -107,16 +116,47 @@ describe("/effort slash command", () => {
 		expect(h.effort?.getInlineHint?.("low")).toBeNull();
 	});
 
-	it("rejects levels above the session ceiling and keeps cycling within it", async () => {
+	it("offers persistent as an explicit mode only when the model exposes it", async () => {
+		const h = harness({ efforts: [Effort.High, Effort.Max, Effort.Persistent] });
+		expect(await h.completions("per")).toEqual(["persistent"]);
+		await h.tui("/effort persistent");
+		expect(h.level()).toBe(ThinkingLevel.Persistent);
+		expect(h.events).toEqual(["status:Thinking set to persistent."]);
+		const regular = harness({ efforts: [Effort.High, Effort.Max] });
+		expect(await regular.completions("per")).toBeUndefined();
+		await regular.run("persistent");
+		expect(regular.outputs).toEqual([expect.stringContaining("Unknown thinking level: persistent")]);
+	});
+
+	it("offers and applies levels above the session ceiling to an explicit user selection", async () => {
 		const h = harness({ ceiling: Effort.Low });
-		expect(await h.completions()).toEqual(["off", "auto", "low"]);
-		expect(h.effort?.getInlineHint?.("hi")).toBeNull();
+		expect(await h.completions()).toEqual(["off", "auto", "low", "medium", "high"]);
+		expect(h.effort?.getInlineHint?.("hi")).toBeTruthy();
 		await h.run("high");
-		expect(h.level()).toBeUndefined();
-		expect(h.outputs[0]).toContain("Unknown thinking level: high");
-		expect(h.configChanges()).toBe(0);
-		const cycled = Array.from({ length: 4 }, () => h.controls.cycleThinkingLevel());
-		expect(cycled).toEqual([ThinkingLevel.Off, AUTO_THINKING, ThinkingLevel.Low, ThinkingLevel.Off]);
+		expect(h.level()).toBe(ThinkingLevel.High);
+		expect(h.outputs[0]).toContain("set to high");
+		expect(h.configChanges()).toBe(1);
+		const cycled = Array.from({ length: 5 }, () => h.controls.cycleThinkingLevel());
+		expect(cycled).toEqual([
+			ThinkingLevel.Off,
+			AUTO_THINKING,
+			ThinkingLevel.Low,
+			ThinkingLevel.Medium,
+			ThinkingLevel.High,
+		]);
+	});
+
+	it("resolves an effort alias to its served tier", async () => {
+		const h = harness({
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+		});
+		await h.run("xhigh");
+		expect(h.level()).toBe(Effort.Max);
+		expect(h.outputs[0]).toContain("set to max");
+		await h.run("medium");
+		expect(h.level()).toBe(Effort.High);
+		expect(h.outputs[1]).toContain("set to high");
 	});
 
 	it("reports the configured level and selectable levels, and sets a supported level as current", async () => {

@@ -340,6 +340,25 @@ describe("isolated auto-learn capture", () => {
 		expect(capture?.options?.sessionId).not.toBe("primary-session");
 	});
 
+	it("advertises the primary's pinned tool specs while a live tool change is held", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
+		});
+		const liveRead = tool("read", "Read files");
+		const sourceAgent = source(mock, [liveRead, manageSkillTool], { streamFn: mock.stream });
+		sourceAgent.commitWireTools();
+		await sourceAgent.prompt("Earlier task");
+		// A held change: the live spec moved, the primary's committed head did not.
+		liveRead.description = "Read files, reshaped by a setting";
+		const runCapture = captureRunner(mock.stream, sourceAgent, [manageSkillTool]);
+
+		await runCapture("Automated capture prompt");
+
+		const [primary, capture] = mock.calls;
+		expect(wireView(capture?.context.tools)).toBe(wireView(primary?.context.tools));
+		expect(capture?.context.tools?.find(t => t.name === "read")?.description).toBe("Read files");
+	});
+
 	it("refuses a call to a non-capture tool without running any of its code", async () => {
 		const mock = createMockModel({
 			responses: [

@@ -1,12 +1,38 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
+import { LIVE_MODEL } from "../../live/protocol";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
 import { canonicalizeMessage } from "./thinking-display";
 
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
+
+const SPOKEN_USAGE: AssistantMessage["usage"] = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/** Adapts voice text to the assistant presenter, not to the agent transcript or usage tally. */
+export function spokenAssistantMessage(text: string, timestamp: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		model: LIVE_MODEL,
+		usage: SPOKEN_USAGE,
+		stopReason: "stop",
+		timestamp,
+	};
+}
 
 /**
  * Whether an assistant turn has visible text, thinking, or image content — i.e.
@@ -101,18 +127,31 @@ export type AssistantErrorPresentation =
 	| { kind: "compact-recovered"; text: string; outcome: string; detail: string; isError: false };
 
 /**
+ * Whether retrying `errorMessage` is a routine reconnect: the connection dropped and this is the
+ * first attempt since. Neither the retry row nor the transcript mentions one; a connection that
+ * keeps dropping is reported like any other retry.
+ */
+export function isRoutineReconnect(attempt: number, errorMessage: string | undefined): boolean {
+	return attempt === 1 && AIError.isTransientStreamDropError(errorMessage);
+}
+
+/**
  * Resolve the turn-ending assistant error presentation, if any.
  * Silent and user-interrupt aborts yield no label. Recovered retry attempts
- * render a compact note; attempts superseded by an exhausted budget are hidden
- * while the final terminal error keeps its full presentation.
+ * render a compact note, except a routine reconnect ({@link isRoutineReconnect}).
+ * Attempts superseded by an exhausted budget are hidden while the final terminal
+ * error keeps its full presentation, and so are turns the session continued from.
  */
 export function resolveAssistantErrorPresentation(
 	message: AssistantAgentMessage,
 	retryAttempt = 0,
 ): AssistantErrorPresentation {
-	if (message.retryRecovery?.status === "superseded") return { kind: "none" };
+	if (message.retryRecovery?.status === "superseded" || message.retryRecovery?.status === "continued") {
+		return { kind: "none" };
+	}
 	if (message.retryRecovery?.status === "recovered") {
-		const { note, recovery, supersededBy } = message.retryRecovery;
+		const { attempt, note, recovery, supersededBy } = message.retryRecovery;
+		if (recovery === "plain" && isRoutineReconnect(attempt, message.errorMessage)) return { kind: "none" };
 		const model = recovery === "model" ? supersededBy : undefined;
 		const savedNote = flattenLine(sanitizeText(note));
 		const outcome = model
@@ -146,6 +185,14 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: message.errorMessage, isError: true };
 	}
 	return { kind: "none" };
+}
+
+/**
+ * Whether the reply's view shows its full error presentation ({@link resolveAssistantErrorPresentation}):
+ * a reply that made tool calls shows none.
+ */
+export function assistantShowsError(message: AssistantAgentMessage): boolean {
+	return !message.content.some(content => content.type === "toolCall");
 }
 
 /**

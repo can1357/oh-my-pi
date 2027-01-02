@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	SealedCredentialError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -155,6 +156,8 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 	const view: UsageProvider = {
 		id: provider.id,
 		cacheVersion: provider.cacheVersion,
+		onDemandOnly: provider.onDemandOnly,
+		minRefreshIntervalMs: provider.minRefreshIntervalMs,
 		validatesCredentials: provider.validatesCredentials,
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
@@ -207,6 +210,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.list": (storage, provider) => storage.credentials.list(provider),
 		"credentials.has": (storage, provider) => storage.credentials.has(provider),
 		"credentials.hasOAuth": (storage, provider) => storage.credentials.hasOAuth(provider),
+		"credentials.isSealed": (storage, provider) => storage.credentials.isSealed(provider),
 		"credentials.hasSubscription": (storage, provider) => storage.credentials.hasSubscription(provider),
 		"credentials.getOAuth": (storage, provider) => storage.credentials.getOAuth(provider),
 		"credentials.set": (storage, provider, credential) => storage.credentials.set(provider, credential),
@@ -276,6 +280,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"usage.reports": (storage, options) =>
 			storage.usage.reports({
 				provider: options?.provider,
+				background: options?.background,
 				signal: options?.signal,
 				baseUrlResolver: tableResolver(options?.baseUrls),
 			}),
@@ -349,19 +354,26 @@ function hookOptions(wire: WireSlowModeHookOptions): AnthropicSlowModeHookOption
 	};
 }
 
-const serveSlowModeLane: RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> = {
-	isActive: (lane, now) => lane.isActive(now),
-	activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
-	allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
-	wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
-	status: (lane, now, lowPriority) => lane.status(now, lowPriority),
-	availability: (lane, now) => lane.availability(now),
-	accept: (lane, now) => lane.accept(now),
-	stop: (lane, reason, now) => lane.stop(reason, now),
-	reset: lane => lane.reset(),
-	observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
-	onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
-};
+function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeController, SlowModeLaneProtocol> {
+	return {
+		isActive: (lane, now) => lane.isActive(now),
+		activeResetsAtSec: (lane, now) => lane.activeResetsAtSec(now),
+		allowanceLeftPercent: lane => lane.allowanceLeftPercent(),
+		wrapUpHintKey: (lane, lowPriority, now) => lane.wrapUpHintKey(lowPriority, now),
+		status: (lane, now, lowPriority) => lane.status(now, lowPriority),
+		availability: (lane, now) => lane.availability(now),
+		accept: (lane, now) => lane.accept(now),
+		stop: (lane, reason, now) => lane.stop(reason, now),
+		reset: lane => lane.reset(),
+		observe: (lane, signal, options) => lane.observe(signal, hookOptions(options)),
+		onFailure: (lane, failure, options) => lane.onFailure(failure, hookOptions(options)),
+		onStatusChange: (lane, listener) =>
+			trackWorkerSubscription(
+				state.subscriptions,
+				lane.onStatusChange(() => settleQuietly(listener())),
+			),
+	};
+}
 
 /** Main-side implementation of {@link ModelRegistryProtocol} for one worker. */
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
@@ -399,9 +411,9 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): ModelRegistry {
 	// Batches arrive as later link messages, never during this synchronous build, so `registry` exists by then.
 	const wire = remote.callSync("mirror", batch => {
-		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
-		// Key config (models.yml `apiKey`, runtime providers) changes with the batches.
+		// A replay that reads keys must see main's updated models.yml/runtime config.
 		invalidateRemoteAuthAvailability(registry.authStorage);
+		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
 	});
 	const registry = new ModelRegistry(wire.authStorage, wire.modelsPath, {
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,
@@ -434,6 +446,11 @@ function registerAuthErrors(): void {
 	if (authErrorsRegistered) return;
 	authErrorsRegistered = true;
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
+	registerRpcError("SealedCredentialError", message => {
+		const error = new SealedCredentialError("");
+		error.message = message;
+		return error;
+	});
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
 		error.message = message;
@@ -488,7 +505,7 @@ export const authService: ThreadService = {
 		link.exportClass<AnthropicSlowModeController, SlowModeLaneProtocol>(
 			SLOW_MODE_LANE_KIND,
 			(value): value is AnthropicSlowModeController => value instanceof AnthropicSlowModeController,
-			serveSlowModeLane,
+			serveSlowModeLane(peerState(link)),
 		);
 	},
 

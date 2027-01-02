@@ -3,20 +3,22 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { liveAfterGc } from "../helpers/gc";
 import { assistantMsg, userMsg } from "../utilities";
 
-describe("SessionManager.getCompactionCount", () => {
-	it("counts the active branch's compactions as it grows and as the leaf moves", () => {
+describe("SessionManager compaction tracking", () => {
+	it("keeps the count and latest compaction in sync as the branch grows and the leaf moves", () => {
 		const session = SessionManager.inMemory();
 		const first = session.appendMessage(userMsg("prompt 1"));
 		session.appendMessage(assistantMsg("reply 1"));
 		expect(session.getCompactionCount()).toBe(0);
 
-		session.appendCompaction("summary 1", undefined, first, 1000);
+		const original = session.appendCompaction("summary 1", undefined, first, 1000);
 		const second = session.appendMessage(userMsg("prompt 2"));
-		session.appendCompaction("summary 2", undefined, second, 1000);
+		const latest = session.appendCompaction("summary 2", undefined, second, 1000);
 		expect(session.getCompactionCount()).toBe(2);
+		expect(session.getLatestCompaction()?.id).toBe(latest);
 
 		// Rewound above both compactions: the branch shown never compacted.
 		session.branch(first);
+		expect(session.getLatestCompaction()).toBeNull();
 		expect(session.getCompactionCount()).toBe(0);
 		session.appendMessage(assistantMsg("reply 1, again"));
 		expect(session.getCompactionCount()).toBe(0);
@@ -24,7 +26,9 @@ describe("SessionManager.getCompactionCount", () => {
 		// Back between them, then growing past a new one.
 		session.branch(second);
 		expect(session.getCompactionCount()).toBe(1);
-		session.appendCompaction("summary 3", undefined, second, 1000);
+		expect(session.getLatestCompaction()?.id).toBe(original);
+		const sibling = session.appendCompaction("summary 3", undefined, second, 1000);
+		expect(session.getLatestCompaction()?.id).toBe(sibling);
 		expect(session.getCompactionCount()).toBe(2);
 	});
 

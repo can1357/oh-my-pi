@@ -20,3 +20,10 @@ it("keeps each schema's and each property name's answer to itself across repeate
 	];
 	expect(calls.map(([schema, name]) => schemaDefinesProperty(schema, name))).toEqual(calls.map(([, , owns]) => owns));
 });
+
+// Ownership must agree with validation, which reads `\p{L}` as "any letter", not the characters `p{L}`.
+it("matches patternProperties names in Unicode mode", () => {
+	const schema = { type: "object", patternProperties: { "^[\\p{L}]+$": { type: "string" } } };
+	expect(schemaDefinesProperty(schema, "имя")).toBe(true);
+	expect(schemaDefinesProperty(schema, "{L}")).toBe(false);
+});

@@ -29,9 +29,9 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 
 /**
  * Show the session selector and resolve with the picked session, or null when
- * cancelled (Ctrl+C exits the process). The default picker deletes, searches
- * prompt history and switches to every project; foreign import pickers turn
- * those source-owned capabilities off.
+ * cancelled (Ctrl+C exits the process). The default picker deletes and searches
+ * prompt history; foreign import pickers turn those source-owned capabilities
+ * off. Both open on this folder's sessions and switch to every project's on Tab.
  */
 export async function selectSession<T extends SessionSelectorEntry>(
 	sessions: T[],
@@ -50,12 +50,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 	}
 	const rename = options.onRename ?? host.renameSession;
 	const allSessions = options.allSessions;
-	const loadAll =
-		options.allowGlobalScope === false
-			? undefined
-			: allSessions
-				? async () => allSessions
-				: host.loadAllSessions?.bind(host);
+	const loadAll = allSessions ? async () => allSessions : host.loadAllSessions?.bind(host);
 	const deleteSession = options.allowDelete === false ? undefined : host.deleteSession?.bind(host);
 	let exit = false;
 	const picked = await runStandalone<T | null>({ title: options.title ?? "Resume Session" }, screen => {
@@ -68,14 +63,12 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					historyMatcher={historyMatcher}
 					pinnedIds={pinnedIds}
 					title={options.title}
-					scopeLabel={options.scopeLabel === false ? undefined : options.scopeLabel}
-					showCwd={options.showCwd}
 					terminalRows={screen.rows}
 					showOverlay={(view, options) => screen.shell.overlays.show(view, options)}
 					fillHeight
 					standalone
 					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}
-					projectName={options.scopeLabel === false ? undefined : path.basename(getProjectDir())}
+					projectName={path.basename(getProjectDir())}
 					onSelect={session => done.resolve(session as T)}
 					onCancel={() => done.resolve(null)}
 					onExit={() => {

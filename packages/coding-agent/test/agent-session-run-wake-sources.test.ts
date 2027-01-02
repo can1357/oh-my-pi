@@ -137,6 +137,22 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(runEvents).toEqual(["pause:true", "end"]);
 	});
 
+	it("names children that wait on each other in a ring and on Main once no other child can wake it", async () => {
+		const ring = ["A", "B", "C"];
+		for (const [i, id] of ring.entries()) {
+			registerRunningChild(id);
+			// A reply wait of a subagent ends on a message from the peer it asked or from its parent.
+			const awaited = [ring[(i + 1) % ring.length]!, "Main"];
+			cleanup.push(registry.awaits.hold(id, awaited, { interruptible: true, message: true }));
+		}
+		await promptUntilIdle("Hand out the work, then wait");
+
+		expect(modelCalls).toBe(2);
+		const [notice, ...rest] = stallNotices();
+		expect(rest).toEqual([]);
+		for (const id of ring) expect(notice).toContain(`\`${id}\``);
+	});
+
 	it("does not let Main silently end a turn while a child waits on its promise and nothing wakes it", async () => {
 		registerRunningChild();
 		// Main's only job is the child's own task, which cannot finish while the child waits on Main.
@@ -209,6 +225,29 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(session.isRunActive).toBe(false);
 		expect(runEvents).toEqual(["end"]);
 		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("keeps the answer to a message the user sent a finished tangent out of Main: no turn, no result", async () => {
+		const finishTangent = startTangent();
+		await promptUntilIdle("Do the work");
+		finishTangent("Deploy host is healthy.");
+		await settleOwnedJobs();
+
+		// The user messaged the parked tangent; its turn's answer comes back as a job of Main's.
+		jobs.publishCompleted(
+			"task",
+			"tan-also",
+			{ text: "The disk is 40% full." },
+			{ id: "tan-also", agentId: "tan-also", ownerId: "Main" },
+		);
+		await settleOwnedJobs();
+
+		expect(modelCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		const results = session.messages.filter(
+			message => message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE,
+		);
+		expect(results).toEqual([]);
 	});
 
 	it("leaves a finished tangent's breadcrumb and record without a turn or a reopened run", async () => {

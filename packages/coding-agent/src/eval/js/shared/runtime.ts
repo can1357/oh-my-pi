@@ -27,6 +27,8 @@ import type { JsStatusEvent } from "./types";
 
 /** The run's print sites (see {@link admitView}), kept on its hooks. */
 const kViewSites: unique symbol = Symbol("eval.viewSites");
+/** Values prelude helpers printed themselves, or were told to keep quiet, this run (see `__omp_skip_echo__`). */
+const kEchoSkips: unique symbol = Symbol("eval.echoSkips");
 
 /**
  * Per-run callbacks. Runtime globals resolve these from AsyncLocalStorage so
@@ -35,9 +37,11 @@ const kViewSites: unique symbol = Symbol("eval.viewSites");
 export interface RuntimeHooks {
 	/** The small views each print site sent this run, or -1 once it sent a full-size one. */
 	[kViewSites]?: Map<string, number>;
+	/** Values the final-expression echo leaves out: a prelude helper already printed them or was told not to. */
+	[kEchoSkips]?: Set<unknown>;
 	onText(chunk: string): void;
 	onDisplay(output: EvalDisplayOutput): void;
-	callTool(name: string, args: unknown): Promise<unknown>;
+	callTool(name: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
 	/**
 	 * Called by `run` right before the cell's code is evaluated, once compiling it (which may load Babel) finished;
 	 * a throw fails the run without evaluating the cell.
@@ -478,9 +482,9 @@ export class JsRuntime {
 		};
 	}
 
-	/** Echoes a cell's final value exactly as `console.log(value)` would; `undefined` prints nothing. */
+	/** Echoes a cell's final value as `console.log(value)` would, except for `undefined` and values a helper kept out. */
 	echo(value: unknown, hooks: RuntimeHooks): void {
-		if (value === undefined) return;
+		if (value === undefined || hooks[kEchoSkips]?.has(value)) return;
 		logConsoleArgs("log", [value], hooks);
 	}
 
@@ -544,10 +548,13 @@ export class JsRuntime {
 			// This runtime needs its own console bridge, not the restored host console.
 			__omp_js_prelude_loaded__: false,
 			__omp_helpers__: this.helpers,
-			__omp_call_tool__: async (name: string, args: unknown) => {
+			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
 				if (!hooks) return undefined;
-				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks);
+				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
+				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
+				signal?.throwIfAborted();
+				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), hooks);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
@@ -579,6 +586,11 @@ export class JsRuntime {
 			__omp_log__: (level: string, ...args: unknown[]) => {
 				const hooks = this.#activeHooks("log");
 				if (hooks) logConsoleArgs(level, args, hooks, callSite);
+			},
+			__omp_skip_echo__: <T>(value: T): T => {
+				const hooks = this.#activeHooks("skipEcho");
+				if (hooks) (hooks[kEchoSkips] ??= new Set()).add(value);
+				return value;
 			},
 			__omp_table__: (...args: unknown[]) => {
 				const hooks = this.#activeHooks("table");

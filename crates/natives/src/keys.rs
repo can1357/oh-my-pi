@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 
-use napi::{JsString, Result};
+use napi::{Either, JsString, Result};
 use napi_derive::napi;
 use phf::phf_map;
 
@@ -431,10 +431,16 @@ const fn is_symbol_key(cp: i32) -> bool {
 /// Parse terminal input and return a normalized key identifier.
 ///
 /// Returns a key id like "escape" or "ctrl+c", or None if unrecognized.
-#[napi]
-pub fn parse_key(data: JsString, kitty_protocol_active: bool) -> Result<Option<String>> {
+#[napi(ts_return_type = "string | null")]
+pub fn parse_key(
+	data: JsString,
+	kitty_protocol_active: bool,
+) -> Result<Option<Either<&'static str, String>>> {
 	let data = js::utf8(data)?;
-	Ok(parse_key_inner(data.as_bytes(), kitty_protocol_active).map(|key| key.into_owned()))
+	Ok(parse_key_inner(data.as_bytes(), kitty_protocol_active).map(|key| match key {
+		Cow::Borrowed(key) => Either::A(key),
+		Cow::Owned(key) => Either::B(key),
+	}))
 }
 
 /// Check if input matches a legacy escape sequence for the given key name.
@@ -629,19 +635,17 @@ fn matches_key_inner(bytes: &[u8], key_id: &str, kitty_protocol_active: bool) ->
 		&& (bytes[2] == b'[' || bytes[2] == b'O')
 	{
 		let inner_modifier = modifier & !MOD_ALT;
-		let inner_key_id: String = if inner_modifier == 0 {
-			key.to_string()
-		} else {
-			let mut s = String::with_capacity(16);
-			if inner_modifier & MOD_SHIFT != 0 {
-				s.push_str("shift+");
-			}
-			if inner_modifier & MOD_CTRL != 0 {
-				s.push_str("ctrl+");
-			}
-			s.push_str(key);
-			s
-		};
+		if inner_modifier == 0 {
+			return matches_key_inner(&bytes[1..], key, true);
+		}
+		let mut inner_key_id = String::with_capacity(16);
+		if inner_modifier & MOD_SHIFT != 0 {
+			inner_key_id.push_str("shift+");
+		}
+		if inner_modifier & MOD_CTRL != 0 {
+			inner_key_id.push_str("ctrl+");
+		}
+		inner_key_id.push_str(key);
 		return matches_key_inner(&bytes[1..], &inner_key_id, true);
 	}
 

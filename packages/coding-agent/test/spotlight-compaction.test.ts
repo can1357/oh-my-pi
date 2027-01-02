@@ -213,6 +213,36 @@ describe("planSpotlightCompaction", () => {
 		expect(plan.tokensFreed).toBeGreaterThan(0);
 	});
 
+	it.each([
+		{ name: "a timeout", error: new SpotlightError("no answer", 0, "timeout"), calls: 2 },
+		{ name: "a server error", error: new SpotlightError("HTTP 502", 502, null), calls: 2 },
+		{ name: "a rate limit, which the client holds back", error: new SpotlightError("HTTP 429", 429, null), calls: 1 },
+		{ name: "a refused account", error: new SpotlightError("HTTP 403", 403, "forbidden"), calls: 1 },
+	])("sends $calls request(s) in total after $name", async ({ error, calls }) => {
+		let requests = 0;
+		const { ranking } = await planSpotlightCompaction(
+			[
+				userMsg("Profile parser"),
+				assistantCall("c-1", "bash", { command: "bench-1" }),
+				toolOut("c-1", "bash", bigBody("old benchmark run", 90)),
+				assistantReply("Ready."),
+			],
+			tokenizer,
+			{ ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, targetTokens: 500 },
+			{
+				client: {
+					rank: async () => {
+						requests++;
+						throw error;
+					},
+				},
+				query: "optimize parser",
+			},
+		);
+		expect(requests).toBe(calls);
+		expect(ranking.usedSpotlight).toBe(false);
+	});
+
 	it("switches to single-pass turn-level rich briefs on large multi-turn sessions", async () => {
 		const entries: SessionEntry[] = [];
 		// 6 user turns x 10 tool calls each = 60 regions (>= 40 regions and >= 3 turns -> turn-level mode).
@@ -247,7 +277,8 @@ describe("planSpotlightCompaction", () => {
 		const { plan, ranking } = await planSpotlightCompaction(
 			entries,
 			tokenizer,
-			{ ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, targetTokens: 6_500 },
+			// Collapsed exchanges still ship as stub pairs, so the five shed turns leave ~6.8k tokens.
+			{ ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, targetTokens: 7_000 },
 			{ client: ranker, query: "fix widget-bar-bottom-fade spacing" },
 		);
 
@@ -257,7 +288,7 @@ describe("planSpotlightCompaction", () => {
 		expect(seenRequests[0].items).toHaveLength(6);
 		expect(seenRequests[0].items[1]).toContain("[Turn #2]");
 		expect(seenRequests[0].items[1]).toContain("widget-bar-bottom-fade");
-		expect(plan.tokensAfter).toBeLessThanOrEqual(6_500);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(7_000);
 		// Turn 2's tool results stay preserved while Turn 1's unrelated tool results are shed.
 		const turn1FirstResult = entries[2];
 		const turn2FirstResult = entries[22 + 2];

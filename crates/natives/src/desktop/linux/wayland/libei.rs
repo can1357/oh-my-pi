@@ -22,7 +22,10 @@ use super::{
 	xkb::{KeyStroke, KeyboardLayout},
 };
 use crate::desktop::{
-	backend::{Modifiers, MouseButton, PointerEvent},
+	backend::{
+		MAX_WHEEL_NOTCHES, Modifiers, MouseButton, PIXELS_PER_WHEEL_NOTCH, PointerEvent,
+		wheel_notches,
+	},
 	control::{self, cancellable},
 	error::{CoreResult, DesktopError},
 	keys::KeyName,
@@ -534,7 +537,7 @@ impl Libei {
 						"no resumed libei keyboard on the pointer's seat can hold the gesture's keys",
 					)
 				})?;
-			for code in plan_keys(&mut self.devices[keyboard_index], extra_keys)? {
+			for code in plan_keys(self.devices[keyboard_index].layout.as_mut(), extra_keys)? {
 				if !key_codes.contains(&code) {
 					key_codes.push(code);
 				}
@@ -713,7 +716,7 @@ impl Libei {
 			.ok_or_else(|| {
 				DesktopError::permission_denied("no resumed libei keyboard is available")
 			})?;
-		let codes = plan_keys(device, keys)?;
+		let codes = plan_keys(device.layout.as_mut(), keys)?;
 		let interface = device
 			.device
 			.interface::<ei::Keyboard>()
@@ -905,12 +908,25 @@ fn text_runs(text: &str) -> CoreResult<Vec<String>> {
 	Ok(runs)
 }
 
-fn plan_keys(device: &mut EiDevice, keys: &[KeyName]) -> CoreResult<Vec<u32>> {
+fn plan_keys(mut layout: Option<&mut KeyboardLayout>, keys: &[KeyName]) -> CoreResult<Vec<u32>> {
+	let shortcut = keys
+		.iter()
+		.any(|key| matches!(key, KeyName::Ctrl | KeyName::Alt | KeyName::Meta));
 	let mut codes = Vec::with_capacity(keys.len());
 	for &key in keys {
 		control::check()?;
 		let stroke = match key {
-			KeyName::Char(character) => char_stroke(device.layout.as_mut(), character)?,
+			KeyName::Char(character) => {
+				char_stroke(layout.as_deref_mut(), character).or_else(|missing| {
+					layout
+						.as_deref()
+						.filter(|_| shortcut)
+						.and_then(|layout| {
+							layout.latin_shortcut_key(character, keys.contains(&KeyName::Shift))
+						})
+						.ok_or(missing)
+				})?
+			},
 			_ => KeyStroke { keycode: evdev_keycode(key)?, modifiers: Vec::new() },
 		};
 		for code in stroke
@@ -941,13 +957,19 @@ fn device_contains(device: &Device, x: f64, y: f64) -> bool {
 	})
 }
 
-/// Wheel detents → libei discrete scroll units (120 per detent).
-fn discrete_detents(value: f64) -> CoreResult<i32> {
-	let units = (value * 120.0).round();
-	if !units.is_finite() || units < f64::from(i32::MIN) || units > f64::from(i32::MAX) {
-		return Err(DesktopError::input_failed(format!("scroll delta {value} is out of range")));
+/// A scroll of `pixels` → libei discrete scroll units (120 per wheel notch,
+/// [`wheel_notches`]); refuses more than [`MAX_WHEEL_NOTCHES`] notches before
+/// anything is sent.
+fn discrete_detents(pixels: f64) -> CoreResult<i32> {
+	let notches = wheel_notches(pixels);
+	if notches.unsigned_abs() > MAX_WHEEL_NOTCHES {
+		return Err(DesktopError::input_failed(format!(
+			"scroll of {pixels} px exceeds {MAX_WHEEL_NOTCHES} wheel notches ({} px) per axis; \
+			 scroll in smaller steps",
+			f64::from(MAX_WHEEL_NOTCHES) * PIXELS_PER_WHEEL_NOTCH,
+		)));
 	}
-	Ok(units as i32)
+	Ok(notches * 120)
 }
 
 fn read_keymap(keymap: &Keymap) -> Option<KeyboardLayout> {
@@ -1108,6 +1130,70 @@ fn evdev_char(character: char) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::desktop::keys::parse_key;
+
+	/// The keymap also types these with an unshifted keypad or extra key, which
+	/// apps do not match as the character's shortcut.
+	#[test]
+	fn us_shortcuts_hold_shift_for_shifted_characters() {
+		let mut layout = KeyboardLayout::compile(include_str!("testdata/us-fr.xkb"))
+			.expect("US/French fixture must compile");
+		for (character, keycode) in [('*', 9), ('(', 10), (')', 11), ('<', 51)] {
+			assert_eq!(
+				plan_keys(Some(&mut layout), &[KeyName::Ctrl, KeyName::Char(character)]).unwrap(),
+				[29, 42, keycode],
+				"{character}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_shortcut_takes_the_latin_layouts_key_only_when_every_layout_agrees() {
+		use std::fmt::Write as _;
+
+		// A layout without Latin letters, US and French, by evdev code plus 8.
+		// Its keys are Hebrew's, Russian's and Arabic's.
+		let (mut codes, mut symbols) = (String::new(), String::new());
+		for (code, own, us, french) in [
+			(24, "slash, Q", "q, Q", "a, A"),
+			(38, "hebrew_shin, A", "a, A", "q, Q"),
+			(39, "hebrew_dalet, S", "s, S", "s, S"),
+			(54, "Cyrillic_es, Cyrillic_ES", "c, C", "c, C"),
+			(55, "Arabic_ra, braceright", "v, V", "v, V"),
+		] {
+			writeln!(codes, "<K{code}> = {code};").unwrap();
+			writeln!(
+				symbols,
+				"key <K{code}> {{ symbols[1]= [ {own} ], symbols[2]= [ {us} ], symbols[3]= [ {french} \
+				 ] }};"
+			)
+			.unwrap();
+		}
+		let levels = "{\nmodifiers= Shift;\nmap[Shift]= 2;\n};";
+		let mut layout = KeyboardLayout::compile(&format!(
+			"xkb_keycodes \"k\" {{\n{codes}}};\nxkb_types \"t\" {{\nvirtual_modifiers NumLock;\ntype \
+			 \"TWO_LEVEL\" {levels}\ntype \"ALPHABETIC\" {levels}\n}};\nxkb_symbols \"s\" \
+			 {{\n{symbols}}};\n"
+		))
+		.expect("three-layout keymap must compile");
+		for (chord, codes) in [
+			("ctrl+c", Some(vec![29, 46])),
+			("ctrl+shift+c", Some(vec![29, 42, 46])),
+			("c", None),
+			("ctrl+s", Some(vec![29, 31])),
+			("ctrl+shift+s", None),
+			("ctrl+v", Some(vec![29, 47])),
+			("ctrl+shift+v", None),
+			("ctrl+a", None),
+			("ctrl+q", None),
+		] {
+			let keys = chord
+				.split('+')
+				.map(|key| parse_key(key).unwrap())
+				.collect::<Vec<_>>();
+			assert_eq!(plan_keys(Some(&mut layout), &keys).ok(), codes, "{chord}");
+		}
+	}
 
 	#[test]
 	fn drag_motions_and_release_are_spaced_for_event_consumers() {
@@ -1228,11 +1314,14 @@ mod tests {
 	}
 
 	#[test]
-	fn scroll_detents_preserve_direction_and_reject_overflow() {
-		assert_eq!(discrete_detents(2.0).unwrap(), 240);
-		assert_eq!(discrete_detents(-0.5).unwrap(), -60);
+	fn scroll_pixels_become_whole_notches_and_oversized_ones_are_refused() {
+		// One 120-unit notch per 100 px, rounded, at least one, sign kept.
+		assert_eq!(discrete_detents(250.0).unwrap(), 360);
+		assert_eq!(discrete_detents(-30.0).unwrap(), -120);
+		assert_eq!(discrete_detents(0.0).unwrap(), 0);
+		assert_eq!(discrete_detents(27_300.0).unwrap(), 273 * 120);
+		assert!(discrete_detents(27_400.0).is_err());
 		assert!(discrete_detents(f64::INFINITY).is_err());
-		assert!(discrete_detents(f64::from(i32::MAX)).is_err());
 	}
 
 	#[test]

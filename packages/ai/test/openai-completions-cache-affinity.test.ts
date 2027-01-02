@@ -56,7 +56,7 @@ describe("OpenAI Chat Completions explicit prompt cache policy", () => {
 			true,
 		);
 
-		expect(body.prompt_cache_key).toBe("cache-key");
+		expect(body).not.toHaveProperty("prompt_cache_key");
 		expect(body.prompt_cache_options).toEqual({ mode: "explicit", ttl: "30m" });
 		expect(body.messages).toEqual([
 			{

@@ -30,6 +30,16 @@ export type RichTextAtom =
 			readonly link?: string;
 	  }
 	| {
+			readonly type: "audio";
+			readonly n: number;
+			/** Session-scoped wire reference number (`$$AUD<ref>$$`), assigned at submission. */
+			readonly ref?: number;
+			readonly duration?: number;
+			/** Normalized 0–1 amplitude peaks for waveform rendering in composer chips and hovercards. */
+			readonly waveform?: readonly number[];
+			readonly link?: string;
+	  }
+	| {
 			readonly type: "paste";
 			readonly n: number;
 			/** Session-scoped wire reference number (`$$ATT<ref>$$`), assigned at submission for wrapped attachments. */

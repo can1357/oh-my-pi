@@ -27,7 +27,7 @@ pub(super) fn parse(input: &str) -> Option<EditResult<Vec<Update<'_>>>> {
 		.lines()
 		.skip_while(|line| line.trim().is_empty())
 		.peekable();
-	let _ = lines.next_if_eq(&BEGIN);
+	let wrapped = lines.next_if_eq(&BEGIN).is_some();
 	let first = *lines.peek()?;
 	if first.starts_with("*** Add File:") || first.starts_with("*** Delete File:") {
 		return Some(Err(EditError::parse("Sloppy patches only support Update File hunks.")));
@@ -39,15 +39,24 @@ pub(super) fn parse(input: &str) -> Option<EditResult<Vec<Update<'_>>>> {
 	if body.starts_with("*** Move to:") {
 		return Some(Err(EditError::parse("Sloppy patches cannot move files.")));
 	}
-	body.starts_with("@@").then(|| parse_updates(lines))
+	body
+		.starts_with("@@")
+		.then(|| parse_updates(lines, wrapped))
 }
 
+/// A `*** Begin Patch` payload must close with `*** End Patch`; a bare one may
+/// also end at EOF, since pi-ai removes a closer nothing opened.
 fn parse_updates<'a>(
 	mut lines: std::iter::Peekable<impl Iterator<Item = &'a str>>,
+	wrapped: bool,
 ) -> EditResult<Vec<Update<'a>>> {
 	let mut updates = Vec::new();
 	loop {
-		let header = lines.next().unwrap_or_default();
+		let header = match lines.next() {
+			Some(header) => header,
+			None if !wrapped => return Ok(updates),
+			None => "",
+		};
 		if header == END && lines.all(|line| line.trim().is_empty()) {
 			return Ok(updates);
 		}

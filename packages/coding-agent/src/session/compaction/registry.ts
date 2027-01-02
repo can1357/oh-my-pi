@@ -9,7 +9,13 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndHandoff,
+	canCacheTurnEndSideTurn,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import type { CompactionSettings } from "../context-settings";
+import { COMPACTION_LABELS, isCompactionMethod } from "./labels";
 import type {
 	AutoCompactionReason,
 	CompactMode,
@@ -23,7 +29,7 @@ import type {
 export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	{
 		value: "remote",
-		label: "Server compaction",
+		label: COMPACTION_LABELS.remote.pending,
 		description:
 			"Use provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including on Bedrock) when the active route supports it",
 		modeDescription:
@@ -35,7 +41,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "snapcompact",
-		label: "Snapcompact",
+		label: COMPACTION_LABELS.snapcompact.pending,
 		description: "Archive history onto dense bitmap images the active vision model reads back; no LLM call",
 		modeDescription: "Archive history onto dense bitmap images the model reads back (no LLM call)",
 		requiresWarmPrefix: false,
@@ -46,7 +52,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "handoff",
-		label: "Handoff",
+		label: COMPACTION_LABELS.handoff.pending,
 		description: "Generate a handoff document and continue from it as the compaction summary",
 		modeDescription: "Generate a handoff summary in the background and compact in place",
 		requiresWarmPrefix: true,
@@ -57,7 +63,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "spotlight",
-		label: "Spotlight",
+		label: COMPACTION_LABELS.spotlight.pending,
 		description:
 			"Rank conversation context against the followup query with Spotlight and progressively trim to budget",
 		modeDescription: "Rank context against a followup query with Spotlight and progressively trim to budget",
@@ -65,10 +71,11 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		autoAction: "spotlight",
 		engineStrategy: "spotlight",
 		manualOverrides: { methodOrder: ["spotlight"] },
+		condition: "spotlightEnabled",
 	},
 	{
 		value: "shake",
-		label: "Shake",
+		label: COMPACTION_LABELS.shake.pending,
 		description: "Progressively compact and elide recoverable heavy content in place without an LLM call",
 		modeDescription:
 			"Progressively compact and elide heavy tool results, arguments, and blocks in place (no LLM call)",
@@ -80,7 +87,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "smolscan",
-		label: "Smolscan",
+		label: COMPACTION_LABELS.smolscan.pending,
 		description: "Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest",
 		modeDescription: "Use @smol to extract and mark key turns verbatim tailored to a followup query",
 		requiresWarmPrefix: false,
@@ -90,7 +97,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "soft",
-		label: "Soft compaction",
+		label: COMPACTION_LABELS.soft.pending,
 		description: "Summarize in place with a compaction model without using server compaction",
 		modeDescription: "Summarize locally with the active model (skip server compaction)",
 		requiresWarmPrefix: true,
@@ -105,17 +112,21 @@ const METHOD_DEF_BY_ID: Record<CompactionMethod, CompactionMethodDef> = Object.f
 ) as Record<CompactionMethod, CompactionMethodDef>;
 
 /** Choices presented by the ordered compaction-method settings (`methodOrder` and `idleMethodOrder`). */
-export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, label, description }) => ({
+export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, label, description, condition }) => ({
 	value,
 	label,
 	description,
+	condition,
 }));
 
-/** Default threshold/overflow fallback order: server-native first, then local/fast methods, portable summary last. */
+/**
+ * Default threshold/overflow fallback order: the methods that read the warm prompt cache in the
+ * background first (server-native, then handoff), then local/fast methods, portable summary last.
+ */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 	"remote",
-	"snapcompact",
 	"handoff",
+	"snapcompact",
 	"spotlight",
 	"shake",
 	"smolscan",
@@ -133,11 +144,6 @@ export function getCompactionMethodDef(method: CompactionMethod): CompactionMeth
 /** Whether `method` requires the active model's warm prompt-cache prefix (and therefore runs on the idle timer instead of cold resumption). */
 export function requiresWarmPrefix(method: CompactionMethod): boolean {
 	return METHOD_DEF_BY_ID[method].requiresWarmPrefix;
-}
-
-/** Whether an unknown configuration value names a supported compaction method. */
-export function isCompactionMethod(value: unknown): value is CompactionMethod {
-	return typeof value === "string" && Object.hasOwn(METHOD_DEF_BY_ID, value);
 }
 
 /**
@@ -195,7 +201,7 @@ export function isCompactionMethodUsable(
 		case "snapcompact":
 			return !excludeMedia && model !== undefined && sendsImageInputOnWire(model);
 		case "handoff":
-			return reason !== "overflow";
+			return reason !== "overflow" && (reason !== "idle" || model === undefined || canCacheTurnEndSideTurn(model));
 		case "spotlight":
 			return availability?.spotlightAvailable !== false;
 		case "shake":
@@ -248,19 +254,24 @@ export function resolveIdleCompactionPlan(
 /**
  * First configured method a threshold pass would run, or undefined when it is
  * local/prefix-free (`snapcompact`/`shake`/`spotlight`/`smolscan`) — those do not
- * speculate against the active model's prefix.
+ * speculate against the active model's prefix. `failed` methods are passed over.
  */
 export function resolveSpeculationMethod(
 	model: Model | null | undefined,
 	settings: CompactionSettings,
-	{ skipRemote = false, spotlightAvailable }: { skipRemote?: boolean; spotlightAvailable?: boolean } = {},
+	{ failed, spotlightAvailable }: { failed?: ReadonlySet<CompactionMethod>; spotlightAvailable?: boolean } = {},
 ): "remote" | "handoff" | "soft" | undefined {
 	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
-		if (skipRemote && candidate === "remote") continue;
+		if (failed?.has(candidate)) continue;
 		const available = isCompactionMethodUsable(candidate, "threshold", model ?? undefined, settings, false, {
 			spotlightAvailable,
 		});
 		if (!available) continue;
+		if (candidate === "handoff" && model != null && !canCacheMidTurnSideTurn(model)) {
+			// A turn-end threshold pass may still run this handoff warm; otherwise its passes run the next method.
+			if (canCacheTurnEndHandoff(model)) return undefined;
+			continue;
+		}
 		return candidate === "remote" || candidate === "handoff" || candidate === "soft" ? candidate : undefined;
 	}
 	return undefined;

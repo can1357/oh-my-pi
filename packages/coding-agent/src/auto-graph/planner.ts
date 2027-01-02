@@ -59,6 +59,7 @@ import {
 	tableLadders,
 	tableTakeaways,
 } from "./chart-plan";
+import judgeTask from "./judge-task.md" with { type: "text" };
 import { isMonotonic, isNumber, type TableAnalysis, type TableColumn, withMeasures } from "./table-data";
 import type { TableChartRequest } from "../session/transcript/table-chart";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -106,6 +107,7 @@ export async function pickTableChart(request: TableChartRequest, judge: ChainJud
 	const options = { signal: AbortSignal.timeout(PICK_TIMEOUT_MS) };
 	// Every question reads the table and its column types.
 	const state: JudgmentState = {
+		task: judgeTask.trimEnd(),
 		table: request.markdown.slice(0, MAX_TABLE_CHARS),
 		columns: request.table.columns.map(column => ({ name: column.header, type: columnType(column) })),
 	};
@@ -554,7 +556,7 @@ function judgedConditions(
  *   be one quantity under several conditions (`conditions`; likelier than not where their headers
  *   name a before and its after), unless the table writes the pairs itself (`a → b` cells,
  *   `Baseline X | Iter X` headers); and columns that are different quantities share no axis,
- *   whatever their unit.
+ *   whatever their unit — not even the one inside each row's panel.
  */
 function comparesLike(
 	table: TableAnalysis,
@@ -577,7 +579,11 @@ function comparesLike(
 	if (pairwise && !written && conditions < (moved ? 0.5 : SURE_CONDITIONS)) return false;
 	const oneAxis =
 		spec.series.length >= 2 &&
-		(kind === "grouped" || kind === "dots" || kind === "line" || (kind === "heatmap" && spec.shading !== "series"));
+		(kind === "grouped" ||
+			kind === "dots" ||
+			kind === "line" ||
+			(kind === "heatmap" && spec.shading !== "series") ||
+			(kind === "multiples" && spec.transposed));
 	return !(oneAxis && conditions < UNLIKE_QUANTITIES);
 }
 

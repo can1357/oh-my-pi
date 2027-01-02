@@ -106,6 +106,29 @@ describe("credential pool visibility across processes", () => {
 		expect(await get(storage)).toBe("access-1");
 	});
 
+	it("makes a poll that arrives during another poll's reload wait for that reload", async () => {
+		const { storage, commitExternally } = await setup([1]);
+		commitExternally(oauthRow(2));
+		// Hold the first poll's reload until the second poll had every chance to finish.
+		const gate = Promise.withResolvers<void>();
+		const reload = storage.credentials.reload.bind(storage.credentials);
+		spyOn(storage.credentials, "reload").mockImplementation(async () => {
+			await gate.promise;
+			await reload();
+		});
+
+		const first = storage.credentials.poll();
+		const second = storage.credentials.poll().then(() => storage.credentials.list(provider).length);
+		// setImmediate runs once every queued microtask ran: a second poll that does not wait has settled by then.
+		const drained = Promise.withResolvers<void>();
+		setImmediate(drained.resolve);
+		await drained.promise;
+		gate.resolve();
+
+		expect(await first).toBe(true);
+		expect(await second).toBe(2);
+	});
+
 	it("does not reload when no other process committed", async () => {
 		const { list, rotate } = await setup([1, 2]);
 		const afterInitialLoad = list.mock.calls.length;

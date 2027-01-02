@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
+import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
@@ -123,7 +124,7 @@ export async function sessionFilesFromDisk(
 	const seenDirs = new Set<string>();
 	const recordFile = (dir: string, entry: Dirent): void => {
 		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
-		if (entry.name.startsWith("__advisor")) return;
+		if (entry.name === CHANGE_JOURNAL_FILE || entry.name.startsWith("__advisor")) return;
 		const id = entry.name.slice(0, -".jsonl".length);
 		const file = path.join(dir, entry.name);
 		if (options?.preserveDuplicates) {

@@ -13,12 +13,14 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
+import { usageItems } from "../../../modes/settings";
 import { formatContextUsage } from "../../status/format";
 import "../../styles/panels/agent-transcript-viewer";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { ParentIrcMessage } from "../../transcript/messages/async-cards";
 import { TranscriptBlocks } from "../../transcript/messages/panel";
-import { BranchSummaryBlock, CompactionSummaryBlock } from "../../transcript/messages/summaries";
+import { IdleCompactionMarker } from "../../transcript/messages/markers";
+import { BranchSummaryBlock, CompactionSummaryBlock, HandoffSummaryBlock } from "../../transcript/messages/summaries";
 import { SyntheticMessage, UserMessage } from "../../transcript/messages/user-message";
 import { ToolBlock } from "../../transcript/tool-block";
 import type { AgentTranscriptViewerModel, ViewerAgentStatus, ViewerBlock } from "./agent-transcript-viewer-model";
@@ -58,7 +60,14 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 				/>
 			);
 		case "parentIrc":
-			return <ParentIrcMessage parentIrc={block.parentIrc} timestamp={block.timestamp} expanded={model.expanded} />;
+			return (
+				<ParentIrcMessage
+					parentIrc={block.parentIrc}
+					timestamp={block.timestamp}
+					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
+				/>
+			);
 		case "assistant":
 			return (
 				<AssistantMessageBlock
@@ -68,6 +77,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 						finalized: true,
 						expandThinking: model.expanded,
 						turnUsage: block.usage,
+						usageItems: model.deps.settings ? usageItems(model.deps.settings) : undefined,
 						actions: actions !== undefined,
 						onAction: (act, copyText) => actions?.reply(act, block.message, copyText),
 					}}
@@ -78,12 +88,22 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 		case "compaction":
 			return (
 				<CompactionSummaryBlock
-					message={{ summary: block.summary, tokensBefore: block.tokensBefore }}
+					message={block}
+					frameCount={block.frameCount}
 					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
 				/>
 			);
+		case "handoff":
+			return (
+				<HandoffSummaryBlock content={block.content} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
+		case "compactionMarker":
+			return <IdleCompactionMarker info={block.info} />;
 		case "branch":
-			return <BranchSummaryBlock summary={block.summary} expanded={model.expanded} />;
+			return (
+				<BranchSummaryBlock summary={block.summary} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
 	}
 }
 

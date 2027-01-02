@@ -33,7 +33,7 @@ class "openai" {
 	family "codex-spark" glob="*codex-spark*" priority=20
 
 	revision prefix="chatgpt-"
-	revision prefix="gpt-" anywhere=#true
+	revision prefix="gpt-" anywhere=#true collapsed=#true
 	revision prefix="o"
 	// Bare o-series names denote product lines, not numeric revisions.
 	revision skip-bare "o1" "o3" "o4"

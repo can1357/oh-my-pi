@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { InteractiveModeContext, ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "../../../src/ui/theme/service";
 
@@ -30,8 +30,7 @@ function harness(draft = "") {
 	];
 	const prompts: Record<string, string> = { u1: "first prompt", u2: "second prompt" };
 	const editor = { text: draft, submitted: [] as string[] };
-	const statuses: [string, ShowStatusOptions | undefined][] = [];
-	const undone = Promise.withResolvers<void>();
+	const statuses: string[] = [];
 	let leaf = "a2";
 	// A user prompt rewinds past itself and hands its draft back; any other entry becomes the leaf.
 	const navigateTree = vi.fn(async (id: string, _options?: object) => {
@@ -74,13 +73,12 @@ function harness(draft = "") {
 		truncateTranscriptFromMessage: () => false,
 		renderInitialMessages: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
-		showStatus: (message: string, options?: ShowStatusOptions) => {
-			statuses.push([message, options]);
-			if (message === "Rewind undone") undone.resolve();
+		showStatus: (message: string) => {
+			statuses.push(message);
 		},
 		showError: vi.fn(),
 	} as unknown as InteractiveModeContext;
-	return { controller: new SelectorController(ctx), navigateTree, editor, statuses, undone: undone.promise };
+	return { controller: new SelectorController(ctx), navigateTree, editor, statuses };
 }
 
 describe("SelectorController turn actions", () => {
@@ -91,7 +89,7 @@ describe("SelectorController turn actions", () => {
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
-		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
+		expect(h.statuses).toEqual([]);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {
@@ -103,20 +101,13 @@ describe("SelectorController turn actions", () => {
 		expect(h.editor).toMatchObject({ text: "half-typed", submitted: [] });
 	});
 
-	it("edits a prompt into the editor in place, and the toast's Undo moves back to the old leaf with the draft", async () => {
+	it("edits a prompt into the editor in place, without a status toast", async () => {
 		const h = harness("half-typed");
 
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u1", REWIND);
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
-		const [message, options] = h.statuses.at(-1)!;
-		expect(message).toBe("Rewound 2 turns");
-		expect(options?.action).toMatchObject({ act: "undo", label: "Undo" });
-
-		options!.action!.run();
-		await h.undone;
-		expect(h.navigateTree).toHaveBeenLastCalledWith("a2", { requireIdle: true });
-		expect(h.editor.text).toBe("half-typed");
+		expect(h.statuses).toEqual([]);
 	});
 });

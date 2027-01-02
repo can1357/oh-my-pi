@@ -76,7 +76,7 @@ async function runWithYield<T>(session: AgentSession, fn: () => T | Promise<T>):
  * Installs a `pause` tool whose calls run one at a time (each gives up when aborted while waiting on the calls
  * before it) and whose first execution blocks until released or aborted.
  */
-function pauseTool(session: AgentSession, options: { interruptible?: boolean } = {}) {
+async function pauseTool(session: AgentSession, options: { interruptible?: boolean } = {}) {
 	const started = Promise.withResolvers<void>();
 	const released = Promise.withResolvers<void>();
 	const aborted = Promise.withResolvers<void>();
@@ -101,6 +101,8 @@ function pauseTool(session: AgentSession, options: { interruptible?: boolean } =
 		},
 	};
 	session.agent.setTools([tool]);
+	// Out-of-band tools reach the wire at the next fold; the empty transcript allows one now.
+	await session.proposeHeadRefresh();
 	return {
 		started: () => withTimeout(started.promise, 2_000, "tool did not start"),
 		release: () => released.resolve(),
@@ -232,7 +234,7 @@ describe("AgentSession queued steer delivery", () => {
 			const requested = Promise.withResolvers<void>();
 			const first = during === "request" ? slowTurn(requested) : { content: ["checking", PAUSE_CALL] };
 			const { session, mock } = createSession([first, "resumed"]);
-			const tool = pauseTool(session);
+			const tool = await pauseTool(session);
 
 			const run = session.prompt("hello");
 			await (during === "request" ? requested.promise : tool.started());
@@ -392,7 +394,7 @@ describe("AgentSession queued steer delivery", () => {
 	for (const [name, interrupt] of toolInterrupts) {
 		it(`answers ${name}`, async () => {
 			const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
-			const tool = pauseTool(session);
+			const tool = await pauseTool(session);
 			const run = session.prompt("start");
 			await tool.started();
 			await interrupt(session, tool.release);
@@ -407,7 +409,7 @@ describe("AgentSession queued steer delivery", () => {
 
 	it("a second empty Enter while the interrupt's continuation prepares its request does not interrupt it again", async () => {
 		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
-		const tool = pauseTool(session);
+		const tool = await pauseTool(session);
 		const ctx = createInteractiveModeContext({
 			session,
 			sessionManager: session.sessionManager,
@@ -854,7 +856,7 @@ describe("AgentSession queued steer delivery", () => {
 				const calls = ["first", "second"].map(value => ({ ...PAUSE_CALL, id: value, arguments: { value } }));
 				const { session } = createSession([{ content: calls }, "steered"]);
 				// "wait" mode spares only side-effecting work; interruptible waits are cut short in either mode.
-				const tool = pauseTool(session, { interruptible: mode === "immediate" });
+				const tool = await pauseTool(session, { interruptible: mode === "immediate" });
 				session.setInterruptMode(mode);
 				session.setSteeringMode("one-at-a-time");
 				session.setFollowUpMode("one-at-a-time");

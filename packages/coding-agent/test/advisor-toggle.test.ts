@@ -247,7 +247,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
 		const routing = () =>
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
+			(session.getAdvisorAgent()?.requireModel().compat as { openRouterRouting?: { only?: string[] } } | undefined)
 				?.openRouterRouting?.only;
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -462,6 +462,39 @@ describe("AgentSession advisor toggle", () => {
 		await reviewSession.agent.prompt("do work");
 		await reviewSession.waitForAdvisorCatchup(2000);
 		expect(yielded()).toBe(true);
+	});
+
+	it("reports each advisor's review start and end by name, already visible in the status overview", async () => {
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		settings.setModelRole("advisor", advisorRole);
+		const live = newSession({
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			streamFn: createMockModel({ handler: { content: ["primary complete"] } }).stream,
+			advisorStreamFn: createMockModel({ handler: { content: ["reviewed"] } }).stream,
+		});
+		live.applyAdvisorConfigs([{ name: "Security" }, { name: "Style" }], undefined);
+		expect(live.setAdvisorEnabled(true)).toBe(true);
+		const reviewing = (name: string) =>
+			live.getAdvisorStatusOverview().advisors.find(advisor => advisor.name === name)?.reviewing;
+		const changes: Array<[string, boolean, boolean | undefined]> = [];
+		live.subscribe(event => {
+			if (event.type === "advisor_reviewing_changed") {
+				changes.push([event.name, event.reviewing, reviewing(event.name)]);
+			}
+		});
+		expect([reviewing("Security"), reviewing("Style")]).toEqual([false, false]);
+
+		await live.prompt("do work");
+		await live.waitForIdle();
+		await live.waitForAdvisorCatchup(2000);
+
+		for (const name of ["Security", "Style"]) {
+			expect(changes.filter(change => change[0] === name)).toEqual([
+				[name, true, true],
+				[name, false, false],
+			]);
+		}
 	});
 
 	it("attributes advisor subscription spend after teardown without rescanning the catalog", () => {

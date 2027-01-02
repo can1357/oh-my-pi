@@ -165,6 +165,12 @@ const validSamples: Record<SchemaName, unknown> = {
 	usageStaleResponseSchema: { ok: true },
 	credentialUploadRequestSchema: { provider: "anthropic", credential: REAL_OAUTH },
 	credentialUploadResponseSchema: { entries: [CREDENTIAL_ENTRY] },
+	credentialAdoptRequestSchema: {
+		provider: "anthropic",
+		credential: REAL_OAUTH,
+		sourceLease: { credentialId: 1, owner: "migrate" },
+	},
+	credentialAdoptResponseSchema: { outcome: "adopted" },
 };
 
 function accept(schema: Type, input: unknown): unknown {
@@ -182,7 +188,7 @@ describe("auth-broker public wire schemas", () => {
 		}
 	});
 
-	const routing = { region: "eu", inferenceRegion: "global", activeOrganizationId: "org-test" };
+	const routing = { region: "eu" };
 	test.each<[SchemaName, unknown]>([
 		["oauthCredentialSchema", { ...REAL_OAUTH, ...routing }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, ...routing }],
@@ -218,12 +224,15 @@ describe("auth-broker public wire schemas", () => {
 		["remoteOauthCredentialSchema", REAL_OAUTH],
 		["oauthCredentialSchema", { ...REAL_OAUTH, access: "" }],
 		["oauthCredentialSchema", { ...REAL_OAUTH, region: 42 }],
-		["oauthCredentialSchema", { ...REAL_OAUTH, inferenceRegion: "apac" }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, region: 42 }],
-		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, activeOrganizationId: 42 }],
 		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],
+		// A redacted login has no refresh token to take over.
+		[
+			"credentialAdoptRequestSchema",
+			{ provider: "anthropic", credential: REMOTE_OAUTH, sourceLease: { credentialId: 1, owner: "migrate" } },
+		],
 		// Write envelopes are closed: a missing provider key or extra field must not widen a write.
 		["credentialBlockRequestSchema", { ...BLOCK, extra: true }],
 		["credentialBlockDeleteRequestSchema", { providerKey: "", blockScope: "" }],
@@ -250,11 +259,19 @@ describe("auth-broker public wire schemas", () => {
 		expect(accept(wireSchemas.usageResponseSchema, response)).toEqual(response);
 		accept(wireSchemas.usageResponseSchema, { ...response, extra: true });
 		const limit = { ...USAGE_REPORT.limits[0], amount: { unit: "seconds" }, status: "critical" };
+		const credits = { balance: "12.50", unit: "credits", funding: "prepaid" };
 		const usage = accept(wireSchemas.usageResponseSchema, {
 			...response,
-			reports: [{ ...USAGE_REPORT, limits: [limit] }],
+			reports: [{ ...USAGE_REPORT, limits: [limit], credits }],
 		});
-		expect(usage).toMatchObject({ reports: [{ limits: [{ amount: { unit: "unknown" }, status: "unknown" }] }] });
+		expect(usage).toMatchObject({
+			reports: [
+				{
+					limits: [{ amount: { unit: "unknown" }, status: "unknown" }],
+					credits: { balance: "12.50", funding: "unknown" },
+				},
+			],
+		});
 		expect(
 			wireSchemas.usageResponseSchema({
 				...response,

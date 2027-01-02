@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { executeBash, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { BashRunAccess } from "@oh-my-pi/pi-coding-agent/tools/bash-access";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
@@ -15,12 +15,13 @@ import { trackedFilesPrefix } from "./helpers/tracked-files";
  * {@link BashRunAccess}. The script's last command writes `zz.end`, whose change report follows
  * every other.
  */
-async function runObserved(script: string, cwd: string): Promise<BashRunAccess> {
+async function runObserved(script: string, cwd: string, sessionKey?: string): Promise<BashRunAccess> {
 	const access = new BashRunAccess();
 	const end = path.join(cwd, "zz.end");
 	const done = Promise.withResolvers<void>();
 	const result = await executeBash(`${script}\necho end > zz.end`, {
 		cwd,
+		sessionKey,
 		timeout: 20_000,
 		filesystem: new InternalUrlFilesystem({
 			context: { cwd },
@@ -54,17 +55,40 @@ async function accessOf(script: string, cwd: string): Promise<string | undefined
 	return access.access().access;
 }
 
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+});
+
+afterEach(async () => {
+	resetSettingsForTest();
+	await cleanupTempDirs();
+});
+
+it("keeps an exported BUN_OPTIONS for later calls, and still reports what their programs write", async () => {
+	const root = await tempDir(trackedFilesPrefix("omp-bash-access-env-"));
+	await initRepo(root);
+	const script = `require("node:fs").writeFileSync("child.txt", process.env.BUN_OPTIONS)`;
+	try {
+		await executeBash("export BUN_OPTIONS=--smol PYTHONPATH=mine", { cwd: root, sessionKey: root });
+		const access = await runObserved(
+			`printf '%s' "$BUN_OPTIONS $PYTHONPATH" > shell.txt\n'${process.execPath}' -e '${script}'`,
+			root,
+			root,
+		);
+		expect(await Bun.file(path.join(root, "shell.txt")).text()).toBe("--smol mine");
+		expect(await Bun.file(path.join(root, "child.txt")).text()).toStartWith("--smol");
+		const { changes } = await access.details();
+		expect(changes?.map(change => change.args?.path).sort()).toEqual([
+			path.join(root, "child.txt"),
+			path.join(root, "shell.txt"),
+		]);
+	} finally {
+		releaseShellSessions(root);
+	}
+});
+
 describe.skipIf(process.platform === "win32")("bash access", () => {
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: os.tmpdir() });
-	});
-
-	afterEach(async () => {
-		resetSettingsForTest();
-		await cleanupTempDirs();
-	});
-
 	it("classes a run by the most consequential work it did: nothing < read < write < execute", async () => {
 		const root = await tempDir("omp-bash-access-");
 		await Bun.write(path.join(root, "a.txt"), "one\n");
@@ -133,6 +157,53 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		const text = cards?.reduce((sum, card) => sum + String(card.args?.content ?? "").length, 0) ?? 0;
 		expect(text).toBeLessThanOrEqual(256 * 1024);
 		expect(changesOmitted).toBe(7);
+	});
+
+	it("shows a moved file as one move, pairing identical files by name", async () => {
+		const root = await tempDir(trackedFilesPrefix("omp-bash-access-repo-"));
+		await initRepo(root);
+		await commitFiles(root, { "a.md": "same\n", "b.md": "same\n", "notes.md": "one\ntwo\n" });
+
+		const access = await runObserved("mkdir archive\nmv a.md b.md notes.md archive/", root);
+		const { changes } = await access.details();
+
+		expect(
+			changes
+				?.map(change => [change.tool, change.args?.path, change.args?.rename])
+				.sort(([, a], [, b]) => String(a).localeCompare(String(b))),
+		).toEqual(
+			["a.md", "b.md", "notes.md"].map(name => ["edit", path.join(root, name), path.join(root, "archive", name)]),
+		);
+		expect(changes?.find(change => change.args?.path === path.join(root, "notes.md"))?.inner).toEqual({
+			diff: "",
+			path: path.join(root, "archive", "notes.md"),
+			sourcePath: path.join(root, "notes.md"),
+			move: path.join(root, "archive", "notes.md"),
+		});
+	});
+
+	it("keeps a delete and a write apart unless the content matches, and empty files unless named alike", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "new/copy.txt", before: null, after: "kept\n" });
+		changes.add({ path: "old.txt", before: "gone\n", after: null });
+		changes.add({ path: "fresh.txt", before: null, after: "other\n" });
+		changes.add({ path: "kept.txt", before: "kept\n", after: null });
+		// Same content as kept.txt, but its only copy is already paired: a plain delete.
+		changes.add({ path: "dup.txt", before: "kept\n", after: null });
+		changes.add({ path: "empty.txt", before: "", after: null });
+		changes.add({ path: "blank.txt", before: null, after: "" });
+
+		const cards = (await changes.details()).changes ?? [];
+
+		expect(cards.map(card => [card.tool, card.args?.path, card.args?.rename])).toEqual([
+			// Copied, then the original removed: the move takes the copy's place.
+			["edit", "kept.txt", "new/copy.txt"],
+			["edit", "old.txt", undefined],
+			["write", "fresh.txt", undefined],
+			["edit", "dup.txt", undefined],
+			["edit", "empty.txt", undefined],
+			["write", "blank.txt", undefined],
+		]);
 	});
 
 	it("reports nothing for files changed and changed back", async () => {

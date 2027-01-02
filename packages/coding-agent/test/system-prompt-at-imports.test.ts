@@ -1,18 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type BuildSystemPromptOptions,
 	buildSystemPrompt,
 	discoverSystemPromptOverride,
+	loadDiscoveredAppendSystemPrompt,
 	resolvePromptInput,
 } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { __resetDirsFromEnvForTests, CONFIG_DIR_NAME, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -85,32 +79,12 @@ describe("system prompt file @-imports", () => {
 	it("expands imports in a discovered APPEND_SYSTEM.md on the CLI session path", async () => {
 		await Bun.write(path.join(cwd, CONFIG_DIR_NAME, "APPEND_SYSTEM.md"), "@~/shared/style.md\n@../docs/testing.md\n");
 		const originalProjectDir = getProjectDir();
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		authStorage.keys.setRuntime("openai", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({
-			"task.isolation.enabled": false,
-			"task.enableLsp": false,
-			"advisor.enabled": false,
-			"compaction.enabled": false,
-			"retry.enabled": false,
-		});
 		// APPEND_SYSTEM.md discovery reads the process project dir, not `--cwd`.
 		setProjectDir(cwd);
 		try {
-			const args = parseArgs(["--cwd", cwd]);
-			const sessionOptions = await buildSessionOptions(
-				args,
-				[],
-				SessionManager.inMemory(cwd),
-				modelRegistry,
-				settings,
-			);
-			expect(sessionOptions.appendSystemPrompt).toBe("Shared style rule.\nProject testing rule.\n");
+			expect(await loadDiscoveredAppendSystemPrompt()).toBe("Shared style rule.\nProject testing rule.\n");
 		} finally {
 			setProjectDir(originalProjectDir);
-			authStorage.close();
-			closeModelCache();
 		}
 	});
 

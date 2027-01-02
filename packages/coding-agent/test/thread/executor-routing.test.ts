@@ -411,6 +411,25 @@ describe("subagent runs routed into pooled workers", () => {
 		await waitFor(() => session?.hasPendingWake === false);
 	});
 
+	it("reads a worker-homed child's new main-owned wake source before the worker publishes again", async () => {
+		const result = await runSubprocess(runOptions("WakeFromMain", "ping"));
+		expect(result.output).toBe("pong");
+		const mirror = mirrorOf(AgentRegistry.global().get("WakeFromMain")?.session);
+		await waitFor(() => !mirror.hasPendingWake);
+
+		const work = Promise.withResolvers<string>();
+		const id = jobs.register("bash", "main starts a job for the child", () => work.promise, {
+			ownerId: "WakeFromMain",
+		});
+		try {
+			expect(mirror.hasPendingWake).toBe(true);
+		} finally {
+			jobs.cancel(id);
+			work.resolve("done");
+		}
+		await waitFor(() => !mirror.hasPendingWake);
+	});
+
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {
 		const first = await runSubprocess(runOptions("Parked", "ping"));
 		expect(first.output).toBe("pong");

@@ -163,7 +163,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 
 - `print(...)` (Python) / `print(...)` and `console.*` (JS)
 - `read(path, offset?, limit?)`, `write(path, content)`, `env(...)`, `output(...)`
-- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`)
+- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`). In JS eval cells, `tool.<name>(args, { signal })` takes an `AbortSignal`: aborting it cancels just that call on the host (a running `bash` command is killed), while the cell and its other calls carry on. The call rejects with the signal's `reason` at once, even while the host tool is still stopping or ignores the cancel; the run itself still ends only once that tool does. A signal that is already aborted rejects with its `reason` without starting the call. Cells run by the browser tab, in-process browser and computer runtimes honor only that already-aborted check; aborting later does not cancel their host call.
 - `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default off)
 - `judge(...)`, `judge_batch(...)` (Python) / `judgeBatch(...)` (JS), `completion(...)`
 - `wait(...)` for agent/completion handles
@@ -174,9 +174,11 @@ JS helpers are asynchronous; Python file helpers are synchronous while `tool.<na
 
 The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode. Exact registered names shadow aliases; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate.
 
+A failed result from a nested `tool.<name>()` call carries `isError: true` alongside its `text` and any `details`. A successful result has no `isError` key; in Python, `result.isError` is then `False`.
+
 Bridge restrictions and bookkeeping use the resolved canonical tool, not the requested wire spelling. `checkpoint`, `rewind`, and `yield`, including their aliases, are omitted and rejected because their session changes or task completion require direct tool events. A tool command reached from a cell through `sh()` is refused for `checkpoint`, `rewind`, and `yield` with the same direct-tool diagnostic; commands the model's own `bash` calls run are unaffected, including those of subagents a cell starts through `tool.task`. Aliases of `todo` retain branch persistence, and aliases of `task`/`wait` pause the cell watchdog like their canonical calls.
 
-Printing an image or figure attaches it to the result for both the model and the user. Printed data frames, `console.table`, Markdown objects, and large structured values also carry a pretty view for the user; the model sees the printed text.
+Printing an image or figure attaches it to the result for both the model and the user. Images from a nested `tool.<name>()` call attach to the Eval result when that call returns, even without printing, and the nested result's `images` field holds only a placeholder. Printed data frames, `console.table`, Markdown objects, and large structured values also carry a pretty view for the user; the model sees the printed text.
 
 Enabled extension preludes add globals (such as `browser`) with documentation at `help://eval/<name>`. Their host calls resolve approval and availability against the live session; disabling a prelude also prevents previously captured functions from retaining host access.
 
@@ -195,7 +197,7 @@ supplies `structuredContent`, it is available as `details.structuredContent`:
 
 ```js
 const result = await tool.mcp__example_page({});
-if (result.hasError) throw new Error(result.text);
+if (result.isError) throw new Error(result.text);
 const page = result.details.structuredContent;
 if (page === undefined) throw new Error("Server did not return structured data");
 console.log(page.next_cursor);
@@ -204,7 +206,7 @@ console.log(page.next_cursor);
 Python callers use `result["details"].get("structuredContent")`. The property is
 absent when the server supplies no structured result; OMP does not infer it from
 JSON-looking text. Error results can also carry structured data, so check
-`hasError` before treating a payload as a successful result.
+`isError` before treating a payload as a successful result.
 
 `text` remains the model-facing rendering, including any JSON echo and output
 truncation notices. Truncation does not trim `details.structuredContent`: code
@@ -219,11 +221,12 @@ bare strings for text-only results without details.
 A stateless, tool-free one-shot model call that returns a `CompletionHandle` immediately:
 
 - JS: `completion(prompt, { model?, system?, schema? })`; Python: keyword form with `model`, `system`, and `schema`.
-- `model`: `"smol"`, `"default"`, or `"slow"` tier; default is the active/default tier.
+- `model`: a tier (`"smol"`, `"default"`, or `"slow"`), a configured role (`"@role"`), or a tagged model (`"m<N>"`). Defaults to the active/default tier.
+- Plain-text requests can use a tiny model when the role accepts one, including `@tiny`, `@memory`, and `@judge`. Native judge models cannot generate text. Local tiny models generate at most 1,024 new tokens per request. Longer answers may be cut off without a separate truncation signal.
 - For the `"slow"` tier, configured role selectors honor explicit concrete effort suffixes including `:max` and `:off`; `:max` is clamped to the target model's supported levels. Bare, `:auto`, and `:inherit` primary selectors retain tier-default behavior, including recomputing the default for root fallback models. With an explicit concrete or `:off` primary effort, bare and `:auto` root fallbacks inherit that effective setting and clamp it for their model. Nested fallbacks inherit their immediate parent candidate's effective setting. An explicit concrete effort or `:off` fallback suffix overrides inheritance. `"smol"` and `"default"` retain their existing provider-option behavior.
 - Effort extraction follows the shared selector grammar: strict suffixes such as `:low` and `:off` take precedence even when model matching retains that suffix in an exact model ID. Literal-ID protection applies to the ambiguous `:max` and `:auto` suffixes, with case-insensitive provider and model ID matching.
 - `attempts` lists the fallback candidates tried so far, in order, without waiting: JS `await handle.attempts()`, Python `handle.attempts`. Each entry is `{ model, effort, outcome, error? }`: `effort` is the reasoning effort sent (`"off"` = disabled, `null` = provider default); `outcome` is `running`, `no-credentials`, `succeeded`, `failed`, or `cancelled`. The `succeeded` entry is the model that answered.
-- `schema`: JSON Schema for a synthetic `respond` tool; `.wait()` then returns parsed data.
+- `schema`: JSON Schema for a synthetic `respond` tool; `.wait()` then returns parsed data. Structured output requires a chat model. If the role lists only a tiny model, add a chat model to the role or omit `schema`.
 - Unresolved tier and invalid arguments fail handle allocation; JS's immediate pending-handle wrapper exposes that rejection when awaited/used. Missing credentials, error/abort stops, empty output, and invalid structured output surface from `.wait()`.
 - Handles are process-local, owned by the calling agent, and evicted 30 minutes after settling (or when the owner session ends).
 

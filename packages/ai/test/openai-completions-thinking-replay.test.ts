@@ -1,10 +1,9 @@
 /**
  * Wire output for prior-turn thinking replayed through the `openai-completions` encoder.
  *
- * Cross-API: unsigned foreign reasoning is only semantically carried by Z.AI-format
- * targets; schema requirements (`requiresReasoningContentForToolCalls`) and local
- * llama.cpp cache-prefix replay do not make it meaningful, so other targets demote it
- * into canonical visible text.
+ * Outside tool-call chains only Z.AI-format targets carry unsigned foreign thinking
+ * natively. Neither a required tool-call slot nor local cache-prefix replay changes
+ * the visible-text fallback on a plain assistant turn.
  *
  * Local chat-template hosts: `replayReasoningContent` (auto-enabled for local providers
  * and loopback/RFC1918 baseUrls) surfaces preserved thinking on every reasoning-engaged
@@ -77,6 +76,17 @@ describe("cross-API thinking-block replay into chat-completions targets", () => 
 		// DeepSeek still needs the schema placeholder.
 		["DeepSeek", deepseek, undefined, ""],
 		["non-reasoning OpenAI", gpt4oMini, undefined, undefined],
+		[
+			"Kimi without a tool call",
+			completionsModel({
+				id: "kimi-k3.1-pro-abliterated",
+				provider: "refuseless",
+				baseUrl: "https://api.refuseless.com/v1",
+				reasoning: true,
+			}),
+			undefined,
+			undefined,
+		],
 		["OpenCode Kimi with thinking on", kimi, kimi.compat.whenThinking, undefined],
 		["OpenCode Kimi with thinking off", kimi, kimi.compat, undefined],
 	])("demotes foreign thinking to text on %s", (_name, target, compat, reasoningContent) => {

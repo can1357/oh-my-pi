@@ -20,6 +20,7 @@ import { $env, isEnoent, isRecord, openSqliteReader, parseImageMetadata } from "
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
 import { numberField, readForeignJsonRecords, stringField, timestampMs } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
+import { ForeignToolTranslator } from "./foreign-tools";
 import type {
 	CompactionEntry,
 	CustomMessageEntry,
@@ -779,6 +780,7 @@ export class AgySessionStore implements ForeignSessionStore {
 		closeBatch();
 
 		const manager = SessionManager.inMemory(info.cwd);
+		const tools = new ForeignToolTranslator(this.source);
 		const ids = converted.map((_, ordinal) => `agy-${(ordinal + 1).toString(36)}`);
 		let parentId: string | null = null;
 		for (const [ordinal, { item, timestamp: time }] of converted.entries()) {
@@ -787,7 +789,8 @@ export class AgySessionStore implements ForeignSessionStore {
 			let entries: SessionEntry[];
 			switch (item.kind) {
 				case "message": {
-					const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message: item.message };
+					const message = tools.message(item.message);
+					const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message };
 					entries = [entry];
 					break;
 				}

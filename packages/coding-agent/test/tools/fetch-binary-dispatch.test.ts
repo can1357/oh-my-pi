@@ -131,6 +131,29 @@ describe("read URL binary dispatch", () => {
 		expect(textOutput(result)).toContain("markit conversion failed: offline");
 	});
 
+	it.each([
+		["a PDF MIME type", "application/pdf", undefined],
+		["PDF magic bytes", "application/octet-stream", undefined],
+		["an RFC 2047 encoded filename", "application/octet-stream", 'attachment; filename="=?utf-8?Q?report.pdf?="'],
+	])("converts an extensionless URL's PDF as .pdf, recognized by %s", async (_, contentType, disposition) => {
+		const url = uniqueUrl("servlets/purl/report", "");
+		const headers: Record<string, string> = { "content-type": contentType };
+		if (disposition) headers["content-disposition"] = disposition;
+		session.fetch = mockFetch(input =>
+			String(input) === url
+				? new Response(new Uint8Array(Buffer.from("%PDF-1.7 binary")), { headers })
+				: new Response(null, { status: 404 }),
+		);
+		const convert = vi
+			.spyOn(scraperUtils, "convertWithMarkit")
+			.mockResolvedValue({ content: `converted text ${"x".repeat(60)}`, ok: true });
+
+		const result = await read(url);
+
+		expect(convert.mock.calls[0]?.[1]).toBe(".pdf");
+		expect(textOutput(result)).toContain("converted text");
+	});
+
 	it("returns a metadata notice rather than parsing a truncated archive", async () => {
 		const url = uniqueUrl("oversized", ".zip");
 		octet(url, "");

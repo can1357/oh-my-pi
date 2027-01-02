@@ -1,9 +1,7 @@
 /** The rewind selector's fork column heads, counting the branches under them. */
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { signal } from "@oh-my-pi/pi-tui";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { buildConversationTree, conversationStep } from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
@@ -44,18 +42,11 @@ afterEach(() => {
 });
 
 function mount() {
-	const conversation = signal(
-		buildConversationTree([
-			{ key: "u2", steps: [u1, a1, u2].map(conversationStep) },
-			{ key: "a3", steps: [u1, a1, u3, a3].map(conversationStep) },
-		]),
-	);
 	const selector = mountLayer(
 		() =>
 			RewindSelector({
 				entries: [u1, a1, u2],
 				siblingPaths: id => (id === "u2" ? [{ rootId: "u3", entries: [u3, a3] }] : []),
-				conversation,
 				branchCount: id => (id === "u3" ? 2 : 1),
 				onSelect: () => {},
 				onCancel: () => {},

@@ -10,6 +10,7 @@ import {
 	findReusableCdp,
 	gracefulKillTreeOnce,
 	normalizeAppArgs,
+	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
@@ -22,6 +23,7 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
+	seedOwnedProfilePreferences,
 	type StealthState,
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
@@ -416,6 +418,8 @@ async function openSpawnedHandle(
 	} else {
 		const port = await findFreeCdpPort();
 		const launchArgs = [...buildSpawnArgs(exe, appArgs), `--remote-debugging-port=${port}`];
+		const owned = ownedChromiumProfile(exe, appArgs);
+		if (owned !== null) await seedOwnedProfilePreferences(owned);
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
 			stdout: "ignore",
@@ -526,10 +530,9 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 	if (kind === "headless") {
 		if (handle.browser.connected) {
 			await closeLaunchedBrowser({ browser: handle.browser, userDataDir: handle.userDataDir });
+		} else if (handle.userDataDir) {
+			await removeUserDataDir(handle.userDataDir);
 		}
-		// OMP owns the profile directory (our explicit --user-data-dir disables puppeteer's cleanup); tolerant of the
-		// Windows lock-held window (issue #7058).
-		if (handle.userDataDir) await removeUserDataDir(handle.userDataDir);
 		return;
 	}
 	// Connected and relay browsers belong to the user: drop our CDP link, never kill.

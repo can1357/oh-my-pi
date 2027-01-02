@@ -2,7 +2,8 @@
  * Snapcompact compaction: archive conversation history as dense bitmap images.
  *
  * Instead of asking an LLM to summarize discarded history, the serialized
- * conversation is rendered into PNG frames using a single installed font that vision
+ * conversation is rendered into PNG frames using a single font (installed, else the
+ * natives' bundled DejaVu Sans Mono subset) that vision
  * models read back directly, like an archivist at a snapcompact frame
  * reader. Frames are `frameSize` wide; their height hugs the text rows
  * actually printed, with a 64px floor for vision processors that reject
@@ -54,8 +55,11 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type ImageSize,
@@ -64,6 +68,7 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactDenseMaxFrameSize,
 	resolveSnapcompactFrameSize,
 	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
@@ -567,14 +572,26 @@ export function providerImageBudget(model: Model | undefined): number {
 	);
 }
 
-/** Archive frame cap for `model`: its image budget, never above {@link MAX_FRAMES_DEFAULT}. */
+/**
+ * Archive frame cap for `model`: half its image budget (at least one frame), never above {@link MAX_FRAMES_DEFAULT}.
+ * Archive frames are a request's oldest images, so an archive that filled the budget would lose a frame to the
+ * eviction of every later screenshot, each loss rewriting the cached prompt from message 0. Half leaves live images
+ * the other half.
+ */
 export function providerFrameBudget(model: Model | undefined): number {
-	return Math.min(providerImageBudget(model), MAX_FRAMES_DEFAULT);
+	return Math.min(Math.max(1, Math.floor(providerImageBudget(model) / 2)), MAX_FRAMES_DEFAULT);
 }
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
 export function readerImagesReadResults(model: Model): boolean {
-	return resolveCatalogPolicy(model).snapcompactImageReads === true;
+	const policy = resolveCatalogPolicy(model).snapcompactImageReads;
+	if (policy === true) return true;
+	if (policy === "catalog-endpoint") {
+		return (
+			!model.transport && !getProviderHooks(model.provider)?.stream && isCatalogEndpointUrl(model, model.baseUrl)
+		);
+	}
+	return false;
 }
 
 /** Whether `model` reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`, opt-in). */
@@ -1016,22 +1033,46 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 		}
 	};
 
-	// Tool results flagged contextually useless (and their paired calls) carry no
-	// information worth archiving — skip the whole pair. Surviving results are
-	// indexed by tool-call id so each merges into its originating `¶call:` scope.
-	const uselessCallIds = new Set<string>();
-	const resultTextByCallId = new Map<string, string>();
+	// Pair calls and results by position, using IDs only to select among pending
+	// calls. Old Ollama turns reused IDs, so a global ID lookup can attach an
+	// orphan or a later result to the wrong call. Occurrence indices also keep
+	// repeated message objects distinct. Each result is consumed at most once.
+	const resultByCall = new Map<number, number>();
+	const pairedResults = new Set<number>();
+	const uselessCalls = new Set<number>();
+	const pendingCalls = new Map<string, number[]>();
+	const resultTexts: string[] = [];
+	const takePendingCall = (toolCallId: string): number | undefined => {
+		const queue = pendingCalls.get(toolCallId);
+		const call = queue?.shift();
+		if (queue?.length === 0) pendingCalls.delete(toolCallId);
+		return call;
+	};
+	let callIndex = 0;
 	for (const msg of messages) {
-		if (msg.role !== "toolResult") continue;
-		if (msg.useless === true && msg.isError !== true) {
-			uselessCallIds.add(msg.toolCallId);
+		if (msg.role === "assistant") {
+			// An unanswered call must not steal a result from a later turn reusing
+			// its ID. Parallel calls in this turn retain their local FIFO window.
+			pendingCalls.clear();
+			for (const block of msg.content) {
+				if (block.type !== "toolCall") continue;
+				const queue = pendingCalls.get(block.id) ?? [];
+				queue.push(callIndex++);
+				pendingCalls.set(block.id, queue);
+			}
 			continue;
 		}
-		const text = msg.content
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("");
-		if (text) resultTextByCallId.set(msg.toolCallId, text);
+		if (msg.role !== "toolResult") continue;
+		const resultIndex = resultTexts.push(joinTextContent(msg.content, "")) - 1;
+		const call = takePendingCall(msg.toolCallId);
+		if (msg.useless === true && msg.isError !== true) {
+			pairedResults.add(resultIndex);
+			if (call !== undefined) uselessCalls.add(call);
+			continue;
+		}
+		if (call === undefined || !resultTexts[resultIndex]) continue;
+		resultByCall.set(call, resultIndex);
+		pairedResults.add(resultIndex);
 	}
 
 	// Wrap a raw tool-result body in an `<out>` block, dimming only the body so
@@ -1041,8 +1082,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 		return `<out>\n${dimToolResults ? `${DIM_ON}${body}${DIM_OFF}` : body}\n</out>`;
 	};
 
-	const mergedCallIds = new Set<string>();
-
+	let renderCallIndex = 0;
+	let renderResultIndex = 0;
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			const content =
@@ -1078,7 +1119,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 					const thinking = stripDimMarkers(block.thinking);
 					if (thinking.trim()) pendingThinking.push(thinking);
 				} else if (block.type === "toolCall") {
-					if (uselessCallIds.has(block.id)) continue;
+					const renderedCallIndex = renderCallIndex++;
+					if (uselessCalls.has(renderedCallIndex)) continue;
 					flushAssistant();
 					const args = block.arguments as Record<string, unknown>;
 					// Prefer the harness-derived intent, else the raw intent arg; render it as
@@ -1107,21 +1149,19 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 						firstLine += `//${intent}`;
 					}
 					lines.push(firstLine);
-					const resultText = resultTextByCallId.get(block.id);
-					if (resultText !== undefined) {
-						mergedCallIds.add(block.id);
-						lines.push(renderResultBlock(resultText));
-					}
+					const resultIndex = resultByCall.get(renderedCallIndex);
+					if (resultIndex !== undefined) lines.push(renderResultBlock(resultTexts[resultIndex]!));
 					pushPart("¶call:", lines.join("\n"));
 				}
 			}
 			flushAssistant();
 		} else if (msg.role === "toolResult") {
-			// Paired results already merged into their tool call block above;
-			// only orphans (call archived outside this window) render standalone.
-			if (uselessCallIds.has(msg.toolCallId) || mergedCallIds.has(msg.toolCallId)) continue;
-			const resultText = resultTextByCallId.get(msg.toolCallId);
-			if (resultText !== undefined) pushPart("¶call:", `\n${renderResultBlock(resultText)}`);
+			const resultIndex = renderResultIndex++;
+			// Paired results already merged into their call above; only non-empty
+			// orphans (call archived outside this window) render standalone.
+			if (pairedResults.has(resultIndex)) continue;
+			const text = resultTexts[resultIndex]!;
+			if (text) pushPart("¶call:", `\n${renderResultBlock(text)}`);
 		}
 	}
 
@@ -1352,7 +1392,7 @@ interface FontFit {
 }
 
 /**
- * Pick one installed face for normalized text. A face that covers every character
+ * Pick one face for normalized text: an installed one, else the bundled fallback. A face that covers every character
  * is used as is. Otherwise ASCII is admitted first, then the other characters most
  * frequent first, each only while some face still covers the admitted set; the rest
  * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.
@@ -2092,10 +2132,7 @@ export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {
  * fit, priced as {@link historyBlocks} prices them, and replaces each run of dropped frames with one omission notice.
  * Returns `blocks` itself when every frame fits.
  */
-export function capFrameDataBytes(
-	blocks: (TextContent | ImageContent)[],
-	maxFrameDataBytes: number,
-): (TextContent | ImageContent)[] {
+export function capFrameDataBytes(blocks: UserContentBlock[], maxFrameDataBytes: number): UserContentBlock[] {
 	const kept = new Set<number>();
 	let usedBytes = 0;
 	let dropped = false;
@@ -2111,7 +2148,7 @@ export function capFrameDataBytes(
 	}
 	if (!dropped) return blocks;
 
-	const capped: (TextContent | ImageContent)[] = [];
+	const capped: UserContentBlock[] = [];
 	let omittedFrames = 0;
 	let omittedBytes = 0;
 	const flushOmitted = (): void => {
@@ -2140,12 +2177,15 @@ export function capFrameDataBytes(
 
 /** Denser companion of `high` for the foveated archive middle: same family and
  *  frame size (identical per-frame bill) but a tighter cell. Returns `high`
- *  unchanged for doc layouts, CJK grids, or when no denser
- *  variant exists (foveation off). */
-function denseCompanion(high: Shape, api: Api | undefined): Shape {
+ *  unchanged for doc layouts, CJK grids, frames larger than the reader's
+ *  `snapcompact-dense-max-frame-size`, or when no denser variant exists
+ *  (foveation off). */
+export function denseCompanion(high: Shape, reader?: ShapeTarget): Shape {
 	if (high.columns === 2 || high.wideCells === false) return high;
+	const maxEdge = reader ? resolveSnapcompactDenseMaxFrameSize(reader) : undefined;
+	if (maxEdge !== undefined && high.frameSize > maxEdge) return high;
 	const low: Shape = {
-		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(api)]],
+		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(reader?.api)]],
 		frameSize: high.frameSize,
 		frameTokenEstimate: high.frameTokenEstimate,
 		...(high.imageDetail && { imageDetail: high.imageDetail }),
@@ -2168,7 +2208,7 @@ export function archiveInShape(
 	reader: ShapeTarget | undefined,
 	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
 ): boolean {
-	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
+	const tiers = [shape, denseCompanion(shape, reader)].map(tier => ({ tier, ...geometry(tier) }));
 	const laidOut = archive.frames.every(frame =>
 		tiers.some(
 			({ tier, cols, rows }) =>
@@ -2294,14 +2334,16 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 	}
 
 	// Foveate the imaged middle: HQ edges, dense center, drop the oldest dense slice.
-	const capLo = geometry(low).capacity;
 	const imageEdgeFrames = Math.min(HQ_EDGE_FRAMES, Math.floor((maxFrames - 1) / 2));
 	const headPages = hiPages.slice(0, imageEdgeFrames);
 	const tailPages = imageEdgeFrames > 0 ? hiPages.slice(hiPages.length - imageEdgeFrames) : [];
 	const imageHead = headPages.join("");
 	const imageTail = tailPages.join("");
 	const middleSource = imageText.slice(imageHead.length, imageText.length - imageTail.length);
-	let middlePages = paginateCells(middleSource, capLo, geometry(low).cols, usesWideCells(low));
+	let middlePages =
+		low === high
+			? hiPages.slice(imageEdgeFrames, hiPages.length - imageEdgeFrames)
+			: paginateCells(middleSource, geometry(low).capacity, geometry(low).cols, usesWideCells(low));
 	const middleBudget = maxFrames - 2 * imageEdgeFrames;
 	let truncatedChars = 0;
 	let middleText = middleSource;
@@ -2642,7 +2684,7 @@ export async function compact<TMessage = Message>(
 		const baseShape = options?.shape ?? resolveShapeForText(archiveText, options?.model);
 		const frameSize = options?.frameSize ?? baseShape.frameSize;
 		const high = frameSize === baseShape.frameSize ? baseShape : { ...baseShape, frameSize };
-		const low = denseCompanion(high, options?.model?.api);
+		const low = denseCompanion(high, options?.model);
 		// The engine default caps archive growth; a caller-supplied maxFrames only
 		// lowers it further (an upper limit), never raising it past the default.
 		const maxFrames = Math.max(1, Math.min(options?.maxFrames ?? MAX_FRAMES_DEFAULT, MAX_FRAMES_DEFAULT));

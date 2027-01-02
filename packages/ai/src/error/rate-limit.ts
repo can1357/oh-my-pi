@@ -26,10 +26,10 @@ const ACCOUNT_RATE_LIMIT_PATTERN =
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
 // Prepaid-credit exhaustion phrased around the credit balance rather than a
 // quota: OpenRouter "This request would exceed your available credits given
-// your current in-flight requests" (402) and "Insufficient credits",
-// "credits exhausted". Account-local, so rotate to a sibling credential.
+// your current in-flight requests" (402), "Insufficient credits", and
+// Anthropic "Your credit balance is too low" (400). Account-local, so rotate.
 const CREDITS_EXHAUSTED_PATTERN =
-	/\b(?:exceed\w*|insufficient|not enough)\b[^\n]{0,40}\bcredits?\b|\bcredits?\b[^\n]{0,40}\b(?:exhausted|depleted)\b/i;
+	/\b(?:exceed\w*|insufficient|not enough)\b[^\n]{0,40}\bcredits?\b|\bcredits?\b[^\n]{0,40}\b(?:exhausted|depleted)\b|\bcredit balance is too low\b/i;
 // Anthropic subscription entitlement wall: "Usage credits are required for this
 // model" with `error_code: credits_required`. The account cannot serve the model
 // at all, so rotate to a sibling rather than backing off on this one. Bounded to
@@ -40,9 +40,11 @@ const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcre
 // Prepaid-balance exhaustion: Cursor ERROR_USAGE_PRICING_REQUIRED (code 44,
 // surfaced as 429) "Your prepaid balance is used up: Add funds or enable auto
 // top-up …". Account-local until topped up, so rotate to a sibling. The `\b`
-// after the code keeps USAGE_PRICING_REQUIRED_CHANGEABLE out.
+// after the code keeps USAGE_PRICING_REQUIRED_CHANGEABLE out. OpenCode Go's
+// HTTP 402 is the same state: "Your OpenCode Go limit is used up. Use balance
+// is on, but the workspace balance is empty."
 const PREPAID_BALANCE_EXHAUSTED_PATTERN =
-	/\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b/i;
+	/\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b|\bOpenCode Go limit is used up\b[^\n]*\bbalance is empty\b/i;
 // Account billing ceilings: Anthropic "monthly spend limit" (#4787) and Google
 // "Your project has exceeded its monthly spending cap" (#13090). The `\b` after
 // `cap` keeps "spending capacity" — a throttle, not a billing ceiling — out.

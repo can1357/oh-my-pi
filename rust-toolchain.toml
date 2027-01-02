@@ -1,4 +1,5 @@
 [toolchain]
-channel = "nightly-2026-11-08"
-components = ["rustfmt", "clippy", "rust-analyzer"]
+channel = "nightly-2026-12-14"
+# `rust-src` everywhere or nowhere: kache keys every crate by whether it is installed.
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]

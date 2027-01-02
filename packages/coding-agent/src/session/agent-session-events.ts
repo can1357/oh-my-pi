@@ -6,7 +6,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { TodoItem } from "../tools/details/todo";
+import type { TodoItem, TodoPhase } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
 
@@ -97,6 +97,10 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The named advisor started or stopped reviewing. `false` means only that no
+	// review is active, not that one completed: the work can still be waiting for
+	// a later review, or have been dropped.
+	| { type: "advisor_reviewing_changed"; name: string; reviewing: boolean }
 	// The primary loop is parked at a turn boundary until the listed advisors
 	// catch up on their review (`advisor.syncBacklog`); the matching end follows
 	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
@@ -106,6 +110,8 @@ export type AgentSessionEvent =
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
+	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.
+	| { type: "todo_updated"; phases: TodoPhase[] }
 	| { type: "irc_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| {

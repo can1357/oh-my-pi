@@ -79,7 +79,7 @@ function session(manager: SessionManager, overrides: Partial<AgentSession> = {})
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		waitForAdvisorCatchup: async () => true,
 		prompt: async () => {
 			append(manager);

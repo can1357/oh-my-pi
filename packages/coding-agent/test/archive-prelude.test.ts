@@ -18,7 +18,11 @@ import type {
 	ArchiveSessionDetail,
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { fileToolSession } from "./helpers/Ucodingagen26";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import {
 	closeSessionIndex,
@@ -27,7 +31,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -62,13 +65,14 @@ function writeTranscript(
 	file: string,
 	id: string,
 	cwd: string,
-	entries: { timestamp: string }[],
+	entries: { id: string; timestamp: string }[],
 	start = entries[0]?.timestamp ?? at(0),
 	mtime = entries.at(-1)?.timestamp ?? start,
 ): string {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const header = { type: "session", version: 3, id, timestamp: start, cwd };
-	fs.writeFileSync(file, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	const branch = entries.map((record, i) => ({ ...record, parentId: entries[i - 1]?.id ?? null }));
+	fs.writeFileSync(file, `${[header, ...branch].map(line => JSON.stringify(line)).join("\n")}\n`);
 	fs.utimesSync(file, new Date(mtime), new Date(mtime));
 	return file;
 }
@@ -91,7 +95,7 @@ function writeSession(
 }
 
 async function call<T>(params: Record<string, unknown>, cwd = app): Promise<T> {
-	const session = { cwd, settings: Settings.isolated() } as unknown as ToolSession;
+	const session = fileToolSession(cwd, { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") });
 	const result = await createArchivePrelude(session).invoke(params, { session, toolCallId: "archive-test" });
 	return result.details as T;
 }
@@ -292,6 +296,60 @@ describe("archive activity", () => {
 		expect((await syncTranscripts()).outcome).toBe("synced");
 	});
 
+	it("does not feed archived thinking to a restricted reader via archive listings, silent records or session URLs", async () => {
+		const session = fileToolSession(app, {
+			getSessionFile: () => mainFile,
+			getActiveModel: () => getBundledModel("anthropic", "claude-opus-5-5"),
+		});
+		const prelude = createArchivePrelude(session);
+		const invoke = (p: Record<string, unknown>) => prelude.invoke(p, { session, toolCallId: "archive-private" });
+		const needle = "the builtin sed lacks -z";
+		const calls = await invoke({ action: "calls", tool: "bash" });
+		expect(JSON.stringify(calls)).toContain("sed: illegal option");
+		expect(JSON.stringify(calls)).not.toContain(needle);
+		for (const params of [
+			{ action: "grep", pattern: "builtin sed", sources: ["thinking"] },
+			{ action: "messages", id: sessionId, kinds: ["thinking"] },
+		])
+			expect((await invoke(params)).details).toEqual([]);
+		const transcript = await invoke({ action: "transcript", id: sessionId, detail: "full" });
+		expect(JSON.stringify(transcript)).toContain("Running sed.");
+		expect(JSON.stringify(transcript)).not.toContain(needle);
+		for (const detail of ["brief", "thinking:full,assistant:full"]) {
+			const view = await InternalUrlRouter.instance().resolve(`session://${sessionId}?detail=${detail}`, {
+				cwd: app,
+				session,
+			});
+			expect(view.content).toContain("Running sed.");
+			expect(view.content).not.toContain(needle);
+		}
+	});
+
+	it("tool-run SDK transcript snapshots omit private text while native replay and ordinary display still see the archive", async () => {
+		const manager = await SessionManager.open(mainFile, undefined, undefined, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		const previousCall = process.env.PI_TOOL_CALL_ID,
+			previousFile = process.env.PI_SESSION_FILE;
+		try {
+			process.env.PI_TOOL_CALL_ID = "profile-transcript";
+			process.env.PI_SESSION_FILE = mainFile;
+			const snapshot = manager.buildSessionContext({ transcript: true, collapseCompactedHistory: false });
+			expect(JSON.stringify(snapshot.messages)).toContain("Running sed.");
+			expect(JSON.stringify(snapshot.messages)).not.toContain("the builtin sed lacks -z");
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain("the builtin sed lacks -z");
+			delete process.env.PI_TOOL_CALL_ID;
+			expect(JSON.stringify(manager.buildSessionContext({ transcript: true }).messages)).toContain(
+				"the builtin sed lacks -z",
+			);
+		} finally {
+			restoreEnvValue("PI_TOOL_CALL_ID", previousCall);
+			restoreEnvValue("PI_SESSION_FILE", previousFile);
+			await manager.close();
+		}
+	});
+
 	it("lists tool calls with their results and the reasoning before them", async () => {
 		const calls = await call<ArchiveCall[]>({ action: "calls" });
 		expect(calls.map(found => [found.callId, found.tool, found.isError, found.session, found.agent])).toEqual([
@@ -323,6 +381,7 @@ describe("archive activity", () => {
 			[{ error: false }, ["c3", "c2"]],
 			[{ since: at(3), until: at(6) }, ["c2"]],
 			[{ limit: 1 }, ["c3"]],
+			[{ error: true, limit: 1 }, ["c1"]],
 			// Look-around falls back to PCRE2, as in the grep tool.
 			[{ match: "(?<=/usr/bin/)sed\\b" }, ["c1"]],
 		];
@@ -331,6 +390,82 @@ describe("archive activity", () => {
 		}
 		await expect(call({ action: "calls", match: "x", flags: "g" })).rejects.toThrow("flags may hold only");
 	});
+
+	it("pairs a result with the newest call of its id before it, and a call with its last result", async () => {
+		const id = `ids-${crypto.randomUUID()}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			assistant(at(20), [toolCall("same", "bash", { command: "first" })]),
+			toolResult(at(21), "same", "bash", "one"),
+			assistant(at(22), [
+				{ type: "text", text: "Twice more." },
+				toolCall("same", "read", { path: "a" }),
+				toolCall("same", "grep", { pattern: "b" }),
+			]),
+			toolResult(at(23), "same", "grep", "two"),
+			toolResult(at(24), "same", "grep", "three", true),
+		]);
+		const found = async (filter: Record<string, unknown>) =>
+			(await call<ArchiveCall[]>({ action: "calls", since: at(20), ...filter })).map(hit => [hit.tool, hit.result]);
+		expect(await found({})).toEqual([
+			["grep", "three"],
+			["read", null],
+			["bash", "one"],
+		]);
+		expect(await found({ limit: 1 })).toEqual([["grep", "three"]]);
+		// The unwanted grep keeps its result; it does not fall to an older call.
+		expect(await found({ tool: ["bash", "read"] })).toEqual([
+			["read", null],
+			["bash", "one"],
+		]);
+		expect(await found({ result: "two" })).toEqual([]);
+	});
+
+	it("reads lines longer than one read, and finds the reasoning of the last call it may return", async () => {
+		const id = `long-${crypto.randomUUID()}`;
+		const long = (mark: string) => `${mark}${"é".repeat(1_500_000)}${mark}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			user(at(20), long("ask")),
+			assistant(at(21), [{ type: "text", text: "Looking." }]),
+			assistant(at(22), [toolCall("old", "bash", { command: long("arg") })]),
+			assistant(at(23), [toolCall("new", "bash", { command: "ls" })]),
+			toolResult(at(24), "new", "bash", long("out")),
+		]);
+		const calls = await call<ArchiveCall[]>({ action: "calls", since: at(20) });
+		expect(calls.map(hit => [hit.callId, hit.resultChars, hit.reasoning])).toEqual([
+			["new", 1_500_006, "Looking."],
+			["old", null, "Looking."],
+		]);
+		const [newest] = await call<ArchiveCall[]>({ action: "calls", since: at(20), limit: 1 });
+		expect([newest.callId, newest.reasoning]).toEqual(["new", "Looking."]);
+	});
+
+	it("scans a long transcript in about the memory of its longest line", async () => {
+		const peakMemory = async (lines: number) => {
+			const file = path.join(root, `big-${lines}.jsonl`);
+			const line = `${JSON.stringify(toolResult(at(1), "none", "bash", "x".repeat(8 * 1024 * 1024)))}\n`;
+			const head = [{ type: "session", id: "big", cwd: app }, assistant(at(0), [toolCall("none", "bash", {})])];
+			fs.writeFileSync(file, `${head.map(record => JSON.stringify(record)).join("\n")}\n`);
+			for (let i = 0; i < lines; i++) fs.appendFileSync(file, line);
+			const scan = `
+				import { transcriptCalls } from "@oh-my-pi/pi-natives";
+				const files = [{ path: process.argv[1], newest: 0 }];
+				const { calls } = await transcriptCalls({ files, filter: {}, limit: 10 });
+				console.log(JSON.stringify({ calls: calls.length, peak: process.resourceUsage().maxRSS }));
+			`;
+			const child = Bun.spawn([process.execPath, "-e", scan, file], {
+				cwd: import.meta.dir,
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const output = await new Response(child.stdout).text();
+			expect(await child.exited).toBe(0);
+			const { calls, peak } = JSON.parse(output);
+			expect(calls).toBe(1);
+			return peak as number;
+		};
+		// Forty lines hold 320 MB, several times what the process takes without them.
+		expect(await peakMemory(40)).toBeLessThan((await peakMemory(1)) * 2.5);
+	}, 60_000);
 
 	it("keeps a call still awaiting its result out of failure filters, past a half-written line", async () => {
 		const id = `live-${crypto.randomUUID()}`;
@@ -477,7 +612,7 @@ describe("archive activity", () => {
 
 		beforeEach(() => {
 			id = `long-${crypto.randomUUID()}`;
-			const entries: { timestamp: string }[] = [];
+			const entries: { id: string; timestamp: string }[] = [];
 			for (let turn = 1; turn <= 12; turn++) {
 				entries.push(
 					user(at(turn * 3), `task ${turn}: ${"please ".repeat(30)}`),

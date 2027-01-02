@@ -153,6 +153,7 @@ export async function ensureSharedBrowser(opts: {
 			cwd: projectDir,
 			pty: false,
 			ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },
+			window: !opts.headless,
 		},
 		policy: SHARED_BROWSER_POLICY,
 	};

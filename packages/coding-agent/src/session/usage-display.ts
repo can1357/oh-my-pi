@@ -1,10 +1,61 @@
 import {
 	resolveUsedFraction,
+	type UsageCreditFunding,
 	type UsageLimit,
+	type UsageModelShare,
 	type UsageReport,
 	type UsageResetCreditDetail,
 	type UsageResetCredits,
 } from "@oh-my-pi/pi-ai";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { formatKwh, formatRemaining } from "../slash-commands/helpers/usage-amounts";
+import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
+
+const ULTRA = "google-ai-ultra";
+
+/** Show both sides of the allowance; Ultra's pooled one preserves the last 0.1% before exhaustion. */
+export function formatAllowance(limit: UsageLimit): string | undefined {
+	if (limit.scope.provider === "neuralwatt") {
+		const { used, limit: total, remaining, unit } = limit.amount;
+		if (remaining === undefined) return undefined;
+		const left = formatRemaining(remaining, unit);
+		if (used === undefined || total === undefined) return left;
+		const spent =
+			unit === "usd"
+				? `$${used.toFixed(2)} / $${total.toFixed(2)}`
+				: `${Number(used.toFixed(4))} / ${formatKwh(total)}`;
+		return `${spent} · ${left}`;
+	}
+	if (limit.scope.provider !== ULTRA) return undefined;
+	const fraction = resolveUsedFraction(limit);
+	if (fraction === undefined) return undefined;
+	const used = Math.round(fraction * 1000);
+	return `${used / 10}% used (${(1000 - used) / 10}% remaining)`;
+}
+
+/** Color the final 5% red without marking a still-usable account exhausted. */
+export function isCriticalAllowance(limit: UsageLimit): boolean {
+	return limit.scope.provider === ULTRA && (resolveUsedFraction(limit) ?? 0) >= 0.95;
+}
+
+/** A single-line model label for terminal breakdowns and the native usage legend. */
+export function formatModelShare(share: UsageModelShare): string {
+	const name = previewLine(sanitizeDisplayLine(share.modelId), TRUNCATE_LENGTHS.TITLE);
+	return `${name}: ${share.usedPercentage}%`;
+}
+
+/** Detail views list shares below the quota, never as independent meters. */
+export function formatModelShares(limit: UsageLimit): string[] {
+	if (!limit.modelUsages?.length) return [];
+	const lines = ["Share of usage by model:"];
+	for (const share of limit.modelUsages) lines.push(`  ${formatModelShare(share)}`);
+	return lines;
+}
+
+/** Explain missing account data without implying the allowance is full or spent. */
+export function usageUnavailable(provider: string): string {
+	return provider === ULTRA ? "Usage temporarily unavailable" : "no usage data";
+}
 
 /** Include the usage tier in a limit title unless its label already names it. */
 export function formatLimitTitle(limit: UsageLimit): string {
@@ -15,17 +66,13 @@ export function formatLimitTitle(limit: UsageLimit): string {
 	return limit.label;
 }
 
-/** Window labels that name no period: every limit of their provider shares one, so a title gains nothing. */
-const BARE_WINDOW_LABELS = new Set(["quota window", "allowance"]);
-
-/**
- * `windowLabel` when a limit titled `label` should show it: not when `label` already names the
- * window, nor when it names no period (`Quota window`, Google AI Ultra's `Allowance`).
- */
+/** Omit redundant window names and generic labels, including `Allowance` in older history rows. */
 export function shownWindowLabel(label: string, windowLabel: string | undefined): string | undefined {
 	if (!windowLabel) return undefined;
 	const window = windowLabel.toLowerCase();
-	return BARE_WINDOW_LABELS.has(window) || label.toLowerCase().includes(window) ? undefined : windowLabel;
+	return window === "quota window" || window === "allowance" || label.toLowerCase().includes(window)
+		? undefined
+		: windowLabel;
 }
 
 function collapseSharedLimits(limits: UsageLimit[]): UsageLimit[] {
@@ -125,6 +172,71 @@ export function summarizeUsageResetCredits(
 		soonestExpiry,
 		unavailableReason,
 	};
+}
+
+/** Purchased credits as every usage display words them. */
+export interface UsageCreditsSummary {
+	/** `1,234.5 credits`, `<0.01 credits`, `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`. */
+	balance: string;
+	funding: UsageCreditFunding;
+	/** Line text: the balance plus what it means for the next request. */
+	text: string;
+	/** {@link text} for narrow cards: `paying` or `capped` in place of the explanation. */
+	short: string;
+	/** `warning` while credits pay, `error` when a cap stops them. */
+	tone?: "warning" | "error";
+}
+
+const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+
+function formatCreditBalance(value: number): string {
+	if (value > 0 && value < 0.01) return "<0.01 credits";
+	if (value < 0 && value > -0.01) return ">-0.01 credits";
+	return `${CREDIT_FORMAT.format(value || 0)} credits`;
+}
+
+/**
+ * Credits worth showing: any the account holds, or the reason they cannot pay
+ * once included usage is spent. An account with none and allowance left shows nothing.
+ */
+export function summarizeUsageCredits(report: Pick<UsageReport, "credits">): UsageCreditsSummary | undefined {
+	const credits = report.credits;
+	if (!credits) return undefined;
+	const funding = credits.funding;
+	const parsed = credits.balance?.trim() ? Number(credits.balance) : Number.NaN;
+	const balanceValue = Number.isFinite(parsed) ? parsed : undefined;
+	const holds =
+		credits.unlimited === true || credits.hasCredits === true || (balanceValue !== undefined && balanceValue > 0);
+	if (!holds && funding !== "credits" && funding !== "blocked") return undefined;
+	const balance =
+		credits.unlimited === true
+			? "unlimited credits"
+			: balanceValue !== undefined
+				? formatCreditBalance(balanceValue)
+				: credits.hasCredits === true
+					? "credits available"
+					: credits.hasCredits === false
+						? "no credits"
+						: "credit balance unknown";
+	const stopped =
+		holds && credits.overageLimitReached === true
+			? "overage cap reached"
+			: holds && credits.spendCapReached === true
+				? "spend cap reached"
+				: undefined;
+	if (funding === "credits") {
+		return {
+			balance,
+			funding,
+			text: `${balance} · paying for requests`,
+			short: `${balance} · paying`,
+			tone: "warning",
+		};
+	}
+	if (!stopped) return { balance, funding, text: balance, short: balance };
+	// A cap only stops requests once the included allowance is gone.
+	const tone = funding === "blocked" ? "error" : undefined;
+	return { balance, funding, text: `${balance} · ${stopped}`, short: `${balance} · capped`, tone };
 }
 
 function isExhaustedLimit(limit: UsageLimit): boolean {

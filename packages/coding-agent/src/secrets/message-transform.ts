@@ -1,14 +1,15 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { registerMessageCacheInvalidator } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	ProviderPayload,
-	TextContent,
+	ToolResultMessage,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
-import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { dropReasoningDetailsEnvelopes, isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
@@ -424,60 +425,215 @@ export function transformNativeReplayText<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
+/**
+ * What one {@link redactToolResult} pass learned about a result's `details`
+ * object under the obfuscator's `projection`.
+ */
+export interface ToolDetailsRedaction {
+	readonly details: unknown;
+	readonly projection: object;
+	/** Regex values collected from the details, in collection order. */
+	readonly values: readonly string[];
+	/** Whether redaction could change some detail key or string. */
+	readonly dirty: boolean;
+	/** `contentKey` of a shared-values set under which redacting the details is the identity. */
+	readonly fixedUnder: string;
+}
+
 /** Mask execution output before it crosses into hooks, events, or history. */
 export function obfuscateToolResult(
 	obfuscator: SecretObfuscator,
 	result: AgentToolResult<unknown>,
+	known?: ToolDetailsRedaction,
 ): AgentToolResult<unknown> {
-	if (!obfuscator.obfuscates()) return result;
+	return redactToolResult(obfuscator, result, known).result;
+}
+
+/**
+ * {@link obfuscateToolResult}, also reporting what it learned about the
+ * details when it returns them as-is. Given such a report for the same
+ * details object under the current projection, the details are not walked
+ * again: pass one only when nothing can have mutated them since.
+ */
+export function redactToolResult(
+	obfuscator: SecretObfuscator,
+	result: AgentToolResult<unknown>,
+	known?: ToolDetailsRedaction,
+): { result: AgentToolResult<unknown>; details?: ToolDetailsRedaction } {
+	if (!obfuscator.obfuscates()) return { result };
 	return obfuscator.batch(() => {
 		const sharedRegexSecretValues = new SecretValueSet();
-		const collect = (text: string): string => {
-			for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text))
-				sharedRegexSecretValues.add(value);
+		const projectionKey = obfuscator.projectionKey;
+		let contentDirty = false;
+		const collectContent = (text: string): string => {
+			if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) contentDirty = true;
 			return text;
 		};
 		const content = result.content;
 		const metadata = result.providerMetadata;
-		for (const block of content) mapToolResultBlock(block, collect);
-		mapToolResultDetails(result.details, collect);
-		if (metadata) mapToolResultMetadata(metadata, collect);
-		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
-		let mappedContent: typeof content | undefined;
-		for (let index = 0; index < content.length; index++) {
-			const block = content[index];
-			const mapped = mapToolResultBlock(block, redact);
-			if (mapped === block) continue;
-			mappedContent ??= content.slice();
-			mappedContent[index] = mapped;
+		for (const block of content) mapToolResultBlock(block, collectContent);
+		const reused =
+			known !== undefined && known.details === result.details && known.projection === obfuscator.projectionKey
+				? known
+				: undefined;
+		let detailsValues: readonly string[];
+		let detailsDirty = false;
+		let cleanNodes: Set<object> | undefined;
+		// Live updates and hook results can be mutated in place. Only the
+		// synchronous delivery report above is safe to reuse by identity.
+		if (reused) {
+			detailsValues = reused.values;
+			detailsDirty = reused.dirty;
+			for (const value of detailsValues) sharedRegexSecretValues.add(value);
+		} else {
+			const collected = sharedRegexSecretValues.size === 0 ? sharedRegexSecretValues : new SecretValueSet();
+			detailsDirty = collectToolResultDetails(
+				result.details,
+				text => obfuscator.collectTextForObfuscation(text, collected),
+				node => (cleanNodes ??= new Set()).add(node),
+			);
+			detailsValues = [...collected];
+			if (collected !== sharedRegexSecretValues) {
+				for (const value of detailsValues) sharedRegexSecretValues.add(value);
+			}
 		}
-		const details = mapToolResultDetails(result.details, redact);
-		const providerMetadata = metadata && mapToolResultMetadata(metadata, redact);
-		if (!mappedContent && details === result.details && providerMetadata === metadata) return result;
-		return { ...result, content: mappedContent ?? content, details, providerMetadata };
+		let metadataDirty = false;
+		if (metadata) {
+			mapToolResultMetadata(metadata, text => {
+				if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) metadataDirty = true;
+				return text;
+			});
+		}
+		const learned = (): ToolDetailsRedaction | undefined =>
+			projectionKey === obfuscator.projectionKey
+				? {
+						details: result.details,
+						projection: projectionKey,
+						values: detailsValues,
+						dirty: detailsDirty,
+						fixedUnder: sharedRegexSecretValues.contentKey,
+					}
+				: undefined;
+		// All strings (including detail keys) were clean under one registry, so
+		// a second tree walk with the empty shared set cannot change any field.
+		if (!contentDirty && !detailsDirty && !metadataDirty && projectionKey === obfuscator.projectionKey)
+			return { result, details: learned() };
+		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
+		const mapContent = (): typeof content | undefined => {
+			let mapped: typeof content | undefined;
+			for (let index = 0; index < content.length; index++) {
+				const block = content[index];
+				const next = mapToolResultBlock(block, redact);
+				if (next === block) continue;
+				mapped ??= content.slice();
+				mapped[index] = next;
+			}
+			return mapped;
+		};
+		const skippedContent = !contentDirty && projectionKey === obfuscator.projectionKey && content.length > 0;
+		let mappedContent = skippedContent ? undefined : mapContent();
+		const skippedMetadata = Boolean(metadata) && !metadataDirty && projectionKey === obfuscator.projectionKey;
+		let providerMetadata = metadata && (skippedMetadata ? metadata : mapToolResultMetadata(metadata, redact));
+		// Redaction is a function of the text, the shared values and the
+		// registry: clean details (no literals, regex values or `$$` candidates)
+		// and details known fixed under these values stay as they are, unless
+		// something minted since Pass 1.
+		const keepDetails =
+			projectionKey === obfuscator.projectionKey &&
+			(!detailsDirty || reused?.fixedUnder === sharedRegexSecretValues.contentKey);
+		const prunedDetails = !keepDetails && cleanNodes !== undefined && projectionKey === obfuscator.projectionKey;
+		let details = keepDetails
+			? result.details
+			: mapToolResultDetails(result.details, redact, prunedDetails ? cleanNodes : undefined);
+		// A lazy key resolution or mint mid-Pass-2 invalidates earlier clean skips.
+		if (projectionKey !== obfuscator.projectionKey) {
+			if (skippedContent) mappedContent = mapContent();
+			if (skippedMetadata && metadata) providerMetadata = mapToolResultMetadata(metadata, redact);
+			if (prunedDetails || (keepDetails && result.details !== null && result.details !== undefined))
+				details = mapToolResultDetails(result.details, redact);
+		}
+		const detailsReport = details === result.details ? learned() : undefined;
+		if (!mappedContent && details === result.details && providerMetadata === metadata)
+			return { result, details: detailsReport };
+		return {
+			result: { ...result, content: mappedContent ?? content, details, providerMetadata },
+			details: detailsReport,
+		};
 	});
 }
 
-function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
-	const { providerFile } = block;
-	const url = typeof block.url === "string" ? transform(block.url) : block.url;
-	let mappedFile = providerFile;
-	if (providerFile) {
-		const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
-		const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
-		if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+	if (block.type === "image") {
+		const { providerFile } = block;
+		const url = typeof block.url === "string" ? transform(block.url) : block.url;
+		let mappedFile = providerFile;
+		if (providerFile) {
+			const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
+			const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
+			if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+		}
+		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
-	return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
+	if (block.type === "video" && block.preview) {
+		const preview = mapToolResultBlock(block.preview, transform);
+		return preview === block.preview
+			? block
+			: { ...block, preview: preview.type === "image" ? preview : block.preview };
+	}
+	return block;
+}
+
+function isDetailRecord(value: object): value is Record<string, unknown> {
+	return isRecord(value) && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer) && !(value instanceof Blob);
+}
+
+function isBinaryDetail(record: Record<string, unknown>, key: string): boolean {
+	return (
+		(key === "data" && (record.type === "image" || record.type === "audio")) ||
+		(key === "blob" && typeof record.mimeType === "string")
+	);
+}
+
+/** Remember only verified clean containers: a getter can return a different object during redaction. */
+function collectToolResultDetails(
+	value: unknown,
+	collect: (text: string) => boolean,
+	markClean: (node: object) => void,
+): boolean {
+	if (typeof value === "string") return collect(value);
+	if (value === null || typeof value !== "object") return false;
+	let dirty = false;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) if (collectToolResultDetails(value[i], collect, markClean)) dirty = true;
+	} else if (value instanceof Headers) {
+		for (const [, header] of value) if (collect(header)) dirty = true;
+	} else if (isDetailRecord(value)) {
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			if (collect(key)) dirty = true;
+			const child = value[key];
+			if (typeof child !== "string" && (child === null || typeof child !== "object")) continue;
+			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean)) dirty = true;
+		}
+	}
+	if (!dirty) markClean(value);
+	return dirty;
 }
 
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
-function mapToolResultDetails(value: unknown, transform: (text: string) => string): unknown {
+function mapToolResultDetails(
+	value: unknown,
+	transform: (text: string) => string,
+	cleanNodes?: ReadonlySet<object>,
+): unknown {
 	if (typeof value === "string") return transform(value);
-	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform));
+	if (value === null || typeof value !== "object") return value;
+	if (cleanNodes?.has(value)) return value;
+	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, cleanNodes));
 	if (value instanceof Headers) {
 		let mapped: Headers | undefined;
 		for (const [name, header] of value) {
@@ -488,17 +644,14 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		}
 		return mapped ?? value;
 	}
-	if (!isRecord(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Blob)
-		return value;
+	if (!isDetailRecord(value)) return value;
 	let mapped: Record<string, unknown> | undefined;
 	for (const key in value) {
 		if (!Object.hasOwn(value, key)) continue;
 		const mappedKey = transform(key);
 		const child = value[key];
-		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
-			(key === "blob" && typeof value.mimeType === "string");
-		const next = binaryField ? child : mapToolResultDetails(child, transform);
+		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
+		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, cleanNodes);
 		if (mappedKey === key && next === child) continue;
 		mapped ??= { ...value };
 		if (mappedKey !== key) delete mapped[key];
@@ -511,6 +664,7 @@ function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
+	if (metadata.type !== "computer") return metadata;
 	const { screenshot, acknowledgedSafetyChecks } = metadata;
 	let mappedScreenshot = screenshot;
 	if (screenshot.file_id !== undefined) {
@@ -543,20 +697,21 @@ function mapToolResultMetadata(
  * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
-export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
+export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
 	obfuscator: SecretObfuscator,
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): C | (TextContent | ImageContent)[] {
-	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
-		if (block.type !== "text") return block;
+): C | UserContentBlock[] {
+	let result: UserContentBlock[] | undefined;
+	for (let index = 0; index < content.length; index++) {
+		const block = content[index];
+		if (block.type !== "text") continue;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
+		if (text === block.text) continue;
+		result ??= content.slice();
+		result[index] = { ...block, text };
+	}
+	return result ?? content;
 }
 
 /**
@@ -571,10 +726,14 @@ export function obfuscateTextBlocks<C extends readonly (TextContent | ImageConte
  * drops the turn's chat-completions `reasoning_details` envelope, which holds
  * the raw reasoning text and every call's signature.
  * https://ai.google.dev/gemini-api/docs/thought-signatures
+ *
+ * `keepSignedThinking` leaves signed thinking as received, for transforms that
+ * redact nothing and so do not justify losing the signature.
  */
 export function transformAssistantReplayText(
 	content: AssistantMessage["content"],
 	transform: (text: string) => string,
+	options?: { keepSignedThinking?: boolean },
 ): AssistantMessage["content"] {
 	let changed = false;
 	let replayStateChanged = false;
@@ -586,6 +745,8 @@ export function transformAssistantReplayText(
 			return { ...block, text };
 		}
 		if (block.type === "thinking") {
+			const signature = block.thinkingSignature;
+			if (options?.keepSignedThinking && signature && !isReasoningSourceSignature(signature)) return block;
 			const thinking = transform(block.thinking);
 			if (thinking === block.thinking) return block;
 			changed = true;
@@ -644,6 +805,82 @@ function obfuscateAnthropicCompactionFiles(
 	return { ...payload, filesText, retainedFiles };
 }
 
+/**
+ * Only settled history has the message-cache immutability contract. Remember
+ * results that contributed no regex values and the batch in which their text
+ * was safe to replay. Never store plaintext secrets on another message.
+ */
+const kToolHistoryScan = Symbol("toolHistoryScan");
+interface HistoryToolResult extends ToolResultMessage {
+	[kToolHistoryScan]?: { projection?: object; fixedUnder?: number; texts?: readonly string[] };
+}
+
+registerMessageCacheInvalidator(message => {
+	if (message.role !== "toolResult") return;
+	const result: HistoryToolResult = message;
+	delete result[kToolHistoryScan];
+});
+
+/** SDK callers can also edit a message without going through the history owner. */
+function matchesToolTexts(message: ToolResultMessage, texts: readonly string[]): boolean {
+	let index = 0;
+	for (const block of message.content) {
+		if (block.type === "text" && block.text !== texts[index++]) return false;
+	}
+	return index === texts.length;
+}
+
+function collectToolHistory(obfuscator: SecretObfuscator, message: HistoryToolResult, shared: SecretValueSet): void {
+	const projection = obfuscator.projectionKey;
+	const scan = message[kToolHistoryScan];
+	if (scan?.projection === projection && scan.texts && matchesToolTexts(message, scan.texts)) return;
+	if (scan) {
+		scan.projection = undefined;
+		scan.texts = undefined;
+		scan.fixedUnder = undefined;
+	}
+	let empty = true;
+	for (const block of message.content) {
+		if (block.type !== "text") continue;
+		for (const value of obfuscator.collectRegexSecretValuesForObfuscation(block.text)) {
+			empty = false;
+			shared.add(value);
+		}
+	}
+	if (!empty || projection !== obfuscator.projectionKey) return;
+	if (scan) {
+		scan.projection = projection;
+	} else if (Object.isExtensible(message)) {
+		// Non-enumerable: spreading a message with replaced content must not copy the scan.
+		Object.defineProperty(message, kToolHistoryScan, { value: { projection }, configurable: true });
+	}
+}
+
+function obfuscateToolHistory(
+	obfuscator: SecretObfuscator,
+	message: HistoryToolResult,
+	shared: SecretValueSet,
+): UserContentBlock[] {
+	// A mint earlier in either pass can invalidate a scan from collection.
+	// A later message can also make a previously safe friendly prefix unsafe.
+	const scan = message[kToolHistoryScan];
+	if (scan?.projection !== obfuscator.projectionKey) return obfuscateTextBlocks(obfuscator, message.content, shared);
+	const epoch = obfuscator.sharedEpoch(shared);
+	if (epoch !== undefined && scan.fixedUnder === epoch) return message.content;
+	const content = obfuscateTextBlocks(obfuscator, message.content, shared);
+	if (content === message.content && scan.projection === obfuscator.projectionKey) {
+		if (!scan.texts) {
+			const texts: string[] = [];
+			for (const block of content) {
+				if (block.type === "text") texts.push(block.text);
+			}
+			scan.texts = texts;
+		}
+		scan.fixedUnder = epoch;
+	}
+	return content;
+}
+
 function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
 	const values = new SecretValueSet();
 	const addText = (text: string | undefined): void => {
@@ -684,6 +921,10 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 			addText(target.content);
 			continue;
 		}
+		if (target.role === "toolResult") {
+			collectToolHistory(obfuscator, target, values);
+			continue;
+		}
 		for (const block of target.content) {
 			if (block.type === "text") addText(block.text);
 		}
@@ -701,7 +942,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
-	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages));
+	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages), "history");
 }
 
 function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
@@ -747,7 +988,10 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 			changed = true;
 			return { ...target, content } as Message;
 		}
-		const content = obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
+		const content =
+			target.role === "toolResult"
+				? obfuscateToolHistory(obfuscator, target, sharedRegexSecretValues)
+				: obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
 		if (content === target.content) return current;
 		changed = true;
 		return { ...target, content } as Message;

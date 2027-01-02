@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { MEDIA_USAGE_TIER, RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -337,9 +337,17 @@ export function reserveUsageLimits(
 		);
 	}
 	return report.limits.filter(limit => {
+		// Reserve health decides where chat turns go; a media budget says nothing about them.
+		if (limit.scope.tier === MEDIA_USAGE_TIER) return false;
 		const modelId = limit.scope.modelId;
 		return modelId === undefined || rankingContext.modelId === undefined || modelId === rankingContext.modelId;
 	});
+}
+
+/** Whether `limit` still describes the account: its window has not reset since `report` was fetched. */
+export function isCurrentUsageLimit(report: UsageReport, limit: UsageLimit, nowMs: number): boolean {
+	const resetsAt = limit.window?.resetsAt;
+	return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
 }
 
 /** Measure currently available quota outside expired windows. */
@@ -351,10 +359,7 @@ export function remainingUsageFraction(
 ): number | undefined {
 	if (!report) return undefined;
 	const usedFractions = reserveUsageLimits(strategy, report, rankingContext)
-		.filter(limit => {
-			const resetsAt = limit.window?.resetsAt;
-			return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
-		})
+		.filter(limit => isCurrentUsageLimit(report, limit, nowMs))
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined);
 	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));

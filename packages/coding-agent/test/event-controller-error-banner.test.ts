@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
+import { workingLabel, workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { assistant, emit, thinkingTracker, useEventControllerEnv } from "./helpers/t-coding-agen-1";
 import { blockText } from "./helpers/transcript-text";
@@ -53,6 +54,12 @@ function errorReply(errorMessage: string, overrides: Partial<AssistantMessage> =
 
 function transientError(errorMessage: string): AssistantMessage {
 	return errorReply(errorMessage, { errorId: AIError.create(AIError.Flag.Transient) });
+}
+
+/** Whether `node` draws the "Request failed" card, as Tern does. */
+function drawsErrorCard(node: UiNode): boolean {
+	const props = node.props();
+	return ("role" in props && props.role === "omp.error") || node.children().some(drawsErrorCard);
 }
 
 function emptyOutputError(): AssistantMessage {
@@ -118,10 +125,16 @@ describe("EventController error banner", () => {
 			errorMessage,
 			errorId: message.errorId,
 		});
+		const now = Date.now();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"retry",
-			expect.objectContaining({ variant: expect.objectContaining({ reason: label }) }),
+			expect.objectContaining({
+				variant: expect.objectContaining({ reason: "Zai account usage limit reached", resetAt: now + 3_600_000 }),
+			}),
 		);
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		expect(workingLabel(spec, now)).toBe(`Retrying · attempt 1 of 3 · ${label}`);
 	});
 
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
@@ -149,6 +162,37 @@ describe("EventController error banner", () => {
 		expect(clearPinnedError).not.toHaveBeenCalled();
 		expect(showError).not.toHaveBeenCalled();
 		expect(showPinnedError).toHaveBeenCalledWith(finalError);
+	});
+
+	it("pins the retry failure when the spent budget rewrites the turn's error", async () => {
+		const message = transientError("500 upstream overloaded");
+		const { controller, showPinnedError, showError } = await endedOn(message);
+		showPinnedError.mockClear();
+		message.errorMessage = "Retry budget exhausted after 2 retries: 500 upstream overloaded";
+
+		await emit(controller, "auto_retry_end", { success: false, attempt: 2, finalError: "500 upstream overloaded" });
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 2 attempts: 500 upstream overloaded");
+	});
+
+	it("pins no banner in Tern over a reply's own error card, only over a reply that made tool calls", async () => {
+		/** Whether ending a native turn on `message`, then failing its retries when `retried`, pins a banner. */
+		const pins = async (message: AssistantMessage, retried = false) => {
+			const { controller, ctx, showPinnedError, showError } = createFixture(message);
+			vi.spyOn(ctx.shell, "native").mockReturnValue(true);
+			await emit(controller, "message_end", { message });
+			if (retried) {
+				await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError: message.errorMessage });
+				expect(showError).not.toHaveBeenCalled();
+			}
+			return showPinnedError.mock.calls.length > 0;
+		};
+		const toolCall = { type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } } as const;
+
+		expect(await pins(errorReply("Refusal (reasoning_extraction)"))).toBe(false);
+		expect(await pins(transientError("Service unavailable"), true)).toBe(false);
+		expect(await pins(errorReply("Refusal (reasoning_extraction)", { content: [toolCall] }))).toBe(true);
 	});
 
 	it("keeps retry-attempt context when a terminal provider error is pinned", async () => {
@@ -241,6 +285,84 @@ describe("EventController error banner", () => {
 		const transcript = blockText(streaming.block);
 		expect(transcript).not.toContain(errorMessage);
 		expect(transcript).toContain("error; retried");
+	});
+
+	describe("a dropped connection", () => {
+		const errorMessage = "websocket closed (1006)";
+		/** A Tern view of a turn that just ended on the drop. */
+		const dropped = async () => {
+			const message = transientError(errorMessage);
+			const fixture = createFixture(message);
+			vi.spyOn(fixture.ctx.shell, "native").mockReturnValue(true);
+			await emit(fixture.controller, "message_end", { message });
+			const card = () => drawsErrorCard(fixture.streaming.block.node);
+			expect(card()).toBe(false);
+			return { ...fixture, message, card };
+		};
+		const retry = { maxAttempts: 3, delayMs: 500, errorMessage };
+
+		it("is retried without a card or a retry row, unless it drops again", async () => {
+			const { controller, ctx, card, showPinnedError } = await dropped();
+			await emit(controller, "auto_retry_start", { ...retry, attempt: 1 });
+			expect(ctx.showWorking).not.toHaveBeenCalledWith("retry", expect.anything());
+			await emit(controller, "agent_pause", { messages: [], yielded: false, awaiting: false });
+			await emit(controller, "agent_start");
+			expect(card()).toBe(false);
+			expect(showPinnedError).not.toHaveBeenCalled();
+
+			await emit(controller, "auto_retry_start", { ...retry, attempt: 2 });
+			expect(ctx.showWorking).toHaveBeenCalledWith("retry", expect.anything());
+		});
+
+		it("leaves no card on a partial reply the session continued from", async () => {
+			const { controller, message, card, showPinnedError } = await dropped();
+			const retryRecovery = { kind: "auto-retry", status: "continued", attempt: 1 } as const;
+			await emit(controller, "agent_pause", {
+				messages: [{ ...message, retryRecovery }],
+				yielded: false,
+				awaiting: false,
+			});
+			await emit(controller, "agent_start");
+			expect(card()).toBe(false);
+			expect(showPinnedError).not.toHaveBeenCalled();
+		});
+
+		it("shows its card once the run stops on it", async () => {
+			const ended = await dropped();
+			await emit(ended.controller, "agent_end", { messages: [ended.message] });
+			expect(ended.card()).toBe(true);
+
+			// Background work keeps the run open, but nothing retries the request.
+			const waiting = await dropped();
+			await emit(waiting.controller, "agent_pause", {
+				messages: [waiting.message],
+				yielded: true,
+				awaiting: true,
+			});
+			expect(waiting.card()).toBe(true);
+		});
+
+		it("shows its card when the retries run out", async () => {
+			const { controller, card } = await dropped();
+			await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError: errorMessage });
+			expect(card()).toBe(true);
+		});
+	});
+
+	it("hides any retried error's card in Tern until the retries fail", async () => {
+		const message = transientError("503 overloaded");
+		const { controller, ctx, streaming } = createFixture(message);
+		vi.spyOn(ctx.shell, "native").mockReturnValue(true);
+		await emit(controller, "message_end", { message });
+		await emit(controller, "auto_retry_start", {
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 500,
+			errorMessage: "503 overloaded",
+		});
+		expect(drawsErrorCard(streaming.block.node)).toBe(false);
+		await emit(controller, "auto_retry_end", { success: false, attempt: 1, finalError: "Retry cancelled" });
+		expect(drawsErrorCard(streaming.block.node)).toBe(true);
 	});
 
 	it("initializes a new provider error from the active expanded mode", async () => {

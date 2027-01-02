@@ -472,6 +472,26 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		}
 	});
 
+	it("skips long gaps without changing boundaries, capture positions or start priority", () => {
+		const prose = "ordinary context with 7 digits separated by spaces. ".repeat(20);
+		const hex = "f790a1D534BAc82A4057259DA26F986F";
+		expectParity(
+			String.raw`\b(?<id>[a-fA-F0-9]{32,64})\b`,
+			"dg",
+			[prose, `${prose}z${hex} ${hex} ${hex}`],
+			[0, 1, prose.length + hex.length + 3],
+		);
+		expectParity(String.raw`[0-9]{2,3}([ -]?)[0-9]{4}\1[0-9]{4,}`, "dg", [
+			prose,
+			`${prose}555 1234 9876 and 25-0001-0028`,
+		]);
+		expectParity(
+			String.raw`\b(?<id>[ks]{32,64})\b`,
+			"dgiu",
+			`${prose}${"\u212A\u017F".repeat(16)} ${"Ks".repeat(16)} ${prose}`,
+		);
+	});
+
 	it("rejects an ambiguous string-property repetition on a long failing input", () => {
 		const regex = new LinearRegExp(String.raw`^(?:\p{RGI_Emoji}+|\p{RGI_Emoji})+$`, "v");
 		expect(regex.test(`${"😀".repeat(2_000)}!`)).toBe(false);

@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 
@@ -107,6 +108,11 @@ async function whileOtherWrites(file: string, body: () => Promise<void>): Promis
 }
 
 setDefaultTimeout(30_000);
+let daemon: IsolatedDaemon;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.running();
+});
+afterAll(() => daemon.dispose());
 let tempDir: TempDir;
 let original: string;
 beforeEach(async () => {
@@ -185,6 +191,31 @@ describe("SessionManager on a session file another omp process writes", () => {
 		});
 		// The owner's journal holds only the owner's turns.
 		expect(await userTurnsIn(original)).toEqual(["before", "theirs"]);
+	});
+
+	it("puts a sibling in the client thread of the process that started it, and in no other", async () => {
+		const creator = await open(original);
+		creator.joinThread("client-thread");
+		await creator.newSession();
+		creator.appendMessage(userTurn("before"));
+		await creator.fork();
+		await creator.close();
+		const threaded = creator.getSessionFile()!;
+		await whileOtherWrites(threaded, async () => {
+			const siblingOf = async (joins: boolean) => {
+				const manager = await open(threaded);
+				if (joins) manager.joinThread("client-thread");
+				manager.appendMessage(userTurn("ours"));
+				await manager.close();
+				expect(manager.getSessionFile()).not.toBe(threaded);
+				return manager.getSessionFile()!;
+			};
+			const client = await siblingOf(true);
+			const terminal = await siblingOf(false);
+			const listed = await SessionManager.list(tempDir.path(), tempDir.path());
+			const threadOf = (file: string) => listed.find(session => session.path === file)?.threadId;
+			expect([threaded, client, terminal].map(threadOf)).toEqual(["client-thread", "client-thread", undefined]);
+		});
 	});
 
 	it("moves onto another session under the same name only once no other process writes it", async () => {

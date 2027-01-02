@@ -374,6 +374,18 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried with job result" });
 	});
 
+	it("does not offer or start a retry of the persisted failed tool call before /clear", async () => {
+		const mock = createMockModel({ responses: [stalledWrite] });
+		const session = startSession(mock);
+		await prompt(session, "discard this write");
+		expect(session.hasAbortedToolCallTail).toBe(true);
+
+		await session.resetSessionContext();
+
+		expect(session.hasAbortedToolCallTail).toBe(false);
+		await expect(session.retry()).resolves.toBe(false);
+	});
+
 	it("retries a persisted failed turn after rebuilding provider context", async () => {
 		const mock = createMockModel({
 			responses: [stalledWrite, { content: ["recovered after session reopen"], stopReason: "stop" }],

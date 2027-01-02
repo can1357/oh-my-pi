@@ -8,8 +8,8 @@
  * branch tree of paths with file-type icons.
  */
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { globSearchPath } from "../../tools/details/glob";
 import { shortenPath, splitTopLevelDelimitedPath, toPathList } from "../../utils/render-utils";
 import { resultText } from "./default";

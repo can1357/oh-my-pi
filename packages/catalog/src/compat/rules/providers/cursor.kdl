@@ -1,13 +1,15 @@
 // Provider-wire compat for "cursor"; regenerated from the frozen census using deployment contract selectors.
 
 provider "cursor" {
-	default-model "claude-opus-5-high"
+	default-model "claude-opus-5-6"
 	env "CURSOR_ACCESS_TOKEN"
 	discovery label="Cursor" oauth-provider="cursor" {
 		env "CURSOR_API_KEY"
 	}
 
 	thinking-mode "effort"
+	// The roster omits token rates; only reviewed rate cards below establish a price.
+	pricing-status "unknown"
 	// Cursor relays its upstream's image count (Claude 600, GPT 1,500) and took
 	// a 64 MB body; 60 images at the 500 KiB resize target stay near 31 MB.
 	image-count-budget 60
@@ -292,9 +294,9 @@ provider "cursor" {
 			cache-write 6.25
 		}
 	}
-	// Claude Opus 5.5: $4/$20, cache $0.20/$5.00. 20% cheaper than Opus 5;
-	// up to 1M same rates. Regional +10% endpoints excluded.
-	models "claude-opus-5-5" {
+	// Claude Opus 5.5 and 5.6: $4/$20, cache $0.20/$5.00. 20% cheaper than
+	// Opus 5; up to 1M same rates. Regional +10% endpoints excluded.
+	models "claude-opus-5-5" "claude-opus-5-6" {
 		cost-patch {
 			input 4.0
 			output 20.0

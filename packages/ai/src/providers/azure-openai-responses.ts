@@ -5,6 +5,7 @@ import type {
 	AssistantMessage,
 	Context,
 	Model,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -12,7 +13,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
@@ -37,6 +38,7 @@ import {
 	applyResponsesReasoningParams,
 	buildResponsesInput,
 	getOpenAIPromptCacheKey,
+	hasResponsesVideoItems,
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
 	openAIRawSseObserver,
@@ -61,7 +63,7 @@ function resolveDeploymentName(model: Model<"azure-openai-responses">, options?:
 // Azure OpenAI Responses-specific options
 export interface AzureOpenAIResponsesOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	azureApiVersion?: string;
 	azureResourceName?: string;
 	azureBaseUrl?: string;
@@ -151,6 +153,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						fetch: options?.fetch,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
@@ -165,9 +168,18 @@ const streamAzureOpenAIResponsesOnce = (
 					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)
 						: undefined;
-					if (reasoningEffortFallback === undefined) throw error;
 					const retryMarker = `${reasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
-					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
+					if (reasoningEffortFallback === undefined || attemptedReasoningEffortFallbacks.has(retryMarker)) {
+						// The transport already retried this status or declined to; the stream replay must not resend it.
+						if (
+							!requestSignal.aborted &&
+							error instanceof OpenAIHttpError &&
+							AIError.isTransientStatus(error.status)
+						) {
+							transportExhaustedMessages.add(output);
+						}
+						throw error;
+					}
 					attemptedReasoningEffortFallbacks.add(retryMarker);
 					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
 					rawRequestDump.body = params;
@@ -365,8 +377,17 @@ export function buildAzureResponsesParams(
 	if (options?.include?.length) params.include = Array.from(new Set(options.include));
 
 	if (context.tools) {
+		const includeVideoRead = model.compat.supportsVideoRead === true && hasResponsesVideoItems(messages);
+		let emittedVideoRead = false;
 		const serializedTools: NonNullable<AzureOpenAIResponsesSamplingParams["tools"]> = [];
 		for (const tool of context.tools) {
+			if (tool.native?.type === "video_read") {
+				if (includeVideoRead && !emittedVideoRead) {
+					emittedVideoRead = true;
+					serializedTools.push({ type: "video_read", execution: tool.native.execution });
+				}
+				continue;
+			}
 			if (tool.native?.type === "computer") {
 				if (model.supportsComputerUse === true) {
 					serializedTools.push({ type: "computer" });

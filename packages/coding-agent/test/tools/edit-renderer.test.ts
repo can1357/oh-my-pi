@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createCheckoutNotice } from "../../src/edit/checkout-notice";
@@ -254,8 +255,18 @@ describe("edit tool card", () => {
 		expect(rendered).not.toContain("more hunks");
 	});
 
+	it("names an apply_patch payload's files whatever the live edit mode (an imported Codex patch)", () => {
+		const input =
+			"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** Add File: src/b.ts\n+b\n*** End Patch";
+		for (const editMode of ["sloppy", "hashline", "replace"]) {
+			const rendered = callText({ input }, { editMode });
+			expect(rendered).toContain("src/a.ts");
+			expect(rendered).toContain("(+1 more)");
+		}
+	});
+
 	it("counts extra sloppy sections in the streaming call header", () => {
-		const input = "*** Edit File: a.ts\n*** Find\nfoo\n*** Edit File: b.ts\n*** Find\nbar";
+		const input = "@@:open a.ts\n@@:find\nfoo\n@@:rep\n@@:open b.ts\n@@:find\nbar\n@@:rep";
 		const rendered = callText({ input }, { editMode: "sloppy" });
 		expect(rendered).toContain("a.ts");
 		expect(rendered).toContain("(+1 more)");
@@ -416,6 +427,37 @@ describe("edit tool card", () => {
 		expect(rendered).toContain("No changes were made");
 		expect(rendered).toContain("scripts/real.ts");
 		expect(rendered).not.toContain("WRONG");
+	});
+
+	it("shortens home paths in preview and final error displays", () => {
+		const home = path.join(os.tmpdir(), "omp-edit-home");
+		const target = path.join(home, "repo", "a.txt");
+		const spy = vi.spyOn(os, "homedir").mockReturnValue(home);
+		try {
+			const previewError = callText(
+				{ file_path: target },
+				{ editMode: "replace", context: { editDiffPreview: { error: `No changes would be made to ${target}.` } } },
+			);
+			expect(previewError).toContain("~/repo/a.txt");
+			expect(previewError).not.toContain(home);
+
+			const error = `Update operation requires diff (hunks): ${target} has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put \`diff\` first in the entry, before \`op\`. No file was changed.`;
+			const finalError = plain(
+				resultRows(
+					{
+						content: [{ type: "text", text: error }],
+						details: { diff: "", op: "update", path: target },
+						isError: true,
+					},
+					{ file_path: target },
+					{ editMode: "patch" },
+				),
+			).join("\n");
+			expect(finalError).toContain("~/repo/a.txt");
+			expect(finalError).not.toContain(home);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
 
