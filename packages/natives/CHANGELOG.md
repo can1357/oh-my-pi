@@ -120,6 +120,7 @@
 
 - Fixed a background job that outlives the command that started it sometimes finishing with its last output missing.
 - Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.8.9] - 2026-12-22
 
