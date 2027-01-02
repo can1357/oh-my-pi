@@ -431,6 +431,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		readRecorded(recorded, source.signal),
 		statUnread(worktree, unrecorded, headModes),
 	]);
+	source.signal?.throwIfAborted();
 	files.sort(byPathOrder);
 	for (const file of files) {
 		// A file without kept attribution has only unrecorded lines, all `other`: nothing to select.
