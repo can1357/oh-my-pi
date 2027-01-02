@@ -3,6 +3,7 @@ import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -23,6 +24,7 @@ import {
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
@@ -247,7 +249,10 @@ describe("AgentSession auto-compaction queue resume", () => {
 		// tuned to a 200k/64k context-full budget and must stay stable across
 		// catalog regenerations.
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
-		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+		});
 		// Seed a minimal session branch so prepareCompaction() returns a preparation.
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		session = new AgentSession({
@@ -635,6 +640,81 @@ describe("AgentSession auto-compaction queue resume", () => {
 	const customCount = (customType: string): number =>
 		session.agent.state.messages.filter(message => message.role === "custom" && message.customType === customType)
 			.length;
+
+	it("delivers an IRC wake after overflow compaction without restarting the summary", async () => {
+		vi.useRealTimers();
+		mockSchedulerWaitWithClock();
+		seedCompactableBranch();
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		const gate = Promise.withResolvers<void>();
+		const summarizing = Promise.withResolvers<void>();
+		hooks.compactGate = gate.promise;
+		const overflow = {
+			content: [],
+			stopReason: "error" as const,
+			errorMessage: "Antigravity CLI conversation replay is 1077402 bytes, above the 150000-byte limit",
+			errorId: AIError.create(AIError.Flag.ContextOverflow),
+		};
+		const requests: { compacted: boolean; hasPing: boolean }[] = [];
+		const active = session.agent.requireModel();
+		const mock = createMockModel({
+			id: active.id,
+			provider: active.provider,
+			handler: context => {
+				const request = JSON.stringify(context.messages);
+				const compacted = request.includes("compacted");
+				requests.push({ compacted, hasPing: request.includes("PEER_WAKE_MARKER") });
+				return compacted ? { content: ["next answer"] } : overflow;
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start" && event.reason === "overflow") summarizing.resolve();
+		});
+
+		// The core loop has ended when recovery starts, with no client prompt holding the session busy.
+		const prompting = session.agent.prompt("continue the work");
+		let requestsDuringCompaction: number;
+		try {
+			await withTimeout(summarizing.promise, 2_000, "Overflow recovery did not start");
+			await session.deliverIrcMessage({
+				id: "overflow-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "PEER_WAKE_MARKER",
+				ts: Date.now(),
+			});
+			await scheduler.yield();
+			requestsDuringCompaction = requests.length;
+		} finally {
+			gate.resolve();
+			await prompting;
+		}
+		await session.waitForIdle();
+		expect({
+			requestsDuringCompaction,
+			passes: hooks.signals.filter(signal => signal.startsWith("compaction:")),
+			wakeRequests: requests.filter(request => request.hasPing),
+		}).toEqual({
+			requestsDuringCompaction: 1,
+			passes: ["compaction:start:overflow", "compaction:end:ok"],
+			wakeRequests: [{ compacted: true, hasPing: true }],
+		});
+		expect(sessionManager.getLatestCompaction()?.summary).toBe("compacted");
+		expect(
+			sessionManager
+				.getBranch()
+				.filter(
+					entry =>
+						entry.type === "custom_message" &&
+						entry.customType === "irc:incoming" &&
+						typeof entry.content === "string" &&
+						entry.content.includes("PEER_WAKE_MARKER"),
+				),
+		).toHaveLength(1);
+	});
 
 	it("holds text and image input until idle compaction finishes", async () => {
 		// Normalize immediately so native image I/O cannot delay a wrongly admitted prompt.
