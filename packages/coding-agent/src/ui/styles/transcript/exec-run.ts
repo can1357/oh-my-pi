@@ -57,6 +57,7 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 		const code = highlightCode(source, term.lang, theme);
 		rows.push(...padded(code.map((line, i) => (i === 0 ? `${prompt} ${line}` : `${indent}${line}`)).join("\n")));
 	}
+	const heading = rows.length;
 	const lines = term.lines.map(line => (term.styled ? line : theme.fg("muted", line)));
 	if (lines.length > 0) {
 		const wrapped = lines.flatMap(line => {
@@ -90,7 +91,7 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 	} else if (props.status === "cancelled") label = theme.fg("warning", "cancelled");
 	else if (props.status === "error") label = theme.fg("error", `exit ${props.exit}`);
 	rows.push(rule(theme, color, width, label));
-	return { rows };
+	return { rows, heading };
 }
 
 defineRolePainter("tool", "omp.bash", paintExecRun);

@@ -55,11 +55,13 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 	let stable = 0;
 	let open = true;
 	let covering = 0;
+	let heading: number | undefined;
 	for (const block of blocks) {
 		if (block.rows.length === 0) continue;
 		covering += block.covering ?? 0;
 		if (rows.length > 0) for (let i = 0; i < gap; i++) rows.push("");
 		const top = rows.length;
+		if (heading === undefined && block.heading !== undefined) heading = top + block.heading;
 		const shifted = offsetBlock(block, top, 0);
 		cursor ??= shifted.cursor;
 		if (shifted.hits) (hits ??= []).push(...shifted.hits);
@@ -75,6 +77,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		rows,
 		...(stable > 0 ? { stable } : {}),
 		...(covering > 0 ? { covering } : {}),
+		...(heading !== undefined ? { heading } : {}),
 		...(cursor ? { cursor } : {}),
 		...(hits ? { hits } : {}),
 	};

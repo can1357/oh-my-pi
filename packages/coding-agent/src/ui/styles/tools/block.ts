@@ -152,7 +152,7 @@ function paintConcise(props: ToolProps, line: HubRecentLine, cx: PaintContext): 
  * Hits are clipped to the rows kept; a cursor in a dropped row goes.
  * Undefined when the heading leaves no room or no row fits.
  */
-function headAndTail(block: Block, rows: number): Block | undefined {
+export function headAndTail(block: Block, rows: number): Block | undefined {
 	const total = block.rows.length;
 	const head = block.heading ?? block.rows.findIndex(row => Bun.stripANSI(row).trim().length > 0) + 1;
 	if (head <= 0 || head >= rows) return undefined;
