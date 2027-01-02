@@ -3,11 +3,14 @@
 //! frozen `USER_DEFINED` pieces matched leftmost-longest, score-ordered
 //! merges and byte fallback. No dummy prefix, trimming or Unicode
 //! normalization; callers apply any text rules first. Used by
-//! [`super::gemma3`] and [`super::gemini4`].
+//! [`super::gemma3`] and [`super::gemini4`]; [`super::gemma4`] shares only
+//! the [`Merger`].
 
 use std::{
 	cmp::Reverse,
 	collections::{BinaryHeap, HashMap},
+	mem,
+	ops::Range,
 };
 
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -104,87 +107,137 @@ impl Spm {
 
 	/// Emit the ids of `text`, already normalized (spaces as ASCII space).
 	pub(super) fn for_each_id(&self, text: &str, mut emit: impl FnMut(u32)) {
-		let mut scratch = Scratch::default();
+		let mut merger = Merger::default();
 		let mut pos = 0;
 		for m in self.special.find_iter(text.as_bytes()) {
-			self.ordinary(&text[pos..m.start()], &mut scratch, &mut emit);
+			self.ordinary(&text[pos..m.start()], &mut merger, &mut emit);
 			emit(self.special_ids[m.pattern().as_usize()]);
 			pos = m.end();
 		}
-		self.ordinary(&text[pos..], &mut scratch, &mut emit);
+		self.ordinary(&text[pos..], &mut merger, &mut emit);
 	}
 
-	fn ordinary(&self, text: &str, scratch: &mut Scratch, emit: &mut impl FnMut(u32)) {
-		if text.is_empty() {
+	fn ordinary(&self, text: &str, merger: &mut Merger, emit: &mut impl FnMut(u32)) {
+		// Pieces are looked up by text, so an unmerged scalar needs no id until
+		// it is emitted.
+		const UNMERGED: u32 = u32::MAX;
+		merger.run(
+			text.char_indices().map(|(start, _)| (start, UNMERGED)),
+			text.len(),
+			|_, _, span| self.normal.get(&text[span]).copied(),
+			|span, id| {
+				let piece = &text[span];
+				if id != UNMERGED {
+					emit(id);
+				} else if let Some(&(_, id)) = self.normal.get(piece) {
+					emit(id);
+				} else {
+					// Unknown unmerged scalars fall back to the bytes of normalized
+					// UTF-8.
+					let surface = if piece == " " { "▁" } else { piece };
+					for &byte in surface.as_bytes() {
+						emit(self.bytes[usize::from(byte)]);
+					}
+				}
+			},
+		);
+	}
+}
+
+/// Offsets and links are `u32` to keep a symbol at 16 bytes.
+struct Symbol {
+	start: u32,
+	prev:  u32,
+	next:  u32,
+	id:    u32,
+}
+
+/// Candidate order: lowest rank, then leftmost symbol. The end offset
+/// distinguishes stale candidates if either half was subsequently extended.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate {
+	rank: u32,
+	left: u32,
+	stop: u32,
+	id:   u32,
+}
+
+/// Reusable buffers of the priority-ordered pair merge.
+#[derive(Default)]
+pub(super) struct Merger {
+	symbols: Vec<Symbol>,
+	agenda:  BinaryHeap<Reverse<Candidate>>,
+}
+
+impl Merger {
+	/// Merge the initial symbols `seeds` (`(start offset, id)`, contiguous up
+	/// to `len`) and pass each surviving `(span, id)` to `emit` in order.
+	/// `pair(left id, right id, joined span)` returns the `(rank, id)` of
+	/// merging two neighbors.
+	///
+	/// # Panics
+	/// When `len` exceeds `u32::MAX`.
+	pub(super) fn run(
+		&mut self,
+		seeds: impl Iterator<Item = (usize, u32)>,
+		len: usize,
+		pair: impl Fn(u32, u32, Range<usize>) -> Option<(u32, u32)>,
+		mut emit: impl FnMut(Range<usize>, u32),
+	) {
+		let len = u32::try_from(len).expect("text exceeds u32 offsets");
+		let symbols = &mut self.symbols;
+		symbols.clear();
+		symbols.extend((0u32..).zip(seeds).map(|(i, (start, id))| Symbol {
+			start: start as u32,
+			prev: i.wrapping_sub(1),
+			next: i + 1,
+			id,
+		}));
+		if symbols.is_empty() {
 			return;
 		}
-		let Scratch { symbols, agenda } = scratch;
-		symbols.clear();
-		symbols.extend(
-			text
-				.char_indices()
-				.enumerate()
-				.map(|(i, (start, _))| Symbol { start, prev: i.wrapping_sub(1), next: i + 1 }),
-		);
-		let end = symbols.len();
+		let end = symbols.len() as u32;
 		symbols[0].prev = end;
-		symbols.push(Symbol { start: text.len(), prev: end, next: end });
+		symbols.push(Symbol { start: len, prev: end, next: end, id: 0 });
 
-		let offer = |symbols: &[Symbol], agenda: &mut BinaryHeap<_>, left: usize| {
-			let right = symbols[left].next;
-			if right == end {
-				return;
+		let candidate = |symbols: &[Symbol], left: u32| {
+			let first = &symbols[left as usize];
+			if first.next == end {
+				return None;
 			}
-			let stop = symbols[symbols[right].next].start;
-			if let Some(&(rank, _)) = self.normal.get(&text[symbols[left].start..stop]) {
-				agenda.push(Reverse((rank, left, stop)));
-			}
+			let second = &symbols[first.next as usize];
+			let stop = symbols[second.next as usize].start;
+			let (rank, id) = pair(first.id, second.id, first.start as usize..stop as usize)?;
+			Some(Reverse(Candidate { rank, left, stop, id }))
 		};
-		for left in 0..end - 1 {
-			offer(symbols, agenda, left);
-		}
-		while let Some(Reverse((_, left, stop))) = agenda.pop() {
-			let right = symbols[left].next;
-			if right == end || symbols[symbols[right].next].start != stop {
+		// Heapify the initial pairs at once: cheaper than a push each.
+		let mut initial = mem::take(&mut self.agenda).into_vec();
+		initial.extend((0..end - 1).filter_map(|left| candidate(symbols, left)));
+		let mut agenda = BinaryHeap::from(initial);
+
+		while let Some(Reverse(Candidate { left, stop, id, .. })) = agenda.pop() {
+			let right = symbols[left as usize].next;
+			if right == end {
 				continue;
 			}
-			let next = symbols[right].next;
-			symbols[next].prev = left;
-			symbols[left].next = next;
-			symbols[right].next = end; // retire this symbol and its pending pairs
-			offer(symbols, agenda, symbols[left].prev);
-			offer(symbols, agenda, left);
+			let next = symbols[right as usize].next;
+			if symbols[next as usize].start != stop {
+				continue;
+			}
+			symbols[next as usize].prev = left;
+			symbols[left as usize].next = next;
+			symbols[left as usize].id = id;
+			symbols[right as usize].next = end; // retire this symbol and its pending pairs
+			agenda.extend(candidate(symbols, symbols[left as usize].prev));
+			agenda.extend(candidate(symbols, left));
 		}
+		self.agenda = agenda;
 
 		let mut i = 0;
 		while i < end {
-			let next = symbols[i].next;
-			let piece = &text[symbols[i].start..symbols[next].start];
-			if let Some(&(_, id)) = self.normal.get(piece) {
-				emit(id);
-			} else {
-				// Unknown unmerged scalars fall back to the bytes of normalized
-				// UTF-8.
-				let surface = if piece == " " { "▁" } else { piece };
-				for &byte in surface.as_bytes() {
-					emit(self.bytes[usize::from(byte)]);
-				}
-			}
+			let Symbol { start, next, id, .. } = symbols[i as usize];
+			emit(start as usize..symbols[next as usize].start as usize, id);
 			i = next;
 		}
 	}
-}
-
-struct Symbol {
-	start: usize,
-	prev:  usize,
-	next:  usize,
-}
-
-// Candidate order: highest score, then leftmost symbol. The end offset
-// distinguishes stale candidates if either half was subsequently extended.
-#[derive(Default)]
-struct Scratch {
-	symbols: Vec<Symbol>,
-	agenda:  BinaryHeap<Reverse<(u32, usize, usize)>>,
 }

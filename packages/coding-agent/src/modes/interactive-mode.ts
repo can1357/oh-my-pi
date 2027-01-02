@@ -1935,6 +1935,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			get tangents() {
 				return host.#tangents.view;
 			},
+			get asides() {
+				return host.#btwController;
+			},
 		};
 		this.#presenter = new TranscriptPresenter({
 			shell: this.shell,
