@@ -786,6 +786,9 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;
+			case "grant-ttl-ms":
+				result.grantTtlMs = singleInt(child);
+				break;
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;

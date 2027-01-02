@@ -80,6 +80,17 @@ describe("bash gate for tool-command lines", () => {
 		});
 	});
 
+	it("treats quoted and escaped shell characters as argument text", () => {
+		for (const command of [
+			`${COMMENT_TOOL} '^(Startup|Shutdown|AutoPaused)$'`,
+			`${COMMENT_TOOL} 'a < b > c \`d\` $(e)'`,
+			`${COMMENT_TOOL} "a -> b costs \\$5"`,
+			`${COMMENT_TOOL} \\$HOME`,
+		]) {
+			expect(bashApproval(command)).toBe("read");
+		}
+	});
+
 	it("keeps its normal decision for anything the scan cannot vouch for", () => {
 		// No `bash.patterns` rule matches, so a plain line resolves to exec tier.
 		for (const command of [
@@ -92,6 +103,11 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body=\`cat note.txt\``,
 			`${COMMENT_TOOL} body=hi & ${ISSUE_TOOL} title=bug`,
 			`${COMMENT_TOOL} body=hi # note`,
+			`${COMMENT_TOOL} "'$HOME'"`,
+			`${COMMENT_TOOL} "\`cat note.txt\`"`,
+			`${COMMENT_TOOL} '$'$HOME`,
+			// The shell reads `#'` as a comment here, so the middle line runs.
+			`${COMMENT_TOOL} hi \\\n#'\necho $HOME\n#'`,
 			"unmounted_tool body=hi",
 		]) {
 			expect(bashApproval(command)).toBe("exec");

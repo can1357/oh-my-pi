@@ -135,13 +135,19 @@ export interface TabActOptions {
 }
 
 /** Budget-sharing runner for the tab calls one helper makes. */
-function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal: AbortSignal | undefined) {
+function tabCaller(
+	session: ToolSession,
+	name: string,
+	timeoutMs: number,
+	signal: AbortSignal | undefined,
+	onNotice?: (text: string) => void,
+) {
 	const deadline = Date.now() + timeoutMs;
-	return async (callChain: TabCallStep[]): Promise<unknown> => {
+	return async (callChain: TabCallStep[], settle?: boolean): Promise<unknown> => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Tab helper timed out after ${timeoutMs}ms`);
-		const { returnValue } = await runInTab(name, { callChain, timeoutMs: remaining, signal, session });
-		return returnValue;
+		const run = await runInTab(name, { callChain, timeoutMs: remaining, signal, session, settle, onNotice });
+		return run.returnValue;
 	};
 }
 
@@ -274,7 +280,8 @@ export async function actInTab(
 }
 
 /**
- * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot.
+ * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot. `onNotice` hears what
+ * the tab raised meanwhile, such as a dialog the step before opened.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInTab(
@@ -284,11 +291,23 @@ export async function expectInTab(
 	options: { threshold?: number },
 	timeoutMs: number,
 	signal?: AbortSignal,
+	onNotice?: (text: string) => void,
 ): Promise<ExpectVerdict> {
-	const call = tabCaller(session, name, timeoutMs, signal);
-	const url = String(await call([{ method: "url", args: [] }]));
-	const title = String(await call([{ method: "title", args: [] }]));
-	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
+	const call = tabCaller(session, name, timeoutMs, signal, onNotice);
+	// The title first: it waits for a navigation the step asked for, which `url()` does not.
+	const readPage = async (settle?: boolean) => ({
+		title: String(await call([{ method: "title", args: [] }], settle)),
+		url: String(await call([{ method: "url", args: [] }])),
+	});
+	const shoot = () => call([{ method: "screenshot", args: [{ silent: true }] }]);
+	let page = await readPage(true);
+	let shot = await shoot();
+	const after = await readPage();
+	// A page that changed meanwhile may be the one in the screenshot.
+	if (after.url !== page.url || after.title !== page.title) {
+		page = after;
+		shot = await shoot();
+	}
 	if (typeof shot !== "string") throw new ToolError("tab.expect() could not take a screenshot of the tab");
 	const loaded = await loadImageInput({ path: shot, cwd: session.cwd, autoResize: false });
 	if (!loaded) throw new ToolError(`tab.expect() could not load its screenshot ${shot}`);
@@ -296,7 +315,7 @@ export async function expectInTab(
 		session,
 		{
 			condition,
-			page: { url, title },
+			page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},
