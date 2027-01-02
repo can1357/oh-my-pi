@@ -78,6 +78,8 @@ describe("executePythonWithKernel", () => {
 		const result = await runCell({}, largeOutput, { allocateArtifact: spillTo(artifactPath, "0") });
 
 		expect(result.truncated).toBe(true);
+		expect(result.elidedBytes).toBeGreaterThan(0);
+		expect(result.elidedLines).toBeGreaterThan(0);
 		expect(result.totalBytes).toBeGreaterThan(result.outputBytes);
 		expect(result.output.length).toBeLessThan(largeOutput.length);
 		expect(result.artifactId).toBe("0");

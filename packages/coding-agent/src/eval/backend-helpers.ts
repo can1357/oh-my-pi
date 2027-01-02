@@ -22,6 +22,8 @@ export function toExecutorBackendResult(result: ExecutorBackendResult): Executor
 		totalBytes: result.totalBytes,
 		outputLines: result.outputLines,
 		outputBytes: result.outputBytes,
+		elidedBytes: result.elidedBytes,
+		elidedLines: result.elidedLines,
 		displayOutputs: result.displayOutputs,
 	};
 }

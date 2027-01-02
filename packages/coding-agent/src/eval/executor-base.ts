@@ -109,6 +109,10 @@ export interface EvalCellResult {
 	cancelled: boolean;
 	/** Whether the output was truncated */
 	truncated: boolean;
+	/** Bytes elided from the middle when head-retain mode is active */
+	elidedBytes?: number;
+	/** Lines elided from the middle when head-retain mode is active */
+	elidedLines?: number;
 	/** Artifact ID if full output was saved to artifact storage */
 	artifactId?: string;
 	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
@@ -169,6 +173,8 @@ function kernelResultFromDump(
 		totalBytes: dumped.totalBytes,
 		outputLines: dumped.outputLines,
 		outputBytes: dumped.outputBytes,
+		elidedBytes: dumped.elidedBytes,
+		elidedLines: dumped.elidedLines,
 		displayOutputs,
 		stdinRequested: outcome.stdinRequested,
 	};
