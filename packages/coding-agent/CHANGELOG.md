@@ -81,6 +81,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI, and a cut-short imported Codex patch now says so on its card ([#23061](https://github.com/can1357/oh-my-pi/issues/23061), [#23075](https://github.com/can1357/oh-my-pi/pull/23075) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
