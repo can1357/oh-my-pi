@@ -18,7 +18,12 @@ import {
 	MCPTool,
 } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPImageContent } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
-import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type {
+	MCPServerConnection,
+	MCPToolCallResult,
+	MCPToolDefinition,
+	MCPTransport,
+} from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -48,6 +53,47 @@ function makeConnection(transport: MCPTransport, name = "test-server"): MCPServe
 		capabilities: { tools: {} },
 	};
 }
+
+describe("MCPTool.fromTools", () => {
+	it("skips a missing input schema without losing sibling tools", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const connection = makeConnection(mockTransport(async () => toolCallResult("ok")));
+			const tools = MCPTool.fromTools(connection, [{ name: "broken" } as MCPToolDefinition, TOOL_DEF]);
+			expect(tools.map(tool => tool.name)).toEqual([new MCPTool(connection, TOOL_DEF).name]);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn).toHaveBeenCalledWith("Skipping MCP tool without an object inputSchema", {
+				server: "test-server",
+				tool: "broken",
+			});
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("preserves property order for schemas without explicit propertyOrdering", () => {
+		const connection = makeConnection(mockTransport(async () => toolCallResult("ok")));
+		const orderedTool: MCPToolDefinition = {
+			...TOOL_DEF,
+			inputSchema: {
+				type: "object",
+				properties: {
+					reasoning: { type: "string" },
+					path: { type: "string" },
+					content: { type: "string" },
+					answer: { type: "string" },
+				},
+			},
+		};
+		const [tool] = MCPTool.fromTools(connection, [orderedTool]);
+		expect(Object.keys((tool!.parameters as { properties: Record<string, unknown> }).properties)).toEqual([
+			"reasoning",
+			"path",
+			"content",
+			"answer",
+		]);
+	});
+});
 
 describe("deduplicateMCPToolsByName", () => {
 	it("keeps the same collision winner after a reconnect reorders the tool list", () => {

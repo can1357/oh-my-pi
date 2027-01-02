@@ -908,7 +908,16 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		reconnect?: MCPReconnect,
 		observeCall?: MCPToolCallObserver,
 	): MCPTool[] {
-		return tools.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
+		return tools
+			.filter(tool => {
+				if (isRecord(tool.inputSchema)) return true;
+				logger.warn("Skipping MCP tool without an object inputSchema", {
+					server: connection.name,
+					tool: tool.name,
+				});
+				return false;
+			})
+			.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
 	}
 
 	constructor(
