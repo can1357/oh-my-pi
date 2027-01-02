@@ -243,6 +243,15 @@ export async function executePipelineList(
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
 	const mrStr = requireSingleMrIdentifier(params.mr, MR_SCOPE);
+	const state = normalizeOptionalString(params.state);
+	const refFilter = normalizeOptionalString(params.ref);
+	const since = normalizeOptionalString(params.since);
+	const until = normalizeOptionalString(params.until);
+	if (mrStr && (state || refFilter || since || until)) {
+		throw new ToolError(
+			"pipeline_list does not support `state`, `ref`, `since` or `until` with `mr`. Omit `mr` to filter project pipelines.",
+		);
+	}
 	const mrUrl = parseGitlabMrUrl(mrStr);
 	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), mrUrl.project, signal);
 	const project = `projects/${encodeProjectPath(ref.path)}`;
@@ -257,15 +266,12 @@ export async function executePipelineList(
 		endpoint = `${project}/merge_requests/${iid}/pipelines`;
 		query = { per_page: limit };
 	} else {
-		const since = normalizeOptionalString(params.since);
-		const until = normalizeOptionalString(params.until);
-		const refFilter = normalizeOptionalString(params.ref);
 		if (refFilter) scopeNote = `ref ${refFilter}`;
 		endpoint = `${project}/pipelines`;
 		query = {
 			per_page: limit,
 			ref: refFilter,
-			status: normalizeOptionalString(params.state),
+			status: state,
 			updated_after: since ? toGitlabIsoDateBound(since, "start") : undefined,
 			updated_before: until ? toGitlabIsoDateBound(until, "end") : undefined,
 		};
