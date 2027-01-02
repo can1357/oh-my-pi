@@ -47,7 +47,7 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
-import { continuesConversation } from "../utils/conversation-position";
+import { continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { sessionWentQuiet } from "../utils/session-quiet";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
@@ -245,6 +245,13 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 	return false;
 }
 
+/** The turn of the held `=>` list step sent last. */
+interface HeldStepTurn {
+	sent: boolean;
+	/** Its last assistant message so far ended in a provider error. */
+	failed: boolean;
+}
+
 export class CommandController {
 	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
 	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
@@ -253,6 +260,8 @@ export class CommandController {
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
+	/** The watcher applying held queue-list steps, while one runs. */
+	#queuedStepsWatcher: Promise<void> | undefined;
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -2346,6 +2355,80 @@ export class CommandController {
 			this.#yieldCompactionWatcher = undefined;
 		});
 		return this.#yieldCompactionWatcher;
+	}
+
+	/**
+	 * Apply the steps of a `=>` list held in `compactionQueuedMessages` (from its first slash command on)
+	 * once the run yields: each pass flushes the leading commands plus the first prompt, then waits for
+	 * the turn that prompt starts to yield before the next pass. Later calls join the running watcher.
+	 */
+	runQueuedStepsAtYield(): Promise<void> {
+		if (this.#queuedStepsWatcher) return this.#queuedStepsWatcher;
+		const session = this.ctx.session;
+		// Read from the turn's own events: compaction can rewrite the transcript while the step runs.
+		const lastStep: HeldStepTurn = { sent: false, failed: false };
+		const unsubscribe = session.subscribe(event => {
+			if (lastStep.sent && event.type === "message_end" && event.message.role === "assistant") {
+				lastStep.failed = event.message.stopReason === "error";
+			}
+		});
+		this.#queuedStepsWatcher = this.#watchQueuedSteps(session, lastStep).finally(() => {
+			unsubscribe();
+			this.#queuedStepsWatcher = undefined;
+		});
+		return this.#queuedStepsWatcher;
+	}
+
+	async #watchQueuedSteps(session: AgentSession, lastStep: HeldStepTurn): Promise<void> {
+		while (this.ctx.queuedStepsOrigin) {
+			const quiet = await sessionWentQuiet(this.ctx, session);
+			const origin = this.ctx.queuedStepsOrigin;
+			if (this.ctx.session !== session || !origin) return;
+			// A queued `/compact` owns the queue until it ran; its watcher flushes what follows it. Builtins act
+			// on the viewed session, so the steps also wait while a subagent is focused instead of applying there.
+			if (this.ctx.yieldCompaction || session.isCompacting || !quiet || this.ctx.focusedAgentId) {
+				await Bun.sleep(10);
+				continue;
+			}
+			const held = this.ctx.compactionQueuedMessages;
+			if (held.length === 0) {
+				this.ctx.queuedStepsOrigin = undefined;
+				return;
+			}
+			// The last step's turn ended in a provider error that no retry recovered: the rest depended on it.
+			if (lastStep.failed) {
+				this.ctx.restoreCompactionQueueToEditor("Step failed: queued steps returned to the editor");
+				return;
+			}
+			if (!continuesConversation(this.ctx.sessionManager, origin)) {
+				this.ctx.restoreCompactionQueueToEditor();
+				return;
+			}
+			// One step at a time, the rest still held and visible: Esc while a step runs (a command with a turn
+			// of its own, a prompt's turn) takes every later step back, and later input stays behind them. The
+			// flush returns once the step settled, its turn included, so a late refusal still fails it.
+			const entry = held[0]!;
+			lastStep.sent = true;
+			lastStep.failed = false;
+			await this.ctx.flushCompactionQueue({ willRetry: false, step: true });
+			if (!this.ctx.queuedStepsOrigin) {
+				// Esc or a conversation change took the steps back while this one ran; a step it puts back
+				// afterwards (a drop that raced the stop) follows them.
+				if (this.ctx.compactionQueuedMessages.includes(entry)) {
+					this.ctx.queuedStepsOrigin = origin;
+					this.ctx.restoreCompactionQueueToEditor("Run stopped: queued steps returned to the editor");
+				}
+				return;
+			}
+			// A failed step (a command that threw, a refused prompt) is back at the front.
+			if (this.ctx.compactionQueuedMessages[0] === entry) {
+				this.ctx.restoreCompactionQueueToEditor("Queued steps returned to the editor");
+				return;
+			}
+			// A command may have moved the conversation on (`/new`, `/resume`): the rest follows it.
+			this.ctx.queuedStepsOrigin = conversationPosition(this.ctx.sessionManager);
+			this.ctx.updatePendingMessagesDisplay();
+		}
 	}
 
 	async #watchYieldCompaction(): Promise<void> {

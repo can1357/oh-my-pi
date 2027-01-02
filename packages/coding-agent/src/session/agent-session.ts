@@ -461,7 +461,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { CommandFailedError, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
@@ -12098,12 +12098,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
 					if (command === "ran") followUps?.release();
-					else if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
+					else {
+						if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
+						if (options?.throwOnCommandFailure) throw new CommandFailedError(text);
+					}
 					return false;
 				}
 
 				// Try custom commands (TypeScript slash commands)
 				const customResult = await this.#tryExecuteCustomCommand(text);
+				if (customResult === false) {
+					// Failed like an extension command above: its follow-ups go back with it.
+					if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
+					if (options?.throwOnCommandFailure) throw new CommandFailedError(text);
+					return false;
+				}
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
@@ -13379,9 +13388,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
-	 * If the command returns void, returns empty string to indicate it was handled.
+	 * If the command returns void, returns empty string to indicate it was handled; a command
+	 * that threw (reported through the extension runner) returns `false`.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string): Promise<string | false | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -13430,7 +13440,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
+			return false;
 		} finally {
 			this.#commandAbortControllers.delete(controller);
 		}
@@ -13935,12 +13945,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "reportDropped"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.reportDropped === false) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),

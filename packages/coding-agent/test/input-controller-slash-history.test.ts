@@ -20,7 +20,12 @@ const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : un
 // Drives the real editor submit handler through the builtin slash dispatch path.
 function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: object = {}) {
 	const onInput = vi.fn();
-	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const sessionManager = {
+		sessionId: "session-a",
+		getSessionId: () => sessionManager.sessionId,
+		getLeafId: () => null,
+		getBranch: () => [],
+	};
 	const t = createInputContext({
 		ctx: { sessionManager, onInputCallback: onInput, handleMCPCommand: vi.fn(async () => {}) },
 		session: { isStreaming, messages, prompt: vi.fn(async () => false), ...session },

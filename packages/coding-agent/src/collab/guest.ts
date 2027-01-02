@@ -1038,8 +1038,8 @@ export class CollabGuestLink {
 		// sessions dir, so it never shows up in /resume but remains readable.
 		if (this.#returnSessionFile) {
 			await this.#ctx.handleResumeSession(this.#returnSessionFile);
-			// The TUI resume wrapper returns void even when a hook or settings
-			// flush cancels it. Only the actual local file can release ownership.
+			// A hook or settings flush can cancel the resume. Only the actual
+			// local file can release ownership.
 			if (this.#ctx.sessionManager.getSessionFile() !== this.#returnSessionFile) {
 				throw new Error("Local session restoration was cancelled");
 			}

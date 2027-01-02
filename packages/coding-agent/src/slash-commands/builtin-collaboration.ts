@@ -510,6 +510,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	},
 	{
 		name: "copy",
+		opensPicker: true,
 		icon: "copy",
 		description: "Pick text or code from the conversation to copy",
 		allowArgs: true,

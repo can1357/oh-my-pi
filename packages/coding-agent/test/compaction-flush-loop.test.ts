@@ -50,6 +50,9 @@ function makeCtx(
 		set loopPrompt(value: string | undefined) {
 			currentLoopPrompt = value;
 		},
+		setLoopPrompt: (value: string) => {
+			currentLoopPrompt = value;
+		},
 		pauseLoop,
 	} as unknown as InteractiveModeContext;
 	const flush = () => new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });

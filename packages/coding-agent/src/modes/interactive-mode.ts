@@ -966,6 +966,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	compactionQueuedMessages: CompactionQueuedMessage[] = [];
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
+	queuedStepsOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
 	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
 	bashRun: ExecRun | undefined = undefined;
@@ -1725,7 +1726,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			} else {
 				this.#eventController.reconcileTerminalProgress();
 			}
-			this.#inputController.restoreCompactionQueueToEditor();
+			this.#inputController.releaseCompactionQueueOnReset();
 		}
 		this.streaming = undefined;
 		this.streamingMessage = undefined;
@@ -7651,12 +7652,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
 
-	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+	flushCompactionQueue(options?: { willRetry?: boolean; step?: boolean }): Promise<void> {
 		return this.#uiHelpers.flushCompactionQueue(options);
 	}
 
@@ -7666,6 +7667,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#commandController
 			.runYieldCompaction()
 			.catch(error => logger.warn("Queued compaction failed", { error: String(error) }));
+	}
+
+	runQueuedStepsAtYield(): void {
+		if (!this.queuedStepsOrigin) return;
+		// Not awaited: the steps outlive the submission that holds them.
+		void this.#commandController
+			.runQueuedStepsAtYield()
+			.catch(error => logger.warn("Queued steps failed", { error: String(error) }));
 	}
 
 	flushPendingExecRuns(): void {
@@ -8167,7 +8176,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<boolean> {
 		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
 	}
 
@@ -8195,8 +8204,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#selectorController.showSessionSelector(source);
 	}
 
-	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
-		await this.#selectorController.handleResumeSession(sessionPath, options);
+	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<boolean> {
+		return this.#selectorController.handleResumeSession(sessionPath, options);
 	}
 
 	handleSessionDeleteCommand(): Promise<void> {
