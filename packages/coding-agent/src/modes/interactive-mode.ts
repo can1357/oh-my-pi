@@ -132,6 +132,7 @@ import {
 	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
@@ -8334,19 +8335,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.askWhileWorking(message);
 	}
 
-	canBranchBtw(): boolean {
-		return this.#btwController.canBranch();
-	}
-
-	/** Reserves plain `b` only after /btw has a completed branch action to handle. */
-	handlesBtwBranchKey(): boolean {
-		return this.#btwController.handlesBranchKey();
-	}
-
-	handleBtwBranchKey(): Promise<boolean> {
-		return this.#btwController.handleBranch();
-	}
-
 	canCopyBtw(): boolean {
 		return this.#btwController.canCopy();
 	}
@@ -8383,15 +8371,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#btwController.foldAnsweredAside();
 	}
 
-	async handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void> {
+	async handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			if (await this.#commandController.openBtwBranch(leafId, turns)) return;
+			const result = await this.session.branchFromBtw(leafId, turns);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();
 			await this.renderInitialMessages({ clearTerminalHistory: true });

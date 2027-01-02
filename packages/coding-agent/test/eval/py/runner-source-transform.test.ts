@@ -67,6 +67,46 @@ describe("Python runner quoted-source transformation", () => {
 		);
 	});
 
+	it("preserves modulo and inequality operators on continuation lines while keeping statement magics active", async () => {
+		const frames = await executeCell([
+			"import os",
+			"print(",
+			"    5",
+			"    % 2",
+			")",
+			"items = [",
+			"    10",
+			"    % 3,",
+			"]",
+			"mapping = {",
+			'    "rem": 11',
+			"    % 4,",
+			"}",
+			"explicit = 9 \\",
+			"    % 4",
+			"a, b = 1, 2",
+			"not_equal = (",
+			"    a",
+			"    != b",
+			")",
+			'assert items == [1] and mapping == {"rem": 3} and explicit == 1 and not_equal is True',
+			"if True:",
+			"    nested = (",
+			"        7",
+			"        % 3",
+			"    )",
+			"    assert nested == 1",
+			"    cwd = %pwd",
+			"    assert cwd == os.getcwd()",
+			'    print("indented-magic-ok")',
+		]);
+		expect(frames.filter(frame => frame.type === "error")).toEqual([]);
+		expect(frames.at(-1)?.status).toBe("ok");
+		const stdout = stdoutOf(frames);
+		expect(stdout).toContain("1\n");
+		expect(stdout).toContain("indented-magic-ok");
+	});
+
 	it("keeps real shell, assignment, continuation, and cell magics active after quoted payloads", async () => {
 		const frames = await executeCell([
 			"import os",

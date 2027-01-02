@@ -199,7 +199,10 @@ describe("AgentSession.newSession boundary", () => {
 				new: () => session.newSession(),
 				fork: () => session.fork(),
 				branch: () => session.branch(entryId),
-				btw: () => session.branchFromBtw("side question", assistantMsg("side answer"), entryId, previousId),
+				btw: () =>
+					session.branchFromBtw(entryId, [
+						{ question: "side question", answer: "side answer", status: "complete", createdAt: 1, updatedAt: 1 },
+					]),
 			};
 			const operation: Promise<unknown> = operations[transition]();
 
