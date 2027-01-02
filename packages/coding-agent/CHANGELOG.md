@@ -185,6 +185,7 @@
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.9.0] - 2026-12-29
+- In Tern, a question form taller than the window scrolls by wheel, touch and `PageUp`/`PageDown` with Cancel and Submit always in view, instead of being cut off while the transcript behind it moved ([#25173](https://github.com/can1357/oh-my-pi/issues/25173)).
 
 ### Breaking Changes
 

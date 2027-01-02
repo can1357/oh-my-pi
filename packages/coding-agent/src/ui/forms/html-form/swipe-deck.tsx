@@ -14,6 +14,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { cardContext, cardTitle } from "../../../tools/html-form/data";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { AskCardBody } from "../../overlays/panels/ask-card";
 import { ActionButton } from "../../overlays/panels/common";
 import "../../styles/forms";
 import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
@@ -357,7 +358,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
+			<AskCardBody skipNotice={props.skipNotice}>
 				{() => {
 					const media = props.media?.();
 					const rows = pictureRows();
@@ -383,7 +384,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 					];
 				}}
 				{() => NoteEditor({ model })}
-			</col>
+			</AskCardBody>
 			{() => {
 				const notice = props.skipNotice?.();
 				return notice ? (

@@ -10,7 +10,15 @@
  * to their answers); other groups show only their folded fields.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { batch, type KeyEvent, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
+import {
+	batch,
+	type KeyEvent,
+	type ScrollRequest,
+	type Signal,
+	signal,
+	type TextEdit,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { columnOf, layoutText, offsetAt, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { flattenLine } from "@oh-my-pi/pi-utils";
 import { applyEdit, applyMaskedEdit } from "../../overlays/panels/common";
@@ -192,7 +200,7 @@ export class HtmlFormModel {
 	readonly layout: FormLayout;
 	/** The keys reach one field only: Enter on it submits, there being no next field to move to. */
 	readonly sole: boolean;
-	/** Whether Tern draws the form: it sits in the transcript there, hiding nothing, so it never hides. */
+	/** Whether Tern draws the form: it scrolls over the composer there, so it never hides. */
 	readonly #native: () => boolean;
 	readonly answers = signal<readonly FieldAnswer[]>([]);
 	readonly active = signal<Active>(0);
@@ -204,6 +212,8 @@ export class HtmlFormModel {
 	readonly hidden = signal(false);
 	/** Rows the card is scrolled past where the highlight anchors it: positive up, negative down. */
 	readonly scroll = signal(0);
+	/** PgUp/PgDn paging of the native form, which Tern scrolls. */
+	readonly nativeScroll = signal<ScrollRequest | undefined>(undefined);
 	/**
 	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
@@ -628,8 +638,18 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
-	/** Page through the open question, then open the neighbouring one. */
+	/**
+	 * Page through the open question, then open the neighbouring one. Tern keeps the scroll position to itself,
+	 * so there the keys only page the form.
+	 */
 	#page(delta: 1 | -1): void {
+		if (this.#native()) {
+			this.nativeScroll.update(previous => ({
+				by: delta > 0 ? "page-down" : "page-up",
+				n: (previous?.n ?? 0) + 1,
+			}));
+			return;
+		}
 		const painted = this.painted;
 		if (painted !== undefined) {
 			const here = this.#paintedHere();
