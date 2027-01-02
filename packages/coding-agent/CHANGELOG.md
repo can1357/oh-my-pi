@@ -16,6 +16,7 @@
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Top-level declarations in `"use strict"` JavaScript eval cells now persist across cells while keeping strict mode active inside the cell. ([#25342](https://github.com/can1357/oh-my-pi/pull/25342) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
@@ -83,7 +84,6 @@
 - Ctrl+C in a terminal command (`pty`) no longer ends the command when a program that had just started handles the interrupt itself.
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
-- Top-level declarations in `"use strict"` JavaScript eval cells now persist across cells while keeping strict mode active inside the cell. ([#25342](https://github.com/can1357/oh-my-pi/pull/25342) by [@eggpeat](https://github.com/eggpeat))
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
 ## [19.9.1] - 2026-12-30
