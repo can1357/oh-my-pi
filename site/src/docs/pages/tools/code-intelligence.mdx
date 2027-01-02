@@ -72,7 +72,7 @@ omp ships definitions for more than 50 servers, covering TypeScript and JavaScri
 1. One of its project markers is directly inside the folder where omp started. Parent folders are not searched.
 2. Its executable is in a project-local bin folder (for example `node_modules/.bin` or a Python virtual environment) or on your `PATH`. Project-local wins.
 
-Servers start on first use, and omp instances in the same project keep them warm for each other.
+Servers start on first use. With `lsp.shared` (on by default) omp runs them in its daemon when it can: once omp no longer uses a server that finished starting, the server stays warm for 5 minutes, even after omp exits, and the next omp started in the same folder with the same server config can reuse it.
 
 ### Change or add a server
 
@@ -189,7 +189,7 @@ Put overrides in `.omp/dap.json` in the project, or in `~/.omp/agent/dap.json` f
 |---|---|---|
 | `lsp.enabled` | `true` | Turns language-server support on or off: lookups, diagnostics, and formatting. |
 | `lsp.lazy` | `true` | Starts a server on first use instead of at session start. |
-| `lsp.shared` | `true` | Lets omp instances in one project reuse warm servers. |
+| `lsp.shared` | `true` | Lets later omp sessions reuse matching servers in the daemon. Initialized shared servers stay warm for 5 minutes after their last client disconnects, even if omp exits. |
 | `lsp.diagnosticsOnWrite` | `true` | Returns diagnostics after omp writes a file. |
 | `lsp.diagnosticsOnEdit` | `false` | Also returns diagnostics after each targeted edit. |
 | `lsp.diagnosticsDeduplicate` | `true` | Hides diagnostics omp has already seen for a file. |

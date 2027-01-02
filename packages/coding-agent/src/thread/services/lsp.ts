@@ -1,12 +1,13 @@
 /**
  * Shared-LSP mode bridge between the main thread and subagent workers.
  *
- * Whether a language-server cold start attaches to the per-project LSP mux
- * daemon is a hold stack in `lsp/client.ts` that main's process-binding
- * sessions push from their `lsp.shared` setting. A worker's stack starts
- * empty, so its subagents would spawn private servers; instead the worker
- * holds main's current mode at the bottom of its own stack and follows every
- * change main pushes until it exits.
+ * The shared-LSP mode (`lsp.shared`) that language-server cold starts
+ * follow, except those an external `lspmux` wrapper already multiplexes, is
+ * a hold stack in `lsp/client.ts` that main's process-binding sessions push
+ * from their setting. A worker's stack starts empty, so its subagents would
+ * spawn private servers; instead the worker subscribes to main's effective
+ * mode, holds it at the bottom of its own stack and follows every change
+ * until it exits.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { holdSharedLsp, isSharedLspEnabled, onSharedLspChange } from "../../lsp/client";

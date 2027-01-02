@@ -233,6 +233,7 @@ import type {
 	SessionBeforeTreeResult,
 	SessionStopEventResult,
 	TodoBackendChange,
+	ToolCallEventResult,
 	ToolInfo,
 	TreePreparation,
 } from "../extensibility/extensions";
@@ -270,7 +271,7 @@ import {
 } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
-import type { GoalModeState, GoalTokenUsage } from "../goals/state";
+import { type GoalModeState, type GoalTokenUsage, isGoalActive } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -3304,6 +3305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#evalToolSession?.tuiTranscript === true &&
 				this.#agentKind === "main" &&
 				this.#interactivePrompts &&
+				!isGoalActive(this.getGoalModeState()) &&
 				!this.#collabReplica &&
 				!this.activeVoiceCall &&
 				this.#extensionRunner?.hasUI() === true &&
@@ -7634,7 +7636,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
 			: ctx.args;
 		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name);
-		let callResult: Awaited<ReturnType<ExtensionRunner["emitToolCall"]>>;
+		let callResult: ToolCallEventResult | undefined;
 		try {
 			callResult = await runner.emitToolCall(
 				{
@@ -14253,15 +14255,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
+	/**
+	 * Claims the session synchronously, then prepares the message's images and starts its turn: input
+	 * arriving during the preparation meets a busy session instead of overtaking the message. A user
+	 * interrupt meanwhile drops the message; any other abort requeues it, since a refused session switch
+	 * aborts too. The preparation runs outside {@link #promptAgentInitiatedMessage} because abort() does
+	 * not wait for it, and that method's cleanup must not reset the state of a turn started meanwhile.
+	 */
+	async #claimAgentInitiatedTurn(
+		message: CustomMessage,
+		options?: { acceptTerminalEmptyStop?: boolean },
+	): Promise<boolean> {
+		const inFlightEpoch = this.#beginInFlight();
+		if (typeof message.content === "string" || !message.content.some(part => part.type === "image")) {
+			return this.#promptAgentInitiatedMessage(message, inFlightEpoch, options);
+		}
+		const promptGeneration = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
+		const setupAbort = new AbortController();
+		this.#promptSetupAbortController = setupAbort;
+		let normalized: CustomMessage;
+		try {
+			normalized = await this.#normalizeAgentMessageImages(message);
+		} catch (error) {
+			this.#endInFlight(inFlightEpoch);
+			throw error;
+		} finally {
+			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
+		}
+		if (
+			this.#isDisposed ||
+			this.#promptGeneration !== promptGeneration ||
+			this.#sessionGeneration !== sessionGeneration
+		) {
+			if (!this.#isDisposed && !isInterruptReason(setupAbort.signal.reason)) {
+				this.#requeueInterruptedWake(normalized, sessionGeneration);
+			}
+			this.#endInFlight(inFlightEpoch);
+			return false;
+		}
+		return this.#promptAgentInitiatedMessage(normalized, inFlightEpoch, options);
+	}
+
+	/** Runs the turn of a message with prepared images and releases the caller's in-flight bracket.
+	 *  @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
+		inFlightEpoch: number,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
-		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
@@ -14581,6 +14626,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
+		const startsTurn = (): boolean => {
+			if (appMessage.excludeFromContext || this.isStreaming || this.#clientBridge?.deferAgentInitiatedTurns) {
+				return false;
+			}
+			if (options?.deliverAs !== "aside") return options?.triggerTurn === true;
+			// Plan mode stays user-driven, and so does a session whose run the user interrupted.
+			return (
+				this.#sessionGeneration === sessionGeneration &&
+				!this.#planModeState?.enabled &&
+				!this.#advisors.autoResumeSuppressed
+			);
+		};
+		const turnOptions = {
+			acceptTerminalEmptyStop:
+				options?.acceptTerminalEmptyStop === true &&
+				(options.deliverAs === "nextTurn" || options.deliverAs === "aside"),
+		};
+		// Claim before the image await below, or input arriving during it would take the session first.
+		if (startsTurn()) {
+			outcome.sessionClaimed = await this.#claimAgentInitiatedTurn(appMessage, turnOptions);
+			return outcome.sessionClaimed;
+		}
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
@@ -14597,6 +14664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				deliverAs: options?.deliverAs === "nextTurn" ? "nextTurn" : undefined,
 			};
 		}
+		if (options?.deliverAs === "aside" && (await this.#sessionGenerationChanged(sessionGeneration))) return false;
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -14606,7 +14674,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
-				if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 				// Non-interrupting: the agent loop's step-boundary poll (see the setAsideMessageProvider
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
@@ -14625,23 +14692,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 
-		if (options?.deliverAs === "nextTurn") {
-			if (options?.triggerTurn) {
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
-					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-					return false;
-				}
-				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-				});
-				return outcome.sessionClaimed;
-			}
-			this.#appendCustomMessage(normalizedAppMessage);
-			return false;
+		// The run this was headed for ended while its images were prepared.
+		if (startsTurn()) {
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(
+				normalizedAppMessage,
+				this.#beginInFlight(),
+				turnOptions,
+			);
+			return outcome.sessionClaimed;
 		}
 
 		if (options?.deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			if (this.#planModeState?.enabled) {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
@@ -14660,36 +14721,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				return false;
-			}
-			// The generation check suspends after the isStreaming check above, so a concurrent
-			// send (two asides in one tick) can start its turn in between. Re-check and queue
-			// behind that turn like the streaming branch, instead of losing the prompt race to
-			// AgentBusyError; no await sits between this check and #beginInFlight below.
-			if (this.isStreaming) {
-				outcome.sessionClaimed = this.agent.state.isStreaming;
-				this.#irc.queueAside([normalizedAppMessage]);
-				return false;
-			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-			});
-			return outcome.sessionClaimed;
 		}
 
-		if (options?.triggerTurn) {
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				return false;
-			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
-			return outcome.sessionClaimed;
+		// Only a client that defers agent-initiated turns keeps a turn-starting message from starting one here.
+		if (options?.deliverAs === "aside" || options?.triggerTurn) {
+			this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+			return false;
 		}
 
 		this.#appendCustomMessage(normalizedAppMessage);
-		if (normalizedAppMessage.display === true) {
+		if (normalizedAppMessage.display === true && options?.deliverAs !== "nextTurn") {
 			// Idle display append with no turn: notify session listeners so the interactive
 			// transcript paints it now instead of on the next rebuild. The entry is persisted
 			// above, before any listener sees these events, so a transcript replay racing this

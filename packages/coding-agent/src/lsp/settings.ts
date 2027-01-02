@@ -40,7 +40,7 @@ export const cfgLspShared = register({
 		group: "LSP",
 		label: "Shared Language Servers",
 		description:
-			"Start language servers through the per-project daemon broker. Each connection gets its own server. While another omp instance in the project is running, a released server stays warm and the next connection reuses it instead of cold-starting (falls back to private servers when unavailable)",
+			"Run language servers in the omp daemon. An initialized server stays warm for 5 minutes after its last session leaves, even if omp exits, and a later session can reuse it. Falls back to private servers",
 	},
 });
 

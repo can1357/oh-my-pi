@@ -84,6 +84,15 @@ function host(fixture: GitLabFixture = {}) {
 	return { options, paths, queries, pages };
 }
 
+/** A temp directory with a neutral Git config so discovery cannot walk into a host checkout's ancestor repo. */
+async function withGitProject(run: (cwd: string) => Promise<void>): Promise<void> {
+	await withTempDir(async cwd => {
+		await fs.mkdir(path.join(cwd, ".git"));
+		await Bun.write(path.join(cwd, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+		await run(cwd);
+	});
+}
+
 async function gitRemote(cwd: string, remote: string, worktree = false): Promise<string> {
 	const git = path.join(cwd, ".git");
 	await fs.mkdir(git);
@@ -136,14 +145,16 @@ describe("GitLab Duo Workflow discovery", () => {
 	it.each([null, empty])(
 		"runtime overrides skip validation, but catalog discovery rejects unavailable models (%p)",
 		async models => {
-			const { options, paths } = host({ models: { root: models } });
-			const args = { ...options, namespaceId: "root" };
-			expect(await discoverGitLabDuoWorkflowRuntimeNamespace(args)).toEqual({
-				rootNamespaceId: "root",
-				source: "override",
+			await withGitProject(async cwd => {
+				const { options, paths } = host({ cwd, models: { root: models } });
+				const args = { ...options, namespaceId: "root" };
+				expect(await discoverGitLabDuoWorkflowRuntimeNamespace(args)).toEqual({
+					rootNamespaceId: "root",
+					source: "override",
+				});
+				expect(paths).toEqual([]);
+				await expect(fetchGitLabDuoWorkflowModels(args)).rejects.toThrow("available models");
 			});
-			expect(paths).toEqual([]);
-			await expect(fetchGitLabDuoWorkflowModels(args)).rejects.toThrow("available models");
 		},
 	);
 
@@ -165,7 +176,7 @@ describe("GitLab Duo Workflow discovery", () => {
 	});
 
 	it("uses a runtime group candidate without validating its model roster", async () => {
-		await withTempDir(async cwd => {
+		await withGitProject(async cwd => {
 			const { options, paths } = host({
 				cwd,
 				groups: [{ id: "root", full_path: "team", duo_features_enabled: true }],
@@ -225,23 +236,26 @@ describe("GitLab Duo Workflow discovery", () => {
 	);
 
 	it("skips unusable groups and continues to later pages", async () => {
-		const { options, pages, queries } = host({
-			pages: [
-				[
-					{ id: "missing", duo_features_enabled: true },
-					{ id: "empty", duo_core_features_enabled: true },
+		await withGitProject(async cwd => {
+			const { options, pages, queries } = host({
+				cwd,
+				pages: [
+					[
+						{ id: "missing", duo_features_enabled: true },
+						{ id: "empty", duo_core_features_enabled: true },
+					],
+					[{ id: "root", fullPath: "usable-group" }],
 				],
-				[{ id: "root", fullPath: "usable-group" }],
-			],
-			models: { missing: null, empty, root: available },
+				models: { missing: null, empty, root: available },
+			});
+			expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({
+				rootNamespaceId: "root",
+				namespacePath: "usable-group",
+				source: "group",
+			});
+			expect(pages).toEqual(["1", "2"]);
+			expect(queries).toEqual([queryRoot("missing"), queryRoot("empty"), queryRoot("root")]);
 		});
-		expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({
-			rootNamespaceId: "root",
-			namespacePath: "usable-group",
-			source: "group",
-		});
-		expect(pages).toEqual(["1", "2"]);
-		expect(queries).toEqual([queryRoot("missing"), queryRoot("empty"), queryRoot("root")]);
 	});
 
 	it("selects the pinned model instead of defaults or selectable models and stores its root", async () => {
@@ -279,16 +293,18 @@ describe("GitLab Duo Workflow discovery", () => {
 	});
 
 	it("reports how to select a namespace without leaking bearer credentials", async () => {
-		const { options } = host({ groups: [{ id: "missing" }] });
-		const message = await discoverGitLabDuoWorkflowNamespace(options).then(
-			() => {
-				throw new Error("expected namespace discovery to fail");
-			},
-			(error: unknown) => String(error),
-		);
-		expect(message).toContain("GITLAB_DUO_NAMESPACE_ID");
-		expect(message).not.toContain(apiKey);
-		expect(message).not.toMatch(/Authorization|Bearer|PAT|workflow token/);
+		await withGitProject(async cwd => {
+			const { options } = host({ cwd, groups: [{ id: "missing" }] });
+			const message = await discoverGitLabDuoWorkflowNamespace(options).then(
+				() => {
+					throw new Error("expected namespace discovery to fail");
+				},
+				(error: unknown) => String(error),
+			);
+			expect(message).toContain("GITLAB_DUO_NAMESPACE_ID");
+			expect(message).not.toContain(apiKey);
+			expect(message).not.toMatch(/Authorization|Bearer|PAT|workflow token/);
+		});
 	});
 
 	it("returns null if the model refetch fails after namespace discovery", async () => {
