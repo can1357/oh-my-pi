@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
-import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
+import { APP_NAME, errorMessage, formatAge, pluralize } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "../ui/keys/hints";
 import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -75,6 +75,7 @@ function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
 		const sessionId = sanitizeDisplayLine(host.sessionId);
 		const session = truncateToWidth(name ? `${name} (${sessionId})` : sessionId, TRUNCATE_LENGTHS.LONG);
 		const guests = host.participants - 1;
+		const jobs = host.backgroundJobs ?? 0;
 		const room = [
 			`gen ${host.generation}`,
 			host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : "no model",
@@ -87,6 +88,7 @@ function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
 			host.relayConnected ? "relay connected" : "relay reconnecting",
 			...(host.inputRequired ? ["input required"] : []),
 			...(host.busy === null ? [] : [host.busy ? "working" : "idle"]),
+			...(jobs > 0 ? [`waiting on ${jobs} background ${pluralize("job", jobs)}`] : []),
 			truncateToWidth(sanitizeDisplayLine(shortenPath(host.cwd)), TRUNCATE_LENGTHS.TITLE),
 		].join(", ");
 		lines.push(

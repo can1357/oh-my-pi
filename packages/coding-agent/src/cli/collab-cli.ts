@@ -3,7 +3,7 @@
  * Listing returns metadata only; capabilities travel over authenticated IPC
  * only when a caller requests a link.
  */
-import { formatAge } from "@oh-my-pi/pi-utils";
+import { formatAge, pluralize } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	COLLAB_REGISTRY_VERSION,
@@ -79,6 +79,8 @@ export async function runCollabListCommand(
 		];
 		if (host.inputRequired) details.push("input required");
 		if (host.busy !== null) details.push(host.busy ? "working" : "idle");
+		const jobs = host.backgroundJobs ?? 0;
+		if (jobs > 0) details.push(`waiting on ${jobs} background ${pluralize("job", jobs)}`);
 		print("");
 		print(`${host.instanceId}  ${session}  ${chalk.dim(cwd)}`);
 		print(`  ${chalk.dim(details.join(" · "))}`);
