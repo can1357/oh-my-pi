@@ -29,7 +29,7 @@ function displayRichText(
 	// Shell traces often contain many `$VAR`s but no token delimiter. Only a final `$` can be pending.
 	const open = text.indexOf("$$");
 	if (open < 0) return streaming && text.endsWith("$") ? text.slice(0, -1) : text;
-	const rich = text.indexOf("$$", open + 2) < 0 ? text : richTextFromProviderText(text, obfuscator, resolver, true);
+	const rich = text.indexOf("$$", open + 2) < 0 ? text : richTextFromProviderText(text, obfuscator, resolver);
 	if (!streaming) return rich;
 	if (typeof rich === "string") return stripPendingTail(rich);
 	// Only inspect prose after the final atom, never the source which still contains its token.

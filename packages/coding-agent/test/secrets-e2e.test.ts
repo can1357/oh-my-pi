@@ -561,6 +561,59 @@ describe("session secret boundaries", () => {
 		expect(prompt).not.toContain(SECRET);
 	});
 
+	const FOREIGN = "$$FORMER_BADC0DE7KQ4M:U$$";
+	const PROMPT_PATHS: Readonly<Record<string, (session: AgentSession, text: string) => Promise<unknown>>> = {
+		"a prompt": (session, text) => session.prompt(text),
+		"a prompt from the composer": (session, text) => session.prompt(text, { richText: [text] }),
+		"an extension's user message": (session, text) => session.sendUserMessage(text),
+	};
+	const QUEUE_PATHS: typeof PROMPT_PATHS = {
+		"a steering message": (session, text) => session.steer(text),
+		"a queued follow-up": (session, text) => session.followUp(text),
+	};
+	for (const mode of ["auto", "on"] as const) {
+		it.each([
+			...Object.entries(PROMPT_PATHS).map(([name, send]) => [name, send, false] as const),
+			...Object.entries(QUEUE_PATHS).map(([name, send]) => [name, send, true] as const),
+		])(`keeps math in %s, without another session's token (secrets ${mode})`, async (_name, send, queued) => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const model = createMockModel({
+				handler: async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["ok"] };
+				},
+			});
+			const target = await openSession(model, { "secrets.enabled": mode });
+			await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+			const text = `In $$2026$$ and $$NASA$$, ${FOREIGN} now ${SECRET}`;
+
+			if (queued) {
+				const running = target.prompt("first");
+				await started.promise;
+				await send(target, text);
+				release.resolve();
+				await running;
+				await target.waitForIdle();
+			} else {
+				release.resolve();
+				await send(target, text);
+			}
+			await target.sessionManager.flush();
+
+			const requests = model.calls.map(call => JSON.stringify(call.context.messages));
+			expect(requests).toHaveLength(queued ? 2 : 1);
+			if (queued) expect(requests[0]).not.toContain("NASA");
+			const delivered = requests.at(-1)!;
+			expect(delivered).toContain("In $$2026$$ and $$NASA$$,  now $$SEC1$$");
+			const jsonl = await Bun.file(target.sessionFile!).text();
+			expect(jsonl).toContain("In $$2026$$ and $$NASA$$,  now @s:api-key");
+			expect(delivered).not.toContain("FORMER");
+			for (const saved of [delivered, jsonl]) expect(saved).not.toContain(SECRET);
+		});
+	}
+
 	it.each(["auto", "on"] as const)("scans unregistered environment secrets only in on mode (%s)", async mode => {
 		const previous = process.env.TEST_API_KEY;
 		process.env.TEST_API_KEY = SECRET;

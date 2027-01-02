@@ -329,46 +329,59 @@ export interface ProviderWireResolver {
 	resolveAtom(kind: Exclude<WireReferenceKind, "SEC">, n: number): RichTextAtom | undefined;
 }
 
-const WIRE_BODY_RE = /^(IMG|VID|AUD|ATT|MDL|SEC)([1-9][0-9]*)$/;
+/** Without `SEC`: authorized `$$SECn$$` tokens became keyed placeholders upstream, so a bare one stays literal. */
+const WIRE_TOKEN_RE = /^\$\$(IMG|VID|AUD|ATT|MDL)([1-9][0-9]*)\$\$$/;
+
+function resolveWireToken(token: string, resolver?: ProviderWireResolver): RichTextAtom | undefined {
+	const wire = WIRE_TOKEN_RE.exec(token);
+	if (!resolver || !wire) return undefined;
+	const n = Number(wire[2]);
+	if (!Number.isSafeInteger(n)) return undefined;
+	return resolver.resolveAtom(wire[1] as Exclude<WireReferenceKind, "SEC">, n);
+}
 
 /**
- * Mask keyed secret tokens and resolve session-bound `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references.
- * Stored text and model input mask every token-like run. `keepMath` is for display: a run the obfuscator does
- * not know and could not have written stays as it is, so `$$2026$$` is still math.
+ * Prompt or provider text with its secret tokens as atoms: named where `obfuscator` knows them, unnamed where only
+ * another session can have written them (the model never gets those). `resolver` also turns session-bound
+ * `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references into atoms. Any other `$$…$$` run, such as the math
+ * `$$2026$$`, stays as written.
  */
 export function richTextFromProviderText(
 	text: string,
 	obfuscator?: SecretObfuscator,
 	resolver?: ProviderWireResolver,
-	keepMath?: boolean,
 ): RichText {
 	if (!text.includes("$$")) return text;
 	const parts: RichTextPart[] = [];
 	let at = 0;
 	const scan = new RegExp(PLACEHOLDER_RE.source, "g");
+	const overlap = new RegExp(PLACEHOLDER_RE.source, "y");
 	for (let match = scan.exec(text); match; match = scan.exec(text)) {
 		const token = match[0];
-		const body = token.slice(2, -2);
-		const wire = WIRE_BODY_RE.exec(body);
-		let atom: RichTextAtom | undefined;
-		if (wire) {
-			const kind = wire[1] as WireReferenceKind;
-			const n = Number(wire[2]);
-			// Authorized `$$SECn$$` tokens were canonicalized to HMAC placeholders upstream; bare SEC stays literal.
-			if (kind !== "SEC" && Number.isSafeInteger(n)) atom = resolver?.resolveAtom(kind, n);
-			if (!atom) continue;
-		} else {
+		let atom = resolveWireToken(token, resolver);
+		if (!atom) {
+			const ref = token.slice(2, -2);
 			const info = obfuscator?.describePlaceholder(token);
-			if (keepMath && !info && !isMintedPlaceholderShape(token)) {
-				// Its closing `$$` can open a real token.
-				scan.lastIndex -= 2;
-				continue;
+			if (!info) {
+				// The closing `$$` can open the next token: at its second `$` when a third one follows, else at its first.
+				const opening = scan.lastIndex - (text[scan.lastIndex] === "$" ? 1 : 2);
+				overlap.lastIndex = opening;
+				const next = overlap.exec(text)?.[0];
+				const opensKnown = next !== undefined && obfuscator?.describePlaceholder(next) !== undefined;
+				// An unknown bare base there is text, such as a word between two runs of math.
+				const opensOther =
+					next !== undefined &&
+					(resolveWireToken(next, resolver) !== undefined ||
+						(/[_:]/.test(next) && isMintedPlaceholderShape(next)));
+				if (opensKnown || opensOther) scan.lastIndex = opening;
+				// Before a known token, a bare base reads as text; one with a name or case suffix is still masked.
+				if (!isMintedPlaceholderShape(token) || (opensKnown && !/[_:]/.test(ref))) continue;
 			}
-			atom = info?.id ? { type: "secret", ...info, id: info.id } : { type: "secret", id: "", ref: body };
+			atom = info?.id ? { type: "secret", ...info, id: info.id } : { type: "secret", id: "", ref };
 		}
 		if (at < match.index) parts.push(text.slice(at, match.index));
 		parts.push(atom);
-		at = match.index + token.length;
+		at = scan.lastIndex;
 	}
 	if (!at) return text;
 	if (at < text.length) parts.push(text.slice(at));
