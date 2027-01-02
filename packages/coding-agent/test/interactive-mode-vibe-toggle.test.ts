@@ -472,9 +472,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 			branch: "a /btw branch",
 			take: async (session: AgentSession) => {
 				await session.sessionManager.ensureOnDisk();
-				const { sessionManager } = session;
-				const answer = createAssistantMessage("because reasons");
-				return session.branchFromBtw("why?", answer, sessionManager.getLeafId()!, sessionManager.getSessionId());
+				return session.branchFromBtw(session.sessionManager.getLeafId()!, [
+					{ question: "why?", answer: "because reasons", status: "complete", createdAt: 1, updatedAt: 1 },
+				]);
 			},
 		},
 	])("exits vibe mode after $branch re-anchors the owner scope (issue #10468)", async ({ take }) => {
