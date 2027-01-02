@@ -5,6 +5,7 @@
 ### Fixed
 
 - Restored prompt-cache warming for Claude models on GitHub Copilot ([#22638](https://github.com/can1357/oh-my-pi/issues/22638), [#22913](https://github.com/can1357/oh-my-pi/pull/22913) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 
 ## [19.9.1] - 2026-12-30
 

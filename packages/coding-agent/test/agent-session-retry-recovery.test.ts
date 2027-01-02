@@ -214,6 +214,43 @@ describe("AgentSession retry recovery", () => {
 		expectRecoveredExcludedFromModelContext(reloaded);
 	});
 
+	it("continues a reply whose WebSocket dropped mid-text, hiding its error but keeping its text for the model", async () => {
+		const { session, sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{ content: ["The first half"], stopReason: "error", errorMessage: "websocket closed (1006)" },
+					{ content: ["and the rest."] },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		const paused: unknown[] = [];
+		session.subscribe(event => {
+			if (event.type !== "agent_pause") return;
+			const last = event.messages.at(-1);
+			if (last?.role === "assistant") paused.push(last.retryRecovery);
+		});
+		await prompt("Write it");
+
+		const continued = { kind: "auto-retry", status: "continued", attempt: 1 } as const;
+		expect(paused).toEqual([continued]);
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const [dropped] = errorEntries(reloaded);
+		expect(dropped.message.retryRecovery).toEqual(continued);
+		expect(resolveAssistantErrorPresentation(dropped.message)).toEqual({ kind: "none" });
+		const replies = reloaded.buildSessionContext().messages.filter(message => message.role === "assistant");
+		expect(replies.map(message => message.content)).toEqual([
+			[expect.objectContaining({ text: "The first half" })],
+			[expect.objectContaining({ text: "and the rest." })],
+		]);
+	});
+
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },
@@ -554,7 +591,9 @@ describe("AgentSession retry recovery", () => {
 		expectAssistantText(sessionManager, "recovered");
 		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
 		const expectedRecovery = retryRoutes.map(route => (route === "primary" ? "plain" : "model"));
-		expect(errors.map(message => message.retryRecovery?.recovery)).toEqual(expectedRecovery);
+		expect(errors.map(message => message.retryRecovery)).toEqual(
+			expectedRecovery.map(recovery => expect.objectContaining({ recovery })),
+		);
 		const last = errors.at(-1)!;
 		const recoveredOn = new RegExp(
 			`^${RegExp.escape(last.errorMessage!.slice(0, 20))}.* — recovered on ${RegExp.escape(routes.fallback)}$`,
@@ -635,6 +674,26 @@ describe("AgentSession retry recovery", () => {
 			isError: false,
 			...expected,
 		});
+	});
+
+	it.each([
+		["one reconnect", 1, "plain", "none"],
+		["a connection that kept dropping", 2, "plain", "compact-recovered"],
+		["a reconnect on another model", 1, "model", "compact-recovered"],
+	] as const)("presentation: %s", (_title, attempt, recovery, kind) => {
+		const message = assistantMessage(sonnet(), [], {
+			stopReason: "error",
+			errorMessage: "websocket closed (1006)",
+			retryRecovery: {
+				kind: "auto-retry",
+				status: "recovered",
+				attempt,
+				recoveredAt: "2026-01-01T00:00:00.000Z",
+				recovery,
+				note: "error; retried",
+			},
+		});
+		expect(resolveAssistantErrorPresentation(message).kind).toBe(kind);
 	});
 
 	it("presentation: maps unrecovered errors and silent aborts", () => {
