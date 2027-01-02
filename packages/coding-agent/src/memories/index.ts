@@ -22,6 +22,7 @@ import {
 	peekFile,
 	prompt,
 } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -36,6 +37,7 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
+import { writeFileAtomically } from "../utils/atomic-file";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -405,13 +407,16 @@ export async function buildMemoryToolDeveloperInstructions(
  * Clear the persisted memory state and generated artifacts of one project.
  */
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
-	const db = openMemoryDb(getAgentDbPath(agentDir));
-	try {
-		clearMemoryDataInDb(db, cwd);
-	} finally {
-		closeMemoryDb(db);
-	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
+	const root = getMemoryRoot(agentDir, cwd);
+	await withMemoryRootLock(root, async () => {
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			clearMemoryDataInDb(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await fs.rm(root, { recursive: true, force: true });
+	});
 }
 
 /**
@@ -1585,6 +1590,12 @@ export function getMemoryRoot(agentDir: string, cwd: string): string {
 	return path.join(getMemoriesDir(agentDir), encodeProjectPath(normalizeScopeCwd(cwd)));
 }
 
+async function withMemoryRootLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
+	// Keep the lock beside the root so clearing it cannot unlink the live lock.
+	await fs.mkdir(path.dirname(root), { recursive: true });
+	return withFileLock(root, fn);
+}
+
 /**
  * Filename of the captured-lessons file under a project's memory root.
  *
@@ -1631,7 +1642,7 @@ function normalizeLearnedText(text: string, maxChars: number): string {
 	return boundChars(redactSecrets(neutralizeInjection(text)).trim(), maxChars);
 }
 
-/** Per-path write chains serializing `learned.md` read-modify-write. */
+/** Queue local writers so parallel tool calls don't all poll the same file lock. */
 const learnedWriteChains = new Map<string, Promise<unknown>>();
 
 /**
@@ -1650,20 +1661,20 @@ export async function saveLearnedLesson(
 	}
 	const context = input.context ? normalizeLearnedText(input.context, MAX_LEARNED_CONTEXT_CHARS) : "";
 	const line = context ? `- ${content} _(context: ${context})_` : `- ${content}`;
-	const filePath = path.join(getMemoryRoot(agentDir, cwd), LEARNED_LESSONS_FILE);
+	const root = getMemoryRoot(agentDir, cwd);
+	const filePath = path.join(root, LEARNED_LESSONS_FILE);
 
-	// Serialize the read-modify-write per file: parallel `learn` calls (sibling
-	// subagents, or two shared tool calls in one turn) share the project memory
-	// root, so an unguarded RMW would let the last writer drop the other's lesson.
-	const run = (learnedWriteChains.get(filePath) ?? Promise.resolve()).then(() => appendLearnedLine(filePath, line));
+	const run = (learnedWriteChains.get(root) ?? Promise.resolve()).then(() =>
+		withMemoryRootLock(root, () => appendLearnedLine(filePath, line)),
+	);
 	const guarded = run.catch(() => {});
-	learnedWriteChains.set(filePath, guarded);
+	learnedWriteChains.set(root, guarded);
 	try {
 		await run;
 	} finally {
 		// Drop the entry once this write is the chain tail, so the map does not
 		// retain one promise per distinct memory root for the process lifetime.
-		if (learnedWriteChains.get(filePath) === guarded) learnedWriteChains.delete(filePath);
+		if (learnedWriteChains.get(root) === guarded) learnedWriteChains.delete(root);
 	}
 	return { backend: "local", stored: 1, message: `Lesson saved to ${LEARNED_LESSONS_FILE}.` };
 }
@@ -1674,6 +1685,7 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 		existing = await Bun.file(filePath).text();
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
+		await fs.mkdir(path.dirname(filePath), { recursive: true });
 	}
 	// Treat the file as an ordered line list so headings, prose, and blank
 	// lines keep their positions relative to the bullets they scope. Managed
@@ -1699,7 +1711,7 @@ async function appendLearnedLine(filePath: string, line: string): Promise<void> 
 			lessonCount--;
 		}
 	}
-	await Bun.write(filePath, `${out.join("\n")}\n`);
+	await writeFileAtomically(filePath, `${out.join("\n")}\n`);
 }
 
 /**

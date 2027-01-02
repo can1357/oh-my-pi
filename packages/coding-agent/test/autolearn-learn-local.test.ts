@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -14,6 +15,7 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { getManagedSkillsDir, readManagedSkillProvenance } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -122,6 +124,14 @@ describe("learned-lesson storage (local backend)", () => {
 		const text = await Bun.file(learnedFile).text();
 		expect(text).toContain("- Racer one");
 		expect(text).toContain("- Racer two");
+	});
+
+	it("publishes a new snapshot without changing the file an existing reader opened", async () => {
+		await save("Previous lesson");
+		await using reader = await fs.open(learnedFile, "r");
+		await save("Next lesson");
+		expect(await reader.readFile("utf8")).toBe("- Previous lesson\n");
+		expect(await Bun.file(learnedFile).text()).toBe("- Next lesson\n- Previous lesson\n");
 	});
 
 	it("writes via the local backend and reports it writable", async () => {
@@ -304,6 +314,19 @@ describe("learn tool (local backend)", () => {
 		await tool.execute("1", input);
 		expect(await Bun.file(learnedFile).text()).toContain("- A local tool lesson");
 	});
+
+	it("reports a storage error rather than overwriting lessons when the writer lock stays held", async () => {
+		await save("Previous lesson");
+		const tool = new LearnTool(localSession());
+		await withFileLock(path.dirname(learnedFile), async () => {
+			await expect(tool.execute("locked", { memory: "Contended lesson" })).rejects.toThrow(
+				/failed to acquire lock/i,
+			);
+			expect(await Bun.file(learnedFile).text()).toBe("- Previous lesson\n");
+		});
+		await tool.execute("retry", { memory: "Contended lesson" });
+		expect(await Bun.file(learnedFile).text()).toBe("- Contended lesson\n- Previous lesson\n");
+	}, 15_000);
 
 	it("rejects a global lesson without creating learned.md", async () => {
 		await expect(
