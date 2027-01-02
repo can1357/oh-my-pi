@@ -7,9 +7,9 @@
 //! then the shells the engine runs itself (`sh`, `bash`, `zsh`), then the
 //! session commands of the run ([`crate::commands`]), then `PATH`. Shell
 //! functions and aliases come before all of these except the session
-//! commands, which come before them too. A name with a slash is never an
-//! extra or a session command. `type` and `command -v` report an extra or a
-//! session command as a shell builtin, as pi does.
+//! commands, which come before them too outside a nested shell. A name with a
+//! slash is never an extra or a session command. `type` and `command -v` report
+//! an extra or a session command as a shell builtin, as pi does.
 //!
 //! - Most extras (`cat`, `sort`, `grep`, `sed`, `ps`, `sleep`, …) are
 //!   [`Resolved::Native`](crate::bash::Resolved::Native): [`ExtraTask`] runs

@@ -37,6 +37,22 @@
 - Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+### Changed
+
+- The first `countTokens(..., Encoding.Gemma4)` call (Gemini 3.1 and 3.5) no longer blocks the JS thread for hundreds of milliseconds: the tokenizer loads more than 10 times faster and takes about 110 MB less memory.
+
+### Fixed
+
+- On Windows, pasting a Win+Shift+S screenshot attaches it again instead of failing with "Image not found" or "Clipboard is empty" ([#24970](https://github.com/can1357/oh-my-pi/issues/24970)).
+- Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
+- Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).
+- `perl -i` leaves the file and its backup alone when the script dies or exits with an error partway through ([#25157](https://github.com/can1357/oh-my-pi/issues/25157)).
+- `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` no longer load whole transcripts into memory, and stop promptly when cancelled ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
+- The embedded `find` no longer stops with `internal error` when a long name almost matches a pattern with many wildcards, such as `-iname '*a*a*a*a*b'` ([#25307](https://github.com/can1357/oh-my-pi/pull/25307) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
+- Fixed Linux `el.parent()` losing accessibility for the rest of the session (`Broken pipe` from every later `ax()`, `find()` and element action) when called past the application: the desktop's parent is now `null` ([#24720](https://github.com/can1357/oh-my-pi/pull/24720) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `find({ role })` matching nothing, and `ax()` showing no roles, in apps that use AccessKit, such as the Godot editor and Slint apps ([#24724](https://github.com/can1357/oh-my-pi/pull/24724) by [@will-bogusz](https://github.com/will-bogusz))
+- A shell nested in `Shell.run` (`bash x.sh`, `sh -c …`) runs its own function or alias when one has the name of a host command from `commands` ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
+- Embedded `awk` no longer slows down sharply when a script assigns many fields of one line ([#25091](https://github.com/can1357/oh-my-pi/issues/25091), [#25357](https://github.com/can1357/oh-my-pi/pull/25357) by [@reincarnationet-hue](https://github.com/reincarnationet-hue)).
 
 ## [19.9.2] - 2027-01-01
 

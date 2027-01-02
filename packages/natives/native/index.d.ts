@@ -3992,6 +3992,22 @@ export interface LineRange {
 }
 
 /**
+ * The keyring's state for the item stored under `service` and `account`;
+ * always `unavailable` off Linux.
+ */
+export declare function linuxKeyringState(service: string, account: string): Promise<LinuxKeyringState>
+
+/** What the Linux keyring can do for an item right now. */
+export declare enum LinuxKeyringState {
+  /** The item can be read, or is missing and can be created. */
+  Ready = 'ready',
+  /** The item or the default keyring is locked, or the service did not answer. */
+  Locked = 'locked',
+  /** No session bus, Secret Service or default keyring. */
+  Unavailable = 'unavailable',
+}
+
+/**
  * List the host's microphones and speakers. Ids open devices through
  * `AudioCapture.open`'s `deviceId` and `LiveWebRtcPeer`'s `outputDeviceId`.
  */

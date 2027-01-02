@@ -1,5 +1,6 @@
 import type { ReadableStreamDefaultReader } from "node:stream/web";
-import { isFsError, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { $which, isFsError, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { runHostProbe } from "../../../utils/host-probe";
 import { throwIfAborted, ToolError } from "../../tool-errors";
 import type { RelayKind } from "./kind";
 import { NATIVE_HOST } from "./protocol";
@@ -78,13 +79,27 @@ try {
 }
 `;
 
-const WINDOWS_PROBE_COMMAND = [
-	"powershell.exe",
-	"-NoProfile",
-	"-NonInteractive",
-	"-EncodedCommand",
-	Buffer.from(WINDOWS_RELAY_PROBE, "utf16le").toString("base64"),
-];
+const POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+/** PowerShell's path in WSL, where a service's process has no Windows folders on PATH. */
+function powershellPath(): string {
+	return (
+		$which("powershell.exe") ??
+		// Knows where the distro mounts the Windows drives, and needs no WSL variables.
+		runHostProbe(["/bin/wslpath", "-u", POWERSHELL]) ??
+		"powershell.exe"
+	);
+}
+
+function windowsProbeCommand(): string[] {
+	return [
+		powershellPath(),
+		"-NoProfile",
+		"-NonInteractive",
+		"-EncodedCommand",
+		Buffer.from(WINDOWS_RELAY_PROBE, "utf16le").toString("base64"),
+	];
+}
 
 async function readProbePipe(reader: ReadableStreamDefaultReader<Uint8Array>, output?: Uint8Array): Promise<number> {
 	let size = 0;
@@ -111,7 +126,7 @@ export interface WindowsRelayDiscoveryOptions {
 /** Find the newest Windows relay whose file record, listener and HTTP identity agree. */
 export async function discoverWindowsRelay(
 	signal?: AbortSignal,
-	{ command = WINDOWS_PROBE_COMMAND, deadline = AbortSignal.timeout(4_000) }: WindowsRelayDiscoveryOptions = {},
+	{ command = windowsProbeCommand(), deadline = AbortSignal.timeout(4_000) }: WindowsRelayDiscoveryOptions = {},
 ): Promise<RelayKind> {
 	throwIfAborted(signal);
 	const probeSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;

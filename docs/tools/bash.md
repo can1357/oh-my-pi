@@ -74,7 +74,7 @@ A path (`/usr/bin/jq`) always runs the system program for that one command, even
 
 ### Tool commands
 
-A tool mounted as a session command (`isMountableAsToolCommand`) is a command of the embedded shell, resolved after the engine builtins, pi's shell tools, and the in-process utilities, and before `PATH`; a name the shell reserves is never mounted as a command. `exec/tool-command-host.ts` installs the session's command names for a run, and `runToolCli()` in `exec/tool-cli.ts` parses and runs each invocation from the tool's JSON schema:
+A tool mounted as a session command (`isMountableAsToolCommand`) is a command of the embedded shell, resolved after the engine builtins, pi's shell tools, and the in-process utilities, and before `PATH`; a name the shell reserves is never mounted as a command. It also comes before a function or alias of its name, except in a nested shell (`bash script.sh`, `sh -c …`), where the script's own come first. `exec/tool-command-host.ts` installs the session's command names for a run, and `runToolCli()` in `exec/tool-cli.ts` parses and runs each invocation from the tool's JSON schema:
 
 - required top-level scalar/enum fields are positionals in schema order;
 - every field also takes `--flag value` (underscores become dashes; a nested field is `--a.b`);

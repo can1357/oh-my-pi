@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use atspi::{
-	CoordType, Layer, ObjectRefOwned, Role, State, StateSet,
+	CoordType, Layer, ObjectRef, ObjectRefOwned, Role, State, StateSet,
 	proxy::{
 		accessible::{AccessibleProxy, ObjectRefExt},
 		bus::BusProxy,
@@ -340,6 +340,18 @@ async fn children_of(
 		return Err(err);
 	}
 	Ok((children, unread))
+}
+
+/// `accessible`'s parent, `None` when it answers a null reference. That has the
+/// null path and, from the desktop, an empty bus name, or from GTK 3 the
+/// application's own. `atspi` decodes neither from a property to a reference
+/// `is_null` recognizes, and the accessibility bus disconnects a client that
+/// sends to the empty name.
+async fn parent_of(accessible: &AccessibleProxy<'_>) -> zbus::Result<Option<ObjectRefOwned>> {
+	let parent = accessible.parent().await?;
+	let null = parent.path_as_str() == ObjectRef::Null.path_as_str()
+		|| parent.name().is_none_or(|name| name.is_empty());
+	Ok((!null).then_some(parent))
 }
 
 /// Tells a walk about the element being read: gets its children once they are
@@ -721,15 +733,18 @@ impl AtSpiAx {
 			if top_level_role(role, false, alert_windows) {
 				return Ok(object);
 			}
-			let parent = answered("the application", reply_timeout, proxy.parent())
+			let parent = answered("the application", reply_timeout, parent_of(&proxy))
 				.await?
 				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI window parent: {err}")))?;
+			let Some(parent) = parent else {
+				break;
+			};
 			if top_level_role(role, true, alert_windows)
 				&& Self::is_application(connection, &parent, reply_timeout).await?
 			{
 				return Ok(object);
 			}
-			if parent.is_null() || parent == object {
+			if parent == object {
 				break;
 			}
 			drop(proxy);
@@ -743,9 +758,6 @@ impl AtSpiAx {
 		object: &ObjectRefOwned,
 		reply_timeout: Duration,
 	) -> CoreResult<bool> {
-		if object.is_null() {
-			return Ok(false);
-		}
 		let Ok(proxy) =
 			answered("the application", reply_timeout, object.as_accessible_proxy(connection)).await?
 		else {
@@ -872,11 +884,17 @@ impl AtSpiAx {
 			proxy.child_count(),
 		);
 		let native_role = match role_name {
-			Ok(role) => role,
-			Err(_) => proxy
-				.get_localized_role_name()
-				.await
-				.unwrap_or_else(|_| "unknown".to_string()),
+			Ok(role) if !role.is_empty() => role,
+			// AccessKit apps (Slint, egui) have no `GetRoleName`, and a localized
+			// name only for an element the app describes itself.
+			_ => match proxy.get_localized_role_name().await {
+				Ok(role) if !role.is_empty() => role,
+				_ => match proxy.get_role().await {
+					Ok(role) if role != Role::Invalid => role.name(),
+					_ => "unknown",
+				}
+				.to_owned(),
+			},
 		};
 		// An element whose interfaces cannot be read is asked on each.
 		let has = |interface| {
@@ -1210,8 +1228,8 @@ impl FrameCache {
 			{
 				popup = Some(chain.len());
 			}
-			let parent = proxy.parent().await.ok()?;
-			if parent.is_null() || parent == current {
+			let parent = parent_of(&proxy).await.ok()??;
+			if parent == current {
 				return None;
 			}
 			drop(proxy);
@@ -1995,11 +2013,10 @@ impl AxBackend for AtSpiAx {
 				.as_accessible_proxy(&self.connection)
 				.await
 				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI parent: {err}")))?;
-			let parent = proxy
-				.parent()
+			let parent = parent_of(&proxy)
 				.await
 				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI parent: {err}")))?;
-			Ok((!parent.is_null()).then_some(AxHandle::AtSpi(parent)))
+			Ok(parent.map(AxHandle::AtSpi))
 		})
 	}
 
@@ -4361,6 +4378,33 @@ mod tests {
 			assert_eq!(error.code, ErrorCode::Cancelled);
 		}
 
+		/// The desktop answers a null parent with an empty bus name, a GTK 3
+		/// element outside its application's tree with the application's own.
+		#[test]
+		fn an_element_with_a_null_parent_has_none() {
+			struct Orphan(&'static str);
+
+			#[interface(name = "org.a11y.atspi.Accessible")]
+			impl Orphan {
+				#[zbus(property)]
+				fn parent(&self) -> (String, OwnedObjectPath) {
+					(self.0.to_owned(), path("/org/a11y/atspi/null"))
+				}
+			}
+
+			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |server| {
+				server
+					.serve_at("/desktop", Orphan(""))
+					.unwrap()
+					.serve_at("/widget", Orphan(PEER))
+					.unwrap()
+			});
+			for at in ["/desktop", "/widget"] {
+				let orphan = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, at));
+				assert!(ax.parent(&orphan).unwrap().is_none(), "{at}");
+			}
+		}
+
 		/// A window of a row with one cell, then two buttons. The cell answers
 		/// for its place only once the first button was asked about, and names
 		/// its action "late" if that was already so.
@@ -4518,6 +4562,66 @@ mod tests {
 			.unwrap();
 			assert!(read.truncated);
 			assert_eq!(asked.available_permits(), 1);
+		}
+
+		/// AccessKit's adapter has no `GetRoleName` and leaves the localized name
+		/// empty unless the app describes the element itself. `/save` answers
+		/// with an empty role name instead.
+		#[test]
+		fn an_accesskit_element_is_found_by_its_role() {
+			struct Node {
+				role:      Role,
+				named:     Option<&'static str>,
+				described: &'static str,
+				children:  &'static [&'static str],
+			}
+
+			#[interface(name = "org.a11y.atspi.Accessible")]
+			impl Node {
+				#[zbus(property)]
+				fn child_count(&self) -> i32 {
+					self.children.len() as i32
+				}
+
+				fn get_role(&self) -> u32 {
+					self.role as u32
+				}
+
+				fn get_role_name(&self) -> atspi::zbus::fdo::Result<&'static str> {
+					let missing = || atspi::zbus::fdo::Error::UnknownMethod(String::new());
+					self.named.ok_or_else(missing)
+				}
+
+				fn get_localized_role_name(&self) -> &str {
+					self.described
+				}
+
+				fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+					(PEER.to_owned(), path(self.children[index as usize]))
+				}
+			}
+
+			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, role, named, described, children) in [
+					("/window", Role::Frame, None, "", &["/save", "/hue"][..]),
+					("/save", Role::Button, Some(""), "", &[]),
+					("/hue", Role::Extended, None, "color picker", &[]),
+				] {
+					server = server
+						.serve_at(at, Node { role, named, described, children })
+						.unwrap();
+				}
+				server
+			});
+			let mut found = |role: &str| {
+				let query =
+					crate::desktop::types::AxQuery { role: Some(role.to_owned()), ..Default::default() };
+				crate::desktop::ax::query(&mut ax, &mut Default::default(), &overlapping_root(), &query)
+					.unwrap()
+					.nodes
+					.len()
+			};
+			assert_eq!([found("window"), found("button"), found("color picker")], [1, 1, 1]);
 		}
 
 		#[test]
