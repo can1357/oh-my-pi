@@ -257,6 +257,7 @@ describe("createModelMentionSource", () => {
 				getError: () => undefined,
 				getAvailable: () => [glm, literalMax],
 				getAll: () => [glm, literalMax],
+				getWebSearchOnly: () => [],
 				retryUnavailableDiscovery: () => undefined,
 			},
 			scopedModels: () => [glm],
