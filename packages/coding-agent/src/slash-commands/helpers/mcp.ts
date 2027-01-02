@@ -1,4 +1,5 @@
 import { errorMessage, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { expandEnvVarsDeep } from "../../discovery/helpers";
 import { connectToServer, disconnectServer, listPrompts, listResources, listTools } from "../../mcp/client";
 import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import {
@@ -143,7 +144,7 @@ async function withPreparedMcpConnection<T>(
 		// Auth storage must be wired in before prepareConfig so OAuth-backed
 		// servers can refresh credentials and inject Authorization headers.
 		manager.setAuthStorage(runtime.session.modelRegistry.authStorage);
-		const resolvedConfig = await manager.prepareConfig(config);
+		const resolvedConfig = await manager.prepareConfig(expandEnvVarsDeep(config));
 		// Live: these commands report what the server says now, not what the host's store remembers.
 		connection = await connectToServer(name, resolvedConfig, { live: true, cwd: runtime.cwd });
 		return await fn(connection);

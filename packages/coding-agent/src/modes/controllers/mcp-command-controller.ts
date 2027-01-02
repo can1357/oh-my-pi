@@ -7,6 +7,7 @@ import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
+import { expandEnvVarsDeep } from "../../discovery/helpers";
 import {
 	analyzeAuthError,
 	applyExaApiKeyEnv,
@@ -842,7 +843,6 @@ export class MCPCommandController {
 				);
 				return;
 			}
-			const { config } = found;
 			if (found.disabled) {
 				this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
@@ -853,6 +853,8 @@ export class MCPCommandController {
 				return;
 			}
 
+			// Only file entries bypass discovery; manager entries can carry literal plugin headers.
+			const config = found.discovered ? found.config : expandEnvVarsDeep(found.config);
 			const interruptKey = actionKey("app.interrupt", this.#ctx.keybindings);
 			hint.set(fg("muted", `Testing connection to "${name}"... (${interruptKey} to cancel)`));
 			this.#ctx.presentCommandOutput(() => mcpTestHintBlock(hint));

@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import * as mcpClient from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPConfigFile, MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { useMcpTestEnv, writeMcpConfig } from "./helpers/halve-mcp-command";
+import { startFlakyHttpMcpServer } from "./fixtures/flaky-http-mcp";
+import { useMcpTestEnv, userConfigPath, writeMcpConfig } from "./helpers/halve-mcp-command";
 import {
 	type ContextOverrides,
 	createInteractiveModeContext,
@@ -54,6 +57,85 @@ describe("interactive /mcp test", () => {
 
 	beforeEach(async () => {
 		await writeMcpConfig(path.join(env.projectDir, ".mcp.json"), { mcpServers: { github: GITHUB } });
+	});
+
+	it("uses the same authorization header as startup when testing a file-backed server", async () => {
+		const server = startFlakyHttpMcpServer({ authorization: () => "Bearer mcp.example.com" });
+		const manager = new MCPManager(env.projectDir);
+		try {
+			await writeMcpConfig(userConfigPath(env.projectDir), {
+				mcpServers: {
+					repro: { type: "http", url: server.url, headers: { Authorization: `Bearer \${MCP_HOST}` } },
+				},
+			});
+			const { configs, sources } = await loadAllMCPConfigs(env.projectDir, { allowedServers: ["repro"] });
+			await manager.connectServers(configs, sources);
+			expect((await manager.waitForStartup(0)).connected).toEqual(["repro"]);
+
+			const ctx = createInteractiveModeContext({ mcpManager: manager });
+			await new MCPCommandController(ctx).handle("/mcp test repro");
+
+			expect(vi.mocked(ctx.showError).mock.calls).toEqual([]);
+			expect(transcript(ctx)).toContain('Successfully connected to "repro"');
+		} finally {
+			await manager.disconnectAll();
+			server.stop();
+		}
+	});
+
+	it("expands standalone stdio config for both the live test and the session connection", async () => {
+		const cwd = path.join(env.projectDir, "server");
+		await Bun.write(path.join(cwd, "repro.ts"), Bun.file(new URL("./fixtures/readiness-mcp.ts", import.meta.url)));
+		await writeMcpConfig(path.join(env.projectDir, ".mcp.json"), {
+			mcpServers: {
+				repro: {
+					type: "stdio",
+					command: `\${OMP_MCP_REPRO_BUN:-${process.execPath}}`,
+					args: [`./\${OMP_MCP_REPRO_SCRIPT:-repro.ts}`],
+					cwd: `\${OMP_MCP_REPRO_CWD:-${cwd}}`,
+					env: { SRV_NAME: `\${OMP_MCP_REPRO_NAME:-expanded}` },
+				},
+			},
+		});
+		const manager = new MCPManager(env.projectDir);
+		try {
+			const ctx = createInteractiveModeContext({ mcpManager: manager });
+			await new MCPCommandController(ctx).handle("/mcp test repro");
+
+			expect(vi.mocked(ctx.showError).mock.calls).toEqual([]);
+			expect(transcript(ctx)).toContain("expanded_marker");
+			expect((await manager.waitForStartup(0)).connected).toEqual(["repro"]);
+			expect(manager.getTools().map(tool => tool.name)).toContain("mcp__repro_expanded_marker");
+		} finally {
+			await manager.disconnectAll();
+		}
+	});
+
+	it("keeps literal Agent Plugin headers when testing a manager entry", async () => {
+		const authorization = `Bearer \${MCP_HOST}`;
+		const server = startFlakyHttpMcpServer({ authorization: () => authorization });
+		const manager = new MCPManager(env.projectDir);
+		try {
+			await manager.connectServers(
+				{
+					plugin: {
+						type: "http",
+						url: server.url,
+						headers: { Authorization: authorization },
+						headerPolicy: "origin-locked",
+					},
+				},
+				{ plugin: { provider: "agent-plugins", providerName: "Agent Plugins", level: "user", path: env.agentDir } },
+			);
+			const ctx = createInteractiveModeContext({ mcpManager: manager });
+			await new MCPCommandController(ctx).handle("/mcp test plugin");
+
+			expect(vi.mocked(ctx.showError).mock.calls).toEqual([]);
+			expect(transcript(ctx)).toContain('Successfully connected to "plugin"');
+		} finally {
+			await manager.disconnectAll();
+			server.stop();
+		}
 	});
 
 	it("tests a discovered server and keeps its advertised Esc cancellation grace", async () => {
