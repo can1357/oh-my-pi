@@ -18,6 +18,7 @@ import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cach
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolvePrewalkTarget } from "@oh-my-pi/pi-coding-agent/session/prewalk-target";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -280,6 +281,30 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("runtime-gateway", baseModel.id)?.baseUrl).toBe(runtimeUrl);
 		expect(registry.find("runtime-gateway", "special")?.baseUrl).toBe(modelUrl);
 		expect(registry.find("runtime-gateway", "special")?.transport).toBeUndefined();
+	});
+
+	test("a transport-only pi-native gateway is discovery-backed for STT before its roster loads", () => {
+		const provider = "runtime-gateway";
+		register(provider, runtime({ baseUrl: "https://gateway.example", transport: "pi-native" }));
+		const forStt = { includePiNativeGateway: true };
+		expect(registry.getDiscoveryProviderId(provider, forStt)).toBe(provider);
+		expect(registry.getDiscoveryProviderId("RUNTIME-GATEWAY", forStt)).toBe(provider);
+		expect(registry.getDiscoveryProviderId("not-registered", forStt)).toBeUndefined();
+		// The default lookup, used by prewalk and session discovery, keeps the base answer.
+		expect(registry.getDiscoveryProviderId(provider)).toBeUndefined();
+	});
+
+	test("prewalk still defers a transport-only pi-native gateway whose roster has not loaded", async () => {
+		register("runtime-gateway", runtime({ baseUrl: "https://gateway.example", transport: "pi-native" }));
+		const result = await resolvePrewalkTarget(
+			["runtime-gateway/some-model"],
+			"runtime-gateway/some-model",
+			registry,
+			{},
+			new Set(),
+			{ deferUnregistered: true },
+		);
+		expect(result.deferred).toBe(true);
 	});
 
 	test("fixed gateway re-registration keeps the URL, bearer and roster from the same registration", async () => {

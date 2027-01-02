@@ -20,6 +20,7 @@ const registry: STTControllerDependencies["registry"] = {
 	getError: () => undefined,
 	getAvailable: () => DICTATION_MODELS,
 	getAll: () => DICTATION_MODELS,
+	getDiscoveryProviderId: () => undefined,
 	resolver: () => () => "test-key",
 };
 

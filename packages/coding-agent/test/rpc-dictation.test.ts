@@ -6,7 +6,11 @@ import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { RpcDictationBridge, type RpcDictationController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
+import {
+	RpcDictationBridge,
+	type RpcDictationController,
+	type RpcDictationOutput,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
 import type { RpcDictationFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { STTController, type SttCallbacks, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
@@ -56,7 +60,7 @@ function harness<C extends RpcDictationController>(
 	session = {} as AgentSession,
 	levelsIntervalMs?: number,
 ) {
-	const frames: RpcDictationFrame[] = [];
+	const frames: RpcDictationOutput[] = [];
 	const bridge = new RpcDictationBridge(
 		session,
 		frame => frames.push(frame),
@@ -84,6 +88,7 @@ function sttHarness(
 		getError: () => undefined,
 		getAvailable: () => [model],
 		getAll: () => [model],
+		getDiscoveryProviderId: () => undefined,
 		resolver: vi.fn(() => vi.fn().mockResolvedValue(apiKey)),
 	};
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;

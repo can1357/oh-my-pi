@@ -1,11 +1,17 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
+import {
+	type RoleChainCandidate,
+	resolveConfiguredModelPatterns,
+	resolveRoleChain,
+	walkRoleChain,
+} from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
@@ -21,6 +27,8 @@ export type SttState = "idle" | "recording" | "transcribing";
 /** How a capture reports progress and state to its host. */
 export interface SttCallbacks {
 	showWarning(msg: string): void;
+	/** Advisory notice (a fallback was taken but dictation continues); hosts without it hear it as a warning. */
+	showAdvisory?(msg: string): void;
 	showStatus(msg: string): void;
 	/** Withdraw a stale dictation status (e.g. "No speech detected."): this capture's text landed. */
 	clearStatus(): void;
@@ -61,6 +69,13 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
+	awaitBackgroundRefresh?(): Promise<void>;
+	isBackgroundRefreshPending?(): boolean;
+	/**
+	 * Canonical id of a discovery-backed provider, or undefined for a bundled or static one. Absent: every
+	 * provider is taken to be discovery-backed, so a skipped gateway miss waits for its pass.
+	 */
+	getDiscoveryProviderId?(requestedId: string, options?: { includePiNativeGateway?: boolean }): string | undefined;
 }
 
 export interface STTControllerDependencies {
@@ -203,6 +218,61 @@ export class STTController {
 		}
 	}
 
+	/**
+	 * The first configured selector a qualified miss may be waiting on, or undefined when no explicit
+	 * entry skipped a selector discovery could still supply. Walks the same chain as
+	 * {@link resolveRoleChain} (see {@link walkRoleChain}), so the two cannot disagree. A skipped miss
+	 * on a bundled provider such as `local/*` never counts, because discovery cannot supply it.
+	 * Scans every explicit entry up to the one that produced `first` (every entry when nothing
+	 * resolved), since `first.replaces` records only the FIRST qualified miss. Non-explicit entries
+	 * (the unconfigured `@dictation` primary, bundled defaults) cannot be a miss the user configured,
+	 * so their skips never count.
+	 */
+	#qualifiedMissSelector(first: RoleChainCandidate | undefined): string | undefined {
+		if (!this.#registry) return undefined;
+		const offline = cfgOffline.get(this.#settings);
+		const sessionProvider = this.#getSessionProvider?.();
+		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
+		for (const attempt of walkRoleChain("dictation", this.#settings, pool)) {
+			if (attempt.explicit) {
+				const miss = attempt.skipped.find(pattern => this.#discoveryCanFill(pattern, offline, sessionProvider));
+				if (miss) return miss;
+			}
+			if (first && routedModelsAreEqual(attempt.model, first.model)) break;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Whether discovery could still supply the model a skipped `provider/...` pattern names. The provider
+	 * must be discovery-backed (`local/*` is the bundled catalog, so it is not). Offline mode keeps only
+	 * the session provider's models, so a miss on another provider can never win and must not hold a start.
+	 */
+	#discoveryCanFill(pattern: string, offline: boolean, sessionProvider: string | undefined): boolean {
+		const slash = pattern.indexOf("/");
+		if (slash < 0 || !this.#registry) return false;
+		const requested = pattern.slice(0, slash).trim();
+		if (!requested) return false;
+		const provider = this.#registry.getDiscoveryProviderId
+			? this.#registry.getDiscoveryProviderId(requested, { includePiNativeGateway: true })
+			: requested;
+		if (provider === undefined) return false;
+		return !offline || provider === sessionProvider;
+	}
+
+	/** Whether a qualified dictation miss should wait for background discovery to settle. */
+	#shouldAwaitDiscovery(first: RoleChainCandidate | undefined): boolean {
+		const registry = this.#registry;
+		if (!registry?.awaitBackgroundRefresh || this.#qualifiedMissSelector(first) === undefined) return false;
+		// Wait only while a background pass (the first or a later one) is actually in flight;
+		// without one (an SDK embedder that manages discovery itself) there is nothing to wait
+		// for. Provider-pending alone does not count: a cold-cache provider reports `idle`
+		// (hence pending) even when no pass will ever run. The CLI arms its refresh around
+		// session construction (before any dictation start can run), so a pass that will run is
+		// in flight by the time the gate is consulted.
+		return registry.isBackgroundRefreshPending?.() ?? false;
+	}
+
 	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
 		return resolveDictationCandidate(this.#settings, this.#registry, this.#getSessionProvider?.());
@@ -266,22 +336,43 @@ export class STTController {
 	}
 
 	async #startWith(editor: SttTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
-		const first = this.#resolveCandidate();
+		let first = this.#resolveCandidate();
+		// A qualified selector that matched nothing may only be missing because
+		// background discovery has not settled yet; wait for it (abortably) and
+		// re-resolve once before warning and falling back.
+		if (this.#shouldAwaitDiscovery(first)) {
+			try {
+				await untilAborted(signal, async () => {
+					// A later pass started while one is in flight can add the gateway model too: wait out every pass.
+					do {
+						await this.#registry?.awaitBackgroundRefresh?.();
+					} while (this.#registry?.isBackgroundRefreshPending?.());
+				});
+			} catch (err) {
+				if (!signal.aborted) throw err;
+			}
+			if (signal.aborted) return;
+			first = this.#resolveCandidate();
+		}
 		if (cfgOffline.get(this.#settings) && !first) {
 			options.showWarning("No dictation model matches the active session provider in offline mode.");
 			return;
 		}
 		if (first?.replaces) {
-			options.showWarning(
-				`Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`,
-			);
+			const warning = `Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`;
+			if (options.showAdvisory) options.showAdvisory(warning);
+			else options.showWarning(warning);
 		} else if (!first && this.#registry) {
 			// Empty chain: nothing replaced the configured selector, so the built-in local model runs.
 			const role = this.#settings.getModelRole("dictation")?.trim();
 			const qualified = role
 				? (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).find(pattern => pattern.includes("/"))
 				: undefined;
-			if (qualified) options.showWarning(`Dictation model ${qualified} not found; using the built-in local model`);
+			if (qualified) {
+				const warning = `Dictation model ${qualified} not found; using the built-in local model`;
+				if (options.showAdvisory) options.showAdvisory(warning);
+				else options.showWarning(warning);
+			}
 		}
 		let model = first?.model;
 		if (model && isTranscriptionApi(model.api)) {
@@ -510,9 +601,9 @@ export class STTController {
 			onDeviceFallback: ({ device, fallbackDevice, error }) => {
 				if (this.#disposed || this.#deviceFallbackWarned) return;
 				this.#deviceFallbackWarned = true;
-				options.showWarning(
-					`Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`,
-				);
+				const warning = `Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`;
+				if (options.showAdvisory) options.showAdvisory(warning);
+				else options.showWarning(warning);
 			},
 			onSegment: text => {
 				if (this.#disposed) return;

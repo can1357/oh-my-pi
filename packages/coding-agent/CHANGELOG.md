@@ -81,6 +81,11 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- RPC dictation start waits for background model discovery to settle before resolving a provider-qualified `dictation` model, instead of falling back to the bundled local model while discovery is still in flight ([#22977](https://github.com/can1357/oh-my-pi/issues/22977)).
+- RPC dictation no longer fails a capture over advisory notices — a configured model replaced by a fallback, the built-in local model, or an accelerated-device fallback — which the client now receives as `notice` frames, separate from failure errors ([#22974](https://github.com/can1357/oh-my-pi/issues/22974)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
