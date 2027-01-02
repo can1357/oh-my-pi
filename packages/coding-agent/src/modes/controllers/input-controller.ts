@@ -42,7 +42,7 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
-import type { BtwSpanMessage } from "./btw-controller";
+import type { BtwAsideOutcome, BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
 import {
 	type AgentViewSession,
@@ -372,9 +372,9 @@ function submissionHistory(
 	composer: InteractiveModeContext["composer"],
 	text: string,
 	richText: RichText | undefined,
-	programmatic: boolean,
+	options?: { programmatic?: boolean },
 ): void {
-	if (!shouldSkipHistory(text)) composer.addToHistory(text, richText, programmatic ? { programmatic } : undefined);
+	if (!shouldSkipHistory(text)) composer.addToHistory(text, richText, options);
 }
 
 export class InputController {
@@ -421,7 +421,8 @@ export class InputController {
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
 	// An input hook cannot await another trip through the ordered input hooks. Likewise,
-	// a command launched by submit() cannot recursively submit another command.
+	// a command launched by submit() cannot recursively submit another command, and a handler
+	// of the deferred extension load cannot await a submission that waits for that load.
 	readonly #submissionScope = new AsyncLocalStorage<{ active: boolean }>();
 	#submitInput?: (text: string, richText: readonly RichTextPart[], report?: ReportSubmission) => Promise<void>;
 
@@ -457,21 +458,30 @@ export class InputController {
 			return refused("dialog-open");
 	}
 
+	/** Whether pasted content, or input held behind it, has yet to reach the draft. */
+	#pasteInFlight(): boolean {
+		return (
+			this.#imagePastes > 0 ||
+			this.#secretPastes > 0 ||
+			this.#heldInput.length > 0 ||
+			this.#pendingLargePaste !== undefined
+		);
+	}
+
 	async submitComposerText(text: string): Promise<ComposerSubmitResult> {
-		if (this.#submissionScope.getStore()?.active || this.ctx.composer.isApplyingSubmitTransform)
+		if (
+			this.#submissionScope.getStore()?.active ||
+			this.ctx.session.inDeferredExtensionLoad ||
+			this.ctx.composer.isApplyingSubmitTransform
+		)
 			return refused("recursive");
 		const submit = this.#submitInput;
 		if (!submit) return refused("not-interactive");
 		const blocked = this.#submissionBlock();
 		if (blocked) return blocked;
 		const composer = this.ctx.composer;
-		if (
-			composer.text() ||
-			composer.pendingImages.length ||
-			composer.pendingAudios.length ||
-			composer.hasPendingAttachments()
-		)
-			return refused("draft-present");
+		// An attachment in the draft has its chip in the text; the pending lists also keep those of deleted chips.
+		if (composer.text() || composer.hasPendingAttachments() || this.#pasteInFlight()) return refused("draft-present");
 		const trimmed = text.trim();
 		if (!trimmed) return refused("empty");
 		if (isCommandDraft(trimmed, undefined)) return refused("unsupported-input");
@@ -804,10 +814,10 @@ export class InputController {
 		text: string,
 		result: string | boolean,
 		richText?: readonly RichTextPart[],
-		programmatic = false,
+		options?: { programmatic?: boolean },
 	): string | undefined {
 		if (result === false) return text;
-		submissionHistory(this.ctx.composer, text, richText, programmatic);
+		submissionHistory(this.ctx.composer, text, richText, options);
 		return result === true ? undefined : result;
 	}
 
@@ -1725,13 +1735,13 @@ export class InputController {
 	}
 
 	/** Capture a draft and densely index only the images kept in its document. */
-	#captureDraft(text: string, richText?: readonly RichTextPart[], programmatic = false) {
+	#captureDraft(text: string, richText?: readonly RichTextPart[], options?: { programmatic?: boolean }) {
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
 			text = richTextToLlmText(richText).trim();
 		}
-		if (programmatic) return { text, richText, images: undefined, imageLinks: undefined, audios: undefined };
+		if (options?.programmatic) return { text, richText, images: undefined, imageLinks: undefined, audios: undefined };
 		const { pendingImages, pendingImageLinks, pendingAudios, pendingAudioLinks } = this.ctx.composer;
 		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
 		if (compacted) {
@@ -1789,7 +1799,9 @@ export class InputController {
 		| undefined
 	> {
 		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
-		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
+		const result = await this.#withSubmissionScope(
+			async () => await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive"),
+		);
 		if (result?.handled) return undefined;
 		if (result?.text !== undefined && result.text !== masked) {
 			text = result.text.trim();
@@ -1807,10 +1819,15 @@ export class InputController {
 	setupEditorSubmitHandler(): void {
 		const submit = async (raw: string, document: readonly RichTextPart[], report?: ReportSubmission) => {
 			const programmatic = report !== undefined;
-			const sessionId = programmatic ? this.ctx.sessionManager.getSessionId() : undefined;
+			// Where a programmatic submission was sent: it must not land in another session, branch or agent.
+			const view = this.ctx.viewSession;
+			const origin = programmatic ? conversationPosition(this.ctx.sessionManager) : undefined;
+			const destinationMoved = () =>
+				origin !== undefined &&
+				(this.ctx.viewSession !== view || !continuesConversation(this.ctx.sessionManager, origin));
 			const submittedText = raw;
 			const submittedImages = programmatic ? [] : [...this.ctx.composer.pendingImages];
-			const captured = this.#captureDraft(raw.trim(), document, programmatic);
+			const captured = this.#captureDraft(raw.trim(), document, { programmatic });
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
 			const inputAudios = captured.audios;
 			if (!programmatic) this.#dropSubmittedPending(submittedImages, [...this.ctx.composer.pendingAudios]);
@@ -2005,9 +2022,7 @@ export class InputController {
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
-					const input = await this.#withSubmissionScope(() =>
-						this.#runInputHandlers(text, inputImages, inputImageLinks, richText),
-					);
+					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
 					if (!input) {
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
@@ -2024,7 +2039,7 @@ export class InputController {
 			}
 			if (report) {
 				const blocked = this.#submissionBlock();
-				if (blocked || sessionId !== this.ctx.sessionManager.getSessionId()) {
+				if (blocked || destinationMoved()) {
 					report(blocked ?? refused("not-admitted"));
 					return;
 				}
@@ -2092,7 +2107,7 @@ export class InputController {
 				}
 				// A returned string is the remaining prompt; history keeps the original
 				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
-				const remaining = this.#settleSlashCommand(text, slashResult, richText, programmatic);
+				const remaining = this.#settleSlashCommand(text, slashResult, richText, { programmatic });
 				if (remaining === undefined) return;
 				if (remaining !== text) {
 					richText = text.endsWith(remaining)
@@ -2256,7 +2271,7 @@ export class InputController {
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
 			if (this.#isLocalExtensionCommand(text)) {
-				if (programmatic) submissionHistory(this.ctx.composer, text, richText, true);
+				if (programmatic) submissionHistory(this.ctx.composer, text, richText, { programmatic });
 				else this.#clearDraft(text, richText);
 				try {
 					await this.#withSubmissionScope(() =>
@@ -2277,7 +2292,7 @@ export class InputController {
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
-				if (programmatic) submissionHistory(this.ctx.composer, text, richText, true);
+				if (programmatic) submissionHistory(this.ctx.composer, text, richText, { programmatic });
 				else this.ctx.composer.addToHistory(text, richText);
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
@@ -2286,19 +2301,23 @@ export class InputController {
 				// answers without interrupting and steers the agent only with what it must act on. It is held
 				// briefly first: a second Enter steers it, as does a message no side turn took.
 				if (report && submittedMode !== "loop" && canBeAside()) {
-					const taken = await this.ctx.askBtwWhileWorking(
-						{
-							question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-							images,
-							draft: { text, richText, imageLinks: inputImageLinks },
-						},
-						() => report({ status: "queued" }),
-					);
+					const delivery = Promise.withResolvers<BtwAsideOutcome>();
+					const taken = await this.ctx.askBtwWhileWorking({
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+						onDelivery: delivery.resolve,
+					});
 					if (taken) {
-						report({ status: "accepted", kind: "message" });
+						const outcome = await delivery.promise;
+						if (outcome === "admitted") report({ status: "accepted", kind: "message" });
+						else report(outcome === "queued" ? { status: "queued" } : refused("not-admitted"));
 						return;
 					}
-					if (sessionId !== this.ctx.sessionManager.getSessionId()) return;
+					if (destinationMoved()) {
+						report(refused("not-admitted"));
+						return;
+					}
 				}
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
 					const taken = await this.#offerAside(this.ctx.session, this.ctx.sessionManager, doubleEnter, {
@@ -2345,7 +2364,7 @@ export class InputController {
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();
 
-			if (programmatic) submissionHistory(this.ctx.composer, text, richText, true);
+			if (programmatic) submissionHistory(this.ctx.composer, text, richText, { programmatic });
 			if (!programmatic && this.ctx.onInputCallback) {
 				// Include any pending images from clipboard paste
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
@@ -2486,7 +2505,7 @@ export class InputController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
 		}
-		submissionHistory(this.ctx.composer, text, undefined, draft.report !== undefined);
+		submissionHistory(this.ctx.composer, text, undefined, { programmatic: draft.report !== undefined });
 		draft.detach?.();
 		draft.report?.({ status: "accepted", kind: "template" });
 		const args = invocation.args.trim();
@@ -3042,7 +3061,8 @@ export class InputController {
 			}
 		};
 
-		if (report || preserveDraft) submissionHistory(this.ctx.composer, text, richText, report !== undefined);
+		if (report || preserveDraft)
+			submissionHistory(this.ctx.composer, text, richText, { programmatic: report !== undefined });
 		else this.#clearDraft(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
@@ -3108,7 +3128,7 @@ export class InputController {
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		programmatic?: boolean,
+		options?: { programmatic?: boolean },
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = detached?.richText ?? (detached ? undefined : composer.richText());
@@ -3121,7 +3141,7 @@ export class InputController {
 			images: source.images?.length ? source.images : undefined,
 			imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
 			original: detached ? { text: detached.text, richText: original } : undefined,
-			programmatic,
+			programmatic: options?.programmatic,
 		});
 	}
 
@@ -3173,7 +3193,7 @@ export class InputController {
 			return;
 		}
 		if (options.historyText !== undefined)
-			submissionHistory(composer, options.historyText, original.richText, programmatic);
+			submissionHistory(composer, options.historyText, original.richText, { programmatic });
 		if (!options.original) this.#clearDraft();
 
 		this.releaseStaleYieldCompaction();

@@ -888,7 +888,7 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
  */
 export const MCP_DISCOVERY_TURN_WAIT_MS = 1500;
 /** Marks work running inside the deferred extension load so it never waits on itself. */
-const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
+const deferredExtensionLoadScope = new AsyncLocalStorage<{ active: boolean }>();
 /**
  * One session transition in its session's tree of transitions. Transitions it starts itself queue
  * on its `childTail`; it hands its parent's queue on once it and every one in `nested` settled.
@@ -10562,6 +10562,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#deferredExtensionLoader !== undefined || this.#deferredExtensionLoad !== undefined;
 	}
 
+	/** Whether the caller runs inside a deferred extension load still under way, e.g. a `session_start` handler. */
+	get inDeferredExtensionLoad(): boolean {
+		return deferredExtensionLoadScope.getStore()?.active === true;
+	}
+
 	/**
 	 * Start binding the startup-deferred extensions (once) and resolve when they
 	 * are live; never rejects. Resolves at once when none are pending, and inside
@@ -10573,8 +10578,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const load = this.#deferredExtensionLoader;
 		if (load) {
 			this.#deferredExtensionLoader = undefined;
+			const scope = { active: true };
 			const pending = deferredExtensionLoadScope
-				.run(true, load)
+				.run(scope, load)
 				.then(
 					() => this.#notifyCommandMetadataChanged(),
 					(error: unknown) => {
@@ -10584,6 +10590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 				)
 				.finally(() => {
+					scope.active = false;
 					if (this.#deferredExtensionLoad === pending) this.#deferredExtensionLoad = undefined;
 				});
 			this.#deferredExtensionLoad = pending;
@@ -13921,12 +13928,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic || options?.restoreOnDrop === false) return;
+		if (options?.synthetic) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
 			...(reason !== undefined && { reason }),
+			...(options?.restoreOnDrop === false && { restore: false }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
 	}

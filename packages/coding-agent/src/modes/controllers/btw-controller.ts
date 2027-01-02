@@ -95,6 +95,12 @@ interface BtwRequest extends BtwTurnStart {
 	spanTurnIndex?: number;
 }
 
+/**
+ * What first became of a mid-turn message its span took: a side turn or the agent got it, it waits behind
+ * another side turn, or it was not sent (its card says so).
+ */
+export type BtwAsideOutcome = "admitted" | "queued" | "unsent";
+
 /** A message sent while main works, as the side turn reads it and as the user typed it. */
 export interface BtwSpanMessage {
 	/** The text the side turn reads (rich text projected for the model). */
@@ -102,6 +108,8 @@ export interface BtwSpanMessage {
 	images?: ImageContent[];
 	/** The submission as typed: sent to the agent in its place. */
 	draft: { text: string; richText?: readonly RichTextPart[]; imageLinks?: readonly (string | undefined)[] };
+	/** Reports the message's outcome once its span took it; a queued message reports again when it leaves the queue. */
+	onDelivery?: (outcome: BtwAsideOutcome) => void;
 }
 
 /** Optimistic mid-turn aside preview shown immediately on Enter while allowing a double-Enter direct steer. */
@@ -826,21 +834,16 @@ export class BtwController {
 	 * run's side topic. False when no turn started and nothing queued behind it: the caller steers the
 	 * message instead.
 	 */
-	async askWhileWorking(message: BtwSpanMessage, onQueued?: () => void): Promise<boolean> {
+	async askWhileWorking(message: BtwSpanMessage): Promise<boolean> {
 		if (!message.question.trim() || this.ctx.collabGuest) return false;
 		const span = this.#ensureSpan();
-		return this.#enqueueInSpan(span, message, this.#openSpanCard(span, message, AUTO_STEER), onQueued);
+		return this.#enqueueInSpan(span, message, this.#openSpanCard(span, message, AUTO_STEER));
 	}
 
-	async #enqueueInSpan(
-		span: BtwSpan,
-		message: BtwSpanMessage,
-		card: SideCardView,
-		onQueued?: () => void,
-	): Promise<boolean> {
+	async #enqueueInSpan(span: BtwSpan, message: BtwSpanMessage, card: SideCardView): Promise<boolean> {
 		if (span.answering) {
 			span.queue.push({ message, card });
-			onQueued?.();
+			message.onDelivery?.("queued");
 			this.#foldAsides(span, card);
 			return true;
 		}
@@ -943,9 +946,10 @@ export class BtwController {
 		this.endWorkingSpan("stopped");
 	}
 
-	#handBack(span: BtwSpan): void {
+	/** Hands back what an ended span has not judged, and returns it. */
+	#handBack(span: BtwSpan): readonly VerbatimSend[] {
 		// `#askInSpan` hands back once `#start` settles, so the message it carries stays first.
-		if (span.starting || !span.ended) return;
+		if (span.starting || !span.ended) return [];
 		const handBack: BtwAsideHandBack = span.ended === "stopped" ? "unsent" : "agent";
 		const sending: BtwAsideDelivery | undefined = handBack === "agent" ? "sending" : undefined;
 		const pending: VerbatimSend[] = [];
@@ -968,15 +972,17 @@ export class BtwController {
 			pending.push({ message, span, unstarted: card });
 		}
 		this.#syncSpanCards(span);
-		if (pending.length === 0) return;
+		if (pending.length === 0) return pending;
 		const what = pending.length === 1 ? "your message" : `your ${pending.length} messages`;
 		if (span.ended === "stopped") {
 			// The cards say so; only a session move takes those away too.
 			if (this.#spanMoved(span)) this.ctx.showStatus(`The session changed: ${what} not sent`, feedback.hint);
-			return;
+			for (const { message } of pending) message.onDelivery?.("unsent");
+			return pending;
 		}
 		this.ctx.showStatus(`${span.agentId ?? "The agent"} finished: sent it ${what}`, feedback.receipt);
 		void this.#sendAllVerbatim(pending);
+		return pending;
 	}
 
 	#createCard(
@@ -1221,10 +1227,14 @@ export class BtwController {
 			span.starting = false;
 			if (!started) span.answering = false;
 		}
-		if (!span.ended) return started;
+		if (!span.ended) {
+			if (started) message.onDelivery?.("admitted");
+			return started;
+		}
 		// The run ended while the turn was starting: hand back now, this message first.
 		if (!started) span.queue.unshift({ message, card });
-		this.#handBack(span);
+		const handedBack = this.#handBack(span).some(item => item.message === message);
+		if (!handedBack) message.onDelivery?.("admitted");
 		return true;
 	}
 
@@ -1271,6 +1281,7 @@ export class BtwController {
 		const { message, span, turnIndex, unstarted, dropSent } = send;
 		const settled = Promise.withResolvers<void>();
 		const finish = (sent: boolean): void => {
+			message.onDelivery?.(sent ? "admitted" : "unsent");
 			if (turnIndex !== undefined) {
 				const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 				span.metaByTurn.set(turnIndex, {

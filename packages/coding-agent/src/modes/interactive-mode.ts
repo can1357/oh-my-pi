@@ -3820,6 +3820,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
+		if (prompt.restore === false) {
+			if (!prompt.reason) this.showStatus("Message from an extension not sent", feedback.hint);
+			return;
+		}
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
 		if (!this.composer.text().trim()) {
 			const restored = recoveredPrompt(prompt);
@@ -8276,9 +8280,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		programmatic?: boolean,
+		options?: { programmatic?: boolean },
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached, programmatic);
+		return this.#inputController.handleQueueCommand(message, detached, options);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
@@ -8337,8 +8341,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.stageAside(message);
 	}
 
-	askBtwWhileWorking(message: BtwSpanMessage, onQueued?: () => void): Promise<boolean> {
-		return this.#btwController.askWhileWorking(message, onQueued);
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message);
 	}
 
 	canCopyBtw(): boolean {

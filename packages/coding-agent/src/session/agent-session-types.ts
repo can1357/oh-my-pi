@@ -684,6 +684,8 @@ export interface DroppedPrompt {
 	audios?: AudioContent[];
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
+	/** `false` when the text did not come from the editor ({@link PromptOptions.restoreOnDrop}): hosts say it was not sent, and leave the editor alone. */
+	restore?: false;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: PromptFollowUp[];
 }
