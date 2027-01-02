@@ -92,12 +92,12 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	);
 }
 
-/** Whether a notes rollover happened during the running request. Only another rollover replays that request. */
+/** Whether a notes rollover happened since the running request or the latest reset. Only another rollover replays what the user said. */
 export function rolledOverRunningRequest(path: readonly SessionEntry[]): boolean {
 	let rolledOver = false;
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
-		if (entry.type === "reset_boundary") return false;
+		if (entry.type === "reset_boundary") break;
 		if (isRolloverRequestEntry(entry) && !isRolloverInterjection(entry)) return rolledOver;
 		rolledOver ||= isNotesRollover(entry);
 	}

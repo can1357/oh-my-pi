@@ -323,6 +323,35 @@ describe("async speculative compaction", () => {
 		expect(compact).toHaveBeenCalledTimes(1);
 	});
 
+	it("keeps a steer after new_context in a reset session that a peer message woke", async () => {
+		maintenance = createMaintenance({ experimental: true, notesRollover: false });
+		const compact = stubCompact();
+		const wakeFromPeer = () => {
+			sessionManager.appendResetBoundary();
+			const details = { id: "peer", from: "Peer", message: "The build is green." };
+			sessionManager.appendCustomMessageEntry("irc:incoming", details.message, true, details, "agent");
+			sessionManager.appendMessage(assistantMessage("first step", model));
+		};
+		wakeFromPeer();
+		sessionManager.appendMessage({ ...userMessage("Do not deploy."), steering: true });
+		sessionManager.appendMessage(assistantMessage("second step", model));
+		sessionManager.appendMessage(assistantMessage("third step", model));
+		await maintenance.runAutoCompaction("threshold", false, { explicitNewContextRequest: true });
+		expect(compactions()).toHaveLength(1);
+		sessionManager.appendMessage(assistantMessage("fourth step", model));
+		sessionManager.appendMessage(assistantMessage("fifth step", model));
+		await runThreshold();
+		expect(compactions()).toHaveLength(2);
+		expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("Do not deploy.");
+		expect(compact).not.toHaveBeenCalled();
+
+		// A rollover from before the latest reset has nothing left to carry over.
+		wakeFromPeer();
+		sessionManager.appendMessage(assistantMessage("second step", model));
+		await runThreshold();
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
 	it("reminds again after a shake when notes rollover is off", async () => {
 		const call = { type: "toolCall" as const, id: "big", name: "bash", arguments: { command: "cat log" } };
 		sessionManager.appendMessage({ ...assistantMessage("", model), content: [call], stopReason: "toolUse" });
