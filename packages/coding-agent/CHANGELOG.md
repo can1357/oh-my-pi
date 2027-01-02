@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- In Tern, agent updates take less UI thread time in sessions that have run many subagents
+
 ### Fixed
 
-- A Spotlight reply that breaks off or stalls no longer makes `find` fail, stops an idle compaction or leaves a tool result unshaped ([#25367](https://github.com/can1357/oh-my-pi/pull/25367) by [@Xytronix](https://github.com/Xytronix))
+- Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
+- `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
 - `$_` in `bash` is now the last argument of the previous command, so `mkdir -p dir && cd $_` enters the new directory instead of going home ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
@@ -40,6 +45,7 @@
 - `omp --cwd ""` and `omp --cwd=` now fail instead of starting a session in the launch directory ([#24538](https://github.com/can1357/oh-my-pi/issues/24538), [#25298](https://github.com/can1357/oh-my-pi/pull/25298) by [@hexwander](https://github.com/hexwander)).
 - `get_forge_items` now refreshes the repository selection when `origin` changes, for both GitHub and GitLab ([#25352](https://github.com/can1357/oh-my-pi/pull/25352) by [@eggpeat](https://github.com/eggpeat))
 - Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337), [#25362](https://github.com/can1357/oh-my-pi/pull/25362) by [@krishna-bairagi](https://github.com/krishna-bairagi)).
+- A Spotlight reply that breaks off or stalls no longer makes `find` fail, stops an idle compaction or leaves a tool result unshaped ([#25367](https://github.com/can1357/oh-my-pi/pull/25367) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.2] - 2027-01-01
 

@@ -14,6 +14,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
+import { kSeal, type SealableDetail } from "./sealed-details";
 
 /**
  * Restore keyed placeholders in argument values for the executing tool only.
@@ -491,6 +492,7 @@ export function redactToolResult(
 				result.details,
 				text => obfuscator.collectTextForObfuscation(text, collected),
 				node => (cleanNodes ??= new Set()).add(node),
+				projectionKey,
 			);
 			detailsValues = [...collected];
 			if (collected !== sharedRegexSecretValues) {
@@ -541,10 +543,12 @@ export function redactToolResult(
 		const keepDetails =
 			projectionKey === obfuscator.projectionKey &&
 			(!detailsDirty || reused?.fixedUnder === sharedRegexSecretValues.contentKey);
-		const prunedDetails = !keepDetails && cleanNodes !== undefined && projectionKey === obfuscator.projectionKey;
+		const prunedDetails = !keepDetails && !reused && projectionKey === obfuscator.projectionKey;
+		const isClean = (node: SealableDetail): boolean =>
+			node[kSeal]?.cleanUnder === projectionKey || cleanNodes?.has(node) === true;
 		let details = keepDetails
 			? result.details
-			: mapToolResultDetails(result.details, redact, prunedDetails ? cleanNodes : undefined);
+			: mapToolResultDetails(result.details, redact, prunedDetails ? isClean : undefined);
 		// A lazy key resolution or mint mid-Pass-2 invalidates earlier clean skips.
 		if (projectionKey !== obfuscator.projectionKey) {
 			if (skippedContent) mappedContent = mapContent();
@@ -598,17 +602,24 @@ function isBinaryDetail(record: Record<string, unknown>, key: string): boolean {
 	);
 }
 
-/** Remember only verified clean containers: a getter can return a different object during redaction. */
+/**
+ * Remember only verified clean containers: a getter can return a different object during redaction.
+ * A sealed record that scanned clean under `projection` holds nothing to collect and is not walked again.
+ */
 function collectToolResultDetails(
 	value: unknown,
 	collect: (text: string) => boolean,
 	markClean: (node: object) => void,
+	projection: object,
 ): boolean {
 	if (typeof value === "string") return collect(value);
 	if (value === null || typeof value !== "object") return false;
+	const { [kSeal]: seal }: SealableDetail = value;
+	if (seal?.cleanUnder === projection) return false;
 	let dirty = false;
 	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) if (collectToolResultDetails(value[i], collect, markClean)) dirty = true;
+		for (let i = 0; i < value.length; i++)
+			if (collectToolResultDetails(value[i], collect, markClean, projection)) dirty = true;
 	} else if (value instanceof Headers) {
 		for (const [, header] of value) if (collect(header)) dirty = true;
 	} else if (isDetailRecord(value)) {
@@ -617,23 +628,26 @@ function collectToolResultDetails(
 			if (collect(key)) dirty = true;
 			const child = value[key];
 			if (typeof child !== "string" && (child === null || typeof child !== "object")) continue;
-			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean)) dirty = true;
+			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean, projection))
+				dirty = true;
 		}
 	}
-	if (!dirty) markClean(value);
-	return dirty;
+	if (dirty) return true;
+	if (seal) seal.cleanUnder = projection;
+	else markClean(value);
+	return false;
 }
 
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
 function mapToolResultDetails(
 	value: unknown,
 	transform: (text: string) => string,
-	cleanNodes?: ReadonlySet<object>,
+	isClean?: (node: object) => boolean,
 ): unknown {
 	if (typeof value === "string") return transform(value);
 	if (value === null || typeof value !== "object") return value;
-	if (cleanNodes?.has(value)) return value;
-	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, cleanNodes));
+	if (isClean?.(value)) return value;
+	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, isClean));
 	if (value instanceof Headers) {
 		let mapped: Headers | undefined;
 		for (const [name, header] of value) {
@@ -651,7 +665,7 @@ function mapToolResultDetails(
 		const mappedKey = transform(key);
 		const child = value[key];
 		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
-		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, cleanNodes);
+		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, isClean);
 		if (mappedKey === key && next === child) continue;
 		mapped ??= { ...value };
 		if (mappedKey !== key) delete mapped[key];
