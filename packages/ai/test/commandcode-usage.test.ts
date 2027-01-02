@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { isUsageLimitReached, scopedUsageLimits } from "../src/auth/usage-report";
 import {
 	type UsageFetchContext,
 	type UsageFetchParams,
@@ -49,6 +50,20 @@ const WINDOWED_ROUTES: Record<string, Route> = {
 			},
 		},
 	},
+	"/alpha/billing/subscriptions": {
+		body: {
+			success: true,
+			data: {
+				status: "active",
+				planId: "individual-goat",
+				currentPeriodStart: "2026-10-15T05:10:24.000Z",
+				currentPeriodEnd: "2026-11-15T05:10:24.000Z",
+			},
+		},
+	},
+	"/alpha/usage/summary": {
+		body: { totalCredits: 59.5, totalMonthlyCredits: 57.5, totalPurchasedCredits: 2, totalFreeCredits: 0 },
+	},
 };
 
 function fetchUsage(
@@ -75,13 +90,15 @@ function fetchFiveHour(fiveHour: { used: number; cap?: number; resetAt?: number 
 }
 
 describe("command code usage provider", () => {
-	it("maps a windowed plan to 5-hour, weekly, and balance limits", async () => {
+	it("maps a windowed plan to 5-hour, weekly, monthly, and balance limits", async () => {
 		const seen: SeenRequest[] = [];
 		const report = await fetchUsage(WINDOWED_ROUTES, { seen });
 
 		expect(seen.map(request => request.url)).toEqual([
 			"https://api.commandcode.ai/alpha/whoami",
 			"https://api.commandcode.ai/alpha/billing/credits?orgId=org_1",
+			"https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org_1",
+			"https://api.commandcode.ai/alpha/usage/summary?orgId=org_1&since=2026-10-15T05%3A10%3A24.000Z",
 		]);
 		for (const request of seen) {
 			expect(request.headers?.Authorization).toBe("Bearer user_test");
@@ -92,10 +109,11 @@ describe("command code usage provider", () => {
 		expect(report!.limits.map(limit => limit.id)).toEqual([
 			"commandcode:5h",
 			"commandcode:7d",
+			"commandcode:monthly",
 			"commandcode:balance",
 		]);
 
-		const [fiveHour, weekly, balance] = report!.limits;
+		const [fiveHour, weekly, monthly, balance] = report!.limits;
 		expect(fiveHour).toMatchObject({
 			label: "5-hour limit",
 			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "5h", shared: true },
@@ -110,6 +128,20 @@ describe("command code usage provider", () => {
 			amount: { used: 3, limit: 100, usedFraction: 0.03, unit: "credits" },
 			status: "exhausted",
 		});
+		// 57.5 monthly credits are spent and 12.5 remain: the GOAT plan grants 70.
+		expect(monthly).toMatchObject({
+			label: "Monthly credits",
+			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "monthly", shared: true },
+			window: {
+				id: "monthly",
+				label: "Monthly",
+				durationMs: Date.parse("2026-11-15T05:10:24.000Z") - Date.parse("2026-10-15T05:10:24.000Z"),
+				resetsAt: Date.parse("2026-11-15T05:10:24.000Z"),
+			},
+			amount: { used: 57.5, limit: 70, remaining: 12.5, unit: "credits" },
+			status: "ok",
+		});
+		expect(monthly!.amount.usedFraction).toBeCloseTo(57.5 / 70);
 		expect(balance).toMatchObject({
 			label: "Credit balance",
 			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "balance", shared: true },
@@ -121,8 +153,67 @@ describe("command code usage provider", () => {
 			email: "ada@example.com",
 			orgId: "org_1",
 			orgName: "acme",
-			planType: "individual-pro-v1",
+			planType: "individual-goat",
 		});
+	});
+
+	it.each<[string, Record<string, Route>]>([
+		["subscription lookup fails", { "/alpha/billing/subscriptions": { status: 500, body: "{}" } }],
+		[
+			"subscription route denies the key",
+			{ "/alpha/billing/subscriptions": { status: 401, body: { success: false } } },
+		],
+		["no billing period", { "/alpha/billing/subscriptions": { body: { data: { planId: "individual-goat" } } } }],
+		["summary lookup fails", { "/alpha/usage/summary": { status: 500, body: "{}" } }],
+		["summary route denies the key", { "/alpha/usage/summary": { status: 401, body: { success: false } } }],
+		["summary without the spent monthly credits", { "/alpha/usage/summary": { body: { totalCredits: 59.5 } } }],
+	])("omits only the monthly limit when the grant or its billing period is unknown: %s", async (_name, routes) => {
+		const report = await fetchUsage({ ...WINDOWED_ROUTES, ...routes });
+		expect(report!.limits.map(limit => limit.id)).toEqual([
+			"commandcode:5h",
+			"commandcode:7d",
+			"commandcode:balance",
+		]);
+	});
+
+	it("drops the monthly limit at its own deadline when the summary hangs", async () => {
+		const deadline = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		try {
+			const ctx = makeCtx(WINDOWED_ROUTES);
+			const fetch: FetchImpl = (url, init) => {
+				if (new URL(String(url)).pathname !== "/alpha/usage/summary") return ctx.fetch(url, init);
+				const hanging = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => hanging.reject(init.signal?.reason));
+				deadline.abort();
+				return hanging.promise;
+			};
+			const report = await commandCodeUsageProvider.fetchUsage(
+				{
+					provider: "commandcode",
+					credential: { type: "api_key", apiKey: "user_test" },
+					signal: new AbortController().signal,
+				},
+				{ fetch },
+			);
+			expect(report!.limits.map(limit => limit.id)).toEqual([
+				"commandcode:5h",
+				"commandcode:7d",
+				"commandcode:balance",
+			]);
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
+	it("reports the whole grant when nothing is spent yet", async () => {
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": { body: { credits: { monthlyCredits: 70 } } },
+			"/alpha/usage/summary": { body: { totalMonthlyCredits: 0 } },
+		});
+		const monthly = report!.limits.find(limit => limit.id === "commandcode:monthly");
+		expect(monthly).toMatchObject({ amount: { used: 0, limit: 70, remaining: 70, usedFraction: 0 }, status: "ok" });
 	});
 
 	it.each<[number, UsageStatus]>([
@@ -141,7 +232,11 @@ describe("command code usage provider", () => {
 
 	it("emits a report the usage wire schema accepts when a window has no cap or reset time", async () => {
 		const report = await fetchFiveHour({ used: 1 });
-		expect(report!.limits.map(limit => limit.id)).toEqual(["commandcode:5h", "commandcode:balance"]);
+		expect(report!.limits.map(limit => limit.id)).toEqual([
+			"commandcode:5h",
+			"commandcode:monthly",
+			"commandcode:balance",
+		]);
 		const validated = usageReportSchema(report);
 		expect(validated instanceof type.errors ? validated.summary : "valid").toBe("valid");
 	});
@@ -156,7 +251,10 @@ describe("command code usage provider", () => {
 			{ seen },
 		);
 
-		expect(seen[1]!.url).toBe("https://api.commandcode.ai/alpha/billing/credits");
+		expect(seen.map(request => request.url)).toEqual([
+			"https://api.commandcode.ai/alpha/whoami",
+			"https://api.commandcode.ai/alpha/billing/credits",
+		]);
 		expect(report!.limits).toHaveLength(1);
 		expect(report!.limits[0]).toMatchObject({
 			id: "commandcode:balance",
@@ -164,6 +262,21 @@ describe("command code usage provider", () => {
 		});
 		expect(report!.metadata).toMatchObject({ accountId: "user_2" });
 		expect(report!.limits[0]!.scope).not.toHaveProperty("orgId");
+	});
+
+	it("keeps a spent monthly grant from hard-blocking a credential with purchased credits", async () => {
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": {
+				body: {
+					credits: { monthlyCredits: 0, purchasedCredits: 25 },
+					windowLimits: { fiveHour: { used: 4, cap: 10 }, weekly: { used: 3, cap: 100 } },
+				},
+			},
+		});
+		const monthly = report!.limits.find(limit => limit.id === "commandcode:monthly");
+		expect(isUsageLimitReached(monthly ? [monthly] : [])).toBe(true);
+		expect(isUsageLimitReached(scopedUsageLimits(commandCodeRankingStrategy, report!, {}))).toBe(false);
 	});
 
 	it("throws on a revoked key so the cached report is purged", async () => {
@@ -183,12 +296,14 @@ describe("command code usage provider", () => {
 		expect(await fetchUsage({ ...WINDOWED_ROUTES, ...routes })).toBeNull();
 	});
 
-	it("sends both probes to the configured origin instead of the canonical host", async () => {
+	it("sends every probe to the configured origin instead of the canonical host", async () => {
 		const seen: SeenRequest[] = [];
 		await fetchUsage(WINDOWED_ROUTES, { baseUrl: "https://proxy.example/provider/v1", seen });
 		expect(seen.map(request => request.url)).toEqual([
 			"https://proxy.example/alpha/whoami",
 			"https://proxy.example/alpha/billing/credits?orgId=org_1",
+			"https://proxy.example/alpha/billing/subscriptions?orgId=org_1",
+			"https://proxy.example/alpha/usage/summary?orgId=org_1&since=2026-10-15T05%3A10%3A24.000Z",
 		]);
 	});
 
