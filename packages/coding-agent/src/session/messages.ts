@@ -64,6 +64,7 @@ export {
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	BTW_INJECT_MESSAGE_TYPE,
+	type BtwInjectDetails,
 } from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
