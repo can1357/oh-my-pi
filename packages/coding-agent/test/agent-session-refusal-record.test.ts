@@ -11,7 +11,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { assistantMessage, sonnet, useSessionHarness, ZERO_USAGE } from "./helpers/agent-session-9";
 
 const REFUSED_THINKING = "Planning entr.rs around the watcher core";
-const DONE: MockResponse = { content: ["Done"] };
+const DONE: MockResponse = { content: ["Done"], usage: { input: 20 } };
 const h = useSessionHarness();
 
 function refusal(thinking?: string): MockResponse {
@@ -25,6 +25,7 @@ function refusal(thinking?: string): MockResponse {
 			fallback_credit_token: "credit-token",
 		},
 		errorMessage: "Refusal (reasoning_extraction): Blocked.",
+		usage: { input: 100 },
 	};
 }
 
@@ -41,11 +42,16 @@ async function run(responses: readonly MockResponse[]) {
 	});
 	await session.prompt("Implement entr");
 	await session.waitForIdle();
-	return { contexts, records: refusalRecords(session), last: agent.state.messages.at(-1) };
+	return {
+		contexts,
+		records: refusalRecords(session),
+		last: agent.state.messages.at(-1),
+		billedInput: session.getSessionStats().tokens.input,
+	};
 }
 
 it("resamples a mid-stream reasoning_extraction refusal on the same model without replaying it, and records it", async () => {
-	const { contexts, records, last } = await run([refusal(REFUSED_THINKING), DONE]);
+	const { contexts, records, last, billedInput } = await run([refusal(REFUSED_THINKING), DONE]);
 
 	expect(contexts).toHaveLength(2);
 	expect(JSON.stringify(contexts[1]?.messages)).not.toContain(REFUSED_THINKING);
@@ -58,6 +64,7 @@ it("resamples a mid-stream reasoning_extraction refusal on the same model withou
 		content: [{ type: "thinking", thinking: REFUSED_THINKING }],
 	});
 	expect(JSON.stringify(records[0]?.data)).not.toContain("credit-token");
+	expect(billedInput).toBe(120);
 });
 
 it.each([
@@ -66,17 +73,20 @@ it.each([
 		responses: [refusal(REFUSED_THINKING), refusal(REFUSED_THINKING)],
 		requests: 2,
 		recorded: 2,
+		billed: 200,
 	},
 	{
 		label: "does not resample a refusal of the request itself",
 		responses: [refusal(), DONE],
 		requests: 1,
 		recorded: 1,
+		billed: 100,
 	},
-])("$label", async ({ responses, requests, recorded }) => {
-	const { contexts, records } = await run(responses);
+])("$label", async ({ responses, requests, recorded, billed }) => {
+	const { contexts, records, billedInput } = await run(responses);
 	expect(contexts).toHaveLength(requests);
 	expect(records).toHaveLength(recorded);
+	expect(billedInput).toBe(billed);
 });
 
 const REFUSAL_REQUEST_ID = "req_test_refusal";
