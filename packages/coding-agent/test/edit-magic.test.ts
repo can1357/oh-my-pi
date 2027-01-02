@@ -12,6 +12,7 @@ import type {
 	ToolCall,
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, magicEditSchema } from "@oh-my-pi/pi-coding-agent/edit";
@@ -21,6 +22,7 @@ import { fileViews } from "@oh-my-pi/pi-coding-agent/edit/magic-view";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -458,9 +460,9 @@ describe("edit tool in magic mode", () => {
 		cwd: string,
 		respond: (messages: Message[], model: Model<Api>, options?: SimpleStreamOptions) => AssistantMessage,
 		options: {
-			settings?: Record<string, string>;
+			settings?: Record<string, unknown>;
 			roles?: Record<string, string>;
-			models?: Model<Api>[];
+			models?: readonly Model<Api>[];
 			sessionManager?: SessionManager;
 		} = {},
 	) {
@@ -662,6 +664,136 @@ describe("edit tool in magic mode", () => {
 		expect(journaled.map(entry => entry.usage.cost.total)).toEqual([0.25, 0.15]);
 		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
 		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.4, 10);
+	});
+
+	it.each([
+		{
+			label: "runs text calls when tools.textToolCallModels allows the apply model over global false",
+			settings: {
+				"tools.textToolCalls": false,
+				"tools.textToolCallModels": { "llama.cpp/apply-model": true },
+			},
+			roles: { smol: "llama.cpp/apply-model" },
+			models: [APPLY_MODEL],
+			allowed: true,
+		},
+		{
+			label: "refuses text calls when tools.textToolCallModels disables the apply model over global true",
+			settings: {
+				"tools.textToolCalls": true,
+				"tools.textToolCallModels": { "llama.cpp/apply-model": false },
+			},
+			roles: { smol: "llama.cpp/apply-model" },
+			models: [APPLY_MODEL],
+			allowed: false,
+		},
+		{
+			label: "refuses text calls on a host known for native tool calls even when global and per-model are true",
+			settings: {
+				"tools.textToolCalls": true,
+				"tools.textToolCallModels": { "deepseek/deepseek-v4-pro": true },
+			},
+			roles: { smol: "deepseek/deepseek-v4-pro" },
+			models: [
+				buildModel({
+					id: "deepseek-v4-pro",
+					name: "DeepSeek V4 Pro",
+					api: "openai-completions",
+					provider: "deepseek",
+					baseUrl: "https://api.deepseek.com/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 32_768,
+					maxTokens: 4096,
+				}),
+			],
+			allowed: false,
+		},
+	])("$label", async ({ settings, roles, models, allowed }) => {
+		const cwd = await dirWith({ "sample.ts": SOURCE });
+		const written = fenced("tool_code", '[replace(old_string="return sum;", new_string="return 0;")]');
+		const { tool, calls } = magicTool(
+			cwd,
+			messages => {
+				if (messages.length === 1) return textMsg(written);
+				return messages.some(message => message.role === "toolResult")
+					? DONE
+					: toolMsg([replace("return sum;", "return sum + 1;")]);
+			},
+			{ settings, roles, models },
+		);
+		await tool.execute("call", { input: "# sample.ts\n- Update the return value." });
+		expect(calls.map(call => call.options?.textToolCalls)).toEqual(calls.map(() => allowed));
+		if (allowed) {
+			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(SOURCE.replace("return sum;", "return 0;"));
+		} else {
+			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(
+				SOURCE.replace("return sum;", "return sum + 1;"),
+			);
+		}
+	});
+
+	it("saves a replace the provider healed from DSML text when text calls are allowed for the apply model", async () => {
+		const cwd = await dirWith({ "sample.ts": SOURCE });
+		const model = buildModel({
+			id: "deepseek-v4-flash",
+			name: "DeepSeek V4 Flash",
+			api: "openai-completions",
+			provider: "llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_768,
+			maxTokens: 4096,
+		});
+		const settings = Settings.isolated({
+			"edit.mode": "magic",
+			"tools.textToolCalls": false,
+			"tools.textToolCallModels": { "llama.cpp/deepseek-v4-flash": true },
+		});
+		settings.setModelRole("smol", "llama.cpp/deepseek-v4-flash");
+		const session = makeSession(cwd, settings, {
+			modelRegistry: {
+				getAvailable: () => [model],
+				getApiKey: async () => "test-key",
+				resolver: () => async () => "test-key",
+			} as unknown as ModelRegistry,
+		});
+		const chunk = (delta: object, finish_reason: string | null = null) => ({
+			id: "chatcmpl-test",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "deepseek-v4-flash",
+			choices: [{ index: 0, delta, finish_reason }],
+		});
+		const sse = (events: unknown[]) =>
+			new Response(
+				events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`).join(""),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		const healed =
+			'<|DSML|tool_calls>\n<|DSML|invoke name="replace">\n' +
+			'<|DSML|parameter name="old_string" string="true">return sum;</|DSML|parameter>\n' +
+			'<|DSML|parameter name="new_string" string="true">return 0;</|DSML|parameter>\n' +
+			"</|DSML|invoke>\n</|DSML|tool_calls>";
+		const bodies: Array<{ messages: Array<{ role: string }> }> = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string }> };
+				bodies.push(body);
+				const answered = body.messages.some(message => message.role === "tool");
+				return answered
+					? sse([chunk({ content: "DONE" }), chunk({}, "stop"), "[DONE]"])
+					: sse([chunk({ content: healed }), chunk({}, "stop"), "[DONE]"]);
+			}),
+		);
+		const tool = new EditTool(session);
+		const result = await tool.execute("call", { input: "# sample.ts\n- Update the return value." });
+		expect(result.isError).toBeFalsy();
+		expect(bodies).toHaveLength(2);
+		expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(SOURCE.replace("return sum;", "return 0;"));
 	});
 });
 
