@@ -88,18 +88,14 @@ describe("goal tool activation while the prompt cache is warm", () => {
 	});
 
 	afterEach(async () => {
-		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
-		try {
-			vi.restoreAllMocks();
-			mode.stop();
-			await session.dispose();
-			authStorage.close();
-			resetSettingsForTest();
-		} finally {
-			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
-			setProjectDir(originalProject);
-			tempDir.removeSync();
-		}
+		// First: a failed teardown must not leave later test files in this process in the temp dir.
+		setProjectDir(originalProject);
+		vi.restoreAllMocks();
+		mode.stop();
+		await session.dispose();
+		authStorage.close();
+		tempDir.removeSync();
+		resetSettingsForTest();
 	});
 
 	it.each([

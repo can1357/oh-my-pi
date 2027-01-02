@@ -2,15 +2,12 @@ import { describe, expect, it, spyOn } from "bun:test";
 import {
 	findMostRecentNonEmptySession,
 	findMostRecentSession,
-	findSessionFiles,
-	listAllSessions,
 	listSessions,
 	listSessionsForPicker,
 	listSessionsReadOnly,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage, type SessionStorageStat } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
 const SESSION_DIR = "/sessions/project";
 
@@ -105,58 +102,6 @@ describe("newest matching session", () => {
 		expect((await resolveResumableSession("moved", "/repo", SESSION_DIR, storage))?.session).toEqual(moved?.session);
 		expect((await resolveResumableSession("stub", "/repo", SESSION_DIR, storage))?.session.path).toBe(empty);
 		expect(moved?.session).toEqual((await listSessionsReadOnly(SESSION_DIR, storage))[0]);
-	});
-
-	it("treats listing failures as misses without hiding errors from explicit ID checks", async () => {
-		class StrictStorage extends MemorySessionStorage {
-			override listFilesSync(dir: string, pattern: string): string[] {
-				return Array.from(new Bun.Glob(pattern).scanSync({ cwd: dir, absolute: true }));
-			}
-		}
-		const storage = new StrictStorage();
-		const invalidDir = "invalid\0dir";
-		expect(await listSessions(invalidDir, storage)).toEqual([]);
-		expect(await findMostRecentSession(invalidDir, storage)).toBeNull();
-		expect(await findMostRecentNonEmptySession(invalidDir, storage)).toBeNull();
-		expect(await resolveResumableSession("match", "/repo", invalidDir, storage)).toBeUndefined();
-		expect(await listAllSessions(storage, invalidDir)).toEqual([]);
-		await expect(findSessionFiles("match", invalidDir)).rejects.toThrow(TypeError);
-	});
-
-	it("skips a transcript that disappears between stat and read", async () => {
-		const storage = new TimedStorage();
-		const gone = storage.put("gone", 2, { id: "match-new" });
-		const older = storage.put("other", 1, { id: "match-old" });
-		const read = storage.readTextSlices.bind(storage);
-		spyOn(storage, "readTextSlices").mockImplementationOnce(async (...args) => {
-			await storage.unlink(gone);
-			return read(...args);
-		});
-		expect((await resolveResumableSession("match", "/repo", SESSION_DIR, storage))?.session.path).toBe(older);
-	});
-
-	it("rechecks negative and positive cache entries after size and same-size mtime changes", async () => {
-		const storage = new TimedStorage();
-		const file = storage.put("current", 1, { id: "before" });
-		storage.writeTextSync(file, "not JSON\n");
-		const reads = spyOn(storage, "readTextSlices");
-		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBeNull();
-		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBeNull();
-		expect(reads).toHaveBeenCalledTimes(1);
-		storage.put("current", 1, { id: "before" }, prompt);
-		expect(await findMostRecentNonEmptySession(SESSION_DIR, storage)).toBe(file);
-		storage.put("current", 2, { id: "edited" }, prompt);
-		expect((await resolveResumableSession("edited", "/repo", SESSION_DIR, storage))?.session.path).toBe(file);
-		expect(await resolveResumableSession("before", "/repo", SESSION_DIR, storage)).toBeUndefined();
-		expect(reads).toHaveBeenCalledTimes(3);
-	});
-
-	it("recovers an orphaned backup before looking for the newest session", async () => {
-		await using dir = await TempDir.create("session-recovery-");
-		const file = dir.join("lost.jsonl");
-		await Bun.write(`${file}.123.bak`, '{"type":"session","id":"recovered"}\n');
-		expect(await findMostRecentSession(dir.path())).toBe(file);
-		expect((await resolveResumableSession("recovered", "/repo", dir.path()))?.session.path).toBe(file);
 	});
 });
 

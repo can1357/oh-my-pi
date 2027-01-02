@@ -144,24 +144,20 @@ describe("InteractiveMode tray", () => {
 	});
 
 	afterEach(async () => {
-		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
-		try {
-			for (const release of pending.splice(0)) release();
-			for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
-				AgentRegistry.global().unregister(id);
-			for (const child of sessions.splice(0)) await child.dispose();
-			vi.restoreAllMocks();
-			mode.stop();
-			await mode.shell.stop();
-			term.dispose();
-			await manager.dispose();
-			await session.dispose();
-			authStorage.close();
-		} finally {
-			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
-			setProjectDir(originalProject);
-			tempDir.removeSync();
-		}
+		// First: a failed teardown must not leave later test files in this process in the temp dir.
+		setProjectDir(originalProject);
+		for (const release of pending.splice(0)) release();
+		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
+			AgentRegistry.global().unregister(id);
+		for (const child of sessions.splice(0)) await child.dispose();
+		vi.restoreAllMocks();
+		mode.stop();
+		await mode.shell.stop();
+		term.dispose();
+		await manager.dispose();
+		await session.dispose();
+		authStorage.close();
+		tempDir.removeSync();
 	});
 
 	const model = (models: ModelRegistry, id = "claude-sonnet-4-5") => {

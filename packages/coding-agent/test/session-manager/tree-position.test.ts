@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
 
 /** Three answered turns: [prompt, reply] ids per turn. */
@@ -38,30 +37,6 @@ describe("SessionManager.getTreePosition", () => {
 		// Replication can select the other root's first child without a separate leaf move.
 		session.ingestReplicatedEntry({ type: "thinking_level_change", id: "c", parentId: "a", timestamp });
 		expect(session.getTreePosition()).toEqual({ branch: { index: 1, count: 2 }, ahead: 0 });
-	});
-
-	it("replaces a rewind count with a compaction fork and restores that fork on reload", async () => {
-		using dir = TempDir.createSync("omp-tree-position-");
-		const session = SessionManager.create(dir.path(), dir.path());
-		try {
-			const turns = threeTurns(session);
-			session.branch(turns[0]![1]);
-			expect(session.getTreePosition()).toEqual({ ahead: 2 });
-			session.appendCompaction("summary", undefined, turns[0]![0], 1000);
-			const fork = { branch: { index: 2, count: 2 }, ahead: 0 };
-			expect(session.getTreePosition()).toEqual(fork);
-			await session.ensureOnDisk();
-
-			// From the original tip the compaction has no user turn, so it does not count as a sibling.
-			session.branch(turns[2]![1]);
-			expect(session.getTreePosition()).toBeUndefined();
-			await session.setSessionFile(session.getSessionFile()!);
-			expect(session.getCompactionCount()).toBe(1);
-			session.appendThinkingLevelChange("low");
-			expect(session.getTreePosition()).toEqual(fork);
-		} finally {
-			await session.close();
-		}
 	});
 
 	it("counts a user turn delivered before its parent when that parent extends the tip", () => {

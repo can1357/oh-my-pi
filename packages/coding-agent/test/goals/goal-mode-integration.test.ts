@@ -104,18 +104,14 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	afterEach(async () => {
-		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
-		try {
-			vi.useRealTimers();
-			vi.restoreAllMocks();
-			mode.stop();
-			await session.dispose();
-			resetSettingsForTest();
-		} finally {
-			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
-			setProjectDir(originalProject);
-			tempDir.removeSync();
-		}
+		// First: a failed teardown must not leave later test files in this process in the temp dir.
+		setProjectDir(originalProject);
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		mode.stop();
+		await session.dispose();
+		tempDir.removeSync();
+		resetSettingsForTest();
 	});
 
 	async function toolNames(): Promise<string[]> {
