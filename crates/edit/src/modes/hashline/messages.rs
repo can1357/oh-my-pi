@@ -632,36 +632,41 @@ pub struct BoundaryFix {
 	pub end:           u32,
 	/// A selected range row the fix keeps instead of replacing.
 	pub keep:          Option<u32>,
+	/// Whether the kept row stays before the body rather than after it.
+	pub keep_before:   bool,
 	/// Leading body rows the fix drops: they repeat the lines just above.
 	pub drop_leading:  u32,
 	/// Trailing body rows the fix drops: they repeat the lines just below.
 	pub drop_trailing: u32,
 }
 
-/// Rejection for a patch that breaks a file a boundary change would keep
-/// parsing.
-///
-/// The boundary change keeps a selected row or drops body rows that repeat a
-/// neighbour. Nothing is applied: the body is never rewritten.
-pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> String {
-	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
-	let clauses = fixes
+fn boundary_fix_clauses(fixes: &[BoundaryFix]) -> String {
+	fixes
 		.iter()
 		.map(|fix| {
 			let (start, end) = (fix.start, fix.end);
 			let mut parts = Vec::new();
 			if let Some(line) = fix.keep {
 				let form = if start == end {
-					Some(format!("PUT <{start}:"))
-				} else if line == start {
+					Some(if fix.keep_before {
+						format!("PUT >{start}:")
+					} else {
+						format!("PUT <{start}:")
+					})
+				} else if line == start && fix.keep_before {
 					Some(format!("PUT {}{HL_RANGE_SEP}{end}:", start + 1))
-				} else if line == end {
+				} else if line == end && !fix.keep_before {
 					Some(format!("PUT {start}{HL_RANGE_SEP}{}:", end - 1))
 				} else {
 					None
 				};
 				parts.push(form.map_or_else(
-					|| format!("line {line} stays after the body"),
+					|| {
+						format!(
+							"line {line} stays {} the body",
+							if fix.keep_before { "before" } else { "after" }
+						)
+					},
 					|form| format!("line {line} stays (use `{form}`)"),
 				));
 			}
@@ -682,11 +687,50 @@ pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> S
 			format!("for `PUT {start}{HL_RANGE_SEP}{end}:` {}", parts.join(" and "))
 		})
 		.collect::<Vec<_>>()
-		.join("; ");
+		.join("; ")
+}
+
+/// Rejection for a patch that breaks a file a boundary change would keep
+/// parsing.
+///
+/// The boundary change keeps a selected row or drops body rows that repeat a
+/// neighbour. Nothing is applied: the body is never rewritten.
+pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	let clauses = boundary_fix_clauses(fixes);
 	format!(
 		"Edit rejected: the file parses now but would not after this edit as written{at}. It parses \
 		 if, {clauses}. Nothing was applied. If that is what you meant, re-issue it that way; \
 		 otherwise correct the body so the result parses."
+	)
+}
+
+/// Rejection when multiple distinct boundary repairs restore parsing to
+/// different texts.
+pub fn competing_boundary_fixes_message(
+	first: &[BoundaryFix],
+	second: &[BoundaryFix],
+	error_line: Option<u32>,
+) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	let first = boundary_fix_clauses(first);
+	let second = boundary_fix_clauses(second);
+	format!(
+		"Edit rejected: the file parses now but would not after this edit as written{at}. Multiple \
+		 different boundary fixes restore parsing (either {first}; or {second}). Nothing was \
+		 applied. Re-issue the intended fix, or adjust the ranges and body so the result parses."
+	)
+}
+
+/// Rejection when a patch breaks a file that parsed and the boundary-placement
+/// search hit its combination limit before checking every combination.
+pub fn boundary_search_exhausted_message(limit: usize, error_line: Option<u32>) -> String {
+	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	format!(
+		"Edit rejected: the file parses now but would not after this edit as written{at}. Checking \
+		 all boundary-placement combinations exceeded the search limit ({limit}), so whether a \
+		 boundary placement restores the parse could not be determined. Nothing was applied. \
+		 Re-issue the edits in smaller batches or adjust the boundary ranges."
 	)
 }
 
