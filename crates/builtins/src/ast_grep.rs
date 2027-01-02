@@ -29,7 +29,7 @@ use omp_ast::{
 	},
 };
 use omp_xfs::glob::Selector;
-use omp_diff::{HunkLine, diff_line_tokens, line_tokens_str, structured_patch_hunk_rows};
+use stencil_diff::{HunkLine, diff_line_tokens, line_tokens, structured_patch_hunk_rows};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -564,8 +564,8 @@ fn print_diff(out: &mut Vec<u8>, path: &str, old: &str, new: &str, context: usiz
 
 /// The hunks of [`print_diff`], without the path line.
 fn print_diff_hunks(out: &mut Vec<u8>, old: &str, new: &str, context: usize) {
-	let old_tokens = line_tokens_str(old);
-	let new_tokens = line_tokens_str(new);
+	let old_tokens = line_tokens(old);
+	let new_tokens = line_tokens(new);
 	let runs = diff_line_tokens(&old_tokens, &new_tokens);
 	let column = |index: Option<usize>, width: usize| match index {
 		Some(index) => format!("{:<width$}", index + 1),

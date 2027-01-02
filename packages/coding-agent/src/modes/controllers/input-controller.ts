@@ -2,6 +2,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { CredentialVaultLockedError } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -41,7 +42,11 @@ import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/ski
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	type AgentViewSessionManager,
+	localObfuscator,
+} from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -82,7 +87,7 @@ import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/
 import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
-import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { previewLine, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
 import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
@@ -325,6 +330,12 @@ function safeAbort(label: string, fn: () => void): void {
 const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
+/** A message held as a possible aside: `held` settles when it may go out, `pressed` on a second Enter. */
+interface AsideHold {
+	readonly held: Promise<unknown>;
+	readonly pressed: Promise<void>;
+}
+
 // How long Enter holds a message bound for an aside: a second Enter within it steers the agent instead.
 const DIRECT_DOUBLE_ENTER_MS = 400;
 
@@ -518,7 +529,8 @@ export class InputController {
 				if (this.ctx.session.sessionId !== sessionId) return;
 				if (collapsesPaste(text)) {
 					const lineCount = text.split("\n").length;
-					await this.#resolveLargePaste(rich, lineCount);
+					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount);
+					else this.ctx.composer.insertTextAttachment(rich);
 				} else {
 					this.ctx.composer.insertRichText(rich);
 				}
@@ -531,13 +543,13 @@ export class InputController {
 			this.handleLargePaste(text, lineCount);
 			return true;
 		}
-		if (!this.#savesLargePasteToFile(text, lineCount) && !this.#largePasteOpensMenu(lineCount)) return false;
+		if (!this.#largePasteOpensMenu(lineCount)) return false;
 		const pending = { text, lineCount };
 		this.#pendingLargePaste = pending;
 		queueMicrotask(() => {
 			if (this.#pendingLargePaste !== pending) return;
 			this.#pendingLargePaste = undefined;
-			void this.#resolveLargePaste(text, lineCount);
+			void this.presentLargePasteMenu(text, lineCount);
 		});
 		return true;
 	}
@@ -546,8 +558,9 @@ export class InputController {
 		this.#secretPastes++;
 		try {
 			return await operation();
-		} catch {
-			this.ctx.showWarning("The paste could not be protected and was not inserted");
+		} catch (error) {
+			const reason = error instanceof CredentialVaultLockedError ? `: ${error.message}` : "";
+			this.ctx.showWarning(`The paste could not be protected and was not inserted${reason}`);
 			return undefined;
 		} finally {
 			if (--this.#secretPastes === 0) this.#replayHeldInput();
@@ -792,10 +805,6 @@ export class InputController {
 			return true;
 		}
 		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
 			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
 				this.ctx.handleBtwFollowUpKey();
 				return true;
@@ -1359,6 +1368,10 @@ export class InputController {
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
+			if (this.ctx.session.hasPendingYieldAsk && this.ctx.cancelAsk()) {
+				this.ctx.lastEscapeTime = 0;
+				return;
+			}
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.working !== "turn") return;
 				// A turn the model has not answered yet — not even its first reasoning token — is
@@ -1845,19 +1858,10 @@ export class InputController {
 			// `steeringTarget: aside`: only a plain message can be an aside. Commands and audio (a side turn
 			// cannot hear it) are not, nor is one sent while an approval or a question waits: it answers that.
 			// Registered before any await, so a second Enter counts however long input hooks take.
-			const canBeAside = () =>
-				cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-				!this.ctx.approvalOwnsComposer &&
-				!this.ctx.isAskWaiting &&
-				!inputAudios?.length &&
-				!text.startsWith("/") &&
-				!isCommandDraft(text, richText);
-			let doubleEnter: { readonly held: Promise<unknown>; readonly pressed: Promise<void> } | undefined;
+			const canBeAside = () => !inputAudios?.length && this.#canBeAside(text, richText);
+			let doubleEnter: AsideHold | undefined;
 			if (canBeAside() && parseQueueShorthand(text) === undefined) {
-				const { promise, resolve } = Promise.withResolvers<void>();
-				this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
-				doubleEnter = { held: this.#asideHold, pressed: promise };
-				this.#asideEnter = { at: Date.now(), direct: resolve };
+				doubleEnter = this.#holdForAside();
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2090,41 +2094,17 @@ export class InputController {
 				// answers without interrupting and steers the agent only with what it must act on. It is held
 				// briefly first: a second Enter steers it, as does a message no side turn took.
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
-					const sessionId = this.ctx.sessionManager.getSessionId();
-					const spanMessage: BtwSpanMessage = {
+					const taken = await this.#offerAside(this.ctx.session, this.ctx.sessionManager, doubleEnter, {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
 						images,
 						draft: { text, richText, imageLinks: inputImageLinks },
-					};
-					// Optimistically show the aside card immediately (no dead air) while allowing a quick
-					// second Enter to cancel it without firing a side turn and steer straight to main.
-					const stage = this.ctx.stageBtwAside?.(spanMessage);
-					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
-						doubleEnter.pressed.then(() => "direct"),
-						doubleEnter.held.then(() => "aside"),
-					];
-					if (stage) racers.push(stage.runEnded);
-					const outcome = await Promise.race(racers);
-					// The hold is long enough for the session to change, the run to end or compaction to start.
-					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
-						stage?.cancel();
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-						return;
-					}
-					if (outcome === "stopped") {
-						stage?.cancel();
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-						return;
-					}
+					});
+					if (taken) return;
+					// The hold is long enough for compaction to start.
 					if (this.ctx.session.isCompacting) {
-						stage?.cancel();
 						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
 						return;
 					}
-					if (outcome === "aside" && this.ctx.session.isStreaming) {
-						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
-					}
-					stage?.cancel();
 				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
@@ -2362,6 +2342,62 @@ export class InputController {
 		}
 	}
 
+	/** Whether a message to a working agent may be answered as an aside: only a plain one, with no prompt waiting on it. */
+	#canBeAside(text: string, richText?: readonly RichTextPart[]): boolean {
+		return (
+			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+			!this.ctx.approvalOwnsComposer &&
+			!this.ctx.isAskWaiting &&
+			!text.startsWith("/") &&
+			!isCommandDraft(text, richText)
+		);
+	}
+
+	/** Arms the double-Enter window for a message that may become an aside. */
+	#holdForAside(): AsideHold {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
+		this.#asideEnter = { at: Date.now(), direct: resolve };
+		return { held: this.#asideHold, pressed: promise };
+	}
+
+	/**
+	 * Offers a message sent while `session` works to its run's side conversation once the double-Enter window
+	 * passed. True when the message is dealt with (taken, or left unsent); false: steer the agent with it.
+	 */
+	async #offerAside(
+		session: AgentViewSession,
+		manager: AgentViewSessionManager,
+		hold: AsideHold,
+		message: BtwSpanMessage,
+	): Promise<boolean> {
+		// The view changed since Enter: an aside would go to the agent now on screen, so steer the one it was sent to.
+		if (this.ctx.viewSession !== session) return false;
+		const sessionId = manager.getSessionId();
+		// Optimistically show the aside card immediately (no dead air) while allowing a quick
+		// second Enter to cancel it without firing a side turn and steer straight to the agent.
+		const stage = this.ctx.stageBtwAside?.(message);
+		const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+			hold.pressed.then(() => "direct"),
+			hold.held.then(() => "aside"),
+		];
+		if (stage) racers.push(stage.runEnded);
+		const outcome = await Promise.race(racers);
+		// The hold is long enough for the session to change or the run to end.
+		if (manager.getSessionId() !== sessionId) {
+			stage?.cancel();
+			this.ctx.showStatus("The session changed: your message not sent", feedback.hint);
+			return true;
+		}
+		// Its card says it was not sent; the composer is the user's alone.
+		if (outcome === "stopped") return true;
+		if (outcome === "aside" && session.isStreaming && !session.isCompacting) {
+			if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(message)) return true;
+		}
+		stage?.cancel();
+		return false;
+	}
+
 	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
 	async #submitToAgent(
 		id: string,
@@ -2373,6 +2409,15 @@ export class InputController {
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const draftText = this.ctx.composer.text();
+		// Registered before any await, so a second Enter counts.
+		const hold =
+			(text || richText?.length) &&
+			streamingBehavior === "steer" &&
+			target.isStreaming &&
+			!isContinueShortcut(this.ctx.settings, text, false) &&
+			this.#canBeAside(text, richText)
+				? this.#holdForAside()
+				: undefined;
 		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
 				const aborting = target.abort({
@@ -2401,33 +2446,62 @@ export class InputController {
 				}
 			}
 		}
-		// Builtins keep precedence over side file commands, matching the main
-		// dispatch; non-viewer builtins fall through to the "return first" gate.
-		if (
-			text &&
-			!this.#matchesBuiltinSlashCommand(text) &&
-			(await this.#runSideFileCommand(text, {
-				detach: () => this.#detachSideSubmission(draftText, images),
-				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
-			}))
-		) {
-			return;
+		// Detach before waiting: a repeated follow-up key must not send this draft again,
+		// and whatever is typed meanwhile is the next draft.
+		this.#detachSideSubmission(draftText, images);
+		const matchesBuiltin = Boolean(text) && this.#matchesBuiltinSlashCommand(text);
+		// Startup-deferred extensions may register the command a `/` draft names. Plain
+		// messages wait too, so they cannot overtake one.
+		if (!matchesBuiltin && this.ctx.session.hasPendingDeferredExtensions) {
+			await this.ctx.session.loadDeferredExtensions();
 		}
-		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		const fileInvocation = text ? parseFileSlashInvocation(text) : undefined;
+		const isKnownSlashDraft =
+			fileInvocation !== undefined &&
+			(matchesBuiltin ||
+				isKnownSkillCommand(this.ctx, text, richText) ||
+				this.#isKnownNonBuiltinSlashCommandToken(fileInvocation.name));
+		if (text && (isKnownSlashDraft || isCommandDraft(text, richText))) {
+			if (this.ctx.viewSession !== target) {
+				this.ctx.composer.addToHistory(text, richText);
+				this.#warnUnsent(id);
+				return;
+			}
+			const restore = () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			// Builtins keep precedence over side file commands, matching the main dispatch.
+			if (!matchesBuiltin && (await this.#runSideFileCommand(text, { restore }))) return;
 			this.#showMainSessionRequired();
-			// Enter took the draft; give it back so the user can return to main and send it there.
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			// Give the draft back so the user can return to main and send it there.
+			restore();
 			return;
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
-		this.#clearDraft(text, richText);
+		// The composer may hold a newer draft by now: only record this one.
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
+		if (hold) {
+			const taken = await this.#offerAside(target, target.sessionManager, hold, {
+				question: richTextToLlmText(richText ?? text, { obfuscator: localObfuscator(target) }),
+				images,
+				draft: { text, richText, imageLinks },
+			});
+			if (taken) return;
+		}
 		try {
 			if (resume) {
 				await target.resume();
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
+					// Drafts reaching this prompt were already classified as chat above; never
+					// let the session re-run them as local slash commands or expand them as such.
+					() =>
+						target.prompt(text, {
+							streamingBehavior,
+							images,
+							richText,
+							throwOnDrop: true,
+							expandPromptTemplates: false,
+						}),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -3491,6 +3565,7 @@ export class InputController {
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
 	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+		const sessionId = this.ctx.sessionManager.getSessionId();
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
 		hold?.release();
@@ -3501,7 +3576,7 @@ export class InputController {
 			if (!meta.videoCodec && meta.audioCodec) {
 				// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
 				load.fail();
-				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
+				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath), sessionId);
 				return;
 			}
 			load.progress(0.2);
@@ -3532,25 +3607,46 @@ export class InputController {
 		}
 	}
 
-	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
+	async #attachPastedAudio(
+		pastedPath: string,
+		hold?: PasteHold,
+		mimeOverride?: string,
+		sessionId = this.ctx.sessionManager.getSessionId(),
+	): Promise<void> {
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const load = this.ctx.composer.beginAudioAttachment();
 		hold?.release();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
 		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
 			load.progress(0.2);
-			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
-			load.progress(0.5);
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? absolutePath,
 				mimeType: mimeOverride,
+				waveform: true,
 			});
+			// Skip persistence and landing if /new or a session switch happened while preparing.
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			load.progress(0.5);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 			load.progress(0.95);
-			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+			load.land(audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
 			if (error instanceof AudioError) {
+				if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+					load.fail();
+					return;
+				}
 				this.ctx.composer.insertText(pastedPath);
 				load.fail();
 				this.ctx.showStatus(error.message);
@@ -3621,10 +3717,10 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				// Markers add no lines, so the text alone tells whether the menu is in reach.
 				const unmarked = parts.filter(part => typeof part === "string").join("");
 				const lineCount = unmarked.split("\n").length;
-				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+				if (this.#largePasteOpensMenu(lineCount)) {
 					// Numbered as the composer will number their chips, after the images the draft keeps.
 					let n = this.ctx.composer.keptImageCount();
 					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
@@ -3668,7 +3764,7 @@ export class InputController {
 			const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
 			const content = spans.length > 0 ? await this.#namePastedSecrets(text, spans) : text;
 			if (this.ctx.session.sessionId !== sessionId) return;
-			await this.#resolveLargePaste(content, lineCount);
+			await this.presentLargePasteMenu(content, lineCount);
 			// The composer that took the text, not whatever holds focus once the menu closes.
 			await this.#trackImagePaste(chips => {
 				const sink = this.#editorImageSink(chips);
@@ -3919,26 +4015,8 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
-			// `public.file-url` representation and a generated 1024x1024
-			// file-icon bitmap on the pasteboard. `arboard::get_image()`
-			// succeeds with the icon, so probing the image representation first
-			// would attach the generic Finder icon instead of the copied
-			// screenshot — a vision model then sees a white `PNG` document
-			// icon. Probe the file URLs before the bitmap and let any that
-			// resolve to a supported image file win over the icon: the
-			// authoritative file bytes are what the user copied.
-			//
-			// #3506: this branch also recovers file-url-only pasteboards
-			// (Finder selections, certain screenshot tools) where
-			// `arboard::get_image()` returns `ContentNotAvailable` and
-			// `pbpaste` is empty. Every image-shaped path routes through
-			// {@link #pasteImagePath}, matching the bracketed-paste
-			// paste interceptor (`#onComposerPaste`); multi-image Finder
-			// selections must not silently drop after the first attach.
-			// `readMacFileUrls` returns an empty list off Darwin, so on every
-			// other platform this is a no-op and the bitmap read below still
-			// runs first.
+			// Finder selections can carry only file URLs or include an icon bitmap.
+			// Attach the actual files in selection order, never their icons (#8769, #3506).
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
 				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
@@ -4036,14 +4114,12 @@ export class InputController {
 	}
 
 	/**
-	 * A paste big enough to collapse, read from the clipboard into the composer: pastes over
-	 * `paste.autoFileThreshold` lines save straight to a `local://` file, pastes reaching
-	 * `paste.largeMenuThreshold` open the large-paste menu (fired and forgotten), and the rest
-	 * collapse to a text chip.
+	 * A paste big enough to collapse, read from the clipboard into the composer: at the configured
+	 * `paste.largeMenuThreshold` line count the large-paste menu decides what it becomes (fired and
+	 * forgotten); below it, or with the menu off, it is staged as a text chip.
 	 */
 	handleLargePaste(text: string, lineCount: number): void {
-		if (this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-			void this.#resolveLargePaste(text, lineCount);
+		if (this.#largePasteOpensMenu(lineCount)) void this.presentLargePasteMenu(text, lineCount);
 		else this.ctx.composer.insertTextAttachment(text);
 	}
 
@@ -4053,28 +4129,10 @@ export class InputController {
 		return threshold > 0 && lineCount >= threshold;
 	}
 
-	/**
-	 * Whether a paste skips the large-paste menu and saves straight to a `local://` file
-	 * (`paste.autoFileThreshold`; 0 disables auto-saving).
-	 */
-	#savesLargePasteToFile(content: RichText, lineCount: number): content is string {
+	/** Whether the large-paste menu offers a file first for `lineCount` lines (`paste.autoFileThreshold`; 0 never). */
+	#prefersPasteFile(lineCount: number): boolean {
 		const threshold = cfgPasteAutoFileThreshold.get(this.ctx.settings);
-		return threshold > 0 && lineCount > threshold && typeof content === "string";
-	}
-
-	/**
-	 * Apply the large-paste decision: over `paste.autoFileThreshold` lines save straight to
-	 * `local://`, at the menu threshold present the menu, otherwise collapse to a text chip. Saves
-	 * hold later input until the file and its reference are in the draft.
-	 */
-	async #resolveLargePaste(content: RichText, lineCount: number): Promise<void> {
-		if (this.#savesLargePasteToFile(content, lineCount)) {
-			await this.#duringProtectedPaste(() => this.#attachPasteAsFile(content, lineCount));
-		} else if (this.#largePasteOpensMenu(lineCount)) {
-			await this.presentLargePasteMenu(content, lineCount);
-		} else {
-			this.ctx.composer.insertTextAttachment(content);
-		}
+		return threshold > 0 && lineCount > threshold;
 	}
 
 	/**
@@ -4091,22 +4149,29 @@ export class InputController {
 		const INLINE = "Paste inline";
 		const EDITABLE_TEXT = "Insert as editable text";
 
+		const options = [
+			{
+				label: WRAPPED_BLOCK,
+				description: "Wrap the text in <attachment> tags, collapsed to a chip",
+				icon: "code",
+			},
+			{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
+			{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
+		];
+		if (typeof content === "string") {
+			// The menu opens on its first option, so leading with the file also makes it the default.
+			options.splice(this.#prefersPasteFile(lineCount) ? 0 : 1, 0, {
+				label: LOCAL_FILE,
+				description: "Save the text to a local://paste file",
+				icon: "file",
+			});
+		}
+
 		let choice: string | undefined;
 		try {
 			choice = await this.ctx.showHookSelector(
 				`Pasted ${lineCount} lines`,
-				[
-					{
-						label: WRAPPED_BLOCK,
-						description: "Wrap the text in <attachment> tags, collapsed to a chip",
-						icon: "code",
-					},
-					...(typeof content === "string"
-						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file", icon: "file" }]
-						: []),
-					{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
-					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
-				],
+				options,
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
 				},
@@ -4364,9 +4429,15 @@ export class InputController {
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
-			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
+			const session = this.ctx.viewSession;
+			const result = await session.cycleRoleModels(cycleOrder, direction);
 			if (!result) {
-				this.ctx.showStatus("Only one role model available");
+				const unset = cycleOrder.filter(role => role !== "default" && !session.settings.getModelRole(role));
+				const reason = unset.length
+					? `Unset cycle roles: ${previewLine(sanitizeText(unset.join(", ")), TRUNCATE_LENGTHS.SHORT)}.`
+					: "Need at least two role models to cycle.";
+				const location = this.ctx.focusedAgentId ? " in the main session" : "";
+				this.ctx.showStatus(`${reason} Open /model → Roles${location}.`);
 				return;
 			}
 

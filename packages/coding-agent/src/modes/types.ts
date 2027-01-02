@@ -25,6 +25,7 @@ import type {
 	ExtensionWidgetOptions,
 	TranscriptEvent,
 } from "../extensibility/extensions";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import type {
 	CompactOptions,
 	ExtensionLiveSession,
@@ -289,6 +290,8 @@ export interface AssistantView {
 	readonly rewound: Signal<boolean>;
 	/** The turn-ending error is pinned above the composer (the inline copy is suppressed while it shows). */
 	readonly errorPinned: Signal<boolean>;
+	/** Session recovery owns the turn-ending error: nothing draws it until the outcome is known. */
+	readonly errorHeld: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
@@ -356,7 +359,7 @@ export interface PendingTool {
 	setArgsComplete(toolCallId: string): void;
 	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
 	setExecutionStarted(toolCallId: string, at?: number): void;
-	/** The call returned but its background job keeps sending frames into the card. */
+	/** Follow the job after the call returns, allowing only plain terminals to retire the card early. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
 	seal(): void;
@@ -851,7 +854,7 @@ export interface InteractiveModeContext {
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
-	flushPendingCommandOutput(): void;
+	flushPendingCommandOutput(withRuns?: boolean): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
 	/**
@@ -1199,9 +1202,6 @@ export interface InteractiveModeContext {
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
 	dispatchTangent(work: string, start: number): TanDispatch;
-	handleBtwBranchKey(): Promise<boolean>;
-	canBranchBtw(): boolean;
-	handlesBtwBranchKey(): boolean;
 	canCopyBtw(): boolean;
 	handleBtwCopyKey(): Promise<boolean>;
 	canFollowUpBtw(): boolean;
@@ -1214,13 +1214,7 @@ export interface InteractiveModeContext {
 	handleBtwTabKey(): boolean;
 	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
 	foldAnsweredAside?(): void;
-	handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void>;
+	handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
 	handleOmfgEscape(): boolean;

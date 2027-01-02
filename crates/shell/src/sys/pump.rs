@@ -752,7 +752,7 @@ impl ReadAhead for Bridge {
 	}
 }
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(test)]
 mod feed_tests {
 	use std::{io::Read, thread};
 
@@ -863,9 +863,10 @@ mod feed_tests {
 		}
 	}
 
-	/// The pipes a feed may meet here: the usual one, on Linux a tiny one, and
-	/// on Windows one whose recalls outlast the wait for them.
-	fn channels() -> [(OsPipe, os::Channel); 2] {
+	/// The pipes a feed may meet here: the usual one, on Linux a tiny one, on
+	/// Unix the FIFO that systems without `/proc` get, and on Windows one whose
+	/// recalls outlast the wait for them.
+	fn channels() -> Vec<(OsPipe, os::Channel)> {
 		#[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows changes it"))]
 		let (pipe, mut odd) = os::Channel::new().unwrap();
 		#[cfg(target_os = "linux")]
@@ -880,7 +881,12 @@ mod feed_tests {
 		{
 			odd.stall = Duration::from_millis(10);
 		}
-		[os::Channel::new().unwrap(), (pipe, odd)]
+		vec![
+			os::Channel::new().unwrap(),
+			(pipe, odd),
+			#[cfg(unix)]
+			os::Channel::fifo(&std::env::temp_dir()).unwrap(),
+		]
 	}
 
 	/// Whether `part` is what is left of `whole` without some of its bytes.
@@ -905,7 +911,7 @@ mod feed_tests {
 		.collect();
 		for channel in channels()
 			.into_iter()
-			.take(if cfg!(windows) { 1 } else { 2 })
+			.take(if cfg!(windows) { 1 } else { 3 })
 		{
 			let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 			let feed = Feed::over(fd.clone(), channel);

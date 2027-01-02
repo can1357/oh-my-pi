@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
@@ -18,10 +19,10 @@ describe("commit draft output in eval", () => {
 		const prelude = createCommitPrelude(session);
 		session.getEvalPreludes = () => [prelude];
 		const sessionId = crypto.randomUUID();
-		const run = async (code: string) => {
+		const run = async (code: string, onChunk?: (chunk: string) => void) => {
 			const result =
 				language === "js"
-					? await executeJs(code, { cwd, sessionId, session })
+					? await executeJs(code, { cwd, sessionId, session, onChunk })
 					: await executePython(code, { cwd, sessionId, toolSession: session });
 			expect(result.exitCode).toBe(0);
 			return result.output;
@@ -99,7 +100,68 @@ describe("commit draft output in eval", () => {
 			const amend = language === "js" ? "{ amend: true, allowEmpty: true }" : "amend=True, allow_empty=True";
 			expect(await run(`await d.commit("feat: reworded", ${amend})`)).toContain("message only, no changes added");
 		});
+
+		integration(`${language}: a draft after moving into another repository needs an absolute repo`, async () => {
+			const { cwd, run } = await start(language);
+			const other = path.join(cwd, "other");
+			await fs.mkdir(path.join(cwd, "sub"));
+			await fs.mkdir(other);
+			await initRepo(other);
+			await Bun.write(path.join(cwd, "session.txt"), "session\n");
+			await Bun.write(path.join(other, "moved.txt"), "moved\n");
+			const chdir = (dir: string) =>
+				language === "js" ? `process.chdir(${JSON.stringify(dir)})` : `import os; os.chdir(${JSON.stringify(dir)})`;
+			const from = (repo: string) =>
+				language === "js" ? `{ repo: ${JSON.stringify(repo)} }` : `repo=${JSON.stringify(repo)}`;
+
+			const refusal = (args: string) => {
+				const attempt = `await commit.draft(${args})`;
+				const caught =
+					language === "js"
+						? `try { ${attempt} } catch (error) { print(error.message) }`
+						: `try:\n    ${attempt}\nexcept RuntimeError as error:\n    print(error)`;
+				return run(`${chdir(other)}\n${caught}`);
+			};
+			const fromOther = `${await fs.realpath(other)} from `;
+
+			for (const args of ["", from("."), from("missing")]) {
+				const text = await refusal(args);
+				expect(text).toContain(`${await fs.realpath(cwd)} from ${cwd}, ${fromOther}`);
+				expect(text).toContain("absolute `repo`");
+			}
+			expect(await run(`${chdir(other)}\nawait commit.draft(${from(other)})`)).toContain("moved.txt");
+			expect(await run(`${chdir(path.join(cwd, "sub"))}\nawait commit.draft()`)).toContain("session.txt");
+			expect(await run(`${chdir(path.join(cwd, "sub"))}\nawait commit.draft(${from("other")})`)).toContain(
+				"moved.txt",
+			);
+
+			if (language === "js") {
+				// While a cell that moved waits, the next one starts in `other`; moving there itself still counts.
+				const moved = Promise.withResolvers<void>();
+				const hold = `${chdir(other)}\nglobalThis.gate = Promise.withResolvers();\nprint("moved");\nawait gate.promise;`;
+				const waiting = run(hold, () => moved.resolve());
+				await moved.promise;
+				const drafting = `try { await commit.draft() } catch (error) { print(error.message) } finally { gate.resolve() }`;
+				expect(await run(`${chdir(other)}\n${drafting}`)).toContain("absolute `repo`");
+				await waiting;
+			}
+
+			// A session directory outside any repository.
+			await fs.rm(path.join(cwd, ".git"), { recursive: true });
+			expect(await refusal("")).toContain(`${cwd} (not inside a git repository) from ${cwd}, ${fromOther}`);
+		});
 	}
+
+	it("names the branch a commit went to when that changed since the draft", async () => {
+		const { cwd, run } = await start("js");
+		await git(cwd, ["commit", "-q", "--allow-empty", "-m", "base"]);
+		await Bun.write(path.join(cwd, "note.txt"), "hello\n");
+		await run('const d = await commit.draft({ silent: true });\nawait d.take("note.txt", { silent: true })');
+		await git(cwd, ["switch", "-q", "-c", "side"]);
+
+		expect(await run('await d.commit("feat: add note")')).toMatch(/^\[side [0-9a-f]{10}\] feat: add note\n/);
+		expect((await git(cwd, ["log", "-1", "--format=%s", "side"])).trim()).toBe("feat: add note");
+	});
 });
 
 /** The shipped JS facade, wired to a host that records every call it receives and answers `diff` with `diff`. */

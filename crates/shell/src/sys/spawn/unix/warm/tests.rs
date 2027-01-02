@@ -17,7 +17,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Mode, Parsed, digest, is_python, parse, ready_spares};
+use super::{Job, Mode, Parsed, is_python, parse, ready_spares};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -71,17 +71,20 @@ fn spawner(warm: bool) -> NativeSpawner {
 /// other's spares.
 static SPARES: Mutex<()> = Mutex::new(());
 
-/// The pid of a ready spare for interpreter options `flags` in `env`,
-/// waiting for one to finish starting. Spares of earlier tests stay in the
-/// pool, so the environment must match too.
-fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
+/// The pid of the ready spare that a warm spawn of `case` with `python` in
+/// `cwd` and `env` takes, waiting for one to finish starting. Spares of
+/// earlier tests stay in the pool, some with the case's options and
+/// environment but another interpreter (a link to `python3`): the spare
+/// must have the spawn's whole key, as [`claim`](super::claim) matches it.
+fn ready_spare(python: &BString, cwd: &Path, env: &EnvView, case: &Case<'_>) -> i32 {
+	let argv = command_line(python, case);
+	let cwd = cwd.as_os_str().as_encoded_bytes();
+	let key = Job::new(python, &argv, env, cwd)
+		.expect("a spare can serve the case")
+		.key;
 	let deadline = Instant::now() + Duration::from_secs(30);
-	let env = digest(env);
 	loop {
-		if let Some(&(pid, _)) = ready_spares()
-			.iter()
-			.find(|(_, key)| key.flags == flags && key.env == env)
-		{
+		if let Some(&(pid, _)) = ready_spares().iter().find(|(_, ready)| *ready == key) {
 			return pid;
 		}
 		assert!(Instant::now() < deadline, "no spare became ready");
@@ -108,6 +111,15 @@ struct Outcome {
 	fd3:    BString,
 }
 
+/// `case`'s argument vector: `argv[0]` is `python` unless the case names
+/// another.
+fn command_line(python: &BString, case: &Case<'_>) -> Vec<BString> {
+	let argv0 = case.argv0.map_or_else(|| python.clone(), BString::from);
+	std::iter::once(argv0)
+		.chain(case.args.iter().map(|a| BString::from(*a)))
+		.collect()
+}
+
 /// Run `case` with `python` in `cwd`; its outcome and pid.
 fn run(
 	spawner: &NativeSpawner,
@@ -116,10 +128,7 @@ fn run(
 	env: &EnvView,
 	case: &Case<'_>,
 ) -> (Outcome, i32) {
-	let argv0 = case.argv0.map_or_else(|| python.clone(), BString::from);
-	let argv: Vec<BString> = std::iter::once(argv0)
-		.chain(case.args.iter().map(|a| BString::from(*a)))
-		.collect();
+	let argv = command_line(python, case);
 	let cwd = BString::from(cwd.as_os_str().as_encoded_bytes());
 	let (stdout, stderr, fd3) = (MemFile::default(), MemFile::default(), MemFile::writer());
 	let mut s = spec(&argv, env, NEW);
@@ -227,13 +236,7 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 		// Start a spare for the case's options (or take the last one): its
 		// per-command variable differs from the job's.
 		run(&warm, &python, &dir, &first_env, case);
-		let flags: Vec<&str> = case
-			.args
-			.iter()
-			.copied()
-			.take_while(|a| ["-u", "-B"].contains(a))
-			.collect();
-		let spare = ready_spare(&job_env, &flags);
+		let spare = ready_spare(&python, &dir, &job_env, case);
 		let (served, pid) = run(&warm, &python, &dir, &job_env, case);
 		assert_eq!(pid, spare, "{:?}: the spare served it", case.args);
 		assert_eq!(served, fresh, "{:?}", case.args);
@@ -250,10 +253,12 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
 	let Some(python) = python() else { return };
 	let _spares = SPARES.lock();
-	let hook =
-		concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/coding-agent/src/eval/touch-hook");
+	// Read at run time: compiled in, it would tie the test binary to its
+	// checkout and compile caches could not share it.
+	let shell = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+	let hook = format!("{shell}/../../packages/coding-agent/src/eval/touch-hook");
 	let job_env = env(&[
-		("PYTHONPATH", hook),
+		("PYTHONPATH", &hook),
 		("PYTHONUNBUFFERED", "2"),
 		("PYTHONDONTWRITEBYTECODE", "1"),
 		("LC_CTYPE", "en_US.UTF-8"),
@@ -268,7 +273,7 @@ fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
 	};
 	let warm = spawner(true);
 	run(&warm, &python, Path::new("/"), &job_env, &case);
-	let spare = ready_spare(&job_env, &[]);
+	let spare = ready_spare(&python, Path::new("/"), &job_env, &case);
 	let (served, pid) = run(&warm, &python, Path::new("/"), &job_env, &case);
 	assert_eq!(pid, spare, "the spare served it");
 	assert_eq!(served.stdout, "True None\n", "stderr: {}", served.stderr);
@@ -300,7 +305,7 @@ fn a_relative_interpreter_keeps_its_virtual_environment() {
 	let warm = spawner(true);
 	let (fresh, _) = run(&warm, &path, &dir, &env, &case);
 	assert_eq!(fresh.status, ExitStatus::Exited(0));
-	let spare = ready_spare(&env, &[]);
+	let spare = ready_spare(&path, &dir, &env, &case);
 	let (served, pid) = run(&warm, &path, &dir, &env, &case);
 	assert_eq!(pid, spare);
 	assert_eq!(served, fresh);
@@ -321,13 +326,11 @@ fn process_listings_show_the_job_not_the_spare() {
 		..Case::default()
 	});
 	let env = env(&[("OMP_BASH_SESSION", "job@2")]);
-	let spare = ready_spare(&env, &[]);
+	let job = Case { args: &["-c", "import time; time.sleep(60)", "marker"], ..Case::default() };
+	let spare = ready_spare(&python, Path::new("/"), &env, &job);
 	assert_eq!(listed(spare), ["omp: idle interpreter"]);
 	assert_eq!(session(spare), None, "an idle spare belongs to no session");
-	let argv: Vec<BString> = [python.as_slice(), b"-c", b"import time; time.sleep(60)", b"marker"]
-		.iter()
-		.map(|a| BString::from(*a))
-		.collect();
+	let argv = command_line(&python, &job);
 	let mut fresh = cold.spawn(spec(&argv, &env, NEW)).unwrap();
 	let mut served = warm.spawn(spec(&argv, &env, NEW)).unwrap();
 	assert_eq!(served.pid() as i32, spare);
@@ -374,9 +377,9 @@ fn a_directory_shadowing_a_preloaded_module_gets_a_fresh_interpreter() {
 	let warm = spawner(true);
 	let env = env(&[]);
 	run(&warm, &python, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
-	let spare = ready_spare(&env, &[]);
-	let (outcome, pid) =
-		run(&warm, &python, dir.path(), &env, &Case { args: &["x.py"], ..Case::default() });
+	let shadowed = Case { args: &["x.py"], ..Case::default() };
+	let spare = ready_spare(&python, dir.path(), &env, &shadowed);
+	let (outcome, pid) = run(&warm, &python, dir.path(), &env, &shadowed);
 	assert_eq!(outcome.stdout, "True\n");
 	assert_ne!(pid, spare, "the spare declined");
 }
@@ -393,7 +396,7 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	let warm = spawner(true);
 	let pass = Case { args: &["-c", "pass"], ..Case::default() };
 	run(&warm, &python, Path::new("/"), &env, &pass);
-	ready_spare(&env, &[]);
+	ready_spare(&python, Path::new("/"), &env, &pass);
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");

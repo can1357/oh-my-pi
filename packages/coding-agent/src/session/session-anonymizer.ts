@@ -131,6 +131,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"elidedOutputTokens",
 		"demotedReasoningBlocks",
 		"compactionEpoch",
+		"archiveFrames",
 		"lastMessageTimestamp",
 		"historyRewriteAt",
 		"cacheRead",
@@ -205,6 +206,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"requestedTimeoutSeconds",
 	]),
 	...fields("time", [
+		"conversationReadAt",
 		"timestamp",
 		"startedAt",
 		"recordedAt",
@@ -286,6 +288,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"id",
 		"parentId",
 		"continuationOf",
+		"threadId",
 		"forkedAt",
 		"branchOf",
 		"toolCallId",

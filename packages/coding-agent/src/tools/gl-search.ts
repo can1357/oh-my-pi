@@ -29,6 +29,7 @@ import type {
 } from "./gl-types";
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
+import { ForgeCliError } from "../utils/forge-cli";
 
 const ALLOWED_MR_STATES = new Set(["opened", "closed", "merged", "all"]);
 const ALLOWED_ISSUE_STATES = new Set(["opened", "closed", "all"]);
@@ -92,14 +93,7 @@ async function resolveSearchScope(
 			return { host: ref.host, scope: "project", ref };
 		} catch (err) {
 			if (err instanceof ToolAbortError || signal?.aborted) throw new ToolAbortError();
-			const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-			const isNoGitlabProject =
-				msg.includes("not a git repository") ||
-				msg.includes("no git remotes") ||
-				msg.includes("none of the git remotes") ||
-				msg.includes("no remotes") ||
-				msg.includes("not a gitlab");
-			if (!isNoGitlabProject) throw err;
+			if (!(err instanceof ForgeCliError && err.code === "no_repository")) throw err;
 		}
 	}
 	const host = await defaultGitlabHost(cwd, signal);
