@@ -1856,6 +1856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
+	#heldRunStoppedForExit = false;
 	#projectMoveInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
@@ -2169,7 +2170,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
 	 */
 	async #waitOutAgentStartedRuns(): Promise<void> {
-		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
+		while (
+			this.isStreaming &&
+			this.#clientPromptInFlightCount <= 1 &&
+			!this.#isDisposed &&
+			!this.#heldRunStoppedForExit
+		) {
 			// Agent activity outside any in-flight bracket has no drain to wake on.
 			if (this.#promptInFlightCount === 0) {
 				await this.agent.waitForIdle();
@@ -2420,6 +2426,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * one turn between them ({@link #closeIdleDeliveryWindow}) instead of one turn each.
 	 */
 	#openIdleDeliveryWindow(): void {
+		if (this.#heldRunStoppedForExit) return;
 		// A window cancelled with the post-prompt tasks may not have run its skip yet: open a fresh one.
 		if (this.#idleDeliveryWindow && !this.#idleDeliveryWindow.aborted) return;
 		const window = this.#postPromptTasksAbortController.signal;
@@ -2537,7 +2544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
 	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
-		if (this.#queueDrainPauseDepth > 0) {
+		if (this.#queueDrainPauseDepth > 0 || this.#heldRunStoppedForExit) {
 			this.#irc.queueAside(wakeRecords);
 			return false;
 		}
@@ -2643,10 +2650,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// The transcript these records were sent to was replaced: drop them with it.
 					if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
 					if (this.#promptGeneration !== generation) {
-						// Interrupted during the pass: the stranded-aside path wakes for them or folds them.
+						// Interrupted during the pass (an exit stop bumps the generation too): the
+						// stranded-aside path wakes for them or folds them.
 						this.#irc.queueAside(records);
 						return;
 					}
+				}
+				// An exit stop that landed while this wake waited for the yield contract has no cold pass
+				// to see its generation change: keep the records as asides rather than start a turn.
+				if (this.#heldRunStoppedForExit) {
+					this.#irc.queueAside(records);
+					return;
 				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
@@ -3471,7 +3485,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#reloadGate !== undefined,
 			injectIdle: async delivered => {
 				const first = delivered[0];
-				if (!first) return;
+				if (!first || this.#heldRunStoppedForExit) return;
 				const messages = this.#withPreludeGuide(delivered);
 				if (this.#clientBridge?.deferAgentInitiatedTurns) {
 					this.#recordWithoutTurn(messages);
@@ -5176,7 +5190,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		text: string,
 		job?: AsyncJob,
 	): Promise<void> {
-		if (this.#isDisposed) return;
+		if (this.#isDisposed || this.#heldRunStoppedForExit) return;
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
@@ -7361,7 +7375,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (pendingReleased) return;
 			pendingReleased = true;
 			this.#pendingAgentContinueCount = Math.max(0, this.#pendingAgentContinueCount - 1);
-			if (flushIfIdle && this.#pendingAgentContinueCount === 0 && !this.isStreaming && !this.#isDisposed) {
+			if (
+				flushIfIdle &&
+				this.#pendingAgentContinueCount === 0 &&
+				!this.isStreaming &&
+				!this.#isDisposed &&
+				!this.#heldRunStoppedForExit
+			) {
 				this.yieldQueue.requestIdleFlush();
 			}
 		};
@@ -7369,7 +7389,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			async signal => {
 				try {
 					// Foreground compaction may be replacing history or reconnecting persistence.
-					if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.isCompacting) {
+					if (
+						signal.aborted ||
+						this.#isDisposed ||
+						this.#heldRunStoppedForExit ||
+						this.#abortInProgress ||
+						this.isCompacting
+					) {
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -7397,7 +7423,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// A request made by the active turn's agent_end is its next step,
 						// not a duplicate of that turn. Wait until it settles before starting.
 						await active.promise;
-						if (signal.aborted || this.#isDisposed || this.isCompacting) {
+						if (signal.aborted || this.#isDisposed || this.#heldRunStoppedForExit || this.isCompacting) {
 							this.#skipAgentContinue("session-unavailable", request);
 							return;
 						}
@@ -8631,6 +8657,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	abandonReloadWaits(): void {
 		this.#reloadWaitAbort.abort(new Error("omp is exiting"));
+	}
+
+	/**
+	 * Stop an agent run held by the pause gate and prevent replacement turns from starting.
+	 * For a host about to exit after {@link waitForProjectMove}: releases waits such as
+	 * `#waitOutAgentStartedRuns` without lifting the pause or aborting unrelated work
+	 * such as a running `bash`.
+	 */
+	stopHeldRunForExit(): void {
+		if (this.#heldRunStoppedForExit) return;
+		this.#heldRunStoppedForExit = true;
+		this.#queueDrainPauseDepth++;
+		this.#recovery.abortRetry();
+		this.#promptGeneration++;
+		this.#promptSetupAbortController?.abort();
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		this.#postPromptTasksAbortController.abort();
+		this.#postPromptTasksAbortController = new AbortController();
+		this.#ttsr.resolveResume();
+		this.#idleDeliveryWindow = undefined;
+		this.#idleYieldFlush = undefined;
+		this.yieldQueue.cancelIdleFlushScheduling();
+		this.yieldQueue.clear();
+		this.agent.abort();
+		this.#wakeInFlightDrainWaiters();
 	}
 
 	async #runQueuedReload(
@@ -11760,7 +11811,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
 			if (cancelledYieldAsk && !options?.streamingBehavior) {
 				await this.#drainAgentEndMaintenance();
-				while (this.#promptInFlightCount > 0 && !this.agent.state.isStreaming && !this.#isDisposed) {
+				while (
+					this.#promptInFlightCount > 0 &&
+					!this.agent.state.isStreaming &&
+					!this.#isDisposed &&
+					!this.#heldRunStoppedForExit
+				) {
 					const { promise, resolve } = Promise.withResolvers<void>();
 					this.#inFlightDrainWaiters.add(resolve);
 					await promise;
@@ -12129,6 +12185,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
+		if (this.#heldRunStoppedForExit) {
+			this.#reportDroppedPrompt(typedText, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
 		const input = await this.#prepareUserInput(
 			expanded.text,
 			expanded.richText,
@@ -12150,7 +12211,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
-		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
+		if (!options?.streamingBehavior) {
+			await this.#waitOutAgentStartedRuns();
+			if (this.#promptGeneration !== preflightGeneration) {
+				outcome.sessionClaimed = false;
+				this.#reportDroppedPrompt(typedText, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
+		}
 
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
 		// session-agent notice (which tells the model about the alias) must ride
@@ -12438,6 +12507,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
+		if (this.#heldRunStoppedForExit) {
+			outcome.sessionClaimed = false;
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return false;
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -14266,6 +14341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
+		if (this.#heldRunStoppedForExit) return false;
 		const inFlightEpoch = this.#beginInFlight();
 		if (typeof message.content === "string" || !message.content.some(part => part.type === "image")) {
 			return this.#promptAgentInitiatedMessage(message, inFlightEpoch, options);
@@ -14313,7 +14389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			if (!(await this.#runUsageAwarePreflightForNextModelCall()) || this.#heldRunStoppedForExit) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
@@ -14324,13 +14400,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (coldPass) {
 				await coldPass;
 				if (this.#isDisposed) return false;
+				// An exit stop during the pass bumps the generation, so it keeps the message here too.
 				if (this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
 					this.#requeueInterruptedWake(message, sessionGeneration);
 					return false;
 				}
 			}
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
-			if (!prepared) return false;
+			if (!prepared || this.#heldRunStoppedForExit) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -14694,6 +14771,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// The run this was headed for ended while its images were prepared.
 		if (startsTurn()) {
+			if (this.#heldRunStoppedForExit) return false;
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(
 				normalizedAppMessage,
 				this.#beginInFlight(),

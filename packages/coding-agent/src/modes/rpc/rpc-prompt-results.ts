@@ -76,6 +76,7 @@ interface OpenPrompt {
 export class RpcPromptResults {
 	#agentStarts = 0;
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
+	#pendingReports = new Set<Promise<void>>();
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -277,22 +278,36 @@ export class RpcPromptResults {
 		return costCapOutcome(refusal);
 	}
 
+	/** Wait for every deferred `prompt_result` frame to be handed to the output callback. */
+	async flush(): Promise<void> {
+		while (this.#pendingReports.size > 0) {
+			await Promise.all(Array.from(this.#pendingReports));
+		}
+	}
+
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
 		if (!this.#open.delete(ticket)) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#pendingReports.add(promise);
 		// A prompt command's response is written after the handler's remaining
 		// microtasks; deferring to the next macrotask keeps every prompt_result
 		// behind the response for the same id and lets queue drains land before
 		// `sessionSettled` is read.
 		setImmediate(() => {
-			const frame: RpcPromptResultFrame = {
-				type: "prompt_result",
-				id: ticket.id,
-				agentInvoked,
-				status: outcome.status,
-				sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
-			};
-			if (outcome.error) frame.error = outcome.error;
-			this.#output(frame);
+			try {
+				const frame: RpcPromptResultFrame = {
+					type: "prompt_result",
+					id: ticket.id,
+					agentInvoked,
+					status: outcome.status,
+					sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
+				};
+				if (outcome.error) frame.error = outcome.error;
+				this.#output(frame);
+			} finally {
+				this.#pendingReports.delete(promise);
+				resolve();
+			}
 		});
 	}
 }
