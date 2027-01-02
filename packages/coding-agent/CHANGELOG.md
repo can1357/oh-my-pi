@@ -5,6 +5,7 @@
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
+- `/models` fallback chain entries, fallback notices and the usage-reserve prompt show the model and its effort apart (`openai/gpt-5.5 · high`) instead of the raw `provider/id:high` selector, and fallback notices name the effort the fallback runs at ([#21468](https://github.com/can1357/oh-my-pi/pull/21468) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

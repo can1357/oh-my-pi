@@ -841,6 +841,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: undefined });
 	});
 
+	test("names a skipped startup model with its effort apart, and returns to it by its selector", async () => {
+		mockUsage("depleted");
+		const settings = withRoles(
+			{ task: `${RUNTIME}:high` },
+			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [`${RUNTIME_FALLBACK}:low`] } },
+		);
+		const { session, modelFallbackMessage } = await deferred("task", { settings, hasUI: false });
+		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} · high -> ${RUNTIME_FALLBACK} · low\n`);
+		expect(session.preferredModel).toMatchObject({ selector: RUNTIME, returns: true });
+	});
+
+	test.each([
+		{ name: "auto", from: RUNTIME, to: RUNTIME_FALLBACK, target: `${RUNTIME_FALLBACK} · auto` },
+		{ name: "no effort on a model without thinking", from: RUNTIME_FALLBACK, to: RUNTIME, target: RUNTIME },
+	])("names $name for the startup fallback of an auto session", async ({ from, to, target }) => {
+		if (from === RUNTIME) mockUsage("depleted");
+		else mockUsage("healthy", "depleted");
+		const settings = withRoles(
+			{ task: from },
+			{
+				defaultThinkingLevel: "auto",
+				"retry.usageAwareFallback": true,
+				"retry.fallbackChains": { task: [to] },
+			},
+		);
+		const { session, modelFallbackMessage } = await deferred("task", { settings, hasUI: false });
+		expect(modelKey(session.model)).toBe(to);
+		expect(session.configuredThinkingLevel()).toBe("auto");
+		expect(modelFallbackMessage).toContain(`Fallback: ${from} -> ${target}\n`);
+	});
+
 	test("returns to a skipped role primary, with its own reset, after an earlier selector also ran out", async () => {
 		const reset = Date.UTC(2100, 0, 1);
 		mockUsage("depleted").mockImplementation(async (_provider, options) => {

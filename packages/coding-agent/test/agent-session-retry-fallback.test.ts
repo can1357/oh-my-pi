@@ -16,11 +16,13 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { describeFallbackApplied } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-reason";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -54,6 +56,7 @@ import {
 	type Reply,
 	transportErrorAfterToolCallStream,
 	recordEvents,
+	type SessionEventOf,
 	thinkingLoopErrorStream,
 } from "./helpers/retry-fallback-harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -63,6 +66,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -725,6 +729,268 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("names the model a fallback left when its selector with the effort is another model's id", async () => {
+		const router = "nanogpt/nanogpt/coding-router";
+		expect(sel(bundled(`${router}:high`))).toBe(`${router}:high`);
+		h.authStorage.keys.setRuntime("nanogpt", "nanogpt-test-key");
+		const { session, events } = h.fallback({
+			model: router,
+			chains: ["openai/gpt-5.5:low"],
+			respond: { [router]: { throw: OVERLOADED_503 } },
+		});
+		session.setThinkingLevel(Effort.High);
+
+		await turn(session, "Recover from an overloaded router");
+
+		const [event] = events("retry_fallback_applied");
+		expect(event.from).toBe(`${router}:high`);
+		expect(describeFallbackApplied(event, h.registry).split("\n")[0]).toBe(
+			`Fallback: ${router} · high -> openai/gpt-5.5 · low`,
+		);
+	});
+
+	const firstLine = (event: SessionEventOf<"retry_fallback_applied">) =>
+		describeFallbackApplied(event, h.registry).split("\n")[0];
+
+	it.each([
+		{ name: "an effort clamped to the model", entry: "openai/gpt-5.5:max", session: Effort.Low, runs: "xhigh" },
+		{ name: "the session's effort", entry: "openai/gpt-5.5", session: Effort.High, runs: "high" },
+		{ name: "no effort on a model without thinking", entry: `${GPT4O}:high`, session: Effort.High, runs: undefined },
+	])("names the effort a fallback runs at: $name", async ({ entry, session: thinkingLevel, runs }) => {
+		const { session, events } = h.fallback({
+			chains: [entry],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			session: { thinkingLevel },
+		});
+
+		await turn(session);
+
+		expect(session.thinkingLevel).toBe(runs as Effort | undefined);
+		const [event] = events("retry_fallback_applied");
+		expect(event).toMatchObject({ from: `${SONNET}:${thinkingLevel}`, to: entry });
+		const target = sel(session.model!);
+		expect(firstLine(event)).toBe(
+			`Fallback: ${SONNET} · ${thinkingLevel} -> ${runs ? `${target} · ${runs}` : target}`,
+		);
+	});
+
+	it("names the effort a Fireworks Standard degrade keeps", async () => {
+		const fast = "fireworks/kimi-k3-fast";
+		const { session, events } = h.fallback({
+			model: fast,
+			respond: { [fast]: RATE_LIMITED },
+			session: { thinkingLevel: Effort.High },
+		});
+
+		await turn(session);
+
+		expect(session.thinkingLevel).toBe(Effort.High);
+		const [event] = events("retry_fallback_applied");
+		expect(event.to).toBe("fireworks/kimi-k3");
+		expect(firstLine(event)).toBe(`Fallback: ${fast} · high -> fireworks/kimi-k3 · high`);
+	});
+
+	it("names the level an auto session retries at after a failed turn", async () => {
+		const { session, events } = h.fallback({
+			chains: ["openai/gpt-5.5"],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		session.setThinkingLevel("auto");
+
+		await turn(session);
+
+		expect(session.configuredThinkingLevel()).toBe("auto");
+		expect(session.thinkingLevel).toBeDefined();
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${session.thinkingLevel}`);
+	});
+
+	it("names auto when a usage fallback switches before the turn's level is classified", async () => {
+		spyReserveForModel(h, bundled(SONNET).id);
+		const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+
+		await turn(session);
+
+		expect(sel(session.model!)).toBe("openai/gpt-5.5");
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
+	});
+
+	/** Takes effort per message, so `chillax` lowers it; gpt-5.5 does not and ignores the word. */
+	const ASTRA = "openai-codex/gpt-6-astra";
+
+	/** Passes on an aside whose original text had `keyword`, which the rewrite lost. */
+	const passOn = (
+		session: AgentSession,
+		keyword: string,
+		options?: { queueOnly?: boolean; streamingBehavior: "steer" | "followUp" },
+	) =>
+		session.promptCustomMessage(
+			{ customType: BTW_INJECT_MESSAGE_TYPE, content: "handle the edge cases", display: true, attribution: "user" },
+			{ ...options, keywordSource: `${keyword} the edge cases` },
+		);
+
+	it.each([
+		{ keyword: "ultrathink", to: "openai/gpt-5.5", names: "auto", runs: Effort.XHigh },
+		{ keyword: "chillax", to: ASTRA, names: "auto", runs: Effort.Low },
+		{ keyword: "chillax", to: "openai/gpt-5.5", names: "high", runs: Effort.High },
+	])(
+		"names $names when a usage fallback to $to switches before a rewritten request's $keyword",
+		async ({ keyword, to, names, runs }) => {
+			spyReserveForModel(h, bundled(SONNET).id);
+			const { session, events } = h.fallback({ chains: [to], settings: RESERVE_AUTO });
+			session.setThinkingLevel("auto");
+
+			await passOn(session, keyword);
+			await session.waitForIdle();
+
+			expect(sel(session.model!)).toBe(to);
+			expect(session.thinkingLevel).toBe(runs);
+			expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> ${to} · ${names}`);
+		},
+	);
+
+	it.each([
+		{ to: ASTRA, names: "auto", runs: Effort.Low },
+		{ to: "openai/gpt-5.5", names: "high", runs: Effort.High },
+	])(
+		"names $names when a usage fallback to $to switches before a queued chillax is delivered",
+		async ({ to, names, runs }) => {
+			vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+			let reserve = false;
+			stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+			let queued: Promise<boolean> | undefined;
+			const { tool } = clockTool(() => {
+				reserve = true;
+				queued = passOn(run.session, "chillax", { streamingBehavior: "steer" });
+			});
+			const levels: Array<string | undefined> = [];
+			const run: FallbackRun = h.fallback({
+				chains: [to],
+				settings: RESERVE_AUTO,
+				agent: { state: { tools: [tool] } },
+				session: { toolRegistry: registryOf([tool]) },
+				respond: model => {
+					levels.push(run.session.thinkingLevel);
+					return { content: sel(model) === SONNET ? [waitCall(1)] : ["done"] };
+				},
+			});
+			run.session.setThinkingLevel("auto");
+
+			await turn(run.session);
+			await queued;
+
+			expect(run.requested).toEqual([SONNET, to]);
+			expect(levels).toEqual([Effort.Medium, runs]);
+			expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> ${to} · ${names}`);
+		},
+	);
+
+	it("names auto when a usage fallback switches before an idle session's queued chillax follow-up", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		let reserve = false;
+		stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+		const { session, events, requested } = h.fallback({ chains: [ASTRA], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+		await turn(session);
+		reserve = true;
+
+		await passOn(session, "chillax", { queueOnly: true, streamingBehavior: "followUp" });
+		await session.waitForIdle();
+
+		expect(requested).toEqual([SONNET, ASTRA]);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> ${ASTRA} · auto`);
+	});
+
+	it("names auto when a failed turn's fallback retries with a queued chillax steer", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		const run: FallbackRun = h.fallback({
+			chains: [ASTRA],
+			respond: model => {
+				if (sel(model) !== SONNET) return { content: ["done"] };
+				const stream = new AssistantMessageEventStream();
+				void passOn(run.session, "chillax", { streamingBehavior: "steer" }).then(async () => {
+					const failure = errorStream(model, {
+						errorStatus: 503,
+						errorMessage: "503 service unavailable: overloaded",
+					});
+					for await (const event of failure) stream.push(event);
+				});
+				return stream;
+			},
+		});
+		run.session.setThinkingLevel("auto");
+
+		await turn(run.session);
+
+		expect(run.requested).toEqual([SONNET, ASTRA]);
+		expect(run.session.thinkingLevel).toBe(Effort.Low);
+		expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> ${ASTRA} · auto`);
+	});
+
+	it("names the level the rest of the run uses when a usage fallback switches between its model calls", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		let reserve = false;
+		stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+		const levels: Array<string | undefined> = [];
+		const { tool } = clockTool(() => {
+			reserve = true;
+		});
+		const run: FallbackRun = h.fallback({
+			chains: ["openai/gpt-5.5"],
+			settings: RESERVE_AUTO,
+			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
+			respond: model => {
+				levels.push(run.session.thinkingLevel);
+				return { content: sel(model) === SONNET ? [waitCall(1)] : ["done"] };
+			},
+		});
+		run.session.setThinkingLevel("auto");
+
+		await turn(run.session);
+
+		expect(run.requested).toEqual([SONNET, "openai/gpt-5.5"]);
+		const [classified, switched] = levels;
+		expect(classified).toBe(Effort.Low);
+		expect(switched).not.toBe(Effort.Low);
+		expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${switched}`);
+	});
+
+	it("names the level a synthetic prompt runs at when a usage fallback switches before it", async () => {
+		const classifier = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		spyReserveForModel(h, bundled(SONNET).id);
+		const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+
+		await session.prompt("Synthetic maintenance turn", { synthetic: true });
+		await session.waitForIdle();
+
+		expect(classifier).not.toHaveBeenCalled();
+		expect(session.thinkingLevel).toBeDefined();
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${session.thinkingLevel}`);
+	});
+
+	it.each([
+		{ name: "clamps", entry: "openai/gpt-5.5:max", runs: "xhigh" },
+		{ name: "carries over", entry: "openai/gpt-5.5", runs: "high" },
+	])("names the effort an advisor fallback $name", async ({ entry, runs }) => {
+		const { session, events } = advisorRun(h, {
+			chains: { advisor: [entry] },
+			roles: { advisor: ADVISOR_HIGH },
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		const recovered = untilEvent(session, isFallbackSucceeded);
+
+		await turn(session, "Complete one primary turn");
+		await recovered;
+
+		expect(session.getAdvisorAgent()!.state.thinkingLevel).toBe(runs as Effort);
+		const [event] = events("retry_fallback_applied");
+		expect(event).toMatchObject({ from: ADVISOR_HIGH, to: entry });
+		expect(firstLine(event)).toBe(`Fallback: ${SONNET} · high -> openai/gpt-5.5 · ${runs}`);
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";
@@ -1085,7 +1351,7 @@ describe("AgentSession retry fallback", () => {
 		}
 
 		expect(confirmFallback).toHaveBeenCalledWith(
-			{ from: SONNET, to: MINI, remainingPercent: 2 },
+			{ from: SONNET, fromLabel: SONNET, to: MINI, remainingPercent: 2 },
 			expect.any(AbortSignal),
 		);
 		expect(requested).toEqual([MINI]);
@@ -1507,7 +1773,7 @@ describe("AgentSession retry fallback", () => {
 		expect(advisor.requested).toEqual([SONNET, FLASH]);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(FLASH);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted"),
+			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted", `${FLASH}:high`),
 		]);
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "advisor" },
@@ -1824,7 +2090,7 @@ describe("AgentSession retry fallback", () => {
 		expect(advisor.requested).toEqual([SONNET, FLASH, GPT4O]);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(GPT4O);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503),
+			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503, `${FLASH}:high`),
 			applied(`${FLASH}:high`, GPT4O, FLASH, OVERLOADED_503),
 		]);
 	});

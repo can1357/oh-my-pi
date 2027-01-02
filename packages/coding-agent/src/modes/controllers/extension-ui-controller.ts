@@ -53,6 +53,7 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { describeUsageFallbackConfirmation } from "../../session/retry-fallback-reason";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
@@ -370,17 +371,13 @@ export class ExtensionUiController {
 		};
 		this.ctx.setToolUIContext(uiContext, true);
 		this.#toolUIContext = uiContext;
-		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) => {
-			const reserve =
-				confirmation.remainingPercent === undefined
-					? "inside the configured reserve margin"
-					: `${confirmation.remainingPercent.toFixed(1)}% remaining`;
-			return this.showHookConfirm(
+		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) =>
+			this.showHookConfirm(
 				"Coding-plan reserve reached",
-				`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
+				describeUsageFallbackConfirmation(confirmation, this.ctx.session.modelRegistry),
 				{ signal },
-			);
-		});
+			),
+		);
 		this.#unsubscribeBeforeSessionSwitch?.();
 		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
 			this.#stageSessionSwitchTeardown(),

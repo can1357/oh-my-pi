@@ -91,7 +91,18 @@ export type AgentSessionEvent =
 	  }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)
-	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
+	| {
+			type: "retry_fallback_applied";
+			from: string;
+			/** `from` as notices print it, its model and effort apart. In-process only: the wires leave it out. */
+			fromLabel?: string;
+			/** The entry the switch follows, as written. The effort it asks for may not be the one that runs. */
+			to: string;
+			/** The model and effort the switch put in place, as notices print them. In-process only, like `fromLabel`. */
+			toLabel?: string;
+			role: string;
+			reason?: string;
+	  }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }
 	| { type: "config_warnings_changed" }

@@ -1,7 +1,12 @@
 import type { AssistantMessage, ModelUsageHealth } from "@oh-my-pi/pi-ai";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
-import type { PreferredModel } from "./retry-fallback-chains";
+import {
+	formatRetryFallbackSelectorLabel,
+	type PreferredModel,
+	type RetryFallbackModelLookup,
+} from "./retry-fallback-chains";
+import type { UsageFallbackConfirmation } from "./agent-session-types";
 import type { ModelFallbackCause } from "./session-entries";
 
 /** A fallback cause before the switch adds the model it leaves. */
@@ -25,14 +30,31 @@ export function describeFallbackCause(cause: RetryFallbackCause): string | undef
 }
 
 /**
- * The warning shown for `retry_fallback_applied`, by the host terminal and by collab guests: the switch, then its
- * reason as a sanitized, bounded preview.
+ * The warning shown for `retry_fallback_applied`, by the host terminal and by collab guests: the switch with each
+ * side as its model and effort, then its reason as a sanitized, bounded preview.
  */
-export function describeFallbackApplied(event: { from: string; to: string; reason?: string }): string {
+export function describeFallbackApplied(
+	event: { from: string; fromLabel?: string; to: string; toLabel?: string; reason?: string },
+	modelLookup: Pick<RetryFallbackModelLookup, "find">,
+): string {
 	const reason = event.reason
 		? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 		: "";
-	return `Fallback: ${event.from} -> ${event.to}${reason}`;
+	const to = event.toLabel ?? formatRetryFallbackSelectorLabel(event.to, modelLookup);
+	return `Fallback: ${event.fromLabel ?? event.from} -> ${to}${reason}`;
+}
+
+/** The question a reserve-triggered fallback asks before it switches models. */
+export function describeUsageFallbackConfirmation(
+	confirmation: UsageFallbackConfirmation,
+	modelLookup: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const reserve =
+		confirmation.remainingPercent === undefined
+			? "inside the configured reserve margin"
+			: `${confirmation.remainingPercent.toFixed(1)}% remaining`;
+	const to = formatRetryFallbackSelectorLabel(confirmation.to, modelLookup);
+	return `${confirmation.fromLabel} has ${reserve}. Switch to ${to}? Choose No to keep using the current plan.`;
 }
 
 /** Earliest future reset (epoch ms) any account in `health` reports, or `undefined` when none does. */

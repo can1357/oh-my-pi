@@ -157,6 +157,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
+		steeringSetsAutoEffort: () => false,
 		thinkingLevelCeiling: () => undefined,
 		isDisposed: () => false,
 		isStreaming: () => false,
@@ -244,7 +245,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
 				"default",
 				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
+				{ selector: SONNET, label: SONNET },
 				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 			);
 			return { state, entered: entered.promise, release: release.resolve, controller, applying };

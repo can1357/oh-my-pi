@@ -1,5 +1,5 @@
 /**
- * Model-loop ends as the RPC, JSON print and collab wires carry them.
+ * Session events, model-loop ends above all, as the RPC, JSON print and collab wires carry them.
  *
  * The session reports `agent_pause` for a loop that stops inside a run and a
  * single `agent_end` when the run ends. The wires (and the extension
@@ -23,8 +23,22 @@ export type WireAgentEnd = AgentEndEvent & {
 	awaitingAsyncWork?: true;
 };
 
+type RetryFallbackAppliedEvent = Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>;
+
+/** A fallback switch as the wires carry it: raw selectors, without the labels the terminal prints. */
+export type WireRetryFallbackApplied = Omit<RetryFallbackAppliedEvent, "fromLabel" | "toLabel">;
+
 /** A session event as the wires carry it. */
-export type WireSessionEvent = Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" }> | WireAgentEnd;
+export type WireSessionEvent =
+	| Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" | "retry_fallback_applied" }>
+	| WireAgentEnd
+	| WireRetryFallbackApplied;
+
+/** Drop a fallback switch's display labels for a wire. */
+export function toWireRetryFallbackApplied(event: RetryFallbackAppliedEvent): WireRetryFallbackApplied {
+	const { fromLabel: _fromLabel, toLabel: _toLabel, ...wire } = event;
+	return wire;
+}
 
 /** Encode a session event for a wire: loop pauses and the run's end both become flagged `agent_end`s. */
 export function toWireEvent(event: AgentSessionEvent): WireSessionEvent {
@@ -38,6 +52,7 @@ export function toWireEvent(event: AgentSessionEvent): WireSessionEvent {
 		};
 	}
 	if (event.type === "agent_end") return { ...event, isTerminal: true, yielded: true };
+	if (event.type === "retry_fallback_applied") return toWireRetryFallbackApplied(event);
 	return event;
 }
 

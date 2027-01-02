@@ -19,6 +19,7 @@ import type {
 	TspPickerScope,
 	TspSpan,
 } from "@oh-my-pi/pi-wire";
+import { formatModelSelectorLabel } from "../../../config/model-selector";
 import {
 	MODEL_PICKER_COLUMNS,
 	type ModelBrowserItem,
@@ -353,7 +354,16 @@ function rolePickerItems(hub: ModelHubState): TspPickerItem[] {
 				items.push({ id, label: row.role, mono: true, icon: "git-branch", detail: "fallback chain" });
 				return;
 			case "fallback":
-				items.push({ id, label: row.selector, mono: true, depth: 1, detail: `fallback ${row.chainIndex + 1}` });
+				items.push({
+					id,
+					label: row.model,
+					mono: true,
+					depth: 1,
+					detail: `fallback ${row.chainIndex + 1}`,
+					...(row.thinkingLevel !== undefined
+						? { facts: { thinking: getConfiguredThinkingLevelMetadata(row.thinkingLevel).label } }
+						: {}),
+				});
 				return;
 			case "role":
 				break;
@@ -421,11 +431,15 @@ function itemOf(model: ModelBrowserItem["model"]): ModelBrowserItem {
 function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 	const children: JSXNode[] = [];
 	const chain = (key: string): void => {
-		const entries = hub.fallbackChains()[key] ?? [];
-		if (entries.length === 0) return;
+		const lines: string[] = [];
+		for (const entry of hub.rolesRows) {
+			if (entry.kind !== "fallback" || entry.role !== key) continue;
+			lines.push(`${entry.chainIndex + 1}. ${formatModelSelectorLabel(`\`${entry.model}\``, entry.thinkingLevel)}`);
+		}
+		if (lines.length === 0) return;
 		children.push(
 			<section head="Fallback chain">
-				<md text={entries.map((selector, index) => `${index + 1}. \`${selector}\``).join("\n")} />
+				<md text={lines.join("\n")} />
 			</section>,
 		);
 	};
@@ -459,7 +473,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 		case "fallback": {
 			const resolved = hub.resolveFallbackEntry(row.role, row.chainIndex);
 			if (resolved) children.push(...modelPreview(hub.browser, resolved.item, "full", hub.currentSelector));
-			else children.push(<text spans={[{ s: "mono", t: row.selector }]} role="omp.picker.title" />);
+			else children.push(<text spans={[{ s: "mono", t: row.model }]} role="omp.picker.title" />);
 			chain(row.role);
 			break;
 		}

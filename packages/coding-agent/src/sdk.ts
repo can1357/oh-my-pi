@@ -104,7 +104,7 @@ import {
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
-import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
+import { formatModelSelectorLabel, formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
 import {
@@ -4011,6 +4011,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A role's primary need not be the first selector the preflight skipped.
 			type UsageSkip = {
 				from: string;
+				/** `from` as the warning prints it. */
+				label: string;
 				thinkingLevel: ConfiguredThinkingLevel | undefined;
 				health: ModelUsageHealth;
 			};
@@ -4022,8 +4024,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				health: ModelUsageHealth,
 			) => {
 				usageSkips ??= new Map();
+				const selector = formatModelStringWithRouting(model);
 				usageSkips.set(pattern, {
-					from: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+					from: formatModelSelectorValue(selector, thinkingLevel),
+					label: formatModelSelectorLabel(selector, thinkingLevel),
 					thinkingLevel,
 					health,
 				});
@@ -4178,16 +4182,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				adoptThinkingForModel(selectedModel);
 				if (usageFallbackReason) {
-					const target = formatModelSelectorValue(
+					// `auto` picks its level per prompt, so the provisional one is not named.
+					const target = formatModelSelectorLabel(
 						formatModelStringWithRouting(selectedModel),
-						effectiveThinkingLevel,
+						autoThinking && effectiveThinkingLevel !== undefined ? AUTO_THINKING : effectiveThinkingLevel,
 					);
 					const reason = describeUsageFallback(
 						usageFallbackReason.health,
 						cfgRetryUsageReservePct.get(settings),
 						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
 					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
+					modelFallbackMessage = `Fallback: ${usageFallbackReason.label} -> ${target}\n${reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
