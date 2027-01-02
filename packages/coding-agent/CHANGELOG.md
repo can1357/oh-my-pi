@@ -9,6 +9,7 @@
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- TensorFold models advertising image support via `input_types` are now listed as image-capable and receive images during sessions ([#23764](https://github.com/can1357/oh-my-pi/issues/23764), [#24035](https://github.com/can1357/oh-my-pi/pull/24035) by [@baisiqi6](https://github.com/baisiqi6)).
 
 ### Fixed
 
