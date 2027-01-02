@@ -217,6 +217,28 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 				expect(turn).not.toHaveProperty("reasoning_text");
 			}
 		});
+
+		it("merges every thinking block into one leading ThinkChunk (#23096)", () => {
+			// Loop-guard continuations store [cut thinking, continuation thinking, text];
+			// Mistral answers 400 "Expected at most one leading ThinkChunk" for two chunks.
+			const turn = assistantToolCall(model, [
+				{ type: "thinking", thinking: "first" },
+				{ type: "text", text: "Partial." },
+				{ type: "thinking", thinking: "second", thinkingSignature: "mistral-content-parts" },
+				{ type: "text", text: "Done." },
+			]);
+			expect(replay(model, turn)?.content).toEqual([
+				{
+					type: "thinking",
+					thinking: [
+						{ type: "text", text: "first" },
+						{ type: "text", text: "second" },
+					],
+				},
+				{ type: "text", text: "Partial." },
+				{ type: "text", text: "Done." },
+			]);
+		});
 	});
 });
 

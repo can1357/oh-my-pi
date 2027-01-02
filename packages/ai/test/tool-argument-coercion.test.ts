@@ -866,6 +866,17 @@ describe("In-band arg spill healing", () => {
 	});
 });
 
+describe("invalid schema regexes", () => {
+	it("blames the schema, not the value", () => {
+		expect(errorOf(() => run(open({ q: { type: "string", pattern: "[" } }), { q: "x" }))).toContain(
+			"q: schema pattern is invalid",
+		);
+		expect(errorOf(() => run({ type: "object", patternProperties: { "[": str } }, { q: "x" }))).toContain(
+			"invalid patternProperties regex [",
+		);
+	});
+});
+
 // Object.prototype members (`toString`, `constructor`, `valueOf`) are absent unless the call sends them.
 describe("property names shadowing Object.prototype", () => {
 	passes([

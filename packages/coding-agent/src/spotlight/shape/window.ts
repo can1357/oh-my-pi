@@ -62,11 +62,15 @@ export interface WindowKnobs {
 	budget: number;
 	/** Lines shown on each side of a chosen line. */
 	ctx: number;
-	/** First and last lines always shown. */
+	/** First and last lines reserved before ranking. */
 	head: number;
 	tail: number;
 	/** Per line, its pipe table ({@link tableOf}): a row is priced and shown with the table's structure. */
 	table: readonly number[];
+	/** The Git file header each line needs, including both paths of a change. */
+	diff?: readonly (DiffHeader | undefined)[];
+	/** Per line, the section label it sits under ({@link labelsOf}). */
+	labels?: readonly number[];
 	/** Lines that may be chosen on their score (default: every open line); the frame and neighbours still show. */
 	pick?: readonly boolean[];
 	/** Peaks ranked in the original file, paired with their enclosing signature rows in this view. */
@@ -198,12 +202,99 @@ export function tableStructure(table: readonly number[], i: number): boolean {
 	return names >= 0 && i <= names + 1;
 }
 
+interface DiffHeader {
+	start: number;
+	end: number;
+}
+
+const DIFF_METADATA =
+	/^(?:index [\da-f]+\.\.[\da-f]+(?: [0-7]{6})?|(?:dis)?similarity index \d{1,3}%|(?:new file|deleted file|old|new) mode [0-7]{6}|(?:rename|copy) (?:from|to) .+)$/;
+
+/** A Git file's paths belong together, even when a previous call showed them but not the change under them. */
+export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (DiffHeader | undefined)[] | undefined {
+	const first = lines.findIndex(line => line.startsWith("diff --git "));
+	if (first < 0) return undefined;
+	const headers = Array.from<DiffHeader | undefined>({ length: lines.length });
+	let header: DiffHeader | undefined;
+	let allSeen = false;
+	let remaining = 0;
+	let binaryBlocks = 0;
+	for (let i = first; i < lines.length; i++) {
+		if (lines[i].startsWith("diff --git ")) {
+			let end = i;
+			// At most two modes, similarity, two rename/copy paths and an index line.
+			while (end - i < 6 && DIFF_METADATA.test(lines[end + 1] ?? "")) end++;
+			// Only a pair before the hunk names files. A deletion and addition inside it can also read `---` / `+++`.
+			if (lines[end + 1]?.startsWith("--- ") && lines[end + 2]?.startsWith("+++ ")) end += 2;
+			if (lines[end + 1]?.startsWith("Binary files ") || lines[end + 1] === "GIT binary patch") end++;
+			header = { start: i, end };
+			allSeen = true;
+			remaining = 0;
+			binaryBlocks = 0;
+		} else if (header && i > header.end) {
+			// A following command (e.g. git status --short) can start with a patch prefix too.
+			const line = lines[i];
+			if (lines[header.end] === "GIT binary patch") {
+				// Forward and reverse blocks each have a size line, base85 rows and a blank terminator.
+				if (i === header.end + 1 || lines[i - 1] === "") {
+					if (binaryBlocks < 2 && /^(?:literal|delta) \d+$/.test(line)) binaryBlocks++;
+					else header = undefined;
+				} else if (line && !/^[A-Za-z](?:[!-~]{5}){1,13}$/.test(line)) header = undefined;
+			} else if (line.startsWith("@@ ")) {
+				// Context consumes a line on both sides, additions and deletions on just one.
+				const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+				if (hunk) remaining = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
+				else header = undefined;
+			} else if (remaining > 0 && (line[0] === "+" || line[0] === "-")) {
+				remaining--;
+			} else if (remaining > 0 && (line[0] === " " || line === "")) {
+				// diff.suppressBlankEmpty omits the space on empty context lines.
+				remaining -= 2;
+			} else if (!line.startsWith("\\ ")) {
+				header = undefined;
+			}
+		}
+		if (!header) continue;
+		headers[i] = header;
+		if (allSeen && !witnessed[i]) {
+			witnessed.fill(false, header.start, header.end + 1);
+			allSeen = false;
+		}
+	}
+	return headers;
+}
+
+/** The line a script prints above a section (`== a.ts`), or `head` and `tail` above each file (`==> a.log <==`). */
+const LABEL = /^={2,}>? ?[^\s=>]/;
+
 /**
- * The lines showing `lo..hi` takes, ascending: the structure of the table a row in it belongs to, as far as the range
- * does not reach it ({@link tableOf}), then the range.
+ * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines above the
+ * first label. A label an earlier result showed is far from the new lines it names here, so it no longer counts as seen.
  */
-function passage(table: readonly number[], lo: number, hi: number): number[] {
+export function labelsOf(lines: readonly string[], witnessed: boolean[]): number[] | undefined {
+	let label = -1;
+	const labels = lines.map((line, i) => {
+		if (LABEL.test(line)) label = i;
+		if (label < 0 || !line.trim()) return -1;
+		if (!witnessed[i]) witnessed[label] = false;
+		return label;
+	});
+	return label < 0 ? undefined : labels;
+}
+
+/**
+ * The lines showing `lo..hi` takes, ascending: section label, file or table headers above the range, then the range,
+ * completing any file header it ends in. Unlike column names, a file name can itself be what the call asks for.
+ */
+function passage({ table, diff, labels }: WindowKnobs, lo: number, hi: number): number[] {
 	const unit: number[] = [];
+	let label = -1;
+	for (let j = lo; labels && label < 0 && j <= hi; j++) label = labels[j];
+	if (label >= 0 && label < lo) unit.push(label);
+	const first = diff?.[lo];
+	if (first) for (let j = first.start; j < lo && j <= first.end; j++) unit.push(j);
+	const last = diff?.[hi];
+	if (last && last.end > hi) hi = last.end;
 	for (let j = lo; j <= hi; j++) {
 		const names = table[j];
 		if (names < 0 || j <= names + 1) continue;
@@ -243,18 +334,34 @@ export function frameLines(
 		for (const j of unit) if (why[j] === "b") chars += width[j] + 1;
 		return chars;
 	};
-	for (const i of [...open.slice(0, k.head), ...open.slice(-k.tail)]) {
-		for (const j of passage(k.table, i, i)) take(j, "s");
+	const head = open.slice(0, k.head);
+	const tail = open.slice(-k.tail);
+	// A frame row can bring a long label: leave a third of the window to the lines the call asks for and their labels.
+	const frameBudget = k.labels ? (k.budget * 2) / 3 : k.budget;
+	// Reserve unrelated output, the last line first, before a long rename can spend its share of the frame.
+	for (const i of [...tail.toReversed(), ...head]) {
+		if (k.diff?.[i]) continue;
+		const unit = passage(k, i, i);
+		if (k.labels && used + hidden(unit) > frameBudget) continue;
+		for (const j of unit) take(j, "s");
+	}
+	if (k.diff) {
+		for (const i of [...head, ...tail]) {
+			if (!k.diff[i] || why[i] !== "b") continue;
+			const unit = passage(k, i, i);
+			if (used + hidden(unit) > frameBudget) continue;
+			for (const j of unit) take(j, "s");
+		}
 	}
 	const order = open
 		.filter(i => why[i] === "b" && lines[i].trim() && k.pick?.[i] !== false && !tableStructure(k.table, i))
 		.sort((a, b) => scores[b] - scores[a] || a - b);
 	for (const i of order) {
 		if (why[i] !== "b") continue;
-		let unit = passage(k.table, ...neighborhood(lines, i, k.ctx));
+		let unit = passage(k, ...neighborhood(lines, i, k.ctx));
 		let cost = FRAME_MARKER + hidden(unit);
 		if (used + cost > k.budget) {
-			unit = passage(k.table, i, i);
+			unit = passage(k, i, i);
 			cost = FRAME_MARKER + hidden(unit);
 			if (used + cost > k.budget) continue;
 		}
@@ -270,12 +377,12 @@ export function frameLines(
 		const { named, previewChars } = k.passages;
 		// A table's structure shows with its rows, never as a passage of its own.
 		const peaks = k.passages.peaks.filter(i => !tableStructure(k.table, i));
-		if (previewChars !== undefined && coverHotPassages(compact, lines, width, k.table, peaks, previewChars)) {
+		if (previewChars !== undefined && coverHotPassages(compact, lines, width, k, peaks, previewChars)) {
 			return compact;
 		}
-		chosen = exchangePassages(compact, lines, width, k.table, scores, peaks, named);
+		chosen = exchangePassages(compact, lines, width, k, scores, peaks, named);
 	}
-	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks);
+	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks, k.labels);
 	if (chosen !== compact) {
 		for (let i = 0; i < n; i++) if (skip[i] && chosen.why[i] === "b") chosen.why[i] = "r";
 	}
@@ -293,6 +400,7 @@ function sourcePassages(
 	priority: readonly number[],
 	peaks: readonly SourcePeak[],
 	viewPeaks?: readonly number[],
+	labels?: readonly number[],
 ): Window {
 	const prior = compact.why;
 	const n = prior.length;
@@ -330,6 +438,12 @@ function sourcePassages(
 				for (let j = p.head; j <= p.headEnd; j++) {
 					if (!reasonShows(why[j]) && !pending.has(j)) pending.set(j, "s");
 				}
+		}
+		if (labels) {
+			for (const i of pending.keys()) {
+				const label = labels[i];
+				if (label >= 0 && why[label] === "b" && !pending.has(label)) pending.set(label, "s");
+			}
 		}
 		let cost = 0;
 		for (const i of pending.keys()) {
@@ -393,7 +507,7 @@ function exchangePassages(
 	initial: Window,
 	lines: readonly string[],
 	width: readonly number[],
-	table: readonly number[],
+	k: WindowKnobs,
 	scores: readonly number[],
 	peaks: readonly number[],
 	named: (line: number) => boolean,
@@ -406,14 +520,14 @@ function exchangePassages(
 	};
 	const retained: number[] = [];
 	for (let i = 0; i < n; i++) {
-		if (!reasonShows(prior[i]) || tableStructure(table, i)) continue;
+		if (!reasonShows(prior[i]) || tableStructure(k.table, i)) continue;
 		retained.push(i);
-		if (named(i)) restore(passage(table, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0)));
-		else if (prior[i] === "s") restore(passage(table, i, i));
+		if (named(i)) restore(passage(k, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0)));
+		else if (prior[i] === "s") restore(passage(k, i, i));
 	}
 	const bids: { line: number; unit: number[]; priority: number }[] = [];
 	for (const line of peaks) {
-		const unit = passage(table, ...neighborhood(lines, line));
+		const unit = passage(k, ...neighborhood(lines, line));
 		if (reasonShows(prior[line])) restore(unit);
 		let missing = 0;
 		for (const j of unit) if (prior[j] === "b") missing += width[j] + 1;
@@ -438,7 +552,7 @@ function exchangePassages(
 		if (why[line] === "b") last = { item: line, chars: Math.max(width[line] + 1, cost) };
 		for (const j of unit) {
 			if (why[j] !== "b") continue;
-			why[j] = reasonShows(prior[j]) ? prior[j] : j === line ? "a" : tableStructure(table, j) ? "s" : "c";
+			why[j] = reasonShows(prior[j]) ? prior[j] : j === line ? "a" : tableStructure(k.table, j) ? "s" : "c";
 		}
 	}
 	if (!newChars) return initial;
@@ -447,10 +561,10 @@ function exchangePassages(
 		if (reasonShows(why[i])) continue;
 		// A context line whose whole passage is gone need not start a new island.
 		if (prior[i] === "c" && !(i > 0 && reasonShows(why[i - 1])) && !(i + 1 < n && reasonShows(why[i + 1]))) continue;
-		let unit = passage(table, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0));
+		let unit = passage(k, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0));
 		let cost = marginal(width, why, unit, prior);
 		if (used + cost > limit) {
-			unit = passage(table, i, i);
+			unit = passage(k, i, i);
 			cost = marginal(width, why, unit, prior);
 			if (used + cost > limit) continue;
 		}
@@ -518,7 +632,7 @@ function coverHotPassages(
 	window: Window,
 	lines: readonly string[],
 	width: readonly number[],
-	table: readonly number[],
+	k: WindowKnobs,
 	peaks: readonly number[],
 	previewChars: number,
 ): boolean {
@@ -529,7 +643,7 @@ function coverHotPassages(
 	const added: number[] = [];
 	let last = window.last;
 	for (const i of peaks) {
-		const unit = passage(table, ...neighborhood(lines, i));
+		const unit = passage(k, ...neighborhood(lines, i));
 		if (!unit.some(j => window.why[j] === "b")) continue;
 		const cost = marginal(width, window.why, unit);
 		if (used + cost > ceiling) {
@@ -540,7 +654,7 @@ function coverHotPassages(
 		for (const j of unit) {
 			if (window.why[j] !== "b") continue;
 			added.push(j);
-			window.why[j] = j === i ? "a" : tableStructure(table, j) ? "s" : "c";
+			window.why[j] = j === i ? "a" : tableStructure(k.table, j) ? "s" : "c";
 		}
 		used += cost;
 	}
@@ -609,9 +723,14 @@ const STAT_TOTAL = /^ \d+ files? changed\b/;
  * Shows, as structure (`s`), the record of the commit every shown line of `git log` output sits under: its header
  * (`commit`, `Merge:`, `Author:`, `Date:` lines), subject, and `--stat` total. A stat line, message or lone `Date:`
  * shown without them names no commit. Lines hidden by rank or budget (`b`) and as already seen (`r`) are shown: a
- * header an earlier result showed is far from the lines it names here. Output without commit lines is left as it is.
+ * header an earlier result showed is far from the lines it names here. A section label ({@link labelsOf}) ends the
+ * commit above it. Output without commit lines is left as it is.
  */
-export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReason | undefined)[]): void {
+export function keepCommitHeaders(
+	lines: readonly string[],
+	why: (SpotlightReason | undefined)[],
+	labels?: readonly number[],
+): void {
 	const shows = (i: number) => {
 		const reason = why[i];
 		return reason === undefined || reasonShows(reason);
@@ -619,19 +738,22 @@ export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReaso
 	const open = (i: number) => {
 		if (why[i] === "b" || why[i] === "r") why[i] = "s";
 	};
+	const ends = (i: number) => COMMIT.test(lines[i]) || labels?.[i] === i;
 	let header = -1;
 	let pulled = -1;
 	for (let i = 0; i < lines.length; i++) {
-		if (COMMIT.test(lines[i])) {
-			header = i;
+		if (ends(i)) {
+			header = COMMIT.test(lines[i]) ? i : -1;
 			continue;
 		}
 		if (header < 0 || header === pulled || !lines[i].trim() || !shows(i)) continue;
 		let h = header;
 		for (; h === header || COMMIT_HEADER.test(lines[h] ?? ""); h++) open(h);
 		while (h < lines.length && !lines[h].trim()) h++;
+		// The section can end before the commit's subject.
+		if (labels?.[h] === h) continue;
 		if (h < lines.length && !COMMIT.test(lines[h])) open(h);
-		for (let end = h + 1; end < lines.length && !COMMIT.test(lines[end]); end++) {
+		for (let end = h + 1; end < lines.length && !ends(end); end++) {
 			if (!STAT_TOTAL.test(lines[end])) continue;
 			open(end);
 			break;

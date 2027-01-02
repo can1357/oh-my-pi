@@ -40,6 +40,13 @@ impl PStr {
 	/// Copy an unflagged Latin-1 byte string.
 	pub fn from_bytes(b: &[u8]) -> Self { Self::new(b.to_vec(), false) }
 
+	/// Copy text the host supplied (environment, paths, account names) as the
+	/// undecoded bytes perl sees, unlike [`Self::from_str`].
+	pub fn from_native(s: &str) -> Self { Self::from_bytes(s.as_bytes()) }
+
+	/// Read the string's bytes as host text: the inverse of [`Self::from_native`].
+	pub fn native_lossy(&self) -> Cow<'_, str> { String::from_utf8_lossy(&self.bytes) }
+
 	/// Encode code points, keeping a byte representation when possible.
 	pub fn from_codepoints(cps: impl IntoIterator<Item = u32>) -> Self {
 		let cps = cps.into_iter();
@@ -76,6 +83,15 @@ impl PStr {
 			self.bytes.extend_from_slice(&other.bytes);
 		} else {
 			self.push_bytes(&other.bytes);
+		}
+	}
+
+	/// Append a value's string form. Integers and strings need no temporary buffer.
+	pub fn push_value(&mut self, value: &Value) {
+		match value {
+			Value::Str(s) => self.push(s),
+			Value::Int(n) => self.bytes.extend_from_slice(decimal_key(n.unsigned_abs(), *n < 0, &mut [0; 20])),
+			other => self.push(&other.to_pstr()),
 		}
 	}
 
@@ -337,6 +353,9 @@ impl Value {
 
 	/// Create a scalar from unflagged Latin-1 bytes.
 	pub fn bytes(b: &[u8]) -> Value { Self::Str(PStr::from_bytes(b)) }
+
+	/// Create a scalar from host text; see [`PStr::from_native`].
+	pub fn native(s: &str) -> Value { Self::Str(PStr::from_native(s)) }
 
 	/// Test whether the scalar is undefined.
 	pub fn is_undef(&self) -> bool { matches!(self, Self::Undef) }
@@ -853,6 +872,28 @@ impl ScalarBody {
 		if self.has(WEAK | LVALUE | TIED | REGISTERED | LITERAL_READONLY) { None } else { self.value.try_borrow().ok() }
 	}
 
+	/// The integer an ordinary interpreter read would find, if the cell holds one.
+	#[inline(always)]
+	pub(super) fn plain_int(&self) -> Option<i64> {
+		if self.has(WEAK | LVALUE | TIED | REGISTERED | LITERAL_READONLY) { return None; }
+		// SAFETY: the shared reference ends with this expression, before anything can borrow the cell mutably.
+		match unsafe { self.value.try_borrow_unguarded() } { Ok(Value::Int(n)) => Some(*n), _ => None }
+	}
+
+	/// Replace the integer in an ordinary writable cell with `f` of it, as an assignment would. False, leaving
+	/// the cell alone, when it holds anything else or `f` yields nothing (overflow).
+	#[inline(always)]
+	pub(super) fn update_int(&self, f: impl FnOnce(i64) -> Option<i64>) -> bool {
+		if self.flags.get() & !TRACKED != 0 { return false; }
+		let Ok(mut value) = self.value.try_borrow_mut() else { return false; };
+		let Value::Int(n) = &mut *value else { return false; };
+		let Some(next) = f(*n) else { return false; };
+		*n = next;
+		drop(value);
+		self.set_pos(None);
+		true
+	}
+
 	/// Read the stored scalar, upgrading a live weak reference or returning undef.
 	/// Use `Interp::read_sv` when the operation can invoke Perl magic.
 	#[inline]
@@ -1101,6 +1142,14 @@ pub(in crate::perl) fn end_cycle_tracking(id: u64) {
 	}
 }
 
+/// Every reference currently held in a scalar cell, for the interpreter running on this thread.
+pub(in crate::perl) fn tracked_references() -> Vec<Ref> {
+	CYCLE_TRACKERS.with(|t| t.borrow().last().map_or_else(Vec::new, |tracker| {
+		tracker.cells.iter().filter_map(Weak::upgrade)
+			.filter_map(|cell| match cell.get() { Value::Ref(r) => Some(r), _ => None }).collect()
+	}))
+}
+
 /// List a Perl sub as a cycle candidate (its captures can refer back to it).
 pub(in crate::perl) fn track_code(cv: &Cv) {
 	let _ = CYCLE_TRACKERS.try_with(|t| {
@@ -1165,6 +1214,9 @@ impl ArrayBody {
 	/// Replace the underlying array slots without invoking callbacks.
 	pub fn replace_elems(&self, items: Vec<Sv>) -> Vec<Sv> { self.elems.replace(items) }
 
+	/// Whether element access goes through a tie object.
+	#[inline]
+	pub(super) fn is_tied(&self) -> bool { self.tie.borrow().is_some() }
 	pub(super) fn tie(&self) -> Option<Value> { self.tie.borrow().clone() }
 	pub(super) fn replace_tie(&self, tie: Option<Value>) -> Option<Value> { self.tie.replace(tie) }
 }
@@ -1239,6 +1291,9 @@ impl HashBody {
 		Some(sv)
 	}
 
+	/// Whether element access goes through a tie object.
+	#[inline]
+	pub(super) fn is_tied(&self) -> bool { self.tie.borrow().is_some() }
 	pub(super) fn tie(&self) -> Option<Value> { self.tie.borrow().clone() }
 	pub(super) fn replace_tie(&self, tie: Option<Value>) -> Option<Value> { self.tie.replace(tie) }
 }

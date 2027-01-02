@@ -11,7 +11,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, compactionResult, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	appendTrimmableTurn,
+	assistantMessage,
+	compactionResult,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const FACT = "COMPACTED-FACT";
@@ -27,9 +33,13 @@ function gptReply(text: string, input: number) {
 	return assistantMessage(text, { api: gpt.api, provider: gpt.provider, model: gpt.id, usage });
 }
 
-/** `turns` GPT turns behind an OpenAI remote compaction, then one kept reply (the small post-compaction usage). */
-function seedRemoteCompaction(turns: number): SessionManager {
+/**
+ * `trimmableTurns` turns of tool output and `turns` GPT turns behind an OpenAI remote compaction, then one kept reply
+ * (the small post-compaction usage).
+ */
+function seedRemoteCompaction(turns: number, trimmableTurns: number): SessionManager {
 	const sessionManager = SessionManager.inMemory();
+	for (let i = 0; i < trimmableTurns; i++) appendTrimmableTurn(sessionManager);
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	let lastId = "";
 	for (let i = 0; i < turns; i++) {
@@ -56,8 +66,8 @@ describe("switch after an OpenAI remote compaction", () => {
 	const harness = useSessionHarness();
 	beforeAll(() => harness.authStorage.keys.setRuntime("openai", "test-key"));
 
-	function startSession(turns: number, settings: Record<string, unknown> = {}) {
-		const sessionManager = seedRemoteCompaction(turns);
+	function startSession(turns: number, settings: Record<string, unknown> = {}, trimmableTurns = 0) {
+		const sessionManager = seedRemoteCompaction(turns, trimmableTurns);
 		const compactSpy = vi
 			.spyOn(compactionModule, "compact")
 			.mockImplementation(async (preparation, model) =>
@@ -111,10 +121,13 @@ describe("switch after an OpenAI remote compaction", () => {
 	});
 
 	it("/switch onto history behind the compaction that the target cannot hold lands at once and owes a model-switch pass", async () => {
-		// Well under the default idle threshold, but over the target's own compaction trigger.
-		const { session, sessionManager, compactSpy } = startSession(160, {
-			"compaction.methodOrder": ["remote", "soft"],
-		});
+		// Well under the default idle threshold, but over the target's own compaction trigger, with enough tool output
+		// for a shake to pay off.
+		const { session, sessionManager, compactSpy } = startSession(
+			160,
+			{ "compaction.methodOrder": ["remote", "soft"] },
+			8,
+		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
 		// The viewed usage fits the target; the history behind the compaction does not.
 		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);

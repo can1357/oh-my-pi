@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	AGGRESSIVE_SHAKE_CONFIG,
+	Agent,
+	type AgentMessage,
+	RESCUE_SHAKE_CONFIG,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -27,6 +33,7 @@ import {
 	cfgCompactionDropUseless,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
@@ -277,6 +284,35 @@ describe("AgentSession shake", () => {
 			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
 		});
 
+		it.each([
+			["/shake", () => session.shake("elide")],
+			["/compact shake", () => session.compact(undefined, { mode: "shake" })],
+		])("%s drops a paste in the newest message that a large tool result follows", async (_command, run) => {
+			// `/compact shake` only trims down to this target.
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 20_000);
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage(userText(`Find the error:\n${paste}`, Date.now() - 3));
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "call_big", name: "bash", arguments: { command: "ls" } }], {
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_big",
+				toolName: "bash",
+				content: [{ type: "text", text: "listed file\n".repeat(5_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+
+			await run();
+			const text = JSON.stringify(branchUsers().at(-1)?.content);
+			expect(text).toContain("Find the error:");
+			// A shake down to a target may leave a short preview of the block.
+			expect(text.split("pasted log line").length).toBeLessThan(20);
+		});
+
 		it("does not commit an asynchronous shake to a different branch", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
@@ -480,6 +516,36 @@ describe("AgentSession shake", () => {
 				branchAssistants(persisted).map(message => message.content.map(block => block.type)),
 			);
 			expect(persisted).toEqual([["text"], ["thinking", "text"]]);
+		});
+
+		it("drops a signed empty thinking block only from turns whose text it rewrites", async () => {
+			const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+			const signedEmpty = (id: string) => ({
+				type: "thinking" as const,
+				thinking: "",
+				thinkingSignature: `sig-${id}`,
+			});
+			sessionManager.appendMessage(userText("plan it", Date.now() - 4));
+			sessionManager.appendMessage(
+				assistant([signedEmpty("rewritten"), { type: "text", text: `Plan:\n${fence}` }], {
+					timestamp: Date.now() - 3,
+				}),
+			);
+			sessionManager.appendMessage(
+				assistant([signedEmpty("untouched"), { type: "text", text: "short reply" }], { timestamp: Date.now() - 2 }),
+			);
+			appendRecentProtectedTail();
+
+			expect(await session.shake("elide")).toMatchObject({ blocksDropped: 1, thinkingBlocksDropped: 1 });
+
+			const expected: AssistantMessage["content"][] = [
+				[{ type: "text", text: expect.stringContaining("[shaken ~") }],
+				[signedEmpty("untouched"), { type: "text", text: "short reply" }],
+			];
+			expect(branchAssistants().map(message => message.content)).toEqual(expected);
+			expect(await withPersisted(persisted => branchAssistants(persisted).map(message => message.content))).toEqual(
+				expected,
+			);
 		});
 
 		it("keeps thinking the Responses request replays from native history", async () => {
@@ -874,6 +940,88 @@ describe("AgentSession shake", () => {
 			}
 		});
 
+		it("keeps live Antigravity conversation intact after compacting tool results", async () => {
+			const model = bundled("antigravity-cli", "gemini-4-neon");
+			session.agent.setModel(model);
+			const conversationId = crypto.randomUUID();
+			const prompts: ContentBlock[][] = [];
+			const stopped = Promise.withResolvers<number>();
+			const host = new AgyHost({
+				startTransport: async options => {
+					const connection: AgyConnection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: conversationId }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async ({ prompt, sessionId }) => {
+							prompts.push(prompt);
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					};
+					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
+				},
+			});
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
+			const step = async () => {
+				const writer = new StepWriter(model, new AssistantMessageEventStream());
+				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
+				return writer.output;
+			};
+			const bigText = (label: string) =>
+				Array.from({ length: 80 }, (_, index) => `${label} line ${index}: ${"payload ".repeat(6)}`).join("\n");
+			const result = (toolCallId: string, text: string, toolName: string): ToolResultMessage => ({
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			try {
+				sessionManager.appendMessage(userText("inspect files"));
+				for (const name of ["first", "second", "third"]) {
+					sessionManager.appendMessage(
+						assistant(
+							[{ type: "toolCall", id: `call_${name}`, name: "read", arguments: { path: `${name}.txt` } }],
+							{ stopReason: "toolUse" },
+							model,
+						),
+					);
+					sessionManager.appendMessage(result(`call_${name}`, bigText(name), "read"));
+				}
+				const answer = await step();
+				sessionManager.appendMessage(answer);
+				syncAgent();
+
+				const elision = await session.shake("elide", {
+					config: { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 },
+				});
+				expect(elision.toolResultsCompacted).toBeGreaterThanOrEqual(1);
+				const afterShake = sessionManager.buildSessionContext().messages;
+				expect(
+					afterShake.some(
+						message =>
+							message.role === "toolResult" &&
+							message.compactedAt !== undefined &&
+							message.prunedAt === undefined,
+					),
+				).toBe(true);
+				sessionManager.appendMessage(userText("latest request"));
+				await step();
+				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
+			} finally {
+				host.close();
+			}
+		});
+
 		// GitHub Copilot binds native items to one connection (an answer item with an id is bound), so the
 		// session starts cold and the turn is rebuilt from `content`: its thinking leaves the wire form.
 		it.each([
@@ -893,7 +1041,8 @@ describe("AgentSession shake", () => {
 			const projected = branchAssistants()[0]!;
 			expect(projected.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(rebuilt.content[0]?.type).toBe("thinking");
-			expect(result.tokensFreed).toBeGreaterThan(0);
+			// Cold Responses rebuilds already drop plaintext thinking on the wire (#23771), so stripping it frees 0 wire tokens.
+			expect(result.tokensFreed).toBe(0);
 			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(projected, PRUNE));
 		});
 
@@ -1034,9 +1183,10 @@ describe("AgentSession shake", () => {
 			async ({ extra, turnUsage, thresholdTokens }) => {
 				useShake({ tokens: thresholdTokens });
 				if (thresholdTokens === undefined) {
-					// A real shake over a useless result.
+					// A real shake over a useless result the model already saw.
 					seedToolResult("X ".repeat(20000));
 					branchToolResults()[0]!.useless = true;
+					sessionManager.appendMessage(assistant([{ type: "text", text: "No useful output." }]));
 				} else {
 					shakeResult(20_000);
 				}
@@ -1086,13 +1236,113 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			// Shake fires once; a one-shot fallback replaces the loop.
-			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			// The method fires once; a one-shot fallback replaces the loop. The dead-end rescue sets no `useSpotlight`.
+			expect(shakeSpy.mock.calls.filter(([, options]) => options?.useSpotlight !== undefined)).toHaveLength(1);
 			const shakeEnd = findEvent("auto_compaction_end", "shake");
 			expect(shakeEnd?.type === "auto_compaction_end" && shakeEnd.errorMessage).toMatch(
 				/trying the next preferred compaction method/i,
 			);
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
+		it.each([
+			// ~11K trigger, 10K threshold → 8K recovery band. Each 1.8K trim alone leaves ~9.2K,
+			// but both together land at ~7.4K — inside the band, so the chain must stop at shake.
+			{ name: "stops once spotlight + shake savings reach the recovery band", tokensFreed: 1_800, fallsBack: false },
+			{
+				name: "still advances when spotlight + shake savings stay above the band",
+				tokensFreed: 1_000,
+				fallsBack: true,
+			},
+		])("$name", async ({ tokensFreed, fallsBack }) => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "shake", "soft"]);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shakeSpy = shakeResult(tokensFreed);
+
+			endTurn();
+			await session.waitForIdle();
+
+			// The dead-end rescue after a fallback sets no `useSpotlight`.
+			const methods = shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight);
+			expect(methods.filter(method => method !== undefined)).toEqual([true, false]);
+			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
+		});
+
+		it("keeps the unread parallel batch in the next request when Spotlight falls back to soft compaction", async () => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shake = session.shake.bind(session);
+			vi.spyOn(session, "shake").mockImplementation((mode, options) =>
+				shake(mode, {
+					...options,
+					spotlightClient: {
+						rank: async ({ items }) => ({
+							scores: { state: items.map(() => 0.1) },
+							inputTokens: 0,
+							costUsd: 0,
+							ms: 0,
+							requestId: "test",
+						}),
+					},
+				}),
+			);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			seedToolResult("earlier output\n".repeat(1_000));
+			sessionManager.appendMessage(assistant([{ type: "text", text: "Earlier output reviewed." }]));
+			syncAgent();
+
+			// The second result alone exceeds Spotlight's 4K protected tail, but both fit after the summary.
+			const outputs = { first: "first batch output\n".repeat(250), second: "second batch output\n".repeat(1_000) };
+			session.agent.setTools([
+				{
+					name: "inspect",
+					label: "Inspect",
+					description: "Inspect one source.",
+					parameters: type({ source: "'first' | 'second'" }),
+					async execute(_id, { source }) {
+						return { content: [{ type: "text", text: source === "first" ? outputs.first : outputs.second }] };
+					},
+				},
+			]);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "batch-first", name: "inspect", arguments: { source: "first" } },
+							{ type: "toolCall", id: "batch-second", name: "inspect", arguments: { source: "second" } },
+						],
+						stopReason: "toolUse",
+						usage: { input: 12_000 },
+					},
+					{ content: ["Both sources reviewed."] },
+				],
+			});
+			const received: ToolResultMessage[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				received.push(context.messages.filter(message => message.role === "toolResult"));
+				return mock.stream(model, context, options);
+			};
+
+			await session.prompt("Inspect both sources.");
+			await session.waitForIdle();
+
+			const batch = received[1]?.filter(result => result.toolCallId.startsWith("batch-"));
+			expect(batch?.map(result => result.toolCallId)).toEqual(["batch-first", "batch-second"]);
+			expect(batch?.[0]?.content).toEqual([{ type: "text", text: outputs.first }]);
+			expect(batch?.[1]?.content).toEqual([{ type: "text", text: outputs.second }]);
+			expect(findEvent("auto_compaction_start", "spotlight")).toMatchObject({ reason: "threshold" });
+			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "threshold" });
 		});
 
 		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {

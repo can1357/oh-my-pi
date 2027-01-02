@@ -59,6 +59,8 @@ function consentPolicy(context: ApprovalContextSource, operation: ComputerConsen
 
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
+	/** Visibility is fixed when the native session opens, even if the next session's setting changes. */
+	readonly activeAgentCursor?: boolean;
 	run(
 		code: string,
 		timeoutMs: number,
@@ -198,6 +200,11 @@ export class ComputerSupervisor implements ComputerController {
 	readonly #callSessionTool: ComputerSessionToolCaller;
 	readonly #timeouts: ComputerSupervisorTimeouts;
 	#worker?: ComputerWorkerHandle;
+	#activeAgentCursor?: boolean;
+
+	get activeAgentCursor(): boolean | undefined {
+		return this.#activeAgentCursor;
+	}
 	#startPromise?: Promise<void>;
 	#startReject?: (error: unknown) => void;
 	#startResolve?: () => void;
@@ -390,6 +397,9 @@ export class ComputerSupervisor implements ComputerController {
 				this.#startResolve = undefined;
 				this.#startReject = undefined;
 				return;
+			case "session-opened":
+				this.#activeAgentCursor = message.agentCursor;
+				return;
 			case "control-revoked":
 				this.#revocations.get(message.id)?.();
 				this.#revocations.delete(message.id);
@@ -579,6 +589,7 @@ export class ComputerSupervisor implements ComputerController {
 	async #terminate(reason: unknown): Promise<void> {
 		const worker = this.#worker;
 		this.#worker = undefined;
+		this.#activeAgentCursor = undefined;
 		this.#startPromise = undefined;
 		this.#startReject?.(reason);
 		this.#startReject = undefined;

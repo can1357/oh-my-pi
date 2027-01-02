@@ -66,6 +66,10 @@ export interface EvalCellResult {
 export interface EvalToolDetails {
 	cells?: EvalCellResult[];
 	images?: ImageContent[];
+	/** Saved outputs for Tern's native viewers, in completion order. Raster attachments stay in content. */
+	mediaPaths?: readonly string[];
+	/** Still-running Bash jobs whose handles were returned to this cell, independent of display history. */
+	backgroundJobs?: readonly { id: string; label: string }[];
 	/**
 	 * Call-level status events, written by older builds beside or instead of `cells`; current results
 	 * keep them on each cell only.

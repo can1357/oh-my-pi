@@ -44,6 +44,10 @@ export const launchHelp = {
 		"plan-yolo-into": Flags.string({ description: 'Target model for plan-yolo execution (default the "smol" role)' }),
 		provider: Flags.string({ description: "Provider to use (legacy; prefer --model)" }),
 		"api-key": Flags.string({ description: "API key (defaults to env vars)" }),
+		"provider-session-id": Flags.string({
+			description: "Reuse a provider-side session ID for continuity and cache scoping",
+		}),
+		"prompt-cache-key": Flags.string({ description: "Override the provider prompt-cache key for this session" }),
 		"system-prompt": Flags.string({ description: "System prompt (default: coding assistant prompt)" }),
 		"system-prompt-template": Flags.string({
 			description: "System prompt template (mutually exclusive with --system-prompt)",
@@ -53,6 +57,10 @@ export const launchHelp = {
 			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
 		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
+		"untrusted-project": Flags.boolean({
+			description:
+				"Ignore all configuration, prompts and code the project supplies to omp, and disable LSP; start outside the project and pass --cwd. Relative --config and --extension paths resolve against the agent directory (~/.omp/agent), so prefer absolute ones",
+		}),
 		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
 		cwd: Flags.string({ description: "Directory to start in (overrides the launch cwd)" }),
@@ -71,10 +79,12 @@ export const launchHelp = {
 		print: Flags.boolean({ char: "p", description: "Non-interactive mode: process prompt and exit" }),
 		continue: Flags.boolean({ char: "c", description: "Continue previous session" }),
 		resume: Flags.string({ char: "r", description: "Resume a session (by ID prefix, path, or picker if omitted)" }),
+		session: Flags.string({ description: "Resume a session (by ID prefix, path, or picker if omitted)" }),
 		restore: Flags.string({
 			description:
 				"Resume a session as --resume does, then go on with what its last process left unfinished (the interrupted turn and the subagents it was running)",
 		}),
+		fork: Flags.string({ description: "Fork a saved session (by ID prefix or path) into a new session" }),
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
 		"from-agy": Flags.boolean({ description: "Import an Antigravity CLI (agy) session into OMP" }),
@@ -127,6 +137,14 @@ export const launchHelp = {
 		extension: Flags.string({
 			char: "e",
 			description: "Load an extension file (can be used multiple times)",
+			multiple: true,
+		}),
+		"trusted-extension": Flags.string({
+			description: "Load an exact allowlisted extension module by absolute path (repeatable)",
+			multiple: true,
+		}),
+		"plugin-dir": Flags.string({
+			description: "Add a local plugin directory to discovery (repeatable)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({

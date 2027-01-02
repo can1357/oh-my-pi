@@ -5,6 +5,7 @@ import { $ } from "bun";
 import { resolveRestartCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
 import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
+import { tokenizeShellSegments } from "../../shell-tokenize";
 import { chromiumUserDataDirs } from "./chromium-profiles";
 import { NATIVE_HOST } from "./protocol";
 
@@ -98,6 +99,39 @@ function launcherText(platform: NodeJS.Platform, command: readonly string[], env
 	return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${sets}${line}\r\nexit /b %errorlevel%\r\n`;
 }
 
+/** The omp command a launcher written by {@link launcherText} starts. */
+function parseLauncherCommand(script: string, platform: NodeJS.Platform): string[] {
+	const line = script.split(/\r?\n/).find(text => text.includes("native-host")) ?? "";
+	const argv =
+		platform === "win32"
+			? Array.from(line.matchAll(/"([^"]*)"/g), match => match[1]!.replace(/%%/g, "%"))
+			: (tokenizeShellSegments(line)[0]?.slice(1) ?? []);
+	return argv.slice(0, argv.lastIndexOf("browser-relay"));
+}
+
+/**
+ * Whether the launcher in `dir` starts another omp than `command` and that omp still exists. False without
+ * a launcher, and for one whose program is gone, which any omp may repair.
+ */
+export async function relayLauncherHeldByAnother(
+	dir: string,
+	command: readonly string[] = resolveRestartCmd(),
+	platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+	const script = await Bun.file(launcherPath(dir, platform))
+		.text()
+		.catch((error: unknown) => {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		});
+	if (script === undefined) return false;
+	const held = parseLauncherCommand(script, platform);
+	const same = held.length === command.length && held.every((arg, i) => path.relative(arg, command[i]!) === "");
+	if (same || held.length === 0) return false;
+	const present = await Promise.all(held.filter(arg => path.isAbsolute(arg)).map(arg => Bun.file(arg).exists()));
+	return present.every(Boolean);
+}
+
 /**
  * Write the launcher exporting `options.env`'s {@link LAUNCHER_ENV} values. With `keepEnv`, values already in the
  * launcher survive unless `options.env` sets them: a startup refresh may run from an omp without the user's profile.
@@ -158,61 +192,97 @@ function manifestText(launcher: string, extensionIds: readonly string[]): string
 	return `${JSON.stringify(manifest, null, 2)}\n`;
 }
 
+/** A browser location whose manifest could not be written. */
+export interface RelayNativeHostFailure {
+	manifest: string;
+	error: unknown;
+}
+
+/** The manifests {@link writeRelayNativeHost} wrote, and the browser locations it could not write. */
+export interface RelayNativeHostWrite {
+	manifests: string[];
+	failures: RelayNativeHostFailure[];
+}
+
+/** Runs `write` for every target, so one browser's unwritable directory does not block the others. */
+async function writeManifests(
+	targets: readonly string[],
+	write: (target: string) => Promise<void>,
+): Promise<RelayNativeHostWrite> {
+	const manifests: string[] = [];
+	const failures: RelayNativeHostFailure[] = [];
+	const written = await Promise.allSettled(targets.map(write));
+	written.forEach((result, i) => {
+		const manifest = targets[i];
+		if (result.status === "fulfilled") manifests.push(manifest);
+		else failures.push({ manifest, error: result.reason });
+	});
+	return { manifests, failures };
+}
+
 /**
  * Materialize the launcher and manifests admitting `extensionIds` (each install folder's path-derived id); the
- * Windows manifest must also be registered in HKCU.
+ * Windows manifest must also be registered in HKCU. A location that cannot be written is reported in `failures`.
+ *
+ * @throws the first location's error when no manifest could be written, or the launcher's when it cannot be written.
  */
 export async function writeRelayNativeHost(
 	extensionIds: readonly string[],
 	options: RelayNativeHostOptions = {},
-): Promise<string[]> {
+): Promise<RelayNativeHostWrite> {
 	const { platform, dir, launcher, targets } = resolveHost(options);
-	if (targets.length === 0) return targets;
+	if (targets.length === 0) return { manifests: [], failures: [] };
 	await fs.mkdir(dir, { recursive: true });
 	await writeLauncher(launcher, platform, options, { keepEnv: false });
 	// An explicit install also repairs a current launcher Chrome can no longer run; startup refreshes leave its mode.
 	if (!(await canRunRelayNativeHostLauncher(launcher, platform))) await fs.chmod(launcher, 0o700);
 	const content = manifestText(launcher, extensionIds);
-	await Promise.all(
-		targets.map(async target => {
-			await fs.mkdir(path.dirname(target), { recursive: true });
-			await writeFileAtomically(target, content);
-		}),
-	);
-	return targets;
+	const written = await writeManifests(targets, async target => {
+		await fs.mkdir(path.dirname(target), { recursive: true });
+		await writeFileAtomically(target, content);
+	});
+	if (written.manifests.length === 0) throw written.failures[0].error;
+	return written;
 }
 
-/** Install the native host manifest admitting `extensionIds` where the user's Chromium browsers look for it. */
-export async function registerRelayNativeHost(extensionIds: readonly string[]): Promise<void> {
-	const [manifest] = await writeRelayNativeHost(extensionIds);
-	if (process.platform !== "win32" || !manifest) return;
+/**
+ * Install the native host manifest admitting `extensionIds` where the user's Chromium browsers look for it; returns
+ * the browser locations it could not write. Throws when no location could be written or HKCU rejects the manifest.
+ */
+export async function registerRelayNativeHost(extensionIds: readonly string[]): Promise<RelayNativeHostFailure[]> {
+	const {
+		manifests: [manifest],
+		failures,
+	} = await writeRelayNativeHost(extensionIds);
+	if (process.platform !== "win32" || !manifest) return failures;
 	const result = await $`reg.exe add ${CHROME_REGISTRY_KEY} /ve /t REG_SZ /d ${manifest} /f`.quiet().nothrow();
 	if (result.exitCode !== 0) {
 		throw new Error(`Could not register the omp native messaging host: ${result.stderr.toString().trim()}`);
 	}
+	return failures;
 }
 
 /**
  * After an omp update or a new install folder: repoint an installed launcher and widen the manifests that already
- * exist to `extensionIds`, without creating registrations for browsers that had none.
+ * exist to `extensionIds`, without creating registrations for browsers that had none. Returns the manifests it could
+ * not update; throws when the launcher cannot be written.
  */
 export async function refreshRelayNativeHost(
 	extensionIds: readonly string[],
 	options: RelayNativeHostOptions = {},
-): Promise<void> {
+): Promise<RelayNativeHostFailure[]> {
 	const { platform, launcher, targets } = resolveHost(options);
-	if (!(await Bun.file(launcher).exists())) return;
+	if (!(await Bun.file(launcher).exists())) return [];
 	await writeLauncher(launcher, platform, options, { keepEnv: true });
 	const content = manifestText(launcher, extensionIds);
-	await Promise.all(
-		targets.map(async target => {
-			const prior = await Bun.file(target)
-				.text()
-				.catch((error: unknown) => {
-					if (isEnoent(error)) return null;
-					throw error;
-				});
-			if (prior !== null && prior !== content) await writeFileAtomically(target, content);
-		}),
-	);
+	const { failures } = await writeManifests(targets, async target => {
+		const prior = await Bun.file(target)
+			.text()
+			.catch((error: unknown) => {
+				if (isEnoent(error)) return null;
+				throw error;
+			});
+		if (prior !== null && prior !== content) await writeFileAtomically(target, content);
+	});
+	return failures;
 }

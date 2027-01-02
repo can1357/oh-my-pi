@@ -21,7 +21,9 @@ function convertToLlm(messages: AgentMessage[]): Message[] {
 	const out: Message[] = [];
 	for (const message of messages) {
 		if (message.role === "user") {
-			out.push({ ...message, content: `<user>${message.content}</user>` });
+			out.push(
+				typeof message.content === "string" ? { ...message, content: `<user>${message.content}</user>` } : message,
+			);
 		} else if (message.role === "assistant" || message.role === "toolResult") {
 			out.push(message);
 		} else if (message.role === "custom") {
@@ -176,6 +178,27 @@ describe("agent loop live steering", () => {
 
 		expect(claimed).toBe(false);
 		expect(contexts[1]).toEqual(["<user>start</user>", "first", "heads up"]);
+	});
+
+	it("holds steering that carries a recording for the next request, where the audio budget sees it", async () => {
+		let claimed = true;
+		const recording: AgentMessage = {
+			role: "user",
+			content: [
+				{ type: "text", text: "hear this" },
+				{ type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+			],
+			timestamp: Date.now(),
+		};
+		const { contexts } = await runSteered(
+			async live => {
+				claimed = (await live.claim(new AbortController().signal)) !== undefined;
+			},
+			{ initialQueue: [recording] },
+		);
+
+		expect(claimed).toBe(false);
+		expect(contexts[1]).toEqual(["<user>start</user>", "first", "hear this"]);
 	});
 
 	it("soft-interrupts the tool batch of the response that took live steering", async () => {

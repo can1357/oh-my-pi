@@ -50,7 +50,10 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 	// Legacy drafts stored the selector as text. Resolve only the skill the dispatcher actually invoked.
 	const richText =
 		details?.richText ??
-		legacyTextToRichText(prompt, { skillPath: candidate => (candidate === name ? details?.path : undefined) });
+		legacyTextToRichText(prompt, {
+			keepMath: true,
+			skillPath: candidate => (candidate === name ? details?.path : undefined),
+		});
 	const prefix = richText[0];
 	const startIndex = typeof prefix === "string" && /^\s*$/.test(prefix) ? 1 : 0;
 	const first = richText[startIndex];

@@ -54,6 +54,7 @@ import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
+import type { MessageFaceEnv } from "../../src/modes/interactive/messages";
 import { type PresenterHost, TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import {
@@ -371,6 +372,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showWorking: vi.fn((kind: WorkingKind) => {
 			working = kind;
 		}),
+		askBtwWhileWorking: vi.fn(async () => false),
 		clearWorking: vi.fn((kind?: WorkingKind) => {
 			if (working === undefined || (kind !== undefined && working !== kind)) return false;
 			working = undefined;
@@ -379,7 +381,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		ensureWorkingRow: vi.fn(() => {
 			working ??= "turn";
 		}),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		session,
 		get viewSession() {
 			return viewSession ?? this.session;
@@ -425,8 +427,12 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get effectiveHideThinkingBlock() {
 			return this.hideThinkingBlock;
 		},
-		get assistantImagesVisible() {
-			return cfgTerminalShowImages.get(contextSettings);
+		figureDisplay: {
+			showImages: () => cfgTerminalShowImages.get(contextSettings),
+			renderSvg: () => false,
+			renderEmbeds: () => false,
+			figureCell: () => undefined,
+			figureRows: () => undefined,
 		},
 		tableChartsVisible: true,
 		hasDisplayableThinkingContent: false,
@@ -550,6 +556,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				promptZones: () => false,
 				magicKeywords: () => [],
 				onUserAction: () => {},
+				get asides() {
+					return (ctx as { asides?: MessageFaceEnv["asides"] }).asides;
+				},
 			},
 		});
 		return transcriptPresenter;

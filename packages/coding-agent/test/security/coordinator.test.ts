@@ -16,6 +16,7 @@ import { $ } from "bun";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { createAgentHubRuntime } from "../../src/modes/agent-hub-runtime";
+import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import {
 	createNativeSecurityProvenance,
@@ -29,6 +30,7 @@ import {
 	SecurityStore,
 	type SecurityTargetRequest,
 } from "../../src/security";
+import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 
 const MOCK_SOURCE_ID = "security-coordinator-test";
@@ -393,4 +395,180 @@ describe("native security coordinator", () => {
 		expect((await store.getBundle(scanId))?.scan).toMatchObject({ status: "failed", error });
 		expect((await restarted.listOperations()).map(operation => operation.operationId)).toContain(operationId);
 	});
+});
+
+describe("agents around a security scan", () => {
+	const resetAgents = () => {
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	};
+	beforeEach(resetAgents);
+	afterEach(resetAgents);
+
+	test.each(["completed", "partial", "failed", "cancelled"] as const)(
+		"a %s scan removes its reviewers and leaves the main agent's parked subagent resumable",
+		async phase => {
+			const registry = AgentRegistry.global();
+			const lifecycle = AgentLifecycleManager.global();
+			const worker = registry.register({
+				id: "Worker",
+				displayName: "task",
+				kind: "sub",
+				parentId: MAIN.agentId,
+				session: null,
+				status: "parked",
+			});
+			const revived = { dispose: async () => {} } as unknown as AgentSession;
+			lifecycle.adopt("Worker", { idleTtlMs: 0, revive: async () => revived }, worker);
+			const reviewers: string[] = [];
+			registry.onChange(({ type, ref }) => {
+				if (type === "registered" && ref.parentId?.startsWith("Security-")) reviewers.push(ref.id);
+			});
+
+			const reviewing = Promise.withResolvers<void>();
+			const mock = mockModel([], context => {
+				// Only the scan may delegate; its reviewer has no `task` tool.
+				if (!context.tools?.some(tool => tool.name === "task")) {
+					reviewing.resolve();
+					return { delayMs: phase === "cancelled" ? 60_000 : 0, content: ["Reviewed src/app.ts"] };
+				}
+				const results = context.messages.filter(message => message.role === "toolResult");
+				if (!results.some(message => message.toolName === "task")) {
+					const tasks = [{ task: "Review src/app.ts", solutionSpace: "open" }];
+					const args = { context: "Review the fixture repository.", tasks };
+					return { content: [{ type: "toolCall", name: "task", arguments: args }] };
+				}
+				// The reviewer's result arrives as a message of its own, after the turn that started it.
+				if (context.messages.at(-1)?.role === "toolResult") return { content: ["Done for now."] };
+				return { content: phase === "completed" ? [publishCall] : ["Nothing to publish."] };
+			});
+			// The reviewer looks its model up by name.
+			const available = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock.model, ...available(kind)]);
+			const store = await storeFactory();
+			if (phase === "failed") {
+				const putBundle = store.putBundle.bind(store);
+				vi.spyOn(store, "putBundle").mockImplementation(async bundle => {
+					if (bundle.scan.status === "partial") throw new Error("security store unavailable");
+					return putBundle(bundle);
+				});
+			}
+			const subject = coordinator(mock.model, { openStore: async () => store }, MAIN);
+			const plan = await subject.preflight({ credentialId, model: mock.model });
+			const { operationId } = await subject.start({ planId: plan.id });
+			await reviewing.promise;
+			if (phase === "cancelled") expect(await subject.cancel(operationId)).toBeTrue();
+
+			expect((await subject.wait(operationId)).phase).toBe(phase);
+			expect(reviewers).toHaveLength(1);
+			expect(registry.list()).toEqual([worker]);
+			expect(await AgentLifecycleManager.global().ensureLive("Worker")).toBe(revived);
+		},
+		20_000,
+	);
+
+	test("a reviewer that finishes while the scan is shutting down is removed too", async () => {
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const slowReviewing = Promise.withResolvers<void>();
+		const finishSlow = Promise.withResolvers<void>();
+		const mock = mockModel([], async context => {
+			if (!context.tools?.some(tool => tool.name === "task")) {
+				if (JSON.stringify(context.messages).includes("Slow review")) {
+					slowReviewing.resolve();
+					await finishSlow.promise;
+				}
+				return { content: ["Reviewed."] };
+			}
+			if (context.messages.some(message => message.role === "toolResult")) return { content: ["Waiting."] };
+			const tasks = ["Quick review", "Slow review"].map(task => ({ task, solutionSpace: "open" }));
+			const args = { context: "Review the fixture repository.", tasks };
+			return { content: [{ type: "toolCall", name: "task", arguments: args }] };
+		});
+		const available = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock.model, ...available(kind)]);
+		const idle = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let finished = 0;
+		registry.onChange(({ type, ref }) => {
+			if (type === "status_changed" && ref.status === "idle" && ref.kind === "sub") idle[finished++]?.resolve();
+		});
+		// Hold the quick reviewer's release until the slow one has finished.
+		const release = lifecycle.release.bind(lifecycle);
+		vi.spyOn(lifecycle, "release").mockImplementationOnce(async (id, expected, options) => {
+			finishSlow.resolve();
+			await idle[1].promise;
+			return release(id, expected, options);
+		});
+
+		const subject = coordinator(mock.model, {}, MAIN);
+		const plan = await subject.preflight({ credentialId, model: mock.model });
+		const { operationId } = await subject.start({ planId: plan.id });
+		await Promise.all([idle[0].promise, slowReviewing.promise]);
+		await subject.cancel(operationId);
+
+		expect((await subject.wait(operationId)).phase).toBe("cancelled");
+		expect(finished).toBe(2);
+		expect(registry.list()).toEqual([]);
+	});
+
+	test("an agent that a reviewer started and that finishes while the scan is shutting down is removed too", async () => {
+		// A project's own reviewer may delegate when the depth allows it.
+		await Bun.write(
+			path.join(repositoryRoot, ".omp", "agents", "security-reviewer.md"),
+			"---\nname: security-reviewer\ndescription: Delegating reviewer\ntools: read\nspawns: scout\n---\nReview.\n",
+		);
+		settings = Settings.isolated({
+			"security.enabled": true,
+			"compaction.enabled": false,
+			"task.maxRecursionDepth": 2,
+			"task.agentModelOverrides": { scout: "openai-codex/security-mock" },
+		});
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const nestedRunning = Promise.withResolvers<void>();
+		const finishNested = Promise.withResolvers<void>();
+		const delegate = (...names: string[]) => {
+			const tasks = names.map(name => ({ name, task: `${name} review`, solutionSpace: "open" }));
+			const args = { context: "Review the fixture repository.", tasks };
+			return { content: [{ type: "toolCall" as const, name: "task", arguments: args }] };
+		};
+		const mock = mockModel([], async context => {
+			const tools = new Set(context.tools?.map(tool => tool.name));
+			const delegated = context.messages.some(message => message.role === "toolResult");
+			if (tools.has("security_publish")) return delegated ? { content: ["Waiting."] } : delegate("Quick", "Slow");
+			if (!tools.has("task")) {
+				nestedRunning.resolve();
+				await finishNested.promise;
+				return { content: ["Reviewed."] };
+			}
+			if (!JSON.stringify(context.messages).includes("Slow review")) return { content: ["Reviewed."] };
+			// The slow reviewer works until the scan's shutdown stops it.
+			return delegated ? { delayMs: 60_000, content: ["Reviewed."] } : delegate("Nested");
+		});
+		const available = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock.model, ...available(kind)]);
+		const quickIdle = Promise.withResolvers<void>();
+		const nestedIdle = Promise.withResolvers<void>();
+		registry.onChange(({ type, ref }) => {
+			if (type !== "status_changed" || ref.status !== "idle") return;
+			if (ref.id === "Quick") quickIdle.resolve();
+			if (ref.id === "Slow.Nested") nestedIdle.resolve();
+		});
+		// Hold the quick reviewer's release until the nested agent has finished.
+		const release = lifecycle.release.bind(lifecycle);
+		vi.spyOn(lifecycle, "release").mockImplementationOnce(async (id, expected, options) => {
+			finishNested.resolve();
+			await nestedIdle.promise;
+			return release(id, expected, options);
+		});
+
+		const subject = coordinator(mock.model, {}, MAIN);
+		const plan = await subject.preflight({ credentialId, model: mock.model });
+		const { operationId } = await subject.start({ planId: plan.id });
+		await Promise.all([quickIdle.promise, nestedRunning.promise]);
+		await subject.cancel(operationId);
+
+		expect((await subject.wait(operationId)).phase).toBe("cancelled");
+		expect(registry.list()).toEqual([]);
+	}, 20_000);
 });

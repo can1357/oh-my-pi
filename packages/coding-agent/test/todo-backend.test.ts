@@ -23,6 +23,7 @@ import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTodoBackend } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
@@ -218,6 +219,18 @@ describe("todo backend", () => {
 		expect(session.sessionManager.getSessionId()).not.toBe(firstId);
 	});
 
+	it("reports a list committed outside the todo tool as a live todo_updated event", async () => {
+		const { session } = await open([]);
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "todo_updated") events.push(event);
+		});
+
+		session.commitTodoPhases(list("a"));
+
+		expect(events).toEqual([{ type: "todo_updated", phases: list("a") }]);
+	});
+
 	it("is not called while todo.backend is native, in a subagent session, or under another id", async () => {
 		const backend = tracker();
 		const other = tracker("other");
@@ -365,12 +378,12 @@ describe("todo backend", () => {
 	});
 
 	it.each([
-		["gets the current list at once", undefined],
-		["gets nothing while a runtime layer keeps another one selected", "kept"],
-	])("a backend the user picks in Settings %s", async (_label, runtime) => {
+		["", undefined],
+		[", replacing one a session override selected", "kept"],
+	])("a backend the user picks in Settings gets the current list at once%s", async (_label, runtime) => {
 		const picked = tracker();
 		const kept = tracker("kept");
-		// The panel writes the process's global layer; a runtime layer above it wins.
+		// The panel writes the process's global layer and drops a session override above it.
 		const settings = await Settings.init({
 			inMemory: true,
 			overrides: runtime ? { "todo.backend": runtime } : undefined,
@@ -382,7 +395,8 @@ describe("todo backend", () => {
 		pick(cfgTodoBackend.id, "tracker");
 		await settled(session);
 
-		expect([tasksOf(picked), tasksOf(kept)]).toEqual(runtime ? [[], [["before"]]] : [[["before"]], []]);
+		expect(tasksOf(picked)).toEqual([["before"]]);
+		expect(tasksOf(kept)).toEqual(runtime ? [["before"]] : []);
 	});
 
 	it.each(["forked", "moved to another file"])("a session %s sends the list again under its new id", async how => {

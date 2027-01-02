@@ -39,6 +39,19 @@ test.each<[string, "typesafe" | "openrouter-decisions", string, boolean]>([
 	expect(resolveJudgmentImageInput(model)).toEqual(bounded ? JEV_IMAGE_INPUT : undefined);
 });
 
+// Ollama Cloud's request limits hold behind a local server's `:cloud` tags, not for models it runs itself.
+test.each<[string, string, boolean]>([
+	["clef-2:35b-a3b", "ollama-cloud", true],
+	["clef:cloud", "ollama", true],
+	["clef-2:35b-a3b-cloud", "ollama", true],
+	["clef-flash:latest", "ollama", false],
+])("Ollama decision model %s on %s cloud-bounded=%p", (id, provider, bounded) => {
+	const model = buildModel(spec("ollama-systemone", provider, id, { input: ["text", "image"] }));
+	expect(resolveJudgmentImageInput(model)).toEqual(
+		bounded ? { ...RETIRED_SNAP_IMAGE_INPUT, maxPixels: 16_000_000 } : undefined,
+	);
+});
+
 test.each(["subq-snap-1.1", "subq-snap-1.2", "subq-snap-preview"])(
 	"retired SubQ Snap id %s keeps the four-image request cap",
 	id => {

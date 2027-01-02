@@ -23,6 +23,7 @@ import { cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const STOP = "stop test ACP mode";
 const OPENROUTER = "openrouter/z-ai/glm-4.7";
@@ -63,8 +64,14 @@ afterAll(async () => {
 	await startupDir.remove();
 });
 
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => clearOmpExtensionCliRoots());
+const originalNoPty = Bun.env.PI_NO_PTY;
+
+// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide,
+// and protocol startup sets PI_NO_PTY, which would skip PTY tests in later files.
+afterEach(() => {
+	clearOmpExtensionCliRoots();
+	restoreEnvValue("PI_NO_PTY", originalNoPty);
+});
 
 class TestClient implements Client {
 	readonly updates: SessionNotification[] = [];
@@ -141,6 +148,7 @@ class LazyFakeSession {
 	setActiveToolsByName = noop;
 	setClientBridge = noop;
 	setMcpServerInstructionsSource = noop;
+	setHostMcpManager = noop;
 	setPlanModeState = noop;
 	sendCustomMessage = noop;
 	sendUserMessage = noop;

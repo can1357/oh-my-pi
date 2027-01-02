@@ -4,6 +4,7 @@
  * warn about the accounts the salvage planners would act on.
  */
 import type {
+	OAuthAccountIdentity,
 	UsageLimit,
 	UsageReport,
 	UsageResetCredit,
@@ -68,6 +69,8 @@ export interface ResetExpiryWarning {
 	usedFraction: number;
 	/** Window whose consent governs spending the warned reset; absent when either chat window could. */
 	window: ResetWindow | undefined;
+	/** Id of the warned reset, so a spend command can name exactly it. */
+	creditId?: string;
 }
 
 /**
@@ -134,6 +137,7 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 		usableNow: spendableNow(provider, report.resetCredits, warned.credit),
 		...fullest,
 		window,
+		creditId: "id" in warned.credit && typeof warned.credit.id === "string" ? warned.credit.id : undefined,
 	};
 }
 
@@ -259,6 +263,15 @@ function planAsLastChance(
 	});
 }
 
+/** Account label for a one-line TUI notice; empty when the account has no identity. */
+export function noticeAccountLabel(identity: OAuthAccountIdentity | undefined): string {
+	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
+	const label = sanitizeText(formatActiveAccountLabel(identity) ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	return truncateToWidth(label, NOTICE_LABEL_MAX);
+}
+
 /**
  * One-line TUI warning for saved resets across the pool within {@link NOTICE_LEAD_MS}
  * of expiry, naming only those `claim` accepts. Each account's soonest due reset is
@@ -285,11 +298,8 @@ export function claimResetExpiryNotice(
 	if (!soonest) return undefined;
 	const { report, warning } = soonest;
 	const provider = providerDisplayName(warning.provider);
-	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
-	const label = sanitizeText(formatActiveAccountLabel(usageReportIdentity(report)) ?? "")
-		.replace(/\s+/g, " ")
-		.trim();
-	const account = label ? ` on ${truncateToWidth(label, NOTICE_LABEL_MAX)}` : "";
+	const label = noticeAccountLabel(usageReportIdentity(report));
+	const account = label ? ` on ${label}` : "";
 	const due = formatDuration(warning.expiresAtMs - nowMs);
 	const resets =
 		warning.count === 1

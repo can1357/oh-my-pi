@@ -42,7 +42,7 @@ import type {
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession, localObfuscator } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
@@ -150,7 +150,7 @@ export interface PresenterHost {
 	 * Where blocks mount (`transcript`), the host whose scrollback a changed presentation replays
 	 * (none: no scrollback), and where a block opens a page of its own (a bash card's inspector).
 	 */
-	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
+	readonly shell: Pick<Shell, "transcript" | "host" | "native" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
@@ -273,8 +273,7 @@ export class TranscriptPresenter {
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
 		const host = this.#host;
 		if (host.obfuscator) return host.obfuscator();
-		const session = host.viewSession;
-		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+		return localObfuscator(host.viewSession);
 	};
 
 	/** Install the extension transcript presenters; true when the set changed. */
@@ -439,6 +438,7 @@ export class TranscriptPresenter {
 				if (!options?.spoken) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
+				view.errorHeld.set(false);
 				view.request.set(undefined);
 				// Canonical results arrive after their reply. Collect them until commit so removed or
 				// changed media disappears, without invalidating unchanged Markdown/image subtrees.
@@ -473,6 +473,7 @@ export class TranscriptPresenter {
 			turnUsage: signal<TurnUsageSummary | undefined>(undefined, { equals: Bun.deepEquals }),
 			rewound: signal(false),
 			errorPinned: signal(false),
+			errorHeld: signal(false),
 			errorExpanded: signal(false),
 			request: signal<RequestTrace | undefined>(undefined),
 		};
@@ -500,6 +501,7 @@ export class TranscriptPresenter {
 			spoken: options?.spoken,
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
+			errorHeld: signals.errorHeld,
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
@@ -938,7 +940,12 @@ export class TranscriptPresenter {
 			},
 			setArgsComplete: () => call.setArgsComplete(),
 			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => call.parkAsBackground(),
+			parkAsBackground: () => {
+				call.parkAsBackground();
+				// Plain terminals need to retire the card for later rows to reach scrollback.
+				// Tern can patch it until the last job frame; settling now forces a full resend per update.
+				if (!this.#host.shell.native()) this.#settle(block);
+			},
 			seal: () => {
 				call.seal();
 				this.#settle(block);
@@ -1201,11 +1208,15 @@ export class TranscriptPresenter {
 		return { block, record: recorded => message.set(recorded) };
 	}
 
-	/** Move the runs deferred while the agent streamed into the transcript. */
-	flushPendingExecRuns(): void {
-		const runs = this.#pendingRuns;
-		this.#pendingRuns = [];
-		this.#host.pendingShellRuns.clear();
+	/** Runs deferred while the agent streams. */
+	get pendingExecRunCount(): number {
+		return this.#pendingRuns.length;
+	}
+
+	/** Move the runs deferred while the agent streamed into the transcript: all, or the `count` oldest. */
+	flushPendingExecRuns(count = this.#pendingRuns.length): void {
+		const runs = this.#pendingRuns.splice(0, count);
+		if (this.#pendingRuns.length === 0) this.#host.pendingShellRuns.clear();
 		for (const pending of runs) this.#mountRun(pending);
 	}
 
