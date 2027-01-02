@@ -633,6 +633,8 @@ export interface AdvisorStatusOverviewEntry {
 	status: AdvisorRuntimeStatus;
 	model?: Pick<Model, "provider" | "id">;
 	yielded: boolean;
+	/** A review is queued or running; false once the advisor stops, even with reviews left in its backlog. */
+	reviewing: boolean;
 	backlog: number;
 	isPaused: boolean;
 }
@@ -1879,6 +1881,11 @@ export class SessionAdvisors {
 					void this.#host
 						.emitSessionEvent({ type: "advisor_yielded" })
 						.catch(err => logger.debug("advisor yield notification failed", { err: String(err) }));
+				},
+				notifyReviewing: reviewing => {
+					void this.#host
+						.emitSessionEvent({ type: "advisor_reviewing_changed", name: advisorName, reviewing })
+						.catch(err => logger.debug("advisor reviewing notification failed", { err: String(err) }));
 				},
 			});
 
@@ -3322,6 +3329,7 @@ export class SessionAdvisors {
 				status: AdvisorRuntimeStatus;
 				model: Pick<Model, "provider" | "id">;
 				yielded: boolean;
+				reviewing: boolean;
 				canReview: boolean;
 				backlog: number;
 				isPaused: boolean;
@@ -3333,6 +3341,7 @@ export class SessionAdvisors {
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
+				reviewing: a.runtime.reviewing,
 				canReview: !a.runtime.quotaExhausted && !a.runtime.halted && !a.runtime.disposed,
 				isPaused: a.agent.isPaused,
 			});
@@ -3343,6 +3352,7 @@ export class SessionAdvisors {
 				name,
 				status: live?.status ?? status,
 				model: live?.model,
+				reviewing: live?.reviewing ?? false,
 				backlog: live?.backlog ?? 0,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it

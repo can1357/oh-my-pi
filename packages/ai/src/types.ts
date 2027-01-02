@@ -1408,6 +1408,12 @@ export interface ImageContent {
 	 * turn differs byte-wise).
 	 */
 	url?: string;
+	/**
+	 * Blob ref (`blob:sha256:<hex>`) of the picture `data` was shrunk or
+	 * re-encoded from, for showing it to the user at full quality. Providers
+	 * ignore it: the model sees `data`.
+	 */
+	original?: string;
 }
 
 /** Audio input block carried in user or tool-result messages for native audio models. */
@@ -1865,6 +1871,12 @@ export type AssistantRetryRecovery =
 			attempt: number;
 			recovery: AssistantRetryRecoveryKind;
 			note: string;
+	  }
+	| {
+			/** The partial turn stays in model context: the next reply carries on from where it stopped. */
+			kind: "auto-retry";
+			status: "continued";
+			attempt: number;
 	  };
 
 export interface ContextSnapshot {
