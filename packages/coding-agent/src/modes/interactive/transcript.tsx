@@ -428,6 +428,7 @@ export class TranscriptPresenter {
 				if (!options?.spoken) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
+				view.errorHeld.set(false);
 				view.request.set(undefined);
 				// Canonical results arrive after their reply. Collect them until commit so removed or
 				// changed media disappears, without invalidating unchanged Markdown/image subtrees.
@@ -462,6 +463,7 @@ export class TranscriptPresenter {
 			turnUsage: signal<TurnUsageSummary | undefined>(undefined, { equals: Bun.deepEquals }),
 			rewound: signal(false),
 			errorPinned: signal(false),
+			errorHeld: signal(false),
 			errorExpanded: signal(false),
 			request: signal<RequestTrace | undefined>(undefined),
 		};
@@ -489,6 +491,7 @@ export class TranscriptPresenter {
 			spoken: options?.spoken,
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
 			errorPinned: signals.errorPinned,
+			errorHeld: signals.errorHeld,
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
