@@ -199,6 +199,7 @@ export class AgentActivityIndex {
 	#liveRows = new Map<string, AgentActivityRow[]>();
 	#listeners = new Set<() => void>();
 	#remote: AgentActivityRemote | undefined;
+	#extensionTool: ((agentId: string, toolName: string) => boolean) | undefined;
 	/** Bumped on every change; keys the merged-row and query caches. */
 	#revision = 0;
 	#mergedRevision = -1;
@@ -206,8 +207,16 @@ export class AgentActivityIndex {
 	#queryCache: QueryCacheEntry | undefined;
 	#syncs = new Map<string, AgentSync>();
 
-	constructor(options?: { remote?: AgentActivityRemote }) {
+	/**
+	 * `extensionTool`: whether an agent runs a tool name as a same-named extension tool, not the built-in. Without
+	 * an answer (no live session), a `context_notes` call is taken for the built-in notebook and keeps its args out.
+	 */
+	constructor(options?: {
+		remote?: AgentActivityRemote;
+		extensionTool?: (agentId: string, toolName: string) => boolean;
+	}) {
 		this.#remote = options?.remote;
+		this.#extensionTool = options?.extensionTool;
 	}
 
 	onChange(listener: () => void): () => void {
@@ -503,7 +512,12 @@ export class AgentActivityIndex {
 						timestamp,
 						kind: "tool",
 						title: call.name,
-						...toolCallSummary(call.name, call.args),
+						// A `context_notes` call is the built-in notebook unless the agent runs an extension's tool.
+						...toolCallSummary(
+							call.name,
+							call.args,
+							call.name === "context_notes" && this.#extensionTool?.(agentId, call.name) !== true,
+						),
 						status: "pending",
 						entryId: entry.id,
 						toolCallId: call.id,

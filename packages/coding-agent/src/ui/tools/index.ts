@@ -9,6 +9,7 @@ import "./lsp";
 import "./web-search";
 import "./media-gen";
 import "./memory";
+import "./context-notes";
 import "./autoresearch";
 import "./goal";
 import "./debug";
