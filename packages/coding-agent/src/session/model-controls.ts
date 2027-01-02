@@ -647,16 +647,12 @@ export class ModelControls {
 	}
 
 	/**
-	 * Set the thinking level from an explicit user selection. The session effort
-	 * ceiling constrains automatic and agent-originated choices, never the user's;
-	 * only the active model's supported levels apply. Selecting `auto` still lets
-	 * per-turn classification respect the ceiling: entering auto writes its
-	 * provisional level plus `configured: "auto"` immediately, giving external
-	 * readers an authoritative selection receipt before the next user turn;
-	 * later classifications persist only changed concrete resolutions.
+	 * Returns whether the selection changed state, so manual entry points can
+	 * signal ownership transfers (the fallback recovery's epoch) without also
+	 * firing for no-op re-applications.
 	 */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
-		this.#setThinkingLevel(level, persist, false);
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): boolean {
+		return this.#setThinkingLevel(level, persist, false);
 	}
 
 	/**
@@ -668,7 +664,7 @@ export class ModelControls {
 		this.#setThinkingLevel(level, false, true);
 	}
 
-	#setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean, applyCeiling: boolean): void {
+	#setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean, applyCeiling: boolean): boolean {
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
@@ -690,7 +686,7 @@ export class ModelControls {
 				this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING);
 				this.#host.emit({ type: "thinking_level_changed", thinkingLevel: provisional, configured: AUTO_THINKING });
 			}
-			return;
+			return isChanging;
 		}
 
 		const wasAuto = this.#autoThinking;
@@ -718,6 +714,7 @@ export class ModelControls {
 			}
 			this.#host.emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
+		return isChanging;
 	}
 
 	/**
