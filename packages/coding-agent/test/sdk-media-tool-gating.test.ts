@@ -126,6 +126,120 @@ describe("media prelude and explicit tool lists", () => {
 		}
 	});
 
+	it("refreshes hosted kinds for the account a switch signs in to, mid-lookup included", async () => {
+		await using accounts = new LeanSessionKit("pi-media-accounts-");
+		const asked: string[] = [];
+		let served = 0;
+		let hold: Promise<void> | undefined;
+		let release = (): void => {};
+		await using cloud = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname !== "/v1/media/models") return Response.json({ data: [] });
+				const login = request.headers.get("authorization")?.split(" ").at(-1) ?? "";
+				asked.push(login);
+				await hold;
+				const kind = url.searchParams.get("kind") ?? "";
+				const row = { id: `fal/${kind}`, name: kind, kind, category: kind, description: "" };
+				served++;
+				return Response.json({
+					data: login === "test-account-a" && kind === "video" ? [row] : [],
+					next_cursor: null,
+				});
+			},
+		});
+		process.env.STENCIL_CLOUD_URL = `http://127.0.0.1:${cloud.port}`;
+		try {
+			const { authStorage } = accounts;
+			await authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-a" }]);
+			// The first account's lookup is sent, then held unanswered while the account changes.
+			hold = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			const session = await accounts.start({
+				rules: [],
+				settings: Settings.isolated(),
+				model: { ...getBundledModel("openai", "gpt-4o-mini") },
+			});
+			const guide = () => mediaPrelude(session)?.documentation ?? "";
+			const until = async (settled: () => boolean) => {
+				const deadline = Date.now() + 3_000;
+				while (!settled() && Date.now() < deadline) await Bun.sleep(5); // real HTTP to the fake Cloud
+				return settled();
+			};
+			expect(await until(() => asked.length > 0)).toBe(true);
+
+			await authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-b" }]);
+			// The new account asks for itself instead of waiting on the old account's answer.
+			expect(await until(() => asked.includes("test-account-b"))).toBe(true);
+			hold = undefined;
+			release();
+			expect(await until(() => served >= 12)).toBe(true);
+			await Bun.sleep(50); // both accounts' answers have landed
+			expect(guide()).not.toContain("media.job");
+			expect(mediaPrelude(session)?.topics?.video).toBeUndefined();
+
+			const before = asked.length;
+			await authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-a" }]);
+			// Switching back asks again inside the ten-minute window, and asks as the first account.
+			expect(await until(() => asked.length > before && guide().includes("media.job"))).toBe(true);
+			expect(asked.slice(before)).toContain("test-account-a");
+			expect(mediaPrelude(session)?.topics?.video).toContain("media.video.edit(");
+		} finally {
+			delete process.env.STENCIL_CLOUD_URL;
+		}
+	}, 15_000);
+
+	it("keeps each session's hosted kinds to its own Stencil account", async () => {
+		await using switching = new LeanSessionKit("pi-media-switching-");
+		await using steady = new LeanSessionKit("pi-media-steady-");
+		await using cloud = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname !== "/v1/media/models") return Response.json({ data: [] });
+				const login = request.headers.get("authorization")?.split(" ").at(-1) ?? "";
+				const kind = url.searchParams.get("kind") ?? "";
+				const row = { id: `fal/${kind}`, name: kind, kind, category: kind, description: "" };
+				return Response.json({
+					data: login === "test-account-a" && kind === "video" ? [row] : [],
+					next_cursor: null,
+				});
+			},
+		});
+		process.env.STENCIL_CLOUD_URL = `http://127.0.0.1:${cloud.port}`;
+		try {
+			const start = (kit: LeanSessionKit) =>
+				kit.start({
+					rules: [],
+					settings: Settings.isolated(),
+					model: { ...getBundledModel("openai", "gpt-4o-mini") },
+				});
+			await switching.authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-a" }]);
+			await steady.authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-a" }]);
+			const first = await start(switching);
+			const second = await start(steady);
+			const guide = (session: AgentSession) => mediaPrelude(session)?.documentation ?? "";
+			const until = async (settled: () => boolean) => {
+				const deadline = Date.now() + 3_000;
+				while (!settled() && Date.now() < deadline) await Bun.sleep(5); // real HTTP to the fake Cloud
+				return settled();
+			};
+			expect(await until(() => guide(first).includes("media.job") && guide(second).includes("media.job"))).toBe(
+				true,
+			);
+
+			// One session signs in to an account without media; the other session's guide is untouched.
+			await switching.authStorage.credentials.set("stencil", [{ type: "api_key", key: "test-account-b" }]);
+			expect(await until(() => !guide(first).includes("media.job"))).toBe(true);
+			expect(guide(second)).toContain("media.job");
+			expect(mediaPrelude(second)?.topics?.video).toContain("media.video.edit(");
+		} finally {
+			delete process.env.STENCIL_CLOUD_URL;
+		}
+	}, 15_000);
+
 	it("keeps ambient MCP-shaped and newly discovered RPC tools top-level when the explicit list omits bash", async () => {
 		let mcpCalls = 0;
 		const mcpTool = customTool("mcp__test__search", {
