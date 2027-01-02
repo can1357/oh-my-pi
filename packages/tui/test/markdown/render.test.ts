@@ -26,6 +26,8 @@ const linkTargets = (rows: readonly string[]): (string | null)[][] =>
 const table =
 	"| Left | Center | Right |\n|:-----|:------:|------:|\n| a | b | c |\n| longer cell text | **bold** | `code` |";
 
+const matrix = "\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}";
+
 const PLAIN: [source: string, width: number, rows: string[], options?: Partial<MarkdownOptions>][] = [
 	// Blocks
 	["", 40, []],
@@ -111,6 +113,40 @@ const PLAIN: [source: string, width: number, rows: string[], options?: Partial<M
 		["┌────────┐", "│ Result │", "├────────┤", "│ • Pass │", "│ OK     │", "└────────┘"],
 	],
 	["text <code>dangling", 40, ["text dangling"]],
+	// Display math alone on a source line is typeset in rows inside paragraphs, list items and quotes
+	[
+		"1. First $CX$:\n   $$CX = \\frac{1}{2}" + matrix + "$$",
+		40,
+		["1. First CX:", "         1 ⎡ a  b ⎤", "   CX = ───⎢      ⎥", "         2 ⎣ c  d ⎦"],
+	],
+	["> Let\n> $$" + matrix + "$$\n> be.", 40, ["▏ Let", "▏ ⎡ a  b ⎤", "▏ ⎢      ⎥", "▏ ⎣ c  d ⎦", "▏ be."]],
+	["Let  \n  \\[" + matrix + "\\]  \nbe.", 40, ["Let", "⎡ a  b ⎤", "⎢      ⎥", "⎣ c  d ⎦", "be."]],
+	["Let\n$$\n" + matrix + "\n$$\nbe.", 40, ["Let", "⎡ a  b ⎤", "⎢      ⎥", "⎣ c  d ⎦", "be."]],
+	["Let\n$$" + matrix + "$$ \nbe.", 8, ["Let", "⎡ a  b ⎤", "⎢      ⎥", "⎣ c  d ⎦", "be."]],
+	// An unclosed one is typeset as it streams
+	[
+		"- Let\n  $$\\begin{bmatrix} a & b \\\\ c & d",
+		40,
+		["- Let", "  ⎡ a  b ⎤", "  ⎢      ⎥", "  ⎣ c  d ⎦"],
+		{ stream: true },
+	],
+	// Text on its line, in the source or around a styled run, keeps it inline; so does a formula wider than the row
+	["Let $$" + matrix + "$$ be.", 40, ["Let [a  b; c  d] be."]],
+	["Let\n$$" + matrix + "$$ be.", 40, ["Let", "[a  b; c  d] be."]],
+	["Let\n$$" + matrix + "$$ $$" + matrix + "$$", 40, ["Let", "[a  b; c  d] [a  b; c  d]"]],
+	["See **$$" + matrix + "$$** be.", 40, ["See [a  b; c  d] be."]],
+	["See ~~$$" + matrix + "$$~~ be.", 40, ["See [a  b; c  d] be."]],
+	["Let\n$$" + matrix + "$$\nbe.", 7, ["Let", "[a  b;", "c  d]", "be."]],
+	[
+		"| m |\n| --- |\n| $$" + matrix + "$$ |",
+		40,
+		["┌──────────────┐", "│ m            │", "├──────────────┤", "│ [a  b; c  d] │", "└──────────────┘"],
+	],
+	["Energy\n$$E = mc^2$$\nholds.", 40, ["Energy", "E = mc²", "holds."]],
+	// Dollars that are no math: code, and amounts
+	["Run\n`$$" + matrix + "$$`", 60, ["Run", "$$" + matrix + "$$"]],
+	["```\n$$" + matrix + "$$\n```", 60, ["```", "  $$" + matrix + "$$", "```"]],
+	["It costs\n$$5 and then $$10 more\nper month", 40, ["It costs", "$$5 and then $$10 more", "per month"]],
 ];
 
 it.each(PLAIN)("renders %j at width %i", (...[source, width, rows, options]) => {
@@ -434,6 +470,16 @@ describe("hyperlinks", () => {
 		const cells = cellGrid(rows)[0]!;
 		const alpha = cells.find(cell => cell.ch === "α")!;
 		expect(alpha.fg).toBe(cells[0]!.fg);
+	});
+
+	it("draws display math rows inside a paragraph in its prose style", () => {
+		const rows = cellGrid(render("Let\n$$" + matrix + "$$", 40, { textStyle: "muted" }));
+		const prose = rows[0]![0]!.fg;
+		expect(rows.slice(1).map(row => [row[0]!.ch, row[0]!.fg])).toEqual([
+			["⎡", prose],
+			["⎢", prose],
+			["⎣", prose],
+		]);
 	});
 
 	it("links every wrapped fragment of a URL in code only when hyperlinks are on", () => {

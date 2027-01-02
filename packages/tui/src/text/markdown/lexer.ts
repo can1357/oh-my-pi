@@ -28,6 +28,8 @@ export interface MathToken {
 	readonly raw: string;
 	readonly text: string;
 	readonly display: boolean;
+	/** An inline display span with nothing else on its source lines. */
+	readonly ownLine?: boolean;
 }
 
 /** A horizontal rule, remembering the character it was drawn with. */
@@ -141,13 +143,29 @@ const mathEnvironmentExtension: TokenizerAndRendererExtension = {
 	},
 };
 
+/** Whether only blanks surround `source[start, end)` on the lines it starts and ends on. */
+function aloneOnLines(source: string, start: number, end: number): boolean {
+	while (source[start - 1] === " " || source[start - 1] === "\t") start--;
+	while (source[end] === " " || source[end] === "\t") end++;
+	return (start === 0 || source[start - 1] === "\n") && (end === source.length || source[end] === "\n");
+}
+
 const mathExtension: TokenizerAndRendererExtension = {
 	name: "omp-math",
 	level: "inline",
 	startFrom: mathStartIndex,
 	tokenizer(src) {
 		const span = mathSpanInContext(this, src);
-		return span ? { type: "math", raw: src.slice(0, span.end), text: span.body, display: span.display } : undefined;
+		if (!span) return undefined;
+		const source = this.source ?? src;
+		const start = (this.end ?? source.length) - src.length;
+		return {
+			type: "math",
+			raw: src.slice(0, span.end),
+			text: span.body,
+			display: span.display,
+			ownLine: span.display && aloneOnLines(source, start, start + span.end),
+		};
 	},
 };
 

@@ -7,6 +7,7 @@ import { languageKey } from "../../theme/symbols";
 import { SgrState, sgrParams } from "../ansi";
 import { languageFromPath } from "../lang";
 import { type LatexOptions, latexToUnicode } from "../latex";
+import { latexToBlock } from "../latex-block";
 import { visibleWidth } from "../width";
 import { INLINE_TAGS, type InlineTagToken, type LocationToken, type MathToken, type Token, type Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
@@ -38,6 +39,8 @@ export interface InlineEnvironment {
 	readonly marks?: readonly TspSpan[];
 	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
 	readonly latex?: LatexOptions;
+	/** Cells per row where display math alone on its source line may take several rows; unset where it stays inline. */
+	readonly mathWidth?: number;
 	/** Inside a link's label: file:line and commit chips draw as the text they were written as. */
 	readonly inLink?: boolean;
 }
@@ -154,6 +157,14 @@ export const FORMATTING_TAGS: Readonly<Record<string, true>> = {
 	text: true,
 	blockquote: true,
 };
+
+/** Rows of display math alone on its source line; undefined when it draws inline: one row tall, or too wide. */
+function mathRows(env: InlineEnvironment, token: MathToken): string[] | undefined {
+	const width = env.mathWidth;
+	if (width === undefined || !token.ownLine) return undefined;
+	const rows = latexToBlock(token.text, env.latex);
+	return rows.length > 1 && rows.every(row => visibleWidth(row) <= width) ? rows : undefined;
+}
 
 function parseTag(raw: string): Tag | undefined {
 	const match = TAG.exec(raw.trim());
@@ -338,7 +349,10 @@ export function renderInline(
 				out += styles.em(renderInline(env, (token as Tokens.Em).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
 				break;
 			case "del":
-				out += styles.strike(renderInline(env, (token as Tokens.Del).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
+				// Its content is lexed as a source of its own, so a formula alone in it is not alone on the line.
+				out +=
+					styles.strike(renderInline({ ...env, mathWidth: undefined }, (token as Tokens.Del).tokens, ctx, sgr)) +
+					restoreStyle(ctx, sgr);
 				break;
 			case "codespan": {
 				const code = decodeEntities((token as Tokens.Codespan).text);
@@ -354,9 +368,15 @@ export function renderInline(
 			case "br":
 				lineBreak();
 				break;
-			case "math":
-				out += activeCtx().text(latexToUnicode((token as unknown as MathToken).text, env.latex));
+			case "math": {
+				const math = token as unknown as MathToken;
+				const { text } = activeCtx();
+				const rows = mathRows(env, math);
+				// The rows start at column 0: the source line's indentation is not drawn.
+				if (rows) out = trimLineEnd(out) + rows.map(row => text(row)).join("\n");
+				else out += text(latexToUnicode(math.text, env.latex));
 				break;
+			}
 			case "location": {
 				const location = token as unknown as LocationToken;
 				if (env.inLink) {
