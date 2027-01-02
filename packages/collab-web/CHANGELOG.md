@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Guests reconnect after a relay crash even when they return before the host recreates the room ([#25066](https://github.com/can1357/oh-my-pi/issues/25066)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Changed

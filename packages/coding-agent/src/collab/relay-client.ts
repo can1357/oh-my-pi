@@ -830,7 +830,8 @@ export class CollabSocket {
 				}
 				if (stale()) return;
 				if (this.#ws === ws) {
-					this.#retryMissingRoom = false;
+					// A relay crash can erase the room without sending a room-closed event.
+					this.#retryMissingRoom = this.#opts.role === "guest";
 					this.#attempt = 0;
 				}
 				this.onFrame?.(frame, envelope.peerId);
