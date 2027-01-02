@@ -5,7 +5,7 @@ import { type EditorProps, lastLayout, layoutText, rowOf } from "../../src/term/
 import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
-import { plainRows } from "../../src/testing/cells";
+import { cellRow, plainRows } from "../../src/testing/cells";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
 
@@ -294,5 +294,17 @@ describe("editing", () => {
 		} finally {
 			setWidgetKeymap();
 		}
+	});
+});
+
+describe("ghost text", () => {
+	test("is drawn faint, apart from the typed text", () => {
+		const row = field("editor", "run", 3, { ghost: " the tests" }).node;
+		const { rows } = paintNode(staticEnvironment(theme, { focus: row }), row, 40);
+		const cells = cellRow(rows[0]!);
+		const line = cells.map(cell => cell.ch).join("");
+		const at = line.indexOf(" the tests");
+		expect(cells.slice(0, at).some(cell => cell.faint)).toBe(false);
+		expect(cells.slice(at, at + " the tests".length).every(cell => cell.faint)).toBe(true);
 	});
 });
