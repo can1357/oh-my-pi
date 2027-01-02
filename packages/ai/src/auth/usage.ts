@@ -387,6 +387,7 @@ export class UsageService implements UsageApi {
 	async #fetchUsageUncached(
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
+		onRefresh?: (credential: UsageCredential) => void,
 	): Promise<UsageReport | 401 | 403 | null> {
 		const providerImpl = this.providerFor(request.provider);
 		if (!providerImpl) return null;
@@ -427,6 +428,7 @@ export class UsageService implements UsageApi {
 						refreshedCredential,
 						refreshableCredentialId,
 					);
+					onRefresh?.(refreshedCredential);
 					params = {
 						...request,
 						credential: refreshedCredential,
@@ -611,13 +613,20 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
-			const result = await this.#fetchUsageUncached(request, timeoutMs);
+			let probed = request.credential;
+			const result = await this.#fetchUsageUncached(request, timeoutMs, refreshed => {
+				probed = refreshed;
+			});
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
 			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
 			if (result !== null && typeof result !== "number") {
 				const report = result;
+				// Success ends a recorded rejection, even when the report itself is discarded.
+				if (this.#deps.cache.get<number | null>(failureKey)?.value) {
+					this.#deps.cache.set(failureKey, { value: null, expiresAt: 0 });
+				}
 				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
 				// Success: stagger per-credential cache expiry so all accounts don't
@@ -657,7 +666,20 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
+				const secret = probed.accessToken ?? probed.apiKey ?? "";
+				const secretHash = Bun.hash(secret).toString(16);
+				let rejection = result;
+				// A transient failure says nothing about auth: keep this secret's rejection
+				// unless a report has landed since (probe or response headers).
+				if (rejection === null && this.#deps.cache.lastGood(cacheKey) === null) {
+					const prior = this.#deps.cache.get<401 | 403 | null>(failureKey);
+					if (prior?.secretHash === secretHash) rejection = prior.value;
+				}
+				this.#deps.cache.set(failureKey, {
+					value: rejection,
+					expiresAt: coolDown,
+					secretHash: rejection === null ? undefined : secretHash,
+				});
 			}
 			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
