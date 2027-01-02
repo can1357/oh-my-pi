@@ -114,10 +114,21 @@ export function pageForPath(pathname: string): DocsPage | undefined {
    return undefined;
 }
 
+const loadedPages = new Map<DocsPage, LoadedPage>();
+
+/** A page already loaded in this document, so a revisit renders in one frame with its full height. */
+export function cachedPage(page: DocsPage): LoadedPage | undefined {
+   return loadedPages.get(page);
+}
+
 /** Load one route's page body and copyable Markdown together. */
 export async function loadPage(page: DocsPage): Promise<LoadedPage> {
+   const cached = loadedPages.get(page);
+   if (cached) return cached;
    const [module, source] = await Promise.all([page.load(), page.source()]);
-   return { page, module, markdown: pageMarkdown(module.meta, source) };
+   const loaded = { page, module, markdown: pageMarkdown(module.meta, source) };
+   loadedPages.set(page, loaded);
+   return loaded;
 }
 
 /** Two-digit lettering for a position or a count. */

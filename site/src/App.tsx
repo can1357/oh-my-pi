@@ -1,6 +1,6 @@
-import { Route, Router, useLocation } from '@solidjs/router';
+import { Route, Router, useBeforeLeave, useIsRouting, useLocation } from '@solidjs/router';
 import { flipTheme, Toaster } from '@stencil-hq/ui';
-import { createEffect, onCleanup, onMount, type ParentProps } from 'solid-js';
+import { createEffect, on, onCleanup, onMount, type ParentProps } from 'solid-js';
 import type { LoadedPage } from './docs/shell/pages';
 import './site/theme';
 import MissingScreen from './screens/[...missing].screen';
@@ -8,6 +8,7 @@ import DocsScreen from './screens/docs/[...slug].screen';
 import HomeScreen from './screens/index.screen';
 import OgScreen from './screens/og.screen';
 import { routeHead } from './seo';
+import { isTraversal, markTraversal } from './docs/shell/navigation';
 import { OmpSite } from './site/OmpSite';
 
 /** URL and loaded page used by the static renderer before the client router starts. */
@@ -20,6 +21,26 @@ export interface AppProps {
 export function App(props: AppProps) {
    function Root(root: ParentProps) {
       const location = useLocation();
+      useBeforeLeave(event => {
+         const traversal = typeof event.to === 'number';
+         // The router records an entry's position only from scroll events;
+         // capture where the reader is before a push leaves this entry.
+         if (!traversal) window.dispatchEvent(new Event('scroll'));
+         markTraversal(traversal);
+      });
+      const routing = useIsRouting();
+      createEffect(
+         on(
+            routing,
+            isRouting => {
+               // Once a push has committed, record where its entry landed: the router
+               // records an entry's position only from scroll events. Traversals are
+               // skipped so the target's saved offset is not overwritten.
+               if (!isRouting && !isTraversal()) window.dispatchEvent(new Event('scroll'));
+            },
+            { defer: true },
+         ),
+      );
       const firstPath = location.pathname;
       let first = true;
       createEffect(() => {
@@ -35,6 +56,8 @@ export function App(props: AppProps) {
          document.head.append(template.content);
       });
       onMount(() => {
+         // Record the entry's starting position even if the reader never scrolls.
+         window.dispatchEvent(new Event('scroll'));
          const onKeyDown = (event: KeyboardEvent) => {
             if (event.key !== 't' || event.defaultPrevented || event.repeat || event.isComposing) return;
             if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -54,7 +77,7 @@ export function App(props: AppProps) {
    }
 
    return (
-      <Router url={props.url} root={Root}>
+      <Router url={props.url} root={Root} scrollRestoration>
          <Route
             path="/"
             component={() => (
