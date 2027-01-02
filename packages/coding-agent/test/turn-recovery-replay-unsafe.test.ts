@@ -446,6 +446,31 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			},
 		);
 
+		it("does not spend a saved reset on a model-scoped limit", async () => {
+			const { recovery, delays, redeem, cooldown } = quotaHost(model);
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = msg([], {
+				errorMessage: "429 usage_limit_reached: You have reached the rate limit for this model, retry-after-ms=1000",
+				errorModelScoped: true,
+			});
+			await recovery.recordUsageLimitOutcome(failed);
+			expect(await recovery.handleRetryableError(failed)).toBe(true);
+			expect(redeem.mock.calls.length).toBe(0);
+			expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
+
+		it("still consults the saved reset for an unscoped usage limit", async () => {
+			const { recovery, delays, redeem, cooldown } = quotaHost(model);
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = msg([], {
+				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+			});
+			await recovery.recordUsageLimitOutcome(failed);
+			expect(await recovery.handleRetryableError(failed)).toBe(true);
+			expect(redeem.mock.calls.length).toBeGreaterThan(0);
+			expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
+
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 			const failed = msg([], {

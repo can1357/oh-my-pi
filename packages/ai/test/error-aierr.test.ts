@@ -6,6 +6,35 @@ const { AuthFailed, ContextOverflow, EmptyResponse, PayloadRejected, ThinkingLoo
 const codexError = (name: string, retryable?: boolean) =>
 	Object.assign(new Error("Provider stream failed"), { name, retryable });
 
+// Issue #24295: Anthropic's `credits_required` entitlement wall names the model
+// alone when the included allowance is untouched, so finalize scopes the
+// failure to the requested model instead of parking the whole account.
+const CREDITS_REQUIRED_BODY =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":false,"model":"claude-fable-5-1"}}}';
+
+describe("AIError.finalize model scoping", () => {
+	it("scopes an Anthropic credits_required wall to the requested model", async () => {
+		const result = await AIError.finalize(new AIError.ProviderHttpError(CREDITS_REQUIRED_BODY, 429), {
+			provider: "anthropic",
+			model: "claude-fable-5-1",
+		});
+		expect(result.modelScoped).toBe(true);
+	});
+
+	it("does not scope a mismatched or non-Anthropic credits_required wall", async () => {
+		const mismatched = await AIError.finalize(new AIError.ProviderHttpError(CREDITS_REQUIRED_BODY, 429), {
+			provider: "anthropic",
+			model: "claude-sonnet-5",
+		});
+		expect(mismatched.modelScoped).toBe(false);
+		const otherProvider = await AIError.finalize(new AIError.ProviderHttpError(CREDITS_REQUIRED_BODY, 429), {
+			provider: "stencil",
+			model: "claude-fable-5-1",
+		});
+		expect(otherProvider.modelScoped).toBe(false);
+	});
+});
+
 describe("AIError.classify", () => {
 	it.each<[string, Error, AIError.Flag[]]>([
 		["Anthropic timeout", new AIError.AnthropicConnectionTimeoutError(), [Timeout, Transient]],

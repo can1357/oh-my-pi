@@ -9,7 +9,7 @@ import {
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
 import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
-import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
+import { anthropicCreditsRequiredDeniedModel, isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -110,12 +110,21 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		finalId = addFlag(finalId, Flag.RetriesExhausted);
 	}
 
+	// A provider-stated model-scoped entitlement wall (Anthropic `credits_required`
+	// with `exhausted_included_allowance: false`) blocks only the named model; the
+	// provider must have requested it so wire text cannot scope another model.
+	const modelScoped =
+		isModelScopedLimit(error) ||
+		(opts.provider === "anthropic" &&
+			opts.model !== undefined &&
+			anthropicCreditsRequiredDeniedModel(message) === opts.model);
+
 	return {
 		id: finalId,
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
-		modelScoped: isModelScopedLimit(error),
+		modelScoped,
 	};
 }
 

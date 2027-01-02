@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- Anthropic's model-specific `credits_required` wall (with `exhausted_included_allowance: false`) no longer prompts to spend a saved rate-limit reset or shows the account-limit banner: only the named model is blocked, while the session and the weekly windows keep serving ([#24295](https://github.com/can1357/oh-my-pi/issues/24295)) ([#24303](https://github.com/can1357/oh-my-pi/pull/24303) by [@koeria](https://github.com/koeria))
 - Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
 - `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).

@@ -37,6 +37,24 @@ const CREDITS_EXHAUSTED_PATTERN =
 // in unrelated diagnostics ("Failed to fetch usage credits from billing
 // service"), which must not rotate a healthy credential.
 const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcredits_required\b/i;
+
+/**
+ * Requested model id from an Anthropic `credits_required` entitlement wall that
+ * names the model alone: `details.error_code: "credits_required"` with
+ * `exhausted_included_allowance: false` and `details.model` set. The
+ * subscription's session and weekly windows still have room — only this model
+ * is not covered — so the failure must scope to the named model instead of
+ * parking the whole account (#24295). `exhausted_included_allowance: true` is
+ * genuine account-wide exhaustion and stays unscoped.
+ */
+export function anthropicCreditsRequiredDeniedModel(errorMessage: string): string | undefined {
+	const body = parseJsonBody(errorMessage);
+	const error = asRecord(body?.error) ?? body;
+	const details = asRecord(error?.details);
+	if (details?.error_code !== "credits_required" || details.exhausted_included_allowance !== false) return undefined;
+	const model = details.model;
+	return typeof model === "string" && model.length > 0 ? model : undefined;
+}
 // Prepaid-balance exhaustion: Cursor ERROR_USAGE_PRICING_REQUIRED (code 44,
 // surfaced as 429) "Your prepaid balance is used up: Add funds or enable auto
 // top-up …". Account-local until topped up, so rotate to a sibling. The `\b`
