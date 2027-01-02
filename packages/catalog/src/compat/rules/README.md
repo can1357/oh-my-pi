@@ -433,6 +433,7 @@ auth "anthropic" {
     expiry "jwt-or-never"                        // session-JWT expiry policy
     result "api-key"                             // OAuth login persists only credentials.access as a plain API key
     allows-missing-api-key #true
+    openai-api-key-fallback #false               // disallow the legacy OPENAI_API_KEY fallback in the OpenAI-compatible transport
     org-scoped-identity #true                   // qualify credential/report identity by org (one email can have multiple subscriptions)
     grant-ttl-ms 2592000000                     // OAuth grant dies this long after the interactive login, however often it refreshes
     oauth-token-env "PROVIDER_OAUTH_TOKEN"      // dedicated OAuth bearer env vars, excluding borrowed API-key aliases in provider env

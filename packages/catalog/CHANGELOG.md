@@ -41,6 +41,7 @@
 
 ### Added
 
+- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - Added the `tool-redefinition` model capability to distinguish models that can redefine any tool mid-conversation from those that can only redefine tools added mid-conversation. GPT models on Stencil Cloud now preserve the prompt cache when you enable a tool mid-conversation.
 - Added `many-image-max-edge` to specify the maximum length of an image’s longest edge regardless of how many images are in the request ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
 - Added the `video` input modality. The catalog now declares supported audio and video inputs for Gemini on Google APIs and OpenCode, and for MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715)).
