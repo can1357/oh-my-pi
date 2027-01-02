@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -61,6 +61,9 @@ const WINDOWED_ROUTES: Record<string, Route> = {
 			},
 		},
 	},
+	"/alpha/usage/summary": {
+		body: { totalCredits: 59.5, totalMonthlyCredits: 57.5, totalPurchasedCredits: 2, totalFreeCredits: 0 },
+	},
 };
 
 function fetchUsage(
@@ -95,6 +98,7 @@ describe("command code usage provider", () => {
 			"https://api.commandcode.ai/alpha/whoami",
 			"https://api.commandcode.ai/alpha/billing/credits?orgId=org_1",
 			"https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org_1",
+			"https://api.commandcode.ai/alpha/usage/summary?orgId=org_1&since=2026-10-15T05%3A10%3A24.000Z",
 		]);
 		for (const request of seen) {
 			expect(request.headers?.Authorization).toBe("Bearer user_test");
@@ -124,7 +128,7 @@ describe("command code usage provider", () => {
 			amount: { used: 3, limit: 100, usedFraction: 0.03, unit: "credits" },
 			status: "exhausted",
 		});
-		// 12.5 of the GOAT plan's 70-credit grant remains.
+		// 57.5 monthly credits are spent and 12.5 remain: the GOAT plan grants 70.
 		expect(monthly).toMatchObject({
 			label: "Monthly credits",
 			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "monthly", shared: true },
@@ -153,68 +157,63 @@ describe("command code usage provider", () => {
 		});
 	});
 
-	it("sizes the monthly grant from monthlyCreditsGranted before the plan", async () => {
-		const report = await fetchUsage({
-			...WINDOWED_ROUTES,
-			"/alpha/billing/credits": { body: { credits: { monthlyCredits: 30, monthlyCreditsGranted: 120 } } },
-		});
-		const monthly = report!.limits.find(limit => limit.id === "commandcode:monthly");
-		expect(monthly?.amount).toMatchObject({ used: 90, limit: 120, remaining: 30, usedFraction: 0.75 });
-	});
-
-	const granted: Route = {
-		body: {
-			credits: { monthlyCredits: 30, monthlyCreditsGranted: 120 },
-			windowLimits: { fiveHour: { used: 4, cap: 10 }, weekly: { used: 3, cap: 100 } },
-		},
-	};
 	it.each<[string, Record<string, Route>]>([
-		[
-			"unknown plan",
-			{
-				...WINDOWED_ROUTES,
-				"/alpha/billing/subscriptions": {
-					body: {
-						data: {
-							planId: "individual-new-tier",
-							currentPeriodStart: "2026-10-15T05:10:24.000Z",
-							currentPeriodEnd: "2026-11-15T05:10:24.000Z",
-						},
-					},
-				},
-			},
-		],
-		[
-			"subscription lookup fails",
-			{ ...WINDOWED_ROUTES, "/alpha/billing/subscriptions": { status: 500, body: "{}" } },
-		],
+		["subscription lookup fails", { "/alpha/billing/subscriptions": { status: 500, body: "{}" } }],
 		[
 			"subscription route denies the key",
-			{ ...WINDOWED_ROUTES, "/alpha/billing/subscriptions": { status: 401, body: { success: false } } },
+			{ "/alpha/billing/subscriptions": { status: 401, body: { success: false } } },
 		],
-		[
-			"grant known but subscription lookup fails",
-			{
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": granted,
-				"/alpha/billing/subscriptions": { status: 500, body: "{}" },
-			},
-		],
-		[
-			"grant known but no billing period",
-			{
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": granted,
-				"/alpha/billing/subscriptions": { body: { data: { planId: "individual-goat" } } },
-			},
-		],
+		["no billing period", { "/alpha/billing/subscriptions": { body: { data: { planId: "individual-goat" } } } }],
+		["summary lookup fails", { "/alpha/usage/summary": { status: 500, body: "{}" } }],
+		["summary route denies the key", { "/alpha/usage/summary": { status: 401, body: { success: false } } }],
+		["summary without the spent monthly credits", { "/alpha/usage/summary": { body: { totalCredits: 59.5 } } }],
 	])("omits only the monthly limit when the grant or its billing period is unknown: %s", async (_name, routes) => {
-		const report = await fetchUsage(routes);
+		const report = await fetchUsage({ ...WINDOWED_ROUTES, ...routes });
 		expect(report!.limits.map(limit => limit.id)).toEqual([
 			"commandcode:5h",
 			"commandcode:7d",
 			"commandcode:balance",
 		]);
+	});
+
+	it("drops the monthly limit at its own deadline when the summary hangs", async () => {
+		const deadline = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		try {
+			const ctx = makeCtx(WINDOWED_ROUTES);
+			const fetch: FetchImpl = (url, init) => {
+				if (new URL(String(url)).pathname !== "/alpha/usage/summary") return ctx.fetch(url, init);
+				const hanging = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => hanging.reject(init.signal?.reason));
+				deadline.abort();
+				return hanging.promise;
+			};
+			const report = await commandCodeUsageProvider.fetchUsage(
+				{
+					provider: "commandcode",
+					credential: { type: "api_key", apiKey: "user_test" },
+					signal: new AbortController().signal,
+				},
+				{ fetch },
+			);
+			expect(report!.limits.map(limit => limit.id)).toEqual([
+				"commandcode:5h",
+				"commandcode:7d",
+				"commandcode:balance",
+			]);
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
+	it("reports the whole grant when nothing is spent yet", async () => {
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": { body: { credits: { monthlyCredits: 70 } } },
+			"/alpha/usage/summary": { body: { totalMonthlyCredits: 0 } },
+		});
+		const monthly = report!.limits.find(limit => limit.id === "commandcode:monthly");
+		expect(monthly).toMatchObject({ amount: { used: 0, limit: 70, remaining: 70, usedFraction: 0 }, status: "ok" });
 	});
 
 	it.each<[number, UsageStatus]>([
@@ -270,7 +269,7 @@ describe("command code usage provider", () => {
 			...WINDOWED_ROUTES,
 			"/alpha/billing/credits": {
 				body: {
-					credits: { monthlyCredits: 0, monthlyCreditsGranted: 70, purchasedCredits: 25 },
+					credits: { monthlyCredits: 0, purchasedCredits: 25 },
 					windowLimits: { fiveHour: { used: 4, cap: 10 }, weekly: { used: 3, cap: 100 } },
 				},
 			},
@@ -304,6 +303,7 @@ describe("command code usage provider", () => {
 			"https://proxy.example/alpha/whoami",
 			"https://proxy.example/alpha/billing/credits?orgId=org_1",
 			"https://proxy.example/alpha/billing/subscriptions?orgId=org_1",
+			"https://proxy.example/alpha/usage/summary?orgId=org_1&since=2026-10-15T05%3A10%3A24.000Z",
 		]);
 	});
 

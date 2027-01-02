@@ -17,23 +17,9 @@ const DEFAULT_ORIGIN = "https://api.commandcode.ai";
 const WHOAMI_PATH = "/alpha/whoami";
 const CREDITS_PATH = "/alpha/billing/credits";
 const SUBSCRIPTIONS_PATH = "/alpha/billing/subscriptions";
-
-/**
- * Monthly credit grant per plan, in credits (USD). The credits route reports
- * only what REMAINS of the grant (`monthlyCredits`), so the total comes from
- * `monthlyCreditsGranted` when the route sends it and from the plan otherwise.
- * Values follow https://commandcode.ai/pricing, keyed by the subscription's
- * `planId`.
- */
-const MONTHLY_GRANT_BY_PLAN: Readonly<Record<string, number>> = {
-	"individual-go": 10,
-	"individual-go-v1": 10,
-	"individual-goat": 70,
-	"individual-pro": 30,
-	"individual-pro-v1": 80,
-	"individual-max": 150,
-	"individual-ultra": 300,
-};
+const USAGE_SUMMARY_PATH = "/alpha/usage/summary";
+/** The summary takes about two seconds when the server has no cached answer. */
+const MONTHLY_LOOKUP_TIMEOUT_MS = 5_000;
 
 /**
  * Command Code's inference base carries `/provider` or `/provider/v1`, while the
@@ -152,28 +138,29 @@ function buildWindowLimit(
 }
 
 /**
- * Builds the monthly grant limit from the remaining `monthlyCredits`, the
- * grant size, and the subscription's billing period. Without a known grant
- * the remaining amount alone cannot be graded, and without the billing period
- * the limit has no reset, so in either case no limit is emitted and the
- * balance limit stays the only record of it.
+ * Builds the monthly grant limit. The credits route reports only what REMAINS
+ * of the grant (`monthlyCredits`), so the grant is that plus what the usage
+ * summary counts as spent in the billing period. The server caches the summary
+ * for a while, so the sum can trail the real grant by what was spent since.
+ * Without the spent amount the remaining amount alone cannot be graded, and
+ * without the billing period the limit has no reset, so in either case no limit
+ * is emitted and the balance limit stays the only record of it.
  */
 function buildMonthlyLimit(
 	remaining: number | undefined,
-	credits: Record<string, unknown>,
+	summary: Record<string, unknown> | undefined,
 	subscription: Record<string, unknown> | undefined,
 	accountId: string,
 	orgId: string | undefined,
 ): UsageLimit | undefined {
-	if (remaining === undefined) return undefined;
+	const used = finiteNumber(summary?.totalMonthlyCredits);
+	if (remaining === undefined || used === undefined) return undefined;
 	const periodStart = parseIsoTimestamp(subscription?.currentPeriodStart);
 	const resetsAt = parseIsoTimestamp(subscription?.currentPeriodEnd);
 	if (periodStart === undefined || resetsAt === undefined || resetsAt <= periodStart) return undefined;
 	const durationMs = resetsAt - periodStart;
-	const planId = nonEmptyString(subscription?.planId);
-	const grant = finiteNumber(credits.monthlyCreditsGranted) ?? (planId ? MONTHLY_GRANT_BY_PLAN[planId] : undefined);
-	if (grant === undefined || grant <= 0) return undefined;
-	const used = Math.max(0, grant - remaining);
+	const grant = used + remaining;
+	if (grant <= 0) return undefined;
 	const usedFraction = used / grant;
 	return {
 		id: `${PROVIDER}:monthly`,
@@ -222,18 +209,22 @@ async function fetchCommandCodeUsage(params: UsageFetchParams, ctx: UsageFetchCo
 	if (monthly === undefined && purchased === undefined && free === undefined) return null;
 
 	// Only a subscription carries a monthly grant, so pay-as-you-go accounts
-	// skip the lookup. A failed lookup drops the monthly limit and nothing else.
-	const subscriptionBody =
-		monthly !== undefined
-			? await getJson(
-					`${origin}${SUBSCRIPTIONS_PATH}${orgQuery}`,
-					params.credential.apiKey,
-					params.signal,
-					ctx,
-					true,
-				)
-			: null;
-	const subscription = subscriptionBody ?? undefined;
+	// skip both lookups. A failed or slow lookup drops the monthly limit and
+	// nothing else, so both share a deadline below the one for the whole report.
+	let subscription: Record<string, unknown> | undefined;
+	let summary: Record<string, unknown> | undefined;
+	if (monthly !== undefined) {
+		const deadline = AbortSignal.timeout(MONTHLY_LOOKUP_TIMEOUT_MS);
+		const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
+		const subscriptionsUrl = `${origin}${SUBSCRIPTIONS_PATH}${orgQuery}`;
+		subscription = (await getJson(subscriptionsUrl, params.credential.apiKey, signal, ctx, true)) ?? undefined;
+		const since = nonEmptyString(subscription?.currentPeriodStart);
+		if (since) {
+			const query = new URLSearchParams({ ...(orgId ? { orgId } : {}), since });
+			const summaryUrl = `${origin}${USAGE_SUMMARY_PATH}?${query}`;
+			summary = (await getJson(summaryUrl, params.credential.apiKey, signal, ctx, true)) ?? undefined;
+		}
+	}
 
 	const limits: UsageLimit[] = [];
 	const windowLimits = isRecord(creditsBody.windowLimits) ? creditsBody.windowLimits : undefined;
@@ -241,7 +232,7 @@ async function fetchCommandCodeUsage(params: UsageFetchParams, ctx: UsageFetchCo
 		const limit = buildWindowLimit(spec, windowLimits?.[spec.key], userId, orgId);
 		if (limit) limits.push(limit);
 	}
-	const monthlyLimit = buildMonthlyLimit(monthly, credits, subscription, userId, orgId);
+	const monthlyLimit = buildMonthlyLimit(monthly, summary, subscription, userId, orgId);
 	if (monthlyLimit) limits.push(monthlyLimit);
 	limits.push({
 		id: `${PROVIDER}:balance`,
@@ -261,7 +252,12 @@ async function fetchCommandCodeUsage(params: UsageFetchParams, ctx: UsageFetchCo
 			orgName: orgLogin,
 			planType: nonEmptyString(subscription?.planId) ?? nonEmptyString(credits.planId),
 		},
-		raw: { whoami, credits: creditsBody, ...(subscriptionBody ? { subscription: subscriptionBody } : {}) },
+		raw: {
+			whoami,
+			credits: creditsBody,
+			...(subscription ? { subscription } : {}),
+			...(summary ? { summary } : {}),
+		},
 	};
 }
 
