@@ -349,6 +349,14 @@ interface PreparedDiscoveryReferences {
 	matches: Map<Model<Api>, Model<Api> | undefined>;
 }
 
+interface DiscoveryPassInput {
+	/** The rows to read catalog metrics from; a full pass replaces the known ones. */
+	rows: readonly Model<Api>[];
+	replace: boolean;
+	/** The extension providers' settings when the pass started. */
+	rowSettings: ReadonlyMap<string, string>;
+}
+
 const emptyReferencePool: Model<Api>[] = [];
 
 /** Both context-window resolutions of one row, and its tiers when the extended window is larger. */
@@ -639,6 +647,9 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
+	// The settings each extension provider's discovered rows were fetched and built under
+	// (see #providerRowSettings).
+	#landedRowSettings: Map<string, string> = new Map();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -773,6 +784,9 @@ export class ModelRegistry {
 	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
 	/** Extension discovery by built-in provider ({@link ProviderConfigInput.discoverModels}). */
 	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
+	// Row settings of every `registerProvider` call since the provider was last cleared, the
+	// latest call last. Serialized on registration, as an extension can change its config later.
+	#runtimeRowSettings: Map<string, Set<string>> = new Map();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
 	#runtimeProviderSourceByName: Map<string, string> = new Map();
 	/** Runtime providers with more than request handlers registered: clearing one takes the full cleanup and a catalog rebuild. */
@@ -2084,6 +2098,14 @@ export class ModelRegistry {
 		const warnings = this.#configWarnings;
 		this.#configWarnings = [];
 		return warnings;
+	}
+
+	/** The settings `provider`'s discovered rows build on: its models.yml entry and its registrations. */
+	#providerRowSettings(provider: string): string {
+		return JSON.stringify([
+			this.#publishedModelsLoad?.value?.providers?.[provider],
+			...(this.#runtimeRowSettings.get(provider) ?? []),
+		]);
 	}
 
 	#publishModelsFileWarnings(result: LoadResult<ModelsConfig>): void {
@@ -3511,6 +3533,10 @@ export class ModelRegistry {
 		// One cache connection for the whole pass: every provider manager reads
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
+		const rowSettings = new Map<string, string>();
+		for (const provider of this.#runtimeModelManagers.keys()) {
+			rowSettings.set(provider, this.#providerRowSettings(provider));
+		}
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const selectedDiscoverableProviders = (
 			providerFilter
@@ -3525,7 +3551,7 @@ export class ModelRegistry {
 						await this.#landDiscoveryPass(
 							configured,
 							builtIn,
-							{ rows: builtIn.models, replace: false },
+							{ rows: builtIn.models, replace: false, rowSettings },
 							undefined,
 						);
 						this.#scheduleMirrorFlush();
@@ -3571,7 +3597,7 @@ export class ModelRegistry {
 		await this.#landDiscoveryPass(
 			configuredDiscoveryResults,
 			builtInDiscovery,
-			{ rows: allBuiltIn.models, replace: providerFilter === undefined },
+			{ rows: allBuiltIn.models, replace: providerFilter === undefined, rowSettings },
 			startup,
 		);
 	}
@@ -3625,7 +3651,7 @@ export class ModelRegistry {
 	async #landDiscoveryPass(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		allBuiltInDiscovery: BuiltInDiscoveryResult,
-		metrics: { rows: readonly Model<Api>[]; replace: boolean },
+		pass: DiscoveryPassInput,
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
 		const builtInDiscovery = this.#withoutUnavailableRows(allBuiltInDiscovery);
@@ -3637,7 +3663,7 @@ export class ModelRegistry {
 			? undefined
 			: this.#prepareRuntimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery, references);
 		if (!precedingLanding && !preparing) {
-			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, metrics, references, startup);
+			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, pass, references, startup);
 			return;
 		}
 		const { promise: landing, resolve: landed } = Promise.withResolvers<void>();
@@ -3649,7 +3675,7 @@ export class ModelRegistry {
 			} else {
 				await preparing;
 			}
-			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, metrics, references, startup);
+			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, pass, references, startup);
 		} finally {
 			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
 			landed();
@@ -3743,17 +3769,16 @@ export class ModelRegistry {
 
 	/**
 	 * Lands discovery results: replaces the runtime layer of every provider they
-	 * touch and recomposes the catalog, in one synchronous step. `metrics` are the
-	 * rows to read catalog metrics from; a full pass replaces the known ones.
+	 * touch and recomposes the catalog, in one synchronous step.
 	 */
 	#landRuntimeDiscoveries(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		metrics: { rows: readonly Model<Api>[]; replace: boolean },
+		pass: DiscoveryPassInput,
 		references: PreparedDiscoveryReferences,
 		startup: StartupModelCachePass | undefined,
 	): void {
-		this.#captureCatalogMetrics(metrics.rows, metrics.replace);
+		this.#captureCatalogMetrics(pass.rows, pass.replace);
 		const { discovered, replacedConfiguredProviders, touchedProviders } = this.#runtimeDiscoveryLanding(
 			configuredDiscoveryResults,
 			builtInDiscovery,
@@ -3820,6 +3845,10 @@ export class ModelRegistry {
 			} else {
 				this.#runtimeAuthoritativeProviders.delete(provider);
 			}
+			const settings = pass.rowSettings.get(provider);
+			if (settings === undefined) this.#landedRowSettings.delete(provider);
+			// Rows fetched under settings that changed meanwhile match no registration: "" equals none.
+			else this.#landedRowSettings.set(provider, settings === this.#providerRowSettings(provider) ? settings : "");
 			this.#invalidateProviderModelCache(provider);
 		}
 		this.#queueCatalogLanded();
@@ -6055,6 +6084,7 @@ export class ModelRegistry {
 		this.#runtimeEndpointProbes.delete(providerName);
 		if (!this.#configEndpointProbes.has(providerName)) this.#detectedEndpointTypes.delete(providerName);
 		this.#runtimeModelManagers.delete(providerName);
+		this.#runtimeRowSettings.delete(providerName);
 		this.#runtimeModelModifiers.delete(providerName);
 		this.#lastModelModifierWarnings.delete(providerName);
 		// A credential-scoped built-in provider (e.g. opencode-go) populates its
@@ -6184,6 +6214,85 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Replace the registrations of the active extension sources and drop those of
+	 * every other source. The registrations change in one synchronous step, in which
+	 * a `fetchDynamicModels` provider registered again with unchanged settings keeps
+	 * its discovered rows. The promise covers loading the others from the cache.
+	 */
+	async replaceSourceRegistrations(
+		activeSourceIds: string[],
+		registrations: readonly { name: string; config: ProviderConfigInput; sourceId: string }[],
+	): Promise<void> {
+		// The owner of a mirror holds the registrations.
+		if (this.#owner) return this.#owner.refreshRuntimeProviders("offline");
+		const rows = this.#runtimeDiscoveredModels;
+		const authoritativeProviders = new Set(this.#runtimeAuthoritativeProviders);
+		const states = new Map(this.#providerDiscoveryStates);
+		const commandConfigs = new Map(this.#runtimeCommandConfigsByProvider);
+
+		this.syncExtensionSources(activeSourceIds);
+		this.clearSourceRegistrations(activeSourceIds);
+		for (const { name, config, sourceId } of registrations) this.registerProvider(name, config, sourceId);
+
+		const kept = this.#restoreUnchangedRows(rows, authoritativeProviders, states, commandConfigs);
+		const changed = new Set([...this.#runtimeModelManagers.keys()].filter(provider => !kept.has(provider)));
+		if (changed.size > 0) await this.#refreshRuntimeDiscoveries("offline", changed);
+	}
+
+	/** Puts back the saved discovery state of every provider whose settings are unchanged and returns those providers. */
+	#restoreUnchangedRows(
+		rows: readonly Model<Api>[],
+		authoritativeProviders: ReadonlySet<string>,
+		states: ReadonlyMap<string, ProviderDiscoveryState>,
+		commandConfigs: ReadonlyMap<string, Set<string>>,
+	): Set<string> {
+		const kept = new Set<string>();
+		// No extension's rows landed: there is nothing to put back or remove.
+		if (this.#landedRowSettings.size === 0) return kept;
+		for (const { provider } of rows) {
+			if (
+				this.#runtimeModelManagers.has(provider) &&
+				this.#landedRowSettings.get(provider) === this.#providerRowSettings(provider)
+			) {
+				kept.add(provider);
+			}
+		}
+		// Clearing leaves the rows of credential-scoped providers in place, also an extension's own.
+		const current = this.#runtimeDiscoveredModels;
+		const remaining = new Set(current);
+		const currentAuthoritative = new Set(this.#runtimeAuthoritativeProviders);
+		const next = rows.filter(
+			row => kept.has(row.provider) || (remaining.has(row) && !this.#landedRowSettings.has(row.provider)),
+		);
+		const rowsChanged = next.length !== current.length || next.some((row, index) => row !== current[index]);
+		if (rowsChanged) this.#runtimeDiscoveredModels = next;
+		let reloadConfigured = false;
+		for (const provider of this.#landedRowSettings.keys()) {
+			if (!kept.has(provider)) {
+				this.#landedRowSettings.delete(provider);
+				if (isCredentialScopedModelCacheProvider(provider)) {
+					this.#runtimeAuthoritativeProviders.delete(provider);
+					this.#providerDiscoveryStates.delete(provider);
+					reloadConfigured ||= this.#discoverableProviders.some(config => config.provider === provider);
+				}
+				continue;
+			}
+			if (authoritativeProviders.has(provider)) this.#runtimeAuthoritativeProviders.add(provider);
+			const state = states.get(provider);
+			if (state) this.#providerDiscoveryStates.set(provider, state);
+			// Includes the `!command` headers only the fetched rows carry.
+			const commands = commandConfigs.get(provider);
+			if (commands) this.#runtimeCommandConfigsByProvider.set(provider, commands);
+		}
+		// The deleted state may be the extension's: a provider models.yml discovers gets its own from the cache.
+		if (reloadConfigured) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		else if (rowsChanged || !sameMembers(currentAuthoritative, this.#runtimeAuthoritativeProviders)) {
+			this.#dropComposedCatalog();
+		}
+		return kept;
+	}
+
+	/**
 	 * Register a provider dynamically (from extensions).
 	 *
 	 * If provider has models: replaces all existing models for this provider.
@@ -6252,8 +6361,16 @@ export class ModelRegistry {
 			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
-		// Before any of its state lands: a registration that throws partway still needs the full cleanup.
-		if (!installsHandlersOnly(config)) this.#fullCleanupProviders.add(providerName);
+		// Handlers shape no model row. Before any of its state lands: a registration that throws partway still needs
+		// the full cleanup.
+		if (!installsHandlersOnly(config)) {
+			this.#fullCleanupProviders.add(providerName);
+			const settings = serializeRowSettings(config, sourceId);
+			const registered = this.#runtimeRowSettings.get(providerName) ?? new Set<string>();
+			// A repeated call overrides the calls since its first one.
+			registered.delete(settings);
+			this.#runtimeRowSettings.set(providerName, registered.add(settings));
+		}
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6814,6 +6931,17 @@ function applyDiscoveryDelta(
 					}
 				: before,
 	};
+}
+
+/** What a registration contributes to its provider's discovered rows; hooks count by presence. */
+function serializeRowSettings(config: ProviderConfigInput, sourceId: string | undefined): string {
+	const { baseUrl, apiKey, api, type, headers, authHeader, compat, remoteCompaction, transport } = config;
+	const { rules, optionalRules, models, fetchDynamicModels, discoverModels } = config;
+	return JSON.stringify([
+		sourceId,
+		{ baseUrl, apiKey, api, type, headers, authHeader, compat, remoteCompaction, transport },
+		{ rules, optionalRules, models, dynamic: !!fetchDynamicModels, roster: !!discoverModels },
+	]);
 }
 
 /** What an extension's {@link ProviderConfigInput.discoverModels} receives. */
