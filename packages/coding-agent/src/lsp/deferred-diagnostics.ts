@@ -22,9 +22,12 @@ export class DeferredDiagnostics {
 
 		const controller = new AbortController();
 		const mutationVersion = this.#bumpVersion(path);
+		const release = () => {
+			if (this.#pendingFetches.get(path) === controller) this.#pendingFetches.delete(path);
+		};
 		return {
 			onDeferredDiagnostics: diagnostics => {
-				this.#pendingFetches.delete(path);
+				release();
 				this.#inject(path, diagnostics, mutationVersion);
 			},
 			signal: controller.signal,
@@ -32,9 +35,11 @@ export class DeferredDiagnostics {
 				if (!diagnostics) {
 					this.#pendingFetches.set(path, controller);
 				} else {
+					release();
 					controller.abort();
 				}
 			},
+			release,
 		};
 	}
 
