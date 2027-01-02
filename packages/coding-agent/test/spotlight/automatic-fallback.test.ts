@@ -8,7 +8,7 @@ describe("automatic Spotlight compaction without a ranking", () => {
 	const harness = useSessionHarness();
 	afterEach(() => harness.modelRegistry.authStorage.keys.removeRuntime("stencil"));
 
-	/** A session whose only bulk is an old tool result, ranked by a local server that answers with `respond`. */
+	/** A session whose only bulk is two old tool results of about 5k tokens each, ranked by a local server that answers with `respond`. */
 	const start = (
 		respond: () => Response | Promise<Response>,
 		settings: Record<string, unknown>,
@@ -17,6 +17,7 @@ describe("automatic Spotlight compaction without a ranking", () => {
 		const server = Bun.serve({ port: 0, fetch: respond });
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		appendTrimmableTurn(sessionManager, timestamp);
+		appendTrimmableTurn(sessionManager, timestamp, "newer");
 		const { session, mock } = harness.create({
 			sessionManager,
 			mock: { responses: [{ content: ["done"] }] },
@@ -44,15 +45,22 @@ describe("automatic Spotlight compaction without a ranking", () => {
 	const THRESHOLD = { "compaction.methodOrder": ["spotlight", "shake"], "compaction.thresholdTokens": 3_000 };
 
 	it.each([
-		{ name: "a rate limit", respond: () => new Response(null, { status: 429 }) },
-		{ name: "a refused account", respond: () => Response.json({ error: "forbidden" }, { status: 403 }) },
-	])("trims to the target by local scores after $name", async ({ respond }) => {
-		await using run = start(respond, THRESHOLD);
+		{ name: "a rate limit", status: 429, error: "rate_limited", target: 500, kept: [] },
+		{ name: "a refused account", status: 403, error: "forbidden", target: 6_500, kept: ["newer"] },
+	])("trims to a target of $target tokens by local scores after $name", async ({ status, error, target, kept }) => {
+		await using run = start(() => Response.json({ error }, { status }), {
+			...THRESHOLD,
+			"compaction.thresholdTokens": 9_000,
+			"compaction.spotlightTargetTokens": target,
+		});
 
 		await run.session.prompt("next task");
 
-		// Shake alone would leave the result: it lies inside that method's protected recent tokens.
-		expect(JSON.stringify(run.mock.calls[0]!.context.messages).length).toBeLessThan(5_000);
+		// Shake alone would keep both: they lie inside that method's protected recent tokens.
+		const whole = run.mock.calls[0]!.context.messages.flatMap(message =>
+			message.role === "toolResult" && JSON.stringify(message.content).length > 15_000 ? [message.toolCallId] : [],
+		);
+		expect(whole).toEqual([...kept]);
 		expect(run.ends.map(end => end.action)).toEqual(["spotlight"]);
 	});
 

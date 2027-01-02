@@ -43,17 +43,17 @@ export function userMessage(content: UserMessage["content"]): UserMessage {
 }
 
 /** Appends a finished turn that is nearly all tool output, so an idle shake with a small target has plenty to free. */
-export function appendTrimmableTurn(manager: SessionManager, timestamp = Date.now()): void {
+export function appendTrimmableTurn(manager: SessionManager, timestamp = Date.now(), id = "trimmable"): void {
 	manager.appendMessage({ ...userMessage("list the logs"), timestamp });
 	manager.appendMessage(
-		assistantMessage([{ type: "toolCall", id: "trimmable", name: "bash", arguments: { command: "list" } }], {
+		assistantMessage([{ type: "toolCall", id, name: "bash", arguments: { command: "list" } }], {
 			timestamp,
 			stopReason: "toolUse",
 		}),
 	);
 	manager.appendMessage({
 		role: "toolResult",
-		toolCallId: "trimmable",
+		toolCallId: id,
 		toolName: "bash",
 		content: [{ type: "text", text: "old noisy log line ".repeat(1_000) }],
 		isError: false,
