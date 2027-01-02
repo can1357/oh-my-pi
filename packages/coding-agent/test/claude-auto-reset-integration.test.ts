@@ -36,7 +36,7 @@ const CREDENTIAL_ID = 7;
 const HOUR = 3_600_000;
 const POOL_KEY = `email:${EMAIL}|org:${ORG_ID}`;
 const CLAUDE_USAGE_LIMIT_ERROR =
-	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}} retry-after-ms=259200000';
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}}';
 const TARGET: ResetCreditTarget = {
 	provider: "anthropic",
 	credentialId: CREDENTIAL_ID,
@@ -118,6 +118,7 @@ interface SessionOptions {
 	status?: ResetCreditAccountStatus;
 	/** Quota-blocked until a reset restores it; otherwise the model answers at once. */
 	blocked?: boolean;
+	retryAfterMs?: number;
 	withExtensionRunner?: boolean;
 	transientFailures?: number;
 	listFailures?: number;
@@ -201,7 +202,9 @@ describe("Claude saved-reset trigger integration", () => {
 				const transientFailures = options.transientFailures ?? 0;
 				if (calls <= transientFailures) mock.push({ throw: "503 Service unavailable" });
 				else if (blocked && (calls === transientFailures + 1 || !quota.restored)) {
-					mock.push({ throw: CLAUDE_USAGE_LIMIT_ERROR });
+					mock.push({
+						throw: `${CLAUDE_USAGE_LIMIT_ERROR} retry-after-ms=${options.retryAfterMs ?? 3 * 24 * HOUR}`,
+					});
 				} else mock.push({ content: ["recovered after Claude reset"], stopReason: "stop" });
 				return mock.stream(requestedModel, context, streamOptions);
 			},
@@ -364,6 +367,43 @@ describe("Claude saved-reset trigger integration", () => {
 		return () => replaced;
 	}
 
+	it("never spends a 5h-only reset when the 429's retry-after names the weekly reset", async () => {
+		// The listing predates the 429 that pushed the weekly window to its cap: it shows
+		// the 5h window exhausted and the weekly one at 99%. The 429 waits until the
+		// weekly reset (3 days), so clearing the 5h window cannot serve the retry.
+		const report = claudeReport(0.99);
+		const fiveHour = report.limits.find(limit => limit.id === "anthropic:5h");
+		if (!fiveHour) throw new Error("expected a 5h row");
+		fiveHour.amount = { usedFraction: 1, unit: "percent" };
+		const status: ResetCreditAccountStatus = {
+			...claudeStatus(true),
+			report,
+			nextCreditId: "juniper_tide",
+			credits: [
+				{
+					id: "juniper_tide",
+					title: "Claude session limit reset",
+					program: "juniper_tide",
+					remainingCount: 1,
+					usable: true,
+					requiresLimit: true,
+					clears: ["anthropic:5h"],
+					blocking: [],
+					usedFractions: {},
+					status: "available",
+				},
+			],
+		};
+		const { session, targets, modelCalls } = buildSession({ report, status });
+		mockSchedulerWaitWithClock();
+
+		await session.prompt("hit the weekly cap");
+		await session.waitForIdle();
+
+		expect(targets).toEqual([]);
+		expect(modelCalls()).toBe(1);
+	});
+
 	it("redeems the exact live Cedar grant on a blocked retry and immediately recovers", async () => {
 		const { session, targets, run } = buildSession({ report: claudeReport(1) });
 		mockSchedulerWaitWithClock();
@@ -434,7 +474,8 @@ describe("Claude saved-reset trigger integration", () => {
 			nextCreditId: "five-hour-reset",
 			credits: [grant("five-hour-reset", ["anthropic:5h"])],
 		};
-		const { session, targets, run } = buildSession({ status: held });
+		// The 429 names the 5h reset, not the default weekly deadline.
+		const { session, targets, run } = buildSession({ status: held, retryAfterMs: 2 * HOUR });
 		vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
 			request?.provider === "anthropic" ? [held, other] : [],
 		);
