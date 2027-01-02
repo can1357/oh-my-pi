@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ToolCallLoopGuard.recordCall()` and the `ToolCallResult` type let a caller report a tool call made outside a model turn, such as a cell's `tool.<name>()` call, to the loop guard ([#20415](https://github.com/can1357/oh-my-pi/pull/20415) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ### Fixed
 
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).

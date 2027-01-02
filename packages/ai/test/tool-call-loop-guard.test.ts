@@ -277,6 +277,36 @@ describe("ToolCallLoopGuard multi-call turns", () => {
 	});
 });
 
+describe("ToolCallLoopGuard script calls", () => {
+	/** Records one script call with a fresh UUID argument and returns the detected count. */
+	function record(guard: ToolCallLoopGuard, result: string, isError: boolean): number | null {
+		const id = `tc_${nextId++}`;
+		const call: ToolCall = { type: "toolCall", id, name: "lookup", arguments: { id: crypto.randomUUID() } };
+		const toolResult = toolResultMessage(id, result, { toolName: "lookup", isError });
+		return guard.recordCall(call, toolResult, false)?.count ?? null;
+	}
+
+	test("flags one failure repeated over different arguments, not different failures or successes", () => {
+		const repeated = guardOf(3);
+		expect([1, 2, 3].map(n => record(repeated, `Item not found (attempt ${n})`, true))).toEqual([null, null, 3]);
+
+		const differentFailures = guardOf(2);
+		expect(
+			["Item not found", "Permission denied", "Item not found"].map(text => record(differentFailures, text, true)),
+		).toEqual([null, null, null]);
+
+		const successes = guardOf(2);
+		expect([1, 2, 3].map(() => record(successes, "ok", false))).toEqual([null, null, null]);
+
+		const successBetween = guardOf(2);
+		expect([true, false, true].map(failed => record(successBetween, "Item not found", failed))).toEqual([
+			null,
+			null,
+			null,
+		]);
+	});
+});
+
 describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {
 	/** Calls naming no tool, each answered `Tool <name> not found`. */
 	function missTurn(name: string, args: Record<string, unknown> = {}) {

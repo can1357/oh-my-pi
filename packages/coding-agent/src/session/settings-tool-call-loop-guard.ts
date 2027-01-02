@@ -1,5 +1,11 @@
 import type { AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
-import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
+import {
+	type RepeatedToolCallDetection,
+	ToolCallLoopGuard,
+	type ToolCallLoopGuardOptions,
+	type ToolCallResult,
+} from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import type { Settings } from "../config/settings";
 import { toolCommandCallName } from "../tools/tool-commands";
 import {
@@ -7,6 +13,19 @@ import {
 	cfgModelToolCallLoopGuardExemptTools,
 	cfgModelToolCallLoopGuardThreshold,
 } from "./settings";
+
+/** The guard options the `model.toolCallLoopGuard.*` settings select; `undefined` when the guard is off. */
+export function toolCallLoopGuardOptions(settings: Settings): ToolCallLoopGuardOptions | undefined {
+	if (cfgModelToolCallLoopGuardEnabled.get(settings) !== true) return undefined;
+	const exemptTools = cfgModelToolCallLoopGuardExemptTools
+		.get(settings)
+		.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
+	return {
+		threshold: cfgModelToolCallLoopGuardThreshold.get(settings),
+		exemptTools,
+		exemptionAlias: toolCommandCallName,
+	};
+}
 
 /**
  * A {@link ToolCallLoopGuard} configured by the `model.toolCallLoopGuard.*` settings and rebuilt
@@ -42,19 +61,29 @@ export class SettingsToolCallLoopGuard {
 		);
 	}
 
+	/**
+	 * Records one call a cell made through the eval bridge, under the settings as they stand at this call. `unresolved`:
+	 * the call named no tool.
+	 */
+	recordCall(
+		settings: Settings,
+		call: ToolCall,
+		result: ToolCallResult | undefined,
+		unresolved: boolean,
+	): RepeatedToolCallDetection | null {
+		return this.#active(settings)?.recordCall(call, result, unresolved) ?? null;
+	}
+
 	#active(settings: Settings): ToolCallLoopGuard | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(settings) !== true) {
+		const options = toolCallLoopGuardOptions(settings);
+		if (!options) {
 			this.reset();
 			this.#onDisabled?.();
 			return undefined;
 		}
-		const threshold = cfgModelToolCallLoopGuardThreshold.get(settings);
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${JSON.stringify(exemptTools)}`;
+		const settingsKey = `${options.threshold}:${JSON.stringify(options.exemptTools)}`;
 		if (!this.#guard || this.#settingsKey !== settingsKey) {
-			this.#guard = new ToolCallLoopGuard({ threshold, exemptTools, exemptionAlias: toolCommandCallName });
+			this.#guard = new ToolCallLoopGuard(options);
 			this.#settingsKey = settingsKey;
 		}
 		return this.#guard;
