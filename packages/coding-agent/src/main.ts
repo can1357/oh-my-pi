@@ -617,7 +617,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			startupSessionModelPreset(nextSettings, undefined, args.baseOptions.modelPreset),
 		);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
-		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
+		const nextOptions = { ...args.baseOptions, inlineReferences: false, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
 			const scope = await resolveScopedModels(
 				args.parsedArgs,

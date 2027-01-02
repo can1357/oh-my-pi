@@ -1257,6 +1257,8 @@ export interface CreateAgentSessionOptions {
 	 * Default: false.
 	 */
 	printMode?: boolean;
+	/** Whether to tell the model to emit reader-facing inline attachment reference tokens. Print and ACP disable them; TUI and RPC enable them. Plain-text hosts should pass false. Children inherit the host setting. */
+	inlineReferences?: boolean;
 	/** Foreground-window policy inherited from the root host. */
 	timedPromotion?: boolean;
 	/**
@@ -2484,6 +2486,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
+	const inlineReferences = options.inlineReferences ?? options.printMode !== true;
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
@@ -3071,6 +3074,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
+			inlineReferences,
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
 			waitShellJobs: options.waitShellJobs,
@@ -5242,6 +5246,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedAppendSystemPrompt: appendPrompt,
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
+				inlineReferences,
 				nativeTools,
 				intentField: intentTracingActive(settings) ? INTENT_FIELD : undefined,
 				// Spotlight ranks output against the call's intent: experiment sessions ask what each call's output is for.

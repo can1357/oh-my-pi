@@ -873,6 +873,7 @@ function buildExecutorOptions(
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		backgroundLifecycle: session.backgroundLifecycle,
+		inlineReferences: session.inlineReferences,
 		timedPromotion: session.timedPromotion,
 		inheritedSessionAgents: session.getSessionAgents?.(),
 		inheritedNamedSecrets: session.getNamedSecrets?.(),

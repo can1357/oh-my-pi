@@ -3,6 +3,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const VISUALS_MARKERS = ["```mermaid", "```svg", "charts it underneath"];
+const INLINE_REFERENCE_MARKER = "Inline references:";
 
 describe("visuals guidance in the system prompt", () => {
 	it("is offered to the top-level TUI session only, not to RPC or subagent sessions", async () => {
@@ -46,5 +47,22 @@ describe("visuals guidance in the system prompt", () => {
 		const rpc = await branchesFor({ hasUI: true });
 		expect(rpc).toContain("chrome");
 		expect(rpc).toContain("personality");
+	});
+
+	it("only advertises inline attachment references to reader-facing sessions", async () => {
+		await using kit = new LeanSessionKit("omp-sdk-inline-references-");
+		const promptFor = async (options: Partial<CreateAgentSessionOptions>) =>
+			(await kit.start({ agentDir: kit.dir.join("agent"), ...options })).systemPrompt.join("\n");
+
+		expect(await promptFor({ hasUI: true, tuiTranscript: true })).toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ hasUI: true })).toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ printMode: true })).not.toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ taskDepth: 1, inlineReferences: false })).not.toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ taskDepth: 1, inlineReferences: true })).toContain(INLINE_REFERENCE_MARKER);
+		const customSystemPrompt = "Use short answers.";
+		const printed = await promptFor({ customSystemPrompt, printMode: true });
+		expect(printed).not.toContain("Inline tags");
+		expect(printed).toContain("Pass `$$SEC");
+		expect(await promptFor({ customSystemPrompt, hasUI: true })).toContain("Inline tags");
 	});
 });
