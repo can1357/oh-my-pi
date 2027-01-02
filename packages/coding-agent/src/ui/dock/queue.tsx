@@ -10,8 +10,9 @@
  *   `queue.edit` — answered like the dequeue key (the last queued message goes
  *   back into the editor).
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): a blank row, then per
- *   group a muted `Steering · 1` heading over dim numbered rows, then the dim
- *   hint `└ ⌥↑ to edit`; every row cut to one line.
+ *   group a muted `Steering · 1` heading over dim numbered rows (steering the
+ *   agent already took comes first, under `Sent`), then the dim hint
+ *   `└ ⌥↑ to edit` unless everything is sent; every row cut to one line.
  */
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import type { RichText } from "@oh-my-pi/pi-wire";
@@ -37,6 +38,8 @@ export const QUEUE_LABEL: Readonly<Record<QueuedMessageGroup["kind"], string>> =
 export class QueueModel {
 	/** Groups in order; empty groups are skipped. */
 	readonly groups = signal<readonly QueuedMessageGroup[]>([]);
+	/** How many leading steering messages the agent already took; the dequeue key cannot reach them. */
+	readonly sent = signal(0);
 	/** The `app.message.dequeue` key. */
 	readonly dequeueKey = signal("alt+up");
 	/** The Edit control (natively): the dequeue key's handler. */
@@ -95,7 +98,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 			<col
 				role="omp.queue"
 				gap="xs"
-				term={{ groups, key }}
+				term={{ groups, key, sent: model.sent() }}
 				onAction={act => {
 					if (act === "queue.edit") model.onEdit?.();
 				}}

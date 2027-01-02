@@ -2728,7 +2728,13 @@ export class InputController {
 	handleDequeue(): void {
 		const popped = this.#popLastQueuedMessage();
 		if (!popped) {
-			this.ctx.showStatus("No queued messages to restore");
+			const { steering, followUp } = this.ctx.viewSession.getQueuedMessages();
+			// What is still listed is already with the agent, so the dequeue cannot reach it.
+			this.ctx.showStatus(
+				steering.length + followUp.length > 0
+					? "Already sent to the agent; only interrupting the reply takes it back"
+					: "No queued messages to restore",
+			);
 			return;
 		}
 		// Drop only the popped message's local-submission signature; the messages

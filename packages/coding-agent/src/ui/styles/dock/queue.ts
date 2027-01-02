@@ -9,9 +9,10 @@ import { chipInk, termOf } from "../messages/fill";
 import { uriLink } from "../tools/file-common";
 
 function paintQueue(node: UiNode, cx: PaintContext): Block {
-	const { groups, key } = termOf<{
+	const { groups, key, sent } = termOf<{
 		groups: readonly QueuedMessageGroup[];
 		key: string;
+		sent: number;
 	}>(node);
 	if (!groups || groups.length === 0) return EMPTY_BLOCK;
 	const theme = cx.theme;
@@ -19,9 +20,16 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 	const line = (color: string, text: string): string => ` ${truncate(theme.fg(color, text), room)}`;
 	const rows = [""];
 	const displayOptions = { singleLine: true, symbols: (key: string) => theme.symbols.symbol(key) };
-	for (const group of groups) {
-		rows.push(line("muted", `${QUEUE_LABEL[group.kind]}${theme.symbols.symbol("sep.dot")}${group.messages.length}`));
-		group.messages.forEach((message, index) => {
+	const sections = groups.flatMap(({ kind, messages }) => {
+		const taken = kind === "steering" ? sent : 0;
+		return [
+			{ label: "Sent", messages: messages.slice(0, taken), editable: false },
+			{ label: QUEUE_LABEL[kind], messages: messages.slice(taken), editable: true },
+		].filter(section => section.messages.length > 0);
+	});
+	for (const section of sections) {
+		rows.push(line("muted", `${section.label}${theme.symbols.symbol("sep.dot")}${section.messages.length}`));
+		section.messages.forEach((message, index) => {
 			let text = theme.fg("dim", `  ${index + 1}. `);
 			for (const span of richTextToSpans(message, displayOptions)) {
 				const color = span.fg ?? span.s;
@@ -31,7 +39,9 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 			rows.push(` ${truncate(text, room)}`);
 		});
 	}
-	rows.push(line("dim", `  ${theme.symbols.symbol("tree.hook")} ${keyLabel(theme, key ?? "alt+up")} to edit`));
+	if (sections.some(section => section.editable)) {
+		rows.push(line("dim", `  ${theme.symbols.symbol("tree.hook")} ${keyLabel(theme, key ?? "alt+up")} to edit`));
+	}
 	return { rows };
 }
 
