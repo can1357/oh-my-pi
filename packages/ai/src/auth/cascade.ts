@@ -203,6 +203,7 @@ export class KeyCascade implements KeysApi {
 	 */
 	isKeylessFallback(provider: string, credential: AuthCredential): boolean {
 		if (credential.type !== "api_key") return false;
+		if (getProviderDefinition(provider)?.isKeylessApiKey?.(credential.key)) return true;
 		const login = authPolicyFor(provider)?.login;
 		if (login?.kind !== "api-key") return false;
 		const fallback = login.emptyFallback;

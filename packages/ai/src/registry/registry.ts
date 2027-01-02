@@ -7,6 +7,7 @@ import { kiroTransport } from "./kiro";
 import { museCodeTransport } from "./muse-code";
 import { snowflakeTransport } from "./snowflake";
 import type { ProviderDefinition } from "./types";
+import { vllmTransport } from "./vllm";
 
 /**
  * TypeScript-side request/model shaping for providers whose transport needs
@@ -20,6 +21,7 @@ const TRANSPORTS: Record<string, ProviderTransport> = {
 	kiro: kiroTransport,
 	"muse-code": museCodeTransport,
 	snowflake: snowflakeTransport,
+	vllm: vllmTransport,
 };
 
 /**

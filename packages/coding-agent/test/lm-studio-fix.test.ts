@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -167,10 +167,14 @@ describe("ModelRegistry LM Studio Fixes", () => {
 describe("empty-fallback login placeholder vs. wire auth", () => {
 	const LM_KEY = "sk-lm-test-key";
 	const VLLM_DEFAULT_MODELS_URL = "http://127.0.0.1:8000/v1/models";
+	const VLLM_CUSTOM_URL = "http://gpu-box.internal:8001/v1";
+	const VLLM_KEY = "vllm-secret";
 	/** Authorization of every /models request that reached the emulated server. */
 	const wire: Array<string | undefined> = [];
 	/** Authorization headers seen by the synthetic built-in vllm probe. */
 	const vllmProbeAuth: Array<string | undefined> = [];
+	/** Every /models request sent to the custom vLLM endpoint, with its Authorization header. */
+	const vllmCustomProbes: Array<{ url: string; auth: string | undefined }> = [];
 	let authRequired = true;
 
 	const server = Bun.serve({
@@ -212,6 +216,10 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 			vllmProbeAuth.push(new Headers(init?.headers).get("Authorization") ?? undefined);
 			return Promise.resolve(Response.json({ data: [{ id: "qwen3-8b", max_model_len: 32768 }] }));
 		}
+		if (url === `${VLLM_CUSTOM_URL}/models`) {
+			vllmCustomProbes.push({ url, auth: new Headers(init?.headers).get("Authorization") ?? undefined });
+			return Promise.resolve(Response.json({ data: [{ id: "gpt-oss-20b", max_model_len: 32768 }] }));
+		}
 		return Promise.resolve(new Response(null, { status: 404 }));
 	};
 
@@ -228,7 +236,7 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 	] as const;
 	const savedEnv = new Map<string, string | undefined>();
 
-	beforeAll(() => {
+	beforeEach(() => {
 		for (const key of MANAGED_ENV_KEYS) savedEnv.set(key, Bun.env[key]);
 		Bun.env.LM_STUDIO_BASE_URL = `${serverOrigin}/v1`;
 		// Sibling implicit providers probe a dead port so they fail fast and never touch a real local service.
@@ -239,11 +247,14 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		}
 	});
 
-	afterAll(() => {
+	afterEach(() => {
 		for (const [key, value] of savedEnv) {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
+	});
+
+	afterAll(() => {
 		server.stop(true);
 	});
 
@@ -253,6 +264,7 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 	beforeEach(() => {
 		wire.length = 0;
 		vllmProbeAuth.length = 0;
+		vllmCustomProbes.length = 0;
 		authRequired = true;
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lm-studio-placeholder-"));
 	});
@@ -263,10 +275,13 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 	});
 
 	/** Boots storage (logging in to `provider` with `key` when given) and a hermetic registry over it. */
-	async function boot(name: string, login?: { provider: string; key: string }) {
+	async function boot(name: string, login?: { provider: string; key: string; endpoint?: string }) {
 		const storage = await AuthStorage.create(path.join(tempDir, `${name}.db`));
 		storages.push(storage);
-		if (login) await storage.oauth.login(login.provider, { onAuth: () => {}, onPrompt: async () => login.key });
+		// A login with an endpoint answers the endpoint prompt first, then the key prompt.
+		const answers = login?.endpoint === undefined ? [login?.key] : [login.endpoint, login.key];
+		if (login)
+			await storage.oauth.login(login.provider, { onAuth: () => {}, onPrompt: async () => answers.shift() ?? "" });
 		const registry = new ModelRegistry(storage, path.join(tempDir, "models.yml"), {
 			cacheDbPath: path.join(tempDir, "models.db"),
 			fetch: hermeticFetch,
@@ -321,7 +336,7 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		// vllm shares the empty-fallback pattern without an implicit keyless mark; request credential
 		// resolution once dropped the placeholder, so AgentSession rejected the prompt before any request.
 		const { storage, registry } = await boot("vllm-placeholder", { provider: "vllm", key: "" });
-		expect(await storage.keys.peek("vllm")).toBe("vllm-local");
+		expect(await storage.keys.peek("vllm")).toBe(JSON.stringify({ token: "vllm-local" }));
 		await registry.refresh("online");
 		expect(vllmProbeAuth.length).toBeGreaterThan(0);
 		for (const auth of vllmProbeAuth) expect(auth).toBeUndefined();
@@ -331,5 +346,50 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		expect(registry.hasConfiguredAuth(model)).toBe(true);
 		expect(registry.hasConcreteAuth("vllm")).toBe(true);
 		expect(registry.getAvailable().some(entry => entry.provider === "vllm" && entry.id === "qwen3-8b")).toBe(true);
+	}, 30_000);
+
+	test("a vllm login with a custom endpoint probes that endpoint's /models with the entered key", async () => {
+		// Failure mode: discovery ignores the stored endpoint and probes the default local server instead.
+		const { registry } = await boot("vllm-custom", { provider: "vllm", key: VLLM_KEY, endpoint: VLLM_CUSTOM_URL });
+		await registry.refreshDiscoverableProviders(["vllm"], "online");
+		expect(vllmCustomProbes.map(probe => probe.url)).toEqual([`${VLLM_CUSTOM_URL}/models`]);
+		expect(vllmCustomProbes[0]?.auth).toBe(`Bearer ${VLLM_KEY}`);
+		expect(vllmProbeAuth).toEqual([]);
+		expect(registry.find("vllm", "gpt-oss-20b")?.baseUrl).toBe(VLLM_CUSTOM_URL);
+	}, 30_000);
+
+	test("a bare vllm-local credential discovers without bearer auth", async () => {
+		// Pre-envelope rows store the bare marker; discovery must drop it, never send Bearer vllm-local.
+		const storage = await AuthStorage.create(path.join(tempDir, "vllm-bare.db"));
+		storages.push(storage);
+		// Sqlite replacement: a re-login's set overwrites the prior row, leaving only the bare marker.
+		await storage.credentials.set("vllm", {
+			type: "api_key",
+			key: JSON.stringify({ token: "stale-secret", baseUrl: VLLM_CUSTOM_URL }),
+		});
+		await storage.credentials.set("vllm", { type: "api_key", key: "vllm-local" });
+		expect(await storage.keys.peek("vllm")).toBe("vllm-local");
+		const registry = new ModelRegistry(storage, path.join(tempDir, "models.yml"), {
+			cacheDbPath: path.join(tempDir, "models.db"),
+			fetch: hermeticFetch,
+		});
+		await registry.refreshDiscoverableProviders(["vllm"], "online");
+		expect(vllmProbeAuth.length).toBeGreaterThan(0);
+		for (const auth of vllmProbeAuth) expect(auth).not.toBe("Bearer vllm-local");
+		for (const auth of vllmProbeAuth) expect(auth).toBeUndefined();
+		const model = registry.find("vllm", "qwen3-8b")!;
+		expect(await registry.getApiKey(model)).toBe(kNoAuth);
+	}, 30_000);
+
+	test("a vllm login with a custom endpoint and an empty key probes that endpoint without bearer auth", async () => {
+		// Failure mode: the empty-key placeholder is sent as a bearer, or request setup falls back to the default endpoint.
+		const { registry } = await boot("vllm-custom-keyless", { provider: "vllm", key: "", endpoint: VLLM_CUSTOM_URL });
+		await registry.refreshDiscoverableProviders(["vllm"], "online");
+		expect(vllmCustomProbes.map(probe => probe.url)).toEqual([`${VLLM_CUSTOM_URL}/models`]);
+		expect(vllmCustomProbes[0]?.auth).toBeUndefined();
+		expect(vllmProbeAuth).toEqual([]);
+		const model = registry.find("vllm", "gpt-oss-20b")!;
+		expect(model.baseUrl).toBe(VLLM_CUSTOM_URL);
+		expect(await registry.getApiKey(model)).toBe(kNoAuth);
 	}, 30_000);
 });

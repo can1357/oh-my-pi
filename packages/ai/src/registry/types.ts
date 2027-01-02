@@ -77,10 +77,14 @@ export interface ProviderDefinition {
 	readonly prepareModel?: ProviderModelPreparer;
 	/** Provider-owned request shaping applied before generic API dispatch. */
 	readonly prepareRequest?: ProviderRequestPreparer;
+	/** Provider-owned request shaping for embeddings only; chat's `prepareRequest` never runs there. */
+	readonly prepareEmbeddingRequest?: ProviderRequestPreparer;
 	/** Provider-owned projection from the generic simple-stream option bag. */
 	readonly mapSimpleOptions?: ProviderSimpleOptionsMapper;
 	/** Provider-owned authentication and endpoint setup for model discovery. */
 	readonly prepareModelDiscovery?: ProviderModelDiscoveryPreparer;
+	/** Whether a stored API key is this provider's keyless marker (an empty optional-key login), not a credential. */
+	readonly isKeylessApiKey?: (apiKey: string) => boolean;
 	// --- interactive login (OAuthProviderInterface-compatible) ---
 	/** Interactive login; flows that need `onPrompt`/`onAuth` reject a bare controller at runtime. */
 	readonly login?: (callbacks: OAuthController) => Promise<OAuthCredentials | string>;

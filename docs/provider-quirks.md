@@ -2081,8 +2081,8 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/vllm
 
 ### Auth & usage
 
-- **Credential Resolution & Defaults**: Declared in `packages/catalog/src/compat/rules/auth/vllm.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`). Reads optional API keys from the `VLLM_API_KEY` environment variable or credentials stored via `omp auth-broker login vllm`.
-- **Unauthenticated Local Mode**: Defaults to base URL `http://127.0.0.1:8000/v1` and placeholder token `"vllm-local"` (`DEFAULT_LOCAL_TOKEN`) when no key is supplied (`emptyKeyFallback: "vllm-local"`). Descriptor settings specify `catalogDiscovery: { label: "vLLM", allowUnauthenticated: true }`.
+- **Credential Resolution & Defaults**: Declared in `packages/catalog/src/compat/rules/auth/vllm.kdl` as a `login "custom" hook="vllm"` rule; the hook (`packages/ai/src/registry/oauth/vllm.ts`) asks for the endpoint URL and an optional key, and stores both as JSON `{token, baseUrl}`. Reads optional API keys from the `VLLM_API_KEY` environment variable or credentials stored via `omp auth-broker login vllm`.
+- **Unauthenticated Local Mode**: The endpoint prompt defaults to `http://127.0.0.1:8000/v1`; an empty key is stored as the placeholder token `"vllm-local"` (`DEFAULT_API_KEY` in `oauth/vllm.ts`) inside the JSON, and the transport (`packages/ai/src/registry/vllm.ts`) never sends it as a bearer. Descriptor settings specify `catalogDiscovery: { label: "vLLM", allowUnauthenticated: true }`.
 - **Documentation & Endpoint Setup**: The login helper points to `https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html` for configuring local vLLM OpenAI-compatible server endpoints.
 
 ### Catalog model handling
