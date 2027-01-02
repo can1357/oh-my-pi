@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed Vercel AI Gateway `meta/muse-spark-1.3-contributor` requests failing with HTTP 400: its output budget is capped to 131072 tokens like `1.2-contributor`, and the 1M context window is unchanged ([#10705](https://github.com/can1357/oh-my-pi/issues/10705), [#19948](https://github.com/can1357/oh-my-pi/pull/19948) by [@JamieJ5926](https://github.com/JamieJ5926))
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 
 ## [19.9.1] - 2026-12-30
 

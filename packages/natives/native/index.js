@@ -138,6 +138,7 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
+export const linuxKeyringState = nativeBindings.linuxKeyringState ?? missingNativeExport("linuxKeyringState");
 export const listAudioDevices = nativeBindings.listAudioDevices ?? missingNativeExport("listAudioDevices");
 export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");
@@ -294,6 +295,11 @@ export const KeyEventType = {
 	Press: 1,
 	Repeat: 2,
 	Release: 3,
+};
+export const LinuxKeyringState = {
+	Ready: "ready",
+	Locked: "locked",
+	Unavailable: "unavailable",
 };
 export const MacOSAppearance = {
 	Dark: "dark",
