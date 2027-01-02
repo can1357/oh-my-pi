@@ -51,6 +51,8 @@ interface ContextOptions {
 	argv?: string[];
 	promptCacheKey?: string;
 	launchWarning?: string;
+	/** Why the `tern` CLI fails; it succeeds by default. */
+	ternError?: string;
 }
 
 function createContext(options: ContextOptions = {}) {
@@ -67,7 +69,9 @@ function createContext(options: ContextOptions = {}) {
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
 		configuredThinkingLevel: () => options.thinkingLevel,
+		writeBtwBranch: vi.fn(async () => ({ file: path.join(tempDirectory, "branch.jsonl"), id: "branch-id" })),
 	};
+	const runTern = vi.fn(async (_command: string[]) => options.ternError);
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({
 		multiplexer: request.multiplexer,
 		placement: request.placement,
@@ -107,6 +111,7 @@ function createContext(options: ContextOptions = {}) {
 		getActiveProfile: () =>
 			options.activeProfile === null ? undefined : (options.activeProfile ?? "active-profile"),
 		argv: () => options.argv ?? ["--model", "provider/model", "prompt text"],
+		runTern,
 	});
 	/** The launched command split at the CLI entry into env args and app args. */
 	const launched = () => {
@@ -125,6 +130,7 @@ function createContext(options: ContextOptions = {}) {
 		session,
 		flush,
 		launchTerminal,
+		runTern,
 		showError,
 		showHookConfirm,
 		launched,
@@ -444,6 +450,47 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("TMUX_PANE"));
+	});
+});
+
+describe("a /btw branch", () => {
+	beforeAll(() => initTheme());
+	const turns = [{ question: "Why?", answer: "Because.", status: "complete", createdAt: 1, updatedAt: 1 }] as const;
+	const ternPane = { TERN_PANE_SOCKET: "/tern.sock", TERN_PANE: "5", TERN_EXE: "/bin/tern" };
+
+	it("opens its own session file beside this Tern pane, with this omp's launch flags", async () => {
+		const { controller, ctx, session, runTern } = createContext({
+			environment: () => ternPane,
+			argv: ["--no-skills", "--resume", "old-session", "prompt text"],
+		});
+		expect(await controller.openBtwBranch("asked-at", turns)).toBe(true);
+		expect(session.writeBtwBranch).toHaveBeenCalledWith("asked-at", turns);
+		const command = runTern.mock.calls[0]![0];
+		const separator = command.indexOf("--");
+		expect(command.slice(0, separator)).toEqual(["/bin/tern", "split", "5", "right", "--cwd", "/workspace/project"]);
+		const launch = command.slice(separator + 1);
+		expect(flagValue(launch, "--restore")).toBe(path.join(tempDirectory, "branch.jsonl"));
+		expect(launch).toContain("--no-skills");
+		expect(launch).not.toContain("old-session");
+		expect(launch).not.toContain("prompt text");
+		expect(session.fork).not.toHaveBeenCalled();
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("says how to reach the saved branch when Tern does not open it", async () => {
+		const { controller, showError } = createContext({ environment: () => ternPane, ternError: "no such block" });
+		expect(await controller.openBtwBranch("asked-at", turns)).toBe(true);
+		expect(showError).toHaveBeenCalledWith(expect.stringMatching(/no such block.*\/resume branch-id/));
+	});
+
+	it.each<[string, ContextOptions]>([
+		["outside Tern", {}],
+		["rather than expose a startup API key", { environment: () => ternPane, argv: ["--api-key", "secret"] }],
+	])("leaves branching in place %s", async (_label, options) => {
+		const { controller, session, runTern } = createContext(options);
+		expect(await controller.openBtwBranch("asked-at", turns)).toBe(false);
+		expect(session.writeBtwBranch).not.toHaveBeenCalled();
+		expect(runTern).not.toHaveBeenCalled();
 	});
 });
 
