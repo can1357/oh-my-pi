@@ -381,6 +381,7 @@ describe("archive activity", () => {
 			[{ error: false }, ["c3", "c2"]],
 			[{ since: at(3), until: at(6) }, ["c2"]],
 			[{ limit: 1 }, ["c3"]],
+			[{ error: true, limit: 1 }, ["c1"]],
 			// Look-around falls back to PCRE2, as in the grep tool.
 			[{ match: "(?<=/usr/bin/)sed\\b" }, ["c1"]],
 		];
@@ -389,6 +390,82 @@ describe("archive activity", () => {
 		}
 		await expect(call({ action: "calls", match: "x", flags: "g" })).rejects.toThrow("flags may hold only");
 	});
+
+	it("pairs a result with the newest call of its id before it, and a call with its last result", async () => {
+		const id = `ids-${crypto.randomUUID()}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			assistant(at(20), [toolCall("same", "bash", { command: "first" })]),
+			toolResult(at(21), "same", "bash", "one"),
+			assistant(at(22), [
+				{ type: "text", text: "Twice more." },
+				toolCall("same", "read", { path: "a" }),
+				toolCall("same", "grep", { pattern: "b" }),
+			]),
+			toolResult(at(23), "same", "grep", "two"),
+			toolResult(at(24), "same", "grep", "three", true),
+		]);
+		const found = async (filter: Record<string, unknown>) =>
+			(await call<ArchiveCall[]>({ action: "calls", since: at(20), ...filter })).map(hit => [hit.tool, hit.result]);
+		expect(await found({})).toEqual([
+			["grep", "three"],
+			["read", null],
+			["bash", "one"],
+		]);
+		expect(await found({ limit: 1 })).toEqual([["grep", "three"]]);
+		// The unwanted grep keeps its result; it does not fall to an older call.
+		expect(await found({ tool: ["bash", "read"] })).toEqual([
+			["read", null],
+			["bash", "one"],
+		]);
+		expect(await found({ result: "two" })).toEqual([]);
+	});
+
+	it("reads lines longer than one read, and finds the reasoning of the last call it may return", async () => {
+		const id = `long-${crypto.randomUUID()}`;
+		const long = (mark: string) => `${mark}${"é".repeat(1_500_000)}${mark}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			user(at(20), long("ask")),
+			assistant(at(21), [{ type: "text", text: "Looking." }]),
+			assistant(at(22), [toolCall("old", "bash", { command: long("arg") })]),
+			assistant(at(23), [toolCall("new", "bash", { command: "ls" })]),
+			toolResult(at(24), "new", "bash", long("out")),
+		]);
+		const calls = await call<ArchiveCall[]>({ action: "calls", since: at(20) });
+		expect(calls.map(hit => [hit.callId, hit.resultChars, hit.reasoning])).toEqual([
+			["new", 1_500_006, "Looking."],
+			["old", null, "Looking."],
+		]);
+		const [newest] = await call<ArchiveCall[]>({ action: "calls", since: at(20), limit: 1 });
+		expect([newest.callId, newest.reasoning]).toEqual(["new", "Looking."]);
+	});
+
+	it("scans a long transcript in about the memory of its longest line", async () => {
+		const peakMemory = async (lines: number) => {
+			const file = path.join(root, `big-${lines}.jsonl`);
+			const line = `${JSON.stringify(toolResult(at(1), "none", "bash", "x".repeat(8 * 1024 * 1024)))}\n`;
+			const head = [{ type: "session", id: "big", cwd: app }, assistant(at(0), [toolCall("none", "bash", {})])];
+			fs.writeFileSync(file, `${head.map(record => JSON.stringify(record)).join("\n")}\n`);
+			for (let i = 0; i < lines; i++) fs.appendFileSync(file, line);
+			const scan = `
+				import { transcriptCalls } from "@oh-my-pi/pi-natives";
+				const files = [{ path: process.argv[1], newest: 0 }];
+				const { calls } = await transcriptCalls({ files, filter: {}, limit: 10 });
+				console.log(JSON.stringify({ calls: calls.length, peak: process.resourceUsage().maxRSS }));
+			`;
+			const child = Bun.spawn([process.execPath, "-e", scan, file], {
+				cwd: import.meta.dir,
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const output = await new Response(child.stdout).text();
+			expect(await child.exited).toBe(0);
+			const { calls, peak } = JSON.parse(output);
+			expect(calls).toBe(1);
+			return peak as number;
+		};
+		// Forty lines hold 320 MB, several times what the process takes without them.
+		expect(await peakMemory(40)).toBeLessThan((await peakMemory(1)) * 2.5);
+	}, 60_000);
 
 	it("keeps a call still awaiting its result out of failure filters, past a half-written line", async () => {
 		const id = `live-${crypto.randomUUID()}`;

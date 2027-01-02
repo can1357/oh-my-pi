@@ -1464,6 +1464,25 @@ function lazySheetJobs(host: TrayHost): () => ReadonlySet<string> {
 	return () => (jobs ??= host.sheetJobs());
 }
 
+/** A session's subagents by id: their registry refs and their observer sessions. */
+interface Subagents {
+	readonly refs: ReadonlyMap<string, AgentRecordLike>;
+	readonly sessions: ReadonlyMap<string, ObservableSession>;
+}
+
+/** The subagents in `input`, indexed on first use: agents routed by their cards never need them. */
+function lazySubagents(input: TrayInput): () => Subagents {
+	let subagents: Subagents | undefined;
+	return () => {
+		if (subagents) return subagents;
+		const refs = new Map<string, AgentRecordLike>();
+		for (const ref of input.refs) if (ref.kind === "sub") refs.set(ref.id, ref);
+		const sessions = new Map<string, ObservableSession>();
+		for (const session of input.sessions) if (session.kind === "subagent") sessions.set(session.id, session);
+		return (subagents = { refs, sessions });
+	};
+}
+
 /** What the tray needs from the session it shows. */
 export interface TrayHost {
 	/** What the tray is built from now. */
@@ -1800,12 +1819,21 @@ export class TrayFeed {
 		return this.#input ?? this.#host.input();
 	}
 
-	/** Subagent `ref` as {@link act} routes it: its card's facts while it has one, else the registries'; undefined for no subagent. */
-	#agent(ref: string, item: TrayItem | undefined, input: TrayInput): AgentRoute | undefined {
+	/**
+	 * Subagent `ref` as {@link act} routes it: its card's facts while it has one, else the registries';
+	 * undefined for no subagent. Routing many refs shares one `subagents` index of `input`.
+	 */
+	#agent(
+		ref: string,
+		item: TrayItem | undefined,
+		input: TrayInput,
+		subagents = lazySubagents(input),
+	): AgentRoute | undefined {
 		if (item?.item === "agent") return { status: item.status, openable: item.openable, why: item.why };
 		if (!ref || ref === "done") return undefined;
-		const record = input.refs.find(agent => agent.id === ref && agent.kind === "sub");
-		const session = input.sessions.find(row => row.id === ref && row.kind === "subagent");
+		const { refs, sessions } = subagents();
+		const record = refs.get(ref);
+		const session = sessions.get(ref);
 		if (!record && !session) return undefined;
 		const status = agentStatus(session, registryRunning(input, record));
 		return {
@@ -1839,10 +1867,12 @@ export class TrayFeed {
 		const out = new Set<string>();
 		this.#indexItems();
 		const input = this.#source();
+		const subagents = lazySubagents(input);
 		for (const ref of refs) {
 			if (!ref || ref === "done") continue;
 			const item = this.#itemsByRef.get(ref);
-			if (this.#mentionTarget(ref, item, this.#agent(ref, item, input), sheetJobs, canOpenThread)) out.add(ref);
+			const agent = this.#agent(ref, item, input, subagents);
+			if (this.#mentionTarget(ref, item, agent, sheetJobs, canOpenThread)) out.add(ref);
 		}
 		return out;
 	}

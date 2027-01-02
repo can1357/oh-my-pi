@@ -2,6 +2,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { CredentialVaultLockedError } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -557,8 +558,9 @@ export class InputController {
 		this.#secretPastes++;
 		try {
 			return await operation();
-		} catch {
-			this.ctx.showWarning("The paste could not be protected and was not inserted");
+		} catch (error) {
+			const reason = error instanceof CredentialVaultLockedError ? `: ${error.message}` : "";
+			this.ctx.showWarning(`The paste could not be protected and was not inserted${reason}`);
 			return undefined;
 		} finally {
 			if (--this.#secretPastes === 0) this.#replayHeldInput();
@@ -803,10 +805,6 @@ export class InputController {
 			return true;
 		}
 		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
 			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
 				this.ctx.handleBtwFollowUpKey();
 				return true;
