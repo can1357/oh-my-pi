@@ -73,6 +73,8 @@ export interface OutputMeta {
 	pagedSource?: true;
 	/** LSP diagnostic info (for edit/write tools). */
 	diagnostics?: { summary: string; messages: string[] };
+	/** Bracketed cut diagnostics the body must not carry (raw reads): appended only alongside a spill/truncation, so an unspilled raw payload stays verbatim. */
+	notices?: string[];
 	limits?: LimitsMeta;
 	minimized?: MinimizedMeta;
 }
@@ -264,7 +266,10 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 		parts.push(columnNotice);
 	}
 
-	const notice = parts.length ? `\n\n[${parts.join(". ")}]` : "";
+	let notice = parts.length ? `\n\n[${parts.join(". ")}]` : "";
+	// Raw cut notices surface only with the spill notice: without a truncation the
+	// inline payload is the selected bytes verbatim, so appending them would corrupt it.
+	if (meta.truncation && meta.notices?.length) notice += `\n\n${meta.notices.join("\n")}`;
 	const d = meta.diagnostics;
 	if (!d || d.messages.length === 0) return notice;
 	return `${notice}\n\nLSP Diagnostics (${d.summary}):\n${formatGroupedDiagnosticMessages(d.messages)}`;

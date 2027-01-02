@@ -2,28 +2,42 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
-function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
+function createSession(cwd: string, bridge?: ClientBridge, settings?: Settings): ToolSession {
 	return fileToolSession(cwd, {
-		settings: Settings.isolated({
-			"edit.mode": "hashline",
-			"read.defaultLimit": 300,
-			"read.summarize.enabled": false,
-		}),
+		settings:
+			settings ??
+			Settings.isolated({
+				"edit.mode": "hashline",
+				"read.defaultLimit": 300,
+				"read.summarize.enabled": false,
+			}),
 		getClientBridge: bridge ? () => bridge : undefined,
 	});
 }
 
 function makeNumberedContent(lines: number): string {
 	return Array.from({ length: lines }, (_, i) => `line ${i + 1}`).join("\n");
+}
+/** The selector a result's cut notice tells the model to retry, exactly as emitted. */
+function emittedContinuation(text: string): string {
+	const match = /Use (\S+) to continue/.exec(text);
+	expect(match?.[1]).toBeDefined();
+	return match![1]!;
 }
 
 describe("read tool multi-range selector", () => {
@@ -40,6 +54,62 @@ describe("read tool multi-range selector", () => {
 	async function readFile(name: string, source: string, range: string) {
 		await Bun.write(path.join(tmpDir, name), source);
 		return textOutput(await new ReadTool(createSession(tmpDir)).execute("read", { path: `${name}:${range}` }));
+	}
+
+	/** A typed tool context over a real in-memory SessionManager, sharing one Settings with the reader session. */
+	async function spillHarness(settings: Settings) {
+		const manager = SessionManager.inMemory(tmpDir);
+		const context: AgentToolContext = {
+			sessionManager: manager,
+			settings,
+			modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:"), path.join(tmpDir, "models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const artifactText = async (result: { details?: { meta?: { truncation?: { artifactId?: string } } } }) => {
+			const id = result.details?.meta?.truncation?.artifactId;
+			expect(id).toBeDefined();
+			const artifactPath = await manager.getArtifactPath(id!);
+			expect(artifactPath).not.toBeNull();
+			return await Bun.file(artifactPath!).text();
+		};
+		const cleanup = async () => {
+			await manager.close();
+			await fs.rm(path.join(os.tmpdir(), "omp-local", manager.getSessionId()), { recursive: true, force: true });
+		};
+		return { context, artifactText, cleanup };
+	}
+
+	function spillSettings(): Settings {
+		return Settings.isolated({
+			"edit.mode": "hashline",
+			"read.defaultLimit": 300,
+			"read.summarize.enabled": false,
+			"tools.artifactSpillThreshold": 1,
+			"tools.artifactHeadBytes": 1,
+			"tools.artifactTailBytes": 1,
+		});
+	}
+
+	/**
+	 * Follow an emitted continuation selector as the model would: a bare `:raw:` names the file the call read.
+	 * The follow runs at the default spill threshold, since the 1 KiB threshold forced above would
+	 * page the follow itself at 1 KiB instead of returning the recovered lines in one read.
+	 */
+	async function followContinuation(selector: string, fileName: string): Promise<string> {
+		const target = selector.startsWith(":") ? `${fileName}${selector}` : selector;
+		const session = createSession(
+			tmpDir,
+			undefined,
+			Settings.isolated({
+				"edit.mode": "hashline",
+				"read.defaultLimit": 300,
+				"read.summarize.enabled": false,
+			}),
+		);
+		return textOutput(await new ReadTool(session).execute("read", { path: target }));
 	}
 
 	it.each(["-", ".."])("elides the gap with the %s range syntax", async separator => {
@@ -129,6 +199,138 @@ describe("read tool multi-range selector", () => {
 			);
 		} else {
 			expect(text).not.toContain("to continue");
+		}
+	});
+
+	it("suggests a raw continuation that covers the gap when a spilled read hits the line limit", async () => {
+		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`.padEnd(80, " "));
+		await Bun.write(path.join(tmpDir, "example.txt"), lines.join("\n"));
+		const settings = spillSettings();
+		const session = createSession(tmpDir, undefined, settings);
+		const { context, artifactText, cleanup } = await spillHarness(settings);
+		try {
+			const tool = wrapToolWithMetaNotice(new ReadTool(session));
+			const result = await tool.execute(
+				"read",
+				{ path: "example.txt:raw:1-3100,3151-3200" },
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOutput(result);
+			// The saved artifact is the collected ranges byte-for-byte, with no notice row baked in.
+			expect(await artifactText(result)).toBe(`${lines.slice(0, 3000).join("\n")}\n${lines.slice(3150).join("\n")}`);
+			// Following the emitted selector recovers exactly the lines the cap omitted.
+			expect(await followContinuation(emittedContinuation(text), "example.txt")).toBe(
+				`${lines.slice(3000, 3100).join("\n")}\n`,
+			);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("suggests a raw continuation that covers the gap when a spilled read hits the byte budget", async () => {
+		const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`.padEnd(2000, " "));
+		await Bun.write(path.join(tmpDir, "wide.txt"), lines.join("\n"));
+		const settings = spillSettings();
+		const session = createSession(tmpDir, undefined, settings);
+		const { context, artifactText, cleanup } = await spillHarness(settings);
+		try {
+			const tool = wrapToolWithMetaNotice(new ReadTool(session));
+			const result = await tool.execute(
+				"read",
+				{ path: "wide.txt:raw:1-100,295-300" },
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOutput(result);
+			expect(await artifactText(result)).toBe(
+				`${lines.slice(0, 25).join("\n")}\n${lines.slice(294, 300).join("\n")}`,
+			);
+			// The continuation re-reads at the same byte budget, so it recovers its first 25 lines exactly.
+			expect(await followContinuation(emittedContinuation(text), "wide.txt")).toBe(
+				`${lines.slice(25, 50).join("\n")}\n`,
+			);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("keeps an unspilled closed raw multi-range read verbatim when it hits the line limit", async () => {
+		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`);
+		await Bun.write(path.join(tmpDir, "short.txt"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"edit.mode": "hashline",
+			"read.defaultLimit": 300,
+			"read.summarize.enabled": false,
+		});
+		const session = createSession(tmpDir, undefined, settings);
+		const { context, cleanup } = await spillHarness(settings);
+		try {
+			const tool = wrapToolWithMetaNotice(new ReadTool(session));
+			const result = await tool.execute(
+				"read",
+				{ path: "short.txt:raw:1-3100,3151-3200" },
+				undefined,
+				undefined,
+				context,
+			);
+			// No spill changed the payload, so no footer rides the selected bytes.
+			expect(textOutput(result)).toBe(`${lines.slice(0, 3000).join("\n")}\n${lines.slice(3150).join("\n")}\n`);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("names a byte-capped single-line read for an oversized first raw line instead of retrying the same ranges", async () => {
+		const cwd = await fs.realpath(tmpDir);
+		const bigLine = "x".repeat(60 * 1024);
+		await fs.mkdir(path.join(cwd, "artifacts", "local"), { recursive: true });
+		await Bun.write(path.join(cwd, "artifacts", "local", "0.log"), `${bigLine}\ntwo\nthree\nfourth-line\n`);
+		await Bun.write(path.join(cwd, "bigfirst.txt"), `${bigLine}\ntwo\nthree\nfour\n`);
+		const session = createSession(cwd);
+		const tool = new ReadTool(session);
+
+		const spilled = await tool.execute("read", { path: "local://0.log:raw:1-2,4-4" });
+		expect(textOutput(spilled)).toBe("fourth-line\n");
+		expect(spilled.details?.notes).toEqual([
+			"[Line 1 is 60.0KB, exceeds the 50.0KB read budget. Use local://0.log:raw:1-1 to read it byte-capped]",
+		]);
+		// The named single-line read makes progress: the line's head, byte-capped.
+		const followed = await tool.execute("read", { path: "local://0.log:raw:1-1" });
+		expect(textOutput(followed)).toBe("x".repeat(DEFAULT_MAX_BYTES));
+
+		const plain = await tool.execute("read", { path: "bigfirst.txt:raw:1-2,4-4" });
+		expect(textOutput(plain)).toBe("four\n");
+		expect(plain.details?.notes).toEqual([
+			"[Line 1 is 60.0KB, exceeds the 50.0KB read budget. Use :raw:1-1 to read it byte-capped]",
+		]);
+	});
+
+	it("carries a raw continuation naming its source path through a spilled path list", async () => {
+		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`.padEnd(80, " "));
+		await Bun.write(path.join(tmpDir, "a.txt"), lines.join("\n"));
+		await Bun.write(path.join(tmpDir, "b.txt"), "bee\n");
+		const settings = spillSettings();
+		const session = createSession(tmpDir, undefined, settings);
+		const { context, artifactText, cleanup } = await spillHarness(settings);
+		try {
+			const tool = wrapToolWithMetaNotice(new ReadTool(session));
+			const result = await tool.execute(
+				"read",
+				{ path: "a.txt:raw:1-3100,3151-3200;b.txt" },
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOutput(result);
+			const selector = emittedContinuation(text);
+			expect(selector).toBe("a.txt:raw:3001-3100");
+			expect(await followContinuation(selector, "a.txt")).toBe(`${lines.slice(3000, 3100).join("\n")}\n`);
+			expect(await artifactText(result)).not.toContain("stopped before line 3001");
+		} finally {
+			await cleanup();
 		}
 	});
 
