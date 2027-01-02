@@ -1238,43 +1238,55 @@ const toolProps = (payload: WirePayload, name: string) => {
 	return { params, properties: params.properties as Record<string, Record<string, unknown> | boolean> };
 };
 
-// MCP tools (e.g. Grafana's update_dashboard) declare JSON Schema type arrays; Copilot's
-// Gemini backend answers them with a blank 400.
-describe("GitHub Copilot Gemini tool schemas (issue #20198)", () => {
-	const mcpTool: Tool = {
-		name: "mcp__grafana_update_dashboard",
-		description: "update a dashboard",
-		parameters: {
-			type: "object",
-			properties: {
-				value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
-				folder: { type: ["string", "null"] },
-			},
+// MCP tools (e.g. Grafana's update_dashboard) declare JSON Schema type arrays. Copilot's Gemini
+// backend answers them with a blank 400 (#20198); Venice's Gemini 3.8 Flash route answers with
+// `Unknown name "type" at 'tools[0].function_declarations[6]...'` (#12269). Both take Google's dialect.
+const mcpTool: Tool = {
+	name: "mcp__grafana_update_dashboard",
+	description: "update a dashboard",
+	parameters: {
+		type: "object",
+		properties: {
+			value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
+			folder: { type: ["string", "null"] },
 		},
-	};
+	},
+};
+
+describe.each([
+	{
+		name: "GitHub Copilot (issue #20198)",
+		provider: "github-copilot",
+		baseUrl: "https://api.enterprise.githubcopilot.com",
+		gemini: "gemini-4-hydrogen",
+		nonGemini: "gpt-5.5",
+	},
+	{
+		name: "Venice (issue #12269)",
+		provider: "venice",
+		baseUrl: "https://api.venice.ai/api/v1",
+		gemini: "gemini-3.8-flash",
+		nonGemini: "llama-3.3-70b",
+	},
+])("$name Gemini tool schemas", ({ provider, baseUrl, gemini, nonGemini }) => {
 	const wireProperties = async (id: string) =>
 		toolProps(
 			await capturePayload(
-				fromGpt4oMini({
-					provider: "github-copilot",
-					baseUrl: "https://api.enterprise.githubcopilot.com",
-					id,
-					name: id,
-				}),
+				fromGpt4oMini({ provider, baseUrl, id, name: id }),
 				userContext("go", { tools: [mcpTool] }),
 			),
 			mcpTool.name,
 		).properties;
 
 	it("scalarizes type arrays for Gemini models", async () => {
-		const properties = await wireProperties("gemini-4-hydrogen");
+		const properties = await wireProperties(gemini);
 		expect(JSON.stringify(properties)).not.toContain('"type":[');
 		expect(properties.folder).toEqual({ type: "string", nullable: true });
 		expect(properties.value).toMatchObject({ nullable: true, anyOf: expect.arrayContaining([{ type: "integer" }]) });
 	});
 
-	it("keeps standard JSON Schema for non-Gemini Copilot models", async () => {
-		expect((await wireProperties("gpt-5.5")).folder).toEqual({ type: ["string", "null"] });
+	it("keeps standard JSON Schema for non-Gemini models", async () => {
+		expect((await wireProperties(nonGemini)).folder).toEqual({ type: ["string", "null"] });
 	});
 });
 

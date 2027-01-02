@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Gemini models on Venice get their tool schemas sent in Google's dialect, so a JSON Schema `type` array no longer makes Venice reject the request ([#12269](https://github.com/can1357/oh-my-pi/issues/12269), [#20413](https://github.com/can1357/oh-my-pi/pull/20413) by [@JamieJ5926](https://github.com/JamieJ5926))
 - DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 - Kimi K3.2 Flash on Amazon Bedrock now appears in `/model`, with its `low` to `max` thinking levels, instead of being skipped as a model that failed to build ([#25383](https://github.com/can1357/oh-my-pi/issues/25383)).
 
