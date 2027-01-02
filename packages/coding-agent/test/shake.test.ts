@@ -1423,6 +1423,104 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 
+		it("retries when only the last-resort shake frees anything and the window is unknown", async () => {
+			useShake({});
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight"]);
+			session.agent.setModel({ ...SONNET, contextWindow: null });
+			rankWithStub();
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			vi.spyOn(session.agent, "continue").mockResolvedValue();
+			// The model has not read this result, so Spotlight itself has nothing to cut.
+			seedToolResult("pump started again\n".repeat(5_000));
+			syncAgent();
+
+			endTurn(
+				{ input: 70_000, output: 0, totalTokens: 70_000 },
+				{ stopReason: "error", errorMessage: "prompt is too long: 70000 tokens > 64000 maximum" },
+			);
+			await session.waitForIdle();
+
+			expect(branchToolResults()[0]?.content[0]).toMatchObject({ text: expect.stringContaining("shaken") });
+			expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
+		});
+
+		// The reserve leaves 170K of the 200K window for the prompt, and Spotlight frees about 75K.
+		it.each([
+			{ name: "the prompt budget but is over the trigger", trigger: 100_000, rejected: 210_000 },
+			{ name: "a trigger inside the reserve", trigger: 190_000, rejected: 255_000 },
+		])("retries after Spotlight when the provider's count of the rest fits $name", async ({ trigger, rejected }) => {
+			useShake({ tokens: trigger });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight"]);
+			const shakeSpy = rankWithStub();
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			vi.spyOn(session.agent, "continue").mockResolvedValue();
+			seedToolResult("earlier output\n".repeat(20_000));
+			sessionManager.appendMessage(assistant([{ type: "text", text: "Earlier output reviewed." }]));
+			sessionManager.appendMessage(userText("tail ".repeat(20_000)));
+			syncAgent();
+
+			endTurn(
+				{ input: rejected, output: 0, totalTokens: rejected },
+				{ stopReason: "error", errorMessage: `prompt is too long: ${rejected} tokens > 200000 maximum` },
+			);
+			await session.waitForIdle();
+
+			const { tokensFreed } = await (shakeSpy.mock.results[0]!.value as Promise<ShakeResult>);
+			expect(rejected - tokensFreed).toBeGreaterThan(Math.min(trigger, 170_000));
+			expect(rejected - tokensFreed).toBeLessThan(Math.max(trigger, 170_000));
+			expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
+		});
+
+		it.each([
+			{ name: "a byte limit", errorMessage: "413 request exceeds the maximum size" },
+			// Classified as an overflow too, which the free room in the window contradicts.
+			{ name: "a 413 without a reason", errorMessage: "413 status code (no body)" },
+		])(
+			"Spotlight leaves old answers whole after $name rejects a context below the recovery band",
+			async ({ errorMessage }) => {
+				useShake({ tokens: 50_000 });
+				cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+				cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+				session.agent.setModel({ ...SONNET, contextWindow: 64_000 });
+				rankWithStub();
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				vi.spyOn(session.agent, "continue").mockResolvedValue();
+				seedToolResult("earlier output\n".repeat(1_000));
+				const answers = Array.from(
+					{ length: 14 },
+					(_, index) => `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`,
+				);
+				// Usage is anchored by timestamp, so the billed turn needs one of its own.
+				const now = Date.now();
+				for (const [index, answer] of answers.entries()) {
+					sessionManager.appendMessage(userText(`question ${index}`, now - 100));
+					sessionManager.appendMessage(assistant([{ type: "text", text: answer }], { timestamp: now - 100 }));
+				}
+				sessionManager.appendMessage(userText("is it running?", now - 60));
+				// More than the 16K tail, so some answers are old enough to cut, and less than the 40K recovery band.
+				sessionManager.appendMessage(
+					assistant([{ type: "text", text: "It is." }], {
+						usage: { ...usage, input: 32_000, totalTokens: 32_008 },
+						timestamp: now - 50,
+					}),
+				);
+				sessionManager.appendMessage(userText("go on", now - 40));
+				syncAgent();
+
+				endTurn({ input: 0, output: 0, totalTokens: 0 }, { stopReason: "error", errorMessage });
+				await session.waitForIdle();
+
+				expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
+				expect(branchToolResults()[0]?.content[0]).toMatchObject({
+					text: expect.stringContaining("recover: local://"),
+				});
+				const sent = branchAssistants().flatMap(message =>
+					message.content.flatMap(block => (block.type === "text" ? [block.text] : [])),
+				);
+				expect(answers.filter(answer => !sent.includes(answer))).toEqual([]);
+			},
+		);
+
 		it.each([
 			{
 				name: "an overflow",
