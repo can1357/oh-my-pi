@@ -771,10 +771,9 @@ describe("session secret boundaries", () => {
 		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
 
 		// Also verify branchFromBtw() preserves ephemeral grants
-		const leafId = target.sessionManager.getLeafId()!;
-		const sessionId = target.sessionManager.getSessionId();
-		const lastAssistant = [...target.messages].reverse().find(m => m.role === "assistant")!;
-		await target.branchFromBtw("Side question", lastAssistant, leafId, sessionId);
+		await target.branchFromBtw(target.sessionManager.getLeafId()!, [
+			{ question: "Side question", answer: "Side answer", status: "complete", createdAt: 1, updatedAt: 1 },
+		]);
 		expect(target.obfuscator?.getNamedSecrets().some(s => s.id === EPHEMERAL_ATOM.id && s.ephemeral)).toBe(true);
 
 		model.push(() => ({
