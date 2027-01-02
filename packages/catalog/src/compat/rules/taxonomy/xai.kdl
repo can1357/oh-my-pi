@@ -10,5 +10,5 @@ class "xai" {
 	family "grok" glob="*grok*"
 
 	revision prefix="cursor-grok-"
-	revision prefix="grok-" anywhere=#true
+	revision prefix="grok-" anywhere=#true collapsed=#true
 }

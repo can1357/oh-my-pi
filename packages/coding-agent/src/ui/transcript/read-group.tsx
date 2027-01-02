@@ -25,7 +25,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isUrlLikePath, sanitizeText, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
-import { usageMetrics } from "../overlays/panels/usage-row";
+import { UsageRow, usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
@@ -922,12 +922,6 @@ function rowPeek(row: SummaryRow): TspPropNode | undefined {
 	return undefined;
 }
 
-function UsageText(props: { readonly usage: ReadUsageRow; readonly nodeKey: string }): JSXNode {
-	return (
-		<text propKey={props.nodeKey} spans={[{ s: "dim", t: usageLine(props.usage) }]} wrap="word" role="omp.usage" />
-	);
-}
-
 /** One read's content: rendered Markdown in its own folding card, else numbered code clamped while folded. */
 function Preview(props: { readonly entry: ReadEntry; readonly group: ReadGroup }): JSXNode {
 	const { entry } = props;
@@ -1104,7 +1098,7 @@ function groupView(
 		}
 		for (const entry of previews) body.push(<Preview entry={entry} group={group} />);
 		(group.usageFor(rows).get(0) ?? []).forEach((usage, i) => {
-			body.push(<UsageText usage={usage} nodeKey={`u${i}`} />);
+			body.push(<UsageRow {...usage} nodeKey={`u${i}`} />);
 		});
 	} else {
 		head = { target: fileNames(rows.map(row => shortenPath(rowSplit(row).path))), targetKind: "text" };
@@ -1113,7 +1107,7 @@ function groupView(
 		listed.forEach((row, index) => {
 			body.push(<FileRow row={row} />);
 			(usage.get(index) ?? []).forEach((item, i) => {
-				body.push(<UsageText usage={item} nodeKey={`u${index}.${i}`} />);
+				body.push(<UsageRow {...item} nodeKey={`u${index}.${i}`} />);
 			});
 		});
 		for (const entry of previews) {
@@ -1130,7 +1124,7 @@ function groupView(
 				</section>,
 			);
 			const own = group.usageOf(entry.id);
-			if (own) body.push(<UsageText usage={own} nodeKey={`u${entry.id}`} />);
+			if (own) body.push(<UsageRow {...own} nodeKey={`u${entry.id}`} />);
 		}
 	}
 	const term = groupTerm(group, entries, compact, activityLine);

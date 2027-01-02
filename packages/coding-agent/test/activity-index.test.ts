@@ -248,6 +248,22 @@ describe("AgentActivityIndex", () => {
 		expect(rows.at(-1)?.summary).toBe("Found unsafe redirect");
 	});
 
+	it("settles a completed live response instead of leaving it pending", () => {
+		const rows = activityRowsFromProgress(
+			{
+				id: "Worker",
+				task: "Audit auth",
+				status: "completed",
+				lastUpdate: 4_000,
+				recentOutput: ["Found unsafe redirect"],
+				recentTools: [],
+			} as never,
+			4_000,
+		);
+		const response = rows.find(row => row.kind === "response");
+		expect(response?.status).toBe("success");
+	});
+
 	it("bounds retained rows and drops terminal tool mappings after eviction", async () => {
 		using tempDir = TempDir.createSync("activity-index-bound-");
 		const sessionFile = tempDir.join("worker.jsonl");

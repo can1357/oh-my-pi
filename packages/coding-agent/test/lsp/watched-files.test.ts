@@ -227,14 +227,14 @@ describe("WatchedFilesForwarder", () => {
 			),
 		).toEqual([]);
 
-		// Only Windows says a vanished entry was a directory; elsewhere it is gone before it can be asked.
-		if (process.platform !== "win32") return;
+		// Not asserted on macOS, where the entry is gone before it can be asked whether it was a directory.
+		if (process.platform === "darwin") return;
 		await fs.rename(moved, path.join(outside, "back"));
 		await waitForEvent(sent, { uri: fileToUri(moved), type: FileChangeType.Deleted });
 	});
 
-	// Only Windows says a vanished entry was a directory.
-	it.skipIf(process.platform !== "win32")(
+	// Skipped on macOS, where a vanished entry is gone before it can be asked whether it was a directory.
+	it.skipIf(process.platform === "darwin")(
 		"reports a directory's files created again after it was moved out and back",
 		async () => {
 			const { root, sent, watch } = setup();

@@ -80,7 +80,6 @@ prost.workspace = true
 rayon.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tokenizers.workspace = true
 xxhash-rust.workspace = true
 zstd.workspace = true
 

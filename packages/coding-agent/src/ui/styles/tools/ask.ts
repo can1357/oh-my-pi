@@ -265,15 +265,14 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const inner = frameInner(width);
 	const expanded = isExpanded(props);
 	const content = term.answers.flatMap(answer => answerRows(theme, answer, inner, expanded));
-	if (term.timedOut)
-		content.push(...hangingWrap(" ", " ", theme.fg("dim", "auto-selected after timeout — not a user choice"), inner));
-	const glyph = term.timedOut ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
+	if (term.autoNote) content.push(...hangingWrap(" ", " ", theme.fg("dim", term.autoNote), inner));
+	const glyph = term.autoNote ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
 	return {
 		rows: frameRows(theme, width, {
 			head: statusLine(theme, { glyph, title: "Ask" }),
 			sections: content.length > 0 ? [{ lines: content }] : [],
 			border: "borderMuted",
-			bg: outcomeBg(term.timedOut ? "warning" : "success"),
+			bg: outcomeBg(term.autoNote ? "warning" : "success"),
 		}),
 	};
 }
