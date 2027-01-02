@@ -142,18 +142,6 @@ export function todoWindow(
 	};
 }
 
-/** The task the plan is on: the one in progress, else the first pending. */
-export function nextTodo(phases: readonly TodoPhase[]): TodoItem | undefined {
-	let pending: TodoItem | undefined;
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.status === "in_progress") return task;
-			if (!pending && task.status === "pending") pending = task;
-		}
-	}
-	return pending;
-}
-
 /** `… 3 more stages`. */
 export function moreStages(count: number): string {
 	return formatMoreItems(count, "stage");

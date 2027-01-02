@@ -17,8 +17,8 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@
 import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
-import type { TodoItem } from "../../../tools/details/todo";
-import { moreStages, nextTodo, type TodoHudModel, type TodoWindow } from "../../dock/todo";
+import { nextActionableTask, type TodoItem } from "../../../tools/details/todo";
+import { moreStages, type TodoHudModel, type TodoWindow } from "../../dock/todo";
 import { termOf } from "../messages/fill";
 
 /** Cells of the closing tail (hook plus horizontals). */
@@ -138,7 +138,7 @@ export function todoHudRows(theme: Theme, view: TodoWindow, width: number): stri
 /** `TODO 2/5 · ☐ next task` (or `☑ done`): the plan folded into the status row. */
 export function todoCompactLine(theme: Theme, view: TodoWindow): string {
 	const header = `${theme.style("strong", theme.fg("accent", "TODO"))} ${theme.fg("dim", `${view.closed}/${view.total}`)}`;
-	const next = nextTodo(view.phases);
+	const next = nextActionableTask(view.phases);
 	const task = next
 		? todoLine(theme, next, view.matched(next))
 		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);

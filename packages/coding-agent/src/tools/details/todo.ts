@@ -115,6 +115,18 @@ export function todoMatchesAnyDescription(content: string, descriptions: readonl
 	return matchesNormalizedCandidates(target, candidates);
 }
 
+/** Return the active todo task, preferring an in-progress item over the first pending item. */
+export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | undefined {
+	let firstPending: TodoItem | undefined;
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			if (task.status === "in_progress") return task;
+			if (!firstPending && task.status === "pending") firstPending = task;
+		}
+	}
+	return firstPending;
+}
+
 /** Whether a todo is settled: completed or deliberately abandoned. Shared so
  *  the collapsed viewport, the HUD progress counters, and the HUD's closed-todo
  *  auto-clear can never disagree about what "done" hides. */
