@@ -263,10 +263,14 @@ export function apiRepoToSearchResult(item: GhApiSearchRepoItem): GhSearchRepoRe
  * user. When present, callers should avoid layering a default `repo:<current>`
  * on top — the user has already expressed an explicit scope.
  *
- * Only the leading `repo:`/`org:`/`user:`/`owner:` token is treated as a
- * scope marker; arbitrary substrings (e.g. inside quoted text) are ignored.
+ * Apply to unquoted text so phrases containing qualifier-like words don't match.
  */
 export const REPO_SCOPE_QUALIFIER_PATTERN = /(?:^|\s)-?(?:repo|org|user|owner):\S/i;
+
+function unquotedSearchText(query: string): string {
+	// Keep the delimiters: repo:"owner/name" is still a scope, unlike "text repo:owner/name".
+	return query.replaceAll(/"(?:\\.|[^"\\])*"/g, '""');
+}
 
 /**
  * Resolve the effective `repo:` scope for a search op. Returns the explicit
@@ -283,15 +287,14 @@ export async function resolveSearchRepoScope(
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
 	if (repo) return repo;
-	if (query && REPO_SCOPE_QUALIFIER_PATTERN.test(query)) return undefined;
+	if (query && REPO_SCOPE_QUALIFIER_PATTERN.test(unquotedSearchText(query))) return undefined;
 	return tryResolveCurrentRepo(cwd, signal);
 }
 
 /** Whether `query` already carries an unquoted, non-negated `repo:<slug>` token (slugs compare case-insensitively). */
 function hasUnquotedPositiveRepoQualifier(query: string, slug: string): boolean {
 	const target = `repo:${slug.toLowerCase()}`;
-	return query
-		.replaceAll(/"(?:\\.|[^"\\])*"/g, " ")
+	return unquotedSearchText(query)
 		.split(/\s+/)
 		.some(token => token.toLowerCase() === target);
 }
