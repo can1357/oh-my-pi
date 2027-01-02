@@ -127,6 +127,10 @@ export function wrapLeakedThinkingStream(
 						);
 						break;
 					}
+					case "thinking_start":
+						projector ??= new LeakedThinkingProjector(out, event.partial, options);
+						projector.thinkingStart(event.contentIndex);
+						break;
 					case "thinking_delta": {
 						projector ??= new LeakedThinkingProjector(out, event.partial, options);
 						const block = event.partial.content[event.contentIndex];
@@ -179,8 +183,8 @@ export function wrapLeakedThinkingStream(
 						out.push({ type: "error", reason: event.reason, error: { ...event.error, content } });
 						return;
 					}
-					// text_start/thinking_start are ignored: the projector opens blocks
-					// when there is content to emit.
+					// text_start is ignored: the projector opens text blocks when there
+					// is content to emit.
 				}
 			}
 			// Inner ended via end(result) without a terminal event.
@@ -226,6 +230,8 @@ class LeakedThinkingProjector {
 	#toolBlocks = new Map<number, { index: number; block: StreamingToolCall }>();
 	/** Projected native thinking blocks, keyed by the inner stream's `contentIndex`. */
 	#thinkingBlocks = new Map<number, number>();
+	/** Native thinking blocks the source has open that have not been projected yet. */
+	#unprojectedThinking = new Set<number>();
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
 	#pendingThinkingEnds = new Set<number>();
 	/** The source block healed text last came from: where a refused call is anchored. */
@@ -258,6 +264,7 @@ class LeakedThinkingProjector {
 	text(srcIndex: number, delta: string, signature: string | undefined): void {
 		const startsSource = this.#activeTextSourceIndex !== srcIndex;
 		if (this.#activeTextSourceIndex !== undefined && startsSource) this.#closeTextSource();
+		this.#projectThinkingBefore(srcIndex);
 		this.#activeTextSourceIndex = srcIndex;
 		this.#fedTextLengths.set(srcIndex, (this.#fedTextLengths.get(srcIndex) ?? 0) + delta.length);
 		if (startsSource || signature !== undefined) this.#lastTextSignature = signature;
@@ -265,10 +272,37 @@ class LeakedThinkingProjector {
 		this.#apply(this.#scanner.feed(delta), this.#lastTextSignature, srcIndex);
 	}
 
+	/** Note a native thinking block the source opened; it is projected once it or a later block has content. */
+	thinkingStart(srcIndex: number): void {
+		if (!this.#thinkingBlocks.has(srcIndex)) this.#unprojectedThinking.add(srcIndex);
+	}
+
+	/**
+	 * Open every earlier native thinking block the source still has in flight, before content of
+	 * `srcIndex` is projected. Responses hosts can finish a reasoning item (encrypted, no deltas) after
+	 * the reply has streamed. Projected at its end, it would stream behind the reply but sort ahead of
+	 * it in the final message, and consumers that match the two by content index, a second healing pass
+	 * among them, would take both blocks for new content.
+	 */
+	#projectThinkingBefore(srcIndex: number): void {
+		for (const earlier of this.#unprojectedThinking) {
+			if (earlier >= srcIndex) continue;
+			this.#unprojectedThinking.delete(earlier);
+			this.#closeTextSource();
+			const index = this.#openThinking(earlier);
+			this.#thinkingBlocks.set(earlier, index);
+			this.#pendingThinkingEnds.add(index);
+			// Healed thinking that follows gets its own block.
+			this.#closeThinking();
+		}
+	}
+
 	/** Forward a native thinking delta with its source identity and metadata. */
 	thinking(srcIndex: number, delta: string, source: ThinkingContent | undefined): void {
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
+			this.#projectThinkingBefore(srcIndex);
+			this.#unprojectedThinking.delete(srcIndex);
 			if (this.#thinking && this.#pendingThinkingEnds.has(this.#thinking.index)) this.#closeThinking();
 			index = this.#openThinking(srcIndex);
 			this.#thinkingBlocks.set(srcIndex, index);
@@ -295,6 +329,7 @@ class LeakedThinkingProjector {
 	thinkingEnd(srcIndex: number, source: ThinkingContent | undefined): void {
 		const index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
+			this.#unprojectedThinking.delete(srcIndex);
 			if (source?.thinkingSignature) this.#projectSignedThinking(srcIndex, source);
 			return;
 		}
@@ -313,6 +348,7 @@ class LeakedThinkingProjector {
 	 */
 	#projectSignedThinking(srcIndex: number, source: ThinkingContent): void {
 		this.#closeTextSource();
+		this.#projectThinkingBefore(srcIndex);
 		const block: ThinkingContent = { type: "thinking", thinking: "" };
 		syncThinking(block, source);
 		this.#partial.content.push(block);
@@ -337,6 +373,7 @@ class LeakedThinkingProjector {
 	/** Forward a completed native image after releasing held text. */
 	image(srcIndex: number, content: ImageContent): void {
 		this.#closeTextSource();
+		this.#projectThinkingBefore(srcIndex);
 		this.#partial.content.push(content);
 		const index = this.#partial.content.length - 1;
 		this.#anchor(index, srcIndex);
@@ -369,6 +406,7 @@ class LeakedThinkingProjector {
 	toolStart(srcIndex: number, source: StreamingToolCall | undefined): void {
 		if (!source) return;
 		this.#closeTextSource();
+		this.#projectThinkingBefore(srcIndex);
 		const block = cloneToolCall(source);
 		this.#partial.content.push(block);
 		const index = this.#partial.content.length - 1;
@@ -403,6 +441,7 @@ class LeakedThinkingProjector {
 		}
 		// `end` without a matching `start` — release held text, then forward whole.
 		this.#closeTextSource();
+		this.#projectThinkingBefore(srcIndex);
 		const block = cloneToolCall(toolCall);
 		this.#partial.content.push(block);
 		const index = this.#partial.content.length - 1;

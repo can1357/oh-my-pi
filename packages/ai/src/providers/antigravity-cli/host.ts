@@ -457,6 +457,8 @@ export class AgyHost implements ProviderSessionState {
 					pending?.expiry.cancel();
 					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
 					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
+					if (!delivery && steer.length === 0)
+						throw new Error("Antigravity CLI has nothing new to send for this request");
 					if (steer.length > 0) {
 						const previous = this.#turn;
 						this.#prompt(model.id, steer);
