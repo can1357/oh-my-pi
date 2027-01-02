@@ -436,7 +436,7 @@ describe("applyDirenvPreflight (shared all-backends preflight)", () => {
 		const { command } = await applyDirenvPreflight("payload", root, {
 			callerEnv: { PI_PF_UNSET_B: "kept" },
 			direnvSetting: "auto",
-			commandPrefix: "strace -f",
+			commandPrefix: { text: "strace -f", passes: "words" },
 		});
 		expect(command).toBe("unset -v PI_PF_UNSET_A; strace -f payload");
 	});
