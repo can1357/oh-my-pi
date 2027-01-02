@@ -1080,7 +1080,7 @@ fn locate(
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
-) -> Result<Vec<Candidate>, EditError> {
+) -> Result<(Vec<Candidate>, bool), EditError> {
 	let content = haystack.content;
 	let old = operation.pattern_text.as_str();
 	if old.trim().is_empty() {
@@ -1099,7 +1099,8 @@ fn locate(
 				"Operation {operation_number} found 0 matching blank rows in {path}."
 			)));
 		}
-		return resolve_candidates(haystack, pattern, operation, operation_number, path, candidates);
+		return resolve_candidates(haystack, pattern, operation, operation_number, path, candidates)
+			.map(|candidates| (candidates, true));
 	}
 	if operation.all && !old.contains(GAP) {
 		let candidates: Vec<_> = content
@@ -1114,7 +1115,8 @@ fn locate(
 				operation_number,
 				path,
 				candidates,
-			);
+			)
+			.map(|candidates| (candidates, true));
 		}
 	}
 	let normalized = haystack.normalized();
@@ -1129,6 +1131,7 @@ fn locate(
 		.iter()
 		.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. }));
 	let mut result = CandidateResult { candidates: Vec::new(), overflow: false };
+	let mut is_raw = false;
 	// A three-line range names its closing line. Never turn it back into
 	// an unrestricted gap after the closing-line checks reject every match,
 	// unless that line is distinctive text the file holds once: then no nested
@@ -1189,12 +1192,15 @@ fn locate(
 					operation_number,
 					path,
 					candidates,
-				);
+				)
+				.map(|candidates| (candidates, false));
 			}
 		}
 		result = if raw.candidates.is_empty() {
+			is_raw = false;
 			collect(MatchMode::Normalized, false)
 		} else {
+			is_raw = true;
 			raw
 		};
 		if result.candidates.is_empty() && !result.overflow {
@@ -1214,6 +1220,7 @@ fn locate(
 		}
 	}
 	resolve_candidates(haystack, pattern, operation, operation_number, path, result.candidates)
+		.map(|candidates| (candidates, is_raw))
 }
 
 /// Start of the line holding `offset`.
@@ -1680,16 +1687,24 @@ fn plan_operations(
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// exactly may have its `-`/`+`/` ` prefixes stripped.
-		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
-		if !exact
-			&& let Some(unprefixed) = diff_unprefixed(&operation)
-			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
-		{
-			operation = Cow::Owned(unprefixed);
-			located = Ok(found);
+		let exact = matches!(&located, Ok((_, candidates, raw)) if *raw && candidates.iter().all(|c| !c.fuzzy));
+		if !exact {
+			match locate_diff_hunk(&haystack, &operation, number, path) {
+				Some(Ok((unprefixed, found))) => {
+					operation = Cow::Owned(unprefixed);
+					located = Ok(found);
+				},
+				// Applying the rows as written would put their prefixes in the
+				// file.
+				Some(Err(error)) => {
+					plan.rejected.push((number, error));
+					continue;
+				},
+				None => {},
+			}
 		}
 		let operation = operation.as_ref();
-		let (pattern, candidates) = match located {
+		let (pattern, candidates, _) = match located {
 			Ok(located) => located,
 			Err(error) => {
 				match already_applied(&haystack, operation, number, path) {
@@ -1711,72 +1726,465 @@ fn plan_operations(
 	plan
 }
 
+/// A parsed Find, where it matched, and whether `candidate.tuple` holds raw
+/// source byte offsets (rather than normalized offsets).
+type Located = (ParsedPattern, Vec<Candidate>, bool);
+
 /// Parse `operation`'s Find and locate it in `haystack`.
 fn locate_operation(
 	haystack: &Haystack<'_>,
 	operation: &Operation,
 	number: usize,
 	path: &str,
-) -> Result<(ParsedPattern, Vec<Candidate>), EditError> {
+) -> Result<Located, EditError> {
 	verbatim_ellipses(haystack, operation, number, path).unwrap_or_else(|| {
 		let pattern = parse_pattern(&operation.pattern_text, number)?;
-		let candidates = locate(haystack, &pattern, operation, number, path)?;
-		Ok((pattern, candidates))
+		let (candidates, raw) = locate(haystack, &pattern, operation, number, path)?;
+		Ok((pattern, candidates, raw))
 	})
 }
 
-/// `operation` without unified-diff row prefixes, when it is shaped like a
-/// diff hunk: every Find row starts with `-` or a space, every replacement
-/// row with `+` or a space (blank rows aside), and some row carries a `-` or
-/// `+`. A replacement row starting with `-` (a Markdown list) never qualifies.
-fn diff_unprefixed(operation: &Operation) -> Option<Operation> {
+/// Whether every row of `side` starts with `marker` or a space (blank rows
+/// aside), and if so whether any carries `marker`.
+fn diff_marked(side: &str, marker: char) -> Option<bool> {
+	let mut marked = false;
+	for row in side.split('\n') {
+		match row.chars().next() {
+			None | Some(' ') => {},
+			Some(first) if first == marker => marked = true,
+			Some(_) => return None,
+		}
+	}
+	Some(marked)
+}
+
+/// The unchanged rows of a diff-shaped side: those without its `marker`,
+/// blank ones aside.
+fn context_rows(side: &str, marker: char) -> impl Iterator<Item = &str> {
+	side
+		.split('\n')
+		.map(str::trim_end)
+		.filter(move |row| !row.is_empty() && !row.starts_with(marker))
+}
+
+/// End of the line holding the last byte of `start..end` (stopping at `end`
+/// when it already sits right after a `\n`).
+fn span_line_end(content: &str, start: usize, end: usize) -> usize {
+	if end > start && content[..end].ends_with('\n') {
+		end
+	} else {
+		content[end..]
+			.find('\n')
+			.map_or(content.len(), |at| end + at)
+	}
+}
+
+/// Whether every non-empty row in `literal` aligns 1-to-1 with the non-empty
+/// lines in `content` covering `span`, with matching indentation on every row
+/// that starts a line. When `continues_line` is true, the first non-empty row
+/// is the tail of a line split by an inline `…`.
+fn literal_indented_as(
+	content: &str,
+	literal: &str,
+	span: Range<usize>,
+	continues_line: bool,
+) -> bool {
+	let (span_start, span_end) = (span.start, span.end);
+	let slice = &content[span];
+	let first = span_end - slice.trim_start().len();
+	let last = span_start + slice.trim_end().len();
+	if first >= last {
+		return false;
+	}
+	let start = line_start(content, first);
+	if !continues_line
+		&& !content[start..first]
+			.bytes()
+			.all(|b| matches!(b, b' ' | b'\t'))
+	{
+		return false;
+	}
+	let end = span_line_end(content, first, last);
+	let mut lines = content[start..end]
+		.split('\n')
+		.filter(|line| !line.trim().is_empty());
+	let mut skip_first_indent = continues_line;
+	for row in literal.split('\n').filter(|row| !row.trim().is_empty()) {
+		let Some(line) = lines.next() else {
+			return false;
+		};
+		if skip_first_indent {
+			skip_first_indent = false;
+			continue;
+		}
+		if indentation(line) != indentation(row) {
+			return false;
+		}
+	}
+	lines.next().is_none()
+}
+
+/// When `side`'s first visible text starts with `…`, whether that row also
+/// holds visible text after `…` (an inline edge ellipsis rather than a
+/// whole-line `…` row).
+fn leading_gap_is_inline(side: &str) -> Option<bool> {
+	let first_row = side.split('\n').find(|row| !row.trim().is_empty())?;
+	let rest = first_row.trim_start().strip_prefix(GAP)?;
+	Some(!rest.trim().is_empty())
+}
+
+/// Whether any row starts with spaces or tabs, then `…`, then visible text on
+/// that same row. `parse_pattern` drops leading blanks before an edge `…`
+/// while `strip_edge_gaps` keeps them (and an inner row-leading `…` splits a
+/// line's indentation across a capture), so those blanks shift indentation.
+fn has_indented_inline_gap_prefix(side: &str) -> bool {
+	side.split('\n').any(|row| {
+		let trimmed = row.trim_start_matches([' ', '\t']);
+		trimmed.len() < row.len()
+			&& trimmed.starts_with(GAP)
+			&& !trimmed[GAP.len()..].trim().is_empty()
+	})
+}
+
+/// Whether every non-empty row of `reading` lines up with its actual matched
+/// line in `haystack`, counting marked rows too, and any `…` keeps the matched
+/// lines' indentation intact. A row after an inline `…` only consumes its
+/// line; a whole-line `…` stands for any lines between the literal segments
+/// around it.
+fn indented_as(
+	haystack: &Haystack<'_>,
+	reading: &Operation,
+	pattern: &ParsedPattern,
+	candidate: &Candidate,
+	raw: bool,
+	number: usize,
+) -> bool {
+	let OperationRewrite::Explicit { text: rewrite_text } = &reading.rewrite else {
+		return false;
+	};
+	let content = haystack.content;
+	let pattern_text = reading.pattern_text.as_str();
+	let literals = pattern
+		.tokens
+		.iter()
+		.enumerate()
+		.filter_map(|(index, token)| match token {
+			PatternToken::Literal { text, .. } => Some((index, text.as_str())),
+			PatternToken::Gap { .. } => None,
+		})
+		.collect::<Vec<_>>();
+	let leading_inline = !candidate.literal_gaps
+		&& pattern.edge_gaps.leading
+		&& leading_gap_is_inline(pattern_text) == Some(true);
+	if !leading_inline
+		&& !content[line_start(content, candidate.start)..candidate.start]
+			.bytes()
+			.all(|b| matches!(b, b' ' | b'\t'))
+	{
+		return false;
+	}
+	if !candidate.literal_gaps {
+		// A single-line inner capture is re-emitted between the same literal
+		// boundaries on both sides. Let the capture-specific check below compare
+		// their prefixes; edge and multiline captures still need this guard.
+		let inner_captures_are_single_line = !pattern.edge_gaps.leading
+			&& !pattern.edge_gaps.trailing
+			&& !candidate.captures.is_empty()
+			&& candidate
+				.captures
+				.iter()
+				.all(|capture| !capture.contains('\n'));
+		if !inner_captures_are_single_line && has_indented_inline_gap_prefix(pattern_text) {
+			return false;
+		}
+		if !inner_captures_are_single_line
+			&& (pattern.edge_gaps.leading || !candidate.captures.is_empty())
+			&& rewrite_text.contains(GAP)
+			&& has_indented_inline_gap_prefix(rewrite_text)
+		{
+			return false;
+		}
+		if pattern.edge_gaps.leading {
+			let rep_leading = leading_gap_is_inline(rewrite_text);
+			if leading_inline {
+				if !pattern_text.starts_with(GAP)
+					|| (rep_leading.is_some()
+						&& (!rewrite_text.starts_with(GAP) || rep_leading != Some(true)))
+				{
+					return false;
+				}
+			} else if rep_leading == Some(true) {
+				return false;
+			}
+			let rendered = if rewrite_text.contains(GAP) {
+				let Ok(rendered) =
+					render_rewrite(rewrite_text, &candidate.captures, pattern.edge_gaps, number)
+				else {
+					return false;
+				};
+				Cow::Owned(rendered)
+			} else {
+				Cow::Borrowed(rewrite_text.as_str())
+			};
+			let slice = &content[candidate.start..candidate.end];
+			let first = candidate.end - slice.trim_start().len();
+			if first >= candidate.end {
+				return false;
+			}
+			if leading_inline {
+				let line = line_start(content, first);
+				if content[line..first]
+					.bytes()
+					.all(|b| matches!(b, b' ' | b'\t'))
+					&& ((candidate.start > line && !rewrite_text.starts_with(GAP))
+						|| rendered.is_empty()
+						|| rendered.starts_with(['\n', '\r'])
+						|| &content[candidate.start..first] != indentation(&rendered))
+				{
+					return false;
+				}
+			} else if content[candidate.start..first].contains('\n')
+				&& !rendered.starts_with(['\n', '\r'])
+			{
+				return false;
+			}
+		}
+	}
+	if candidate.literal_gaps || literals.len() == 1 {
+		let text = if candidate.literal_gaps {
+			pattern_text
+		} else {
+			literals[0].1
+		};
+		return literal_indented_as(content, text, candidate.start..candidate.end, leading_inline);
+	}
+	if candidate.tuple.len() != literals.len() || candidate.captures.len() + 1 != literals.len() {
+		return false;
+	}
+	let normalized = haystack.normalized();
+	let starts = candidate
+		.tuple
+		.iter()
+		.map(|&offset| {
+			if raw {
+				offset
+			} else {
+				source_start(normalized, offset, content.len())
+			}
+		})
+		.collect::<Vec<_>>();
+	for (pos, &(token_index, literal)) in literals.iter().enumerate() {
+		let start = starts[pos];
+		let end = if pos + 1 < literals.len() {
+			starts[pos + 1] - candidate.captures[pos].len()
+		} else {
+			candidate.end
+		};
+		if start > end || end > content.len() {
+			return false;
+		}
+		let continues_line = if token_index == 0 {
+			leading_inline
+		} else {
+			literal
+				.split('\n')
+				.next()
+				.is_some_and(|head| !head.trim().is_empty())
+		};
+		if pos > 0
+			&& continues_line
+			&& literals[pos - 1]
+				.1
+				.rsplit_once('\n')
+				.is_some_and(|(_, tail)| tail.trim().is_empty())
+			&& candidate.captures[pos - 1].contains('\n')
+		{
+			return false;
+		}
+		if !literal_indented_as(content, literal, start..end, continues_line) {
+			return false;
+		}
+	}
+	candidate.literal_gaps
+		|| inner_captures_indented_as(
+			content,
+			rewrite_text,
+			pattern.edge_gaps,
+			&literals,
+			&starts,
+			candidate,
+			raw,
+		)
+}
+
+/// Whether every inner `…` capture re-emitted in `rewrite_text` keeps the
+/// indentation of the line it starts on.
+fn inner_captures_indented_as(
+	content: &str,
+	rewrite_text: &str,
+	edges: EdgeGaps,
+	literals: &[(usize, &str)],
+	starts: &[usize],
+	candidate: &Candidate,
+	raw: bool,
+) -> bool {
+	if !rewrite_text.contains(GAP) {
+		return true;
+	}
+	let stripped = strip_edge_gaps(rewrite_text, edges, candidate.captures.len());
+	let rewrite = stripped.as_ref();
+	let mut marker = 0;
+	let mut index = 0;
+	while index < rewrite.len() && marker < candidate.captures.len() {
+		if !rewrite[index..].starts_with(GAP) {
+			let ch = rewrite[index..].chars().next().expect("non-empty suffix");
+			index += ch.len_utf8();
+			continue;
+		}
+		let rep_line_start = rewrite[..index].rfind('\n').map_or(0, |at| at + 1);
+		let rep_line_end = rewrite[index + GAP.len()..]
+			.find('\n')
+			.map_or(rewrite.len(), |at| index + GAP.len() + at);
+		let rep_before = &rewrite[rep_line_start..index];
+		let rep_after = &rewrite[index + GAP.len()..rep_line_end];
+		let open_ended =
+			rewrite[rep_line_start..rep_line_end].trim() == GAP || rep_after.trim().is_empty();
+		let capture = candidate.captures[marker].as_str();
+		if !capture.contains('\n') || open_ended {
+			if let Some((_, find_indent)) = literals[marker].1.rsplit_once('\n')
+				&& find_indent.bytes().all(|b| matches!(b, b' ' | b'\t'))
+			{
+				if rep_before != find_indent {
+					return false;
+				}
+				let continues_line = literals[marker + 1]
+					.1
+					.split('\n')
+					.next()
+					.is_some_and(|head| !head.trim().is_empty());
+				if continues_line {
+					if rep_after.trim().is_empty() {
+						return false;
+					}
+					let start = starts[marker + 1];
+					let end = if marker + 2 < literals.len() {
+						starts[marker + 2] - candidate.captures[marker + 1].len()
+					} else {
+						candidate.end
+					};
+					let slice = &content[start..end];
+					let first = end - slice.trim_start().len();
+					let line = line_start(content, first);
+					if content[line..first]
+						.bytes()
+						.all(|b| matches!(b, b' ' | b'\t'))
+						&& &content[start..first] != indentation(rep_after)
+					{
+						return false;
+					}
+				} else if !raw {
+					return false;
+				}
+			}
+			marker += 1;
+		}
+		index += GAP.len();
+	}
+	true
+}
+
+/// Locate `operation` without its unified-diff row prefixes, when it is shaped
+/// like a diff hunk: every Find row starts with `-` or a space, every
+/// replacement row with `+` or a space (blank rows aside), and some row carries
+/// a `-` or `+`. A replacement row starting with `-` (a Markdown list) never
+/// qualifies.
+///
+/// A space in column zero is a prefix in a unified diff, but indentation when
+/// only the changed rows are marked. The unified reading needs every unchanged
+/// replacement row to be one of the Find's; the other strips the `-`/`+` rows
+/// alone. Either is taken only if the file indents the Find's rows as that
+/// reading has them, except by a deletion, which writes nothing.
+///
+/// `None` leaves the operation as written.
+///
+/// # Errors
+/// The file holds the hunk, but indented as neither reading has it.
+fn locate_diff_hunk(
+	haystack: &Haystack<'_>,
+	operation: &Operation,
+	number: usize,
+	path: &str,
+) -> Option<Result<(Operation, Located), EditError>> {
 	let OperationRewrite::Explicit { text } = &operation.rewrite else {
 		return None;
 	};
-	// Whether every row of `text` is prefixed by `marker` or a space, and
-	// some by `marker`.
-	let shaped = |text: &str, marker: u8| {
-		let mut marked = false;
-		for row in text.split('\n') {
-			match row.as_bytes().first() {
-				None | Some(b' ') => {},
-				Some(&byte) if byte == marker => marked = true,
-				Some(_) => return None,
-			}
-		}
-		Some(marked)
-	};
-	let find_marked = shaped(&operation.pattern_text, b'-')?;
-	let rewrite_marked = if operation.delete {
-		false
-	} else {
-		shaped(text, b'+')?
-	};
+	let find = operation.pattern_text.as_str();
+	let find_marked = diff_marked(find, '-')?;
+	let rewrite_marked = !operation.delete && diff_marked(text, '+')?;
 	if !find_marked && !rewrite_marked {
 		return None;
 	}
-	let strip = |text: &str| {
-		text
-			.split('\n')
-			.map(|row| row.get(1..).unwrap_or_default())
-			.collect::<Vec<_>>()
-			.join("\n")
+	let context = context_rows(find, '-').collect::<Vec<_>>();
+	// Which readings to try, as whether each strips the space-prefixed rows.
+	let readings: &[bool] = if !context_rows(text, '+').all(|row| context.contains(&row)) {
+		&[false]
+	} else if context.is_empty() {
+		// Only marked rows: both readings are the same.
+		&[true]
+	} else {
+		&[true, false]
 	};
-	let pattern_text = strip(&operation.pattern_text);
-	if pattern_text.trim().is_empty() {
-		return None;
+	let mut misindented = None;
+	for &unified in readings {
+		let strip = |side: &str, marker: char| {
+			side
+				.split('\n')
+				.map(|row| {
+					row.strip_prefix(marker).unwrap_or_else(|| {
+						if unified {
+							row.get(1..).unwrap_or_default()
+						} else {
+							row
+						}
+					})
+				})
+				.collect::<Vec<_>>()
+				.join("\n")
+		};
+		let pattern_text = strip(find, '-');
+		if pattern_text.trim().is_empty() {
+			return None;
+		}
+		let reading = Operation {
+			pattern_text,
+			rewrite: OperationRewrite::Explicit { text: strip(text, '+') },
+			all: operation.all,
+			delete: operation.delete,
+		};
+		let Ok(found) = locate_operation(haystack, &reading, number, path) else {
+			continue;
+		};
+		if operation.delete
+			|| found
+				.1
+				.iter()
+				.all(|candidate| indented_as(haystack, &reading, &found.0, candidate, found.2, number))
+		{
+			return Some(Ok((reading, found)));
+		}
+		misindented.get_or_insert(found.1[0].start);
 	}
-	Some(Operation {
-		pattern_text,
-		rewrite: OperationRewrite::Explicit {
-			text: if operation.delete {
-				String::new()
-			} else {
-				strip(text)
-			},
-		},
-		all: operation.all,
-		delete: operation.delete,
+	misindented.map(|at| {
+		let mut message = format!(
+			"Operation {number} reads as a diff hunk, but its rows do not line up with the \
+			 indentation in {path}. Nothing changed for it; resend it without `-`/`+` prefixes, \
+			 copying the current lines exactly."
+		);
+		if !haystack.quick {
+			message.push_str("\nCurrent file content near the match (no re-read needed):\n");
+			message.push_str(&numbered_preview(haystack.content, at));
+		}
+		Err(EditError::matched(message))
 	})
 }
 
@@ -1789,7 +2197,7 @@ fn verbatim_ellipses(
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
-) -> Option<Result<(ParsedPattern, Vec<Candidate>), EditError>> {
+) -> Option<Result<Located, EditError>> {
 	let old = operation.pattern_text.as_str();
 	if !old.contains(GAP)
 		|| old
@@ -1816,7 +2224,7 @@ fn verbatim_ellipses(
 		.collect();
 	Some(
 		resolve_candidates(haystack, &pattern, operation, operation_number, path, candidates)
-			.map(|candidates| (pattern, candidates)),
+			.map(|candidates| (pattern, candidates, true)),
 	)
 }
 
@@ -1881,12 +2289,23 @@ fn plan_operation(
 					// If the old side starts at the first visible character, an
 					// indented new side states the line's indentation rather than
 					// appending to it.
-					if replacement.starts_with([' ', '\t']) && !pattern.edge_gaps.leading {
+					let leading_inline_gap = !candidate.literal_gaps
+						&& pattern.edge_gaps.leading
+						&& leading_gap_is_inline(&operation.pattern_text) == Some(true);
+					if replacement.starts_with([' ', '\t']) && !leading_inline_gap {
 						let line = content[..start].rfind('\n').map_or(0, |at| at + 1);
+						let anchor = if !candidate.literal_gaps && pattern.edge_gaps.leading {
+							match pattern.tokens.first() {
+								Some(PatternToken::Literal { text, .. }) => text.as_str(),
+								_ => operation.pattern_text.as_str(),
+							}
+						} else {
+							operation.pattern_text.as_str()
+						};
 						if content[line..start]
 							.bytes()
 							.all(|b| matches!(b, b' ' | b'\t'))
-							&& (!operation.pattern_text.starts_with([' ', '\t'])
+							&& (!anchor.starts_with([' ', '\t'])
 								|| !content[start..candidate.end].starts_with([' ', '\t']))
 						{
 							start = line;
