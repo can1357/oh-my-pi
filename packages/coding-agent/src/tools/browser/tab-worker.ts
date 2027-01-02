@@ -2495,10 +2495,11 @@ export class WorkerCore {
 				loadedNetworkConditions(),
 				baseUserAgent,
 				baseLocale,
+				credentials => this.#requireNetwork().authenticate(credentials),
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);
-			this.#network = new BrowserNetworkManager(this.#page, payload.allowedDomains);
+			this.#network = new BrowserNetworkManager(this.#page, payload.allowedDomains, this.#relay);
 			await this.#network.start();
 			// A window omp does not size (visible, attached, relay) takes a viewport only when the open asks for one,
 			// after the steps that can fail, so a failed open leaves a borrowed tab at its own size. Without `scale` it
