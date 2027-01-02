@@ -62,11 +62,12 @@ function createSlowTool() {
 	return { tool, started, release, state };
 }
 
-/** Holds image normalization (every aside awaits it) until released. */
-function holdNormalize() {
+/** Holds image normalization (every aside awaits it) until released; `imagesOnly` lets calls without images through. */
+function holdNormalize({ imagesOnly = false } = {}) {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+		if (imagesOnly && !images?.length) return images;
 		started.resolve();
 		await release.promise;
 		return images;
@@ -709,6 +710,96 @@ describe("AgentSession aside delivery", () => {
 
 		expect(await dispatched).toBe(false);
 		expect(transcriptCount(session, "IDLE_GENERATION_ASIDE")).toBe(0);
+	});
+
+	const imageWake = (text: string) => ({
+		...extAside(text),
+		content: [
+			{ type: "text" as const, text },
+			{ type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" },
+		],
+	});
+
+	it.each([{ triggerTurn: true }, { deliverAs: "aside" as const }])(
+		"a prompt sent while an idle wake prepares its images runs after the wake (%o)",
+		async options => {
+			const { session, mock } = createSession();
+			const normalize = holdNormalize({ imagesOnly: true });
+			const wake = session.sendCustomMessage(imageWake("IMAGE_WAKE"), options);
+			await normalize.started.promise;
+			expect(session.isStreaming).toBe(true);
+			const human = session.prompt("HUMAN_PROMPT");
+			await setImmediate();
+			expect(mock.calls).toHaveLength(0);
+			normalize.release.resolve();
+
+			expect(await wake).toBe(true);
+			await human;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(sent(mock, 0)).toContain("IMAGE_WAKE");
+			expect(sent(mock, 0)).not.toContain("HUMAN_PROMPT");
+			expect(sent(mock, 1)).toContain("HUMAN_PROMPT");
+		},
+	);
+
+	it("an interrupt while an idle wake prepares its images drops it without disturbing a newer prompt", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					started.resolve();
+					await finish.promise;
+					return { content: ["answer"] };
+				},
+			],
+		});
+		const normalize = holdNormalize({ imagesOnly: true });
+		const wake = session.sendCustomMessage(imageWake("INTERRUPTED_WAKE"), { triggerTurn: true });
+		await normalize.started.promise;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		const human = session.prompt("HUMAN_PROMPT");
+		await started.promise;
+		normalize.release.resolve();
+		expect(await wake).toBe(false);
+		finish.resolve();
+		await human;
+		await session.waitForIdle();
+		expect(session.hasPendingWake).toBe(false);
+		expect(mock.calls).toHaveLength(1);
+		expect(sent(mock, 0)).toContain("HUMAN_PROMPT");
+		expect(transcriptCount(session, "INTERRUPTED_WAKE")).toBe(0);
+	});
+
+	it("newSession while a triggerTurn wake prepares its images drops the message", async () => {
+		const { session, mock } = createSession();
+		const normalize = holdNormalize();
+		const wake = session.sendCustomMessage(imageWake("STALE_WAKE"), { triggerTurn: true });
+		await normalize.started.promise;
+		await session.newSession();
+		normalize.release.resolve();
+
+		expect(await wake).toBe(false);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		expect(transcriptCount(session, "STALE_WAKE")).toBe(0);
+	});
+
+	it("an aside sent while an idle wake prepares its images joins the wake's run", async () => {
+		const { session, mock } = createSession();
+		const normalize = holdNormalize();
+		const wake = session.sendCustomMessage(imageWake("IMAGE_WAKE"), { triggerTurn: true });
+		await normalize.started.promise;
+		expect(await session.sendCustomMessage(extAside("SECOND_ASIDE"), { deliverAs: "aside" })).toBe(false);
+		normalize.release.resolve();
+
+		expect(await wake).toBe(true);
+		await session.waitForIdle();
+		expect(transcriptCount(session, "IMAGE_WAKE")).toBe(1);
+		expect(transcriptCount(session, "SECOND_ASIDE")).toBe(1);
+		expect(sent(mock, 0)).toContain("IMAGE_WAKE");
+		expect(sent(mock, -1)).toContain("SECOND_ASIDE");
 	});
 
 	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
