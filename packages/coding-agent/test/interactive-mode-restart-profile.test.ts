@@ -23,7 +23,8 @@ async function runRestart(scenario: "profile" | "deleted-cwd"): Promise<string> 
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
-		signal: AbortSignal.timeout(10_000),
+		// A cold start from source takes over 10 s on a loaded host.
+		signal: AbortSignal.timeout(60_000),
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
@@ -45,7 +46,7 @@ it("native restart preserves the active profile and reopens its persisted sessio
 			}),
 		]),
 	);
-}, 30_000);
+}, 70_000);
 
 it.skipIf(process.platform === "win32")(
 	"refuses restart from a removed working directory without closing the session",
@@ -54,5 +55,5 @@ it.skipIf(process.platform === "win32")(
 		expect(result.transcript).toContain("/move <dir>");
 		expect(result.disposed).toBe(false);
 	},
-	30_000,
+	70_000,
 );
