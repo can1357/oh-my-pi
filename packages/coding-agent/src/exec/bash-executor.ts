@@ -24,7 +24,13 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import {
+	applyShellPrefix,
+	isCmdShell,
+	isExecutable,
+	type ShellConfig,
+	type ShellPrefix,
+} from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -40,6 +46,7 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import { LIVE_IDLE_RATIO, LIVE_MAX_MS } from "./live-frames";
 import {
 	hasShellJobTransport,
 	shellJobController,
@@ -48,9 +55,10 @@ import {
 	type ShellJobAdmission,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
+import { sealDetail } from "../secrets/sealed-details";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
-import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
@@ -245,10 +253,6 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
-/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
-const TRACE_POLL_MAX_MS = 1_000;
-/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
-const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
@@ -256,15 +260,22 @@ interface TraceFrame {
 	snapshot: ShellTrace;
 	/** Absolute journal index of history[0]; a single revision can produce multiple entries. */
 	historyStart: number;
+	/** Absolute journal index up to which history is sealed. */
+	sealedEnd: number;
 }
 
 function traceIndex(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Validate just the changed records, then assemble a complete frame without mutating earlier frames. */
-function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): TraceFrame | undefined {
-	const update: unknown = JSON.parse(trace.snapshotSince(previous?.snapshot.seq ?? 0));
+/**
+ * Validate just the changed records of `json` (a {@link RunTrace.snapshotSince} relative to `previous`), then
+ * assemble a complete frame without mutating earlier frames. Records carried over from `previous` are sealed, so
+ * secret redaction stops rescanning them. New ones are not: a burst can replace the whole journal between
+ * polls, and freezing records that no later frame keeps would only slow it down.
+ */
+function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFrame | undefined {
+	const update: unknown = JSON.parse(json);
 	if (!isRecord(update)) return;
 	const { snapshot, historyStart, historyKeep, unitIndices } = update;
 	if (!isRecord(snapshot) || !traceIndex(historyStart) || !traceIndex(historyKeep)) return;
@@ -282,6 +293,7 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 			if (!traceIndex(index) || index > units.length) return;
 			units[index] = snapshot.units[i]!;
 		}
+		for (const [index, unit] of previous.snapshot.units.entries()) if (units[index] === unit) sealDetail(unit);
 		snapshot.units = units;
 	}
 
@@ -290,6 +302,9 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 		if (!previous || !history) return;
 		const start = historyStart - previous.historyStart;
 		if (start < 0 || start + historyKeep > history.length) return;
+		for (let i = Math.max(start, previous.sealedEnd - previous.historyStart); i < start + historyKeep; i++) {
+			sealDetail(history[i]!);
+		}
 		// The native journal can evict from the front and coalesce more output
 		// into the last entry. Only the interval between those edits survives.
 		if (historyKeep === history.length) {
@@ -300,7 +315,7 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 			snapshot.history = retained;
 		}
 	}
-	return { snapshot, historyStart };
+	return { snapshot, historyStart, sealedEnd: historyStart + historyKeep };
 }
 
 /**
@@ -308,9 +323,13 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
  * bound to the run so a card presents the run itself; `stop()` takes the final one.
  *
  * Only changed units and journal records cross napi, but consumers can still
- * redact and publish the whole frame. Wait {@link TRACE_POLL_IDLE_RATIO} times
- * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}.
+ * redact and publish the whole frame. Wait {@link LIVE_IDLE_RATIO} times
+ * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link LIVE_MAX_MS}
+ * (a live card still presents the native run between snapshots).
  * When the trace is unchanged, double the interval up to the same ceiling.
+ * The update is serialized off the JS thread, which the wait does not count:
+ * a busy worker pool must not slow the card further. One still in flight at
+ * `stop()` is dropped.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -320,15 +339,8 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let last = -1;
 	let latest: TraceFrame | undefined;
 	let warned = false;
-	const forward = (version: number, final = false): void => {
-		last = version;
-		let frame: TraceFrame | undefined;
-		if (final) {
-			const snapshot: unknown = JSON.parse(trace.snapshot());
-			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
-		} else {
-			frame = readTraceFrame(trace, latest);
-		}
+	let stopped = false;
+	const forward = (version: number, frame: TraceFrame | undefined): void => {
 		if (!frame) {
 			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
 			warned = true;
@@ -342,27 +354,36 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	};
 	let delay = TRACE_POLL_MS;
 	let timer: NodeJS.Timeout;
-	const poll = (): void => {
+	const poll = async (): Promise<void> => {
 		let started: number | undefined;
 		try {
 			const version = trace.version();
 			if (version !== last) {
+				last = version;
+				const update = await trace.snapshotSince(latest?.snapshot.seq ?? 0);
+				if (stopped) return;
 				started = performance.now();
-				forward(version);
+				forward(version, readTraceFrame(update, latest));
 			}
 		} finally {
-			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
-			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
-			timer = setTimeout(poll, delay);
+			if (!stopped) {
+				const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * LIVE_IDLE_RATIO;
+				delay = Math.min(LIVE_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+				timer = setTimeout(poll, delay);
+			}
 		}
 	};
 	timer = setTimeout(poll, delay);
 	return {
 		stop: () => {
+			stopped = true;
 			clearTimeout(timer);
 			const version = trace.version();
-			// A rejected live update must not suppress the authoritative final snapshot.
-			if (version !== latest?.snapshot.seq) forward(version, true);
+			// A rejected or dropped live update must not suppress the authoritative final snapshot.
+			if (version !== latest?.snapshot.seq) {
+				const snapshot: unknown = JSON.parse(trace.snapshot());
+				forward(version, isShellTrace(snapshot) ? { snapshot, historyStart: 0, sealedEnd: 0 } : undefined);
+			}
 			return latest?.snapshot;
 		},
 	};
@@ -387,7 +408,7 @@ export interface DirenvPreflightOptions {
 	direnvSetting: "auto" | "off";
 	/** Shell wrapper prefix (profiler/strace) to place *after* the unset prefix,
 	 *  matching `executeBash`'s ordering. */
-	commandPrefix?: string | undefined;
+	commandPrefix?: ShellPrefix | undefined;
 }
 
 /**
@@ -407,7 +428,7 @@ export async function applyDirenvPreflight(
 	cwd: string,
 	opts: DirenvPreflightOptions,
 ): Promise<{ command: string; env: Record<string, string> | undefined }> {
-	const withPrefix = (line: string): string => (opts.commandPrefix ? `${opts.commandPrefix} ${line}` : line);
+	const wrapped = applyShellPrefix(opts.commandPrefix, command);
 	// A positive caller deadline clamps the direnv load below its full budget so
 	// a cold `.envrc` can't outlast a short-timeout command; `0`/undefined means
 	// "no caller clamp" (a disabled command deadline is not a 0 ms load). Every
@@ -419,7 +440,7 @@ export async function applyDirenvPreflight(
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
 	if (!direnvDiff) {
-		return { command: withPrefix(command), env: opts.callerEnv };
+		return { command: wrapped, env: opts.callerEnv };
 	}
 	// The caller's explicit env still wins over direnv-provided values.
 	const mergedEnv = { ...direnvDiff.set, ...opts.callerEnv };
@@ -431,7 +452,7 @@ export async function applyDirenvPreflight(
 		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
-	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
+	return { command: `${unsetPrefix}${wrapped}`, env: mergedEnv };
 }
 
 const shellSessions = new Map<string, Shell>();
@@ -1037,9 +1058,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+	const sessionEnv = {
+		...shellEnv,
+		...touchHookEnv(undefined, shellEnv),
+		...(options?.gitGuard ? { PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" } : {}),
+	};
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);
@@ -1167,7 +1190,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
-		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		const hook = preloadHooks ? await touchHookDir() : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1183,7 +1206,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const runEnv = touchRoute
 			? {
 					...commandEnv,
-					...hooks,
+					// The shell adds the hook to each launch; its variables hold only the user's values.
+					...(hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {}),
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",
@@ -1374,7 +1398,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 function buildSessionKey(
 	shell: string,
-	prefix: string | undefined,
+	prefix: ShellPrefix | undefined,
 	snapshotPath: string | null,
 	env: Record<string, string>,
 	agentSessionKey?: string,
@@ -1384,7 +1408,12 @@ function buildSessionKey(
 	entries.sort(([a], [b]) => a.localeCompare(b));
 	const envSerialized = entries.map(([key, value]) => `${key}=${value}`).join("\n");
 	const minimizerSerialized = minimizer ? JSON.stringify(minimizer) : "";
-	return [agentSessionKey ?? "", shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
-		"\n",
-	);
+	return [
+		agentSessionKey ?? "",
+		shell,
+		prefix?.text ?? "",
+		snapshotPath ?? "",
+		envSerialized,
+		minimizerSerialized,
+	].join("\n");
 }

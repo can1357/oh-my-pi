@@ -120,6 +120,12 @@ export interface SessionHeader {
 	 * resumes the most recently active continuation instead. Forks never set it.
 	 */
 	continuationOf?: string;
+	/**
+	 * The client thread this session belongs to, when that is not the session itself: a client that addresses a
+	 * conversation by one id (ACP) keeps that id while `/new`, a branch or an extension moves it to new sessions.
+	 * Opening the thread opens its newest session. See `SessionManager.joinThread`.
+	 */
+	threadId?: string;
 	/** Prior absolute JSONL locations recorded by successful session moves. */
 	previousSessionFiles?: string[];
 	/** Local-only provider prompt-cache identity inherited by exact-route full forks; omitted from shares and HTML. */
@@ -291,6 +297,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/**
+	 * When a side turn that replayed the live conversation was sent. Its prompt extends the conversation's, so a cache
+	 * read of it is a read of the conversation's entry.
+	 */
+	conversationReadAt?: number;
 	/** Wall time of the request in milliseconds. */
 	duration?: number;
 	/** Milliseconds until the first streamed token. */

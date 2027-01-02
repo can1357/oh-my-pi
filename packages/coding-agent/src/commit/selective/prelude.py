@@ -1,4 +1,5 @@
 def _make_commit():
+    import os
     async def _call(action, params):
         response = await _omp_prelude(
             "commit",
@@ -117,7 +118,11 @@ def _make_commit():
             return "commit"
 
         async def draft(self, agents=None, *, repo=None, silent=False):
-            text, details = await _call("draft", {"agents": agents, "repo": repo})
+            try:
+                process_cwd = os.getcwd()
+            except OSError:
+                process_cwd = None  # Deleted: no repository there.
+            text, details = await _call("draft", {"agents": agents, "repo": repo, "processCwd": process_cwd})
             if not silent and text:
                 print(text)
             return _quiet(_Draft(details, text))

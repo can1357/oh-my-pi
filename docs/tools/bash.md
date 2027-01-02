@@ -74,7 +74,7 @@ A path (`/usr/bin/jq`) always runs the system program for that one command, even
 
 ### Tool commands
 
-A tool mounted as a session command (`isMountableAsToolCommand`) is a command of the embedded shell, resolved after the engine builtins, pi's shell tools, and the in-process utilities, and before `PATH`; a name the shell reserves is never mounted as a command. `exec/tool-command-host.ts` installs the session's command names for a run, and `runToolCli()` in `exec/tool-cli.ts` parses and runs each invocation from the tool's JSON schema:
+A tool mounted as a session command (`isMountableAsToolCommand`) is a command of the embedded shell, resolved after the engine builtins, pi's shell tools, and the in-process utilities, and before `PATH`; a name the shell reserves is never mounted as a command. It also comes before a function or alias of its name, except in a nested shell (`bash script.sh`, `sh -c …`), where the script's own come first. `exec/tool-command-host.ts` installs the session's command names for a run, and `runToolCli()` in `exec/tool-cli.ts` parses and runs each invocation from the tool's JSON schema:
 
 - required top-level scalar/enum fields are positionals in schema order;
 - every field also takes `--flag value` (underscores become dashes; a nested field is `--a.b`);
@@ -284,7 +284,7 @@ Choose the setting by the desired outcome:
   - PTY mode opens a TUI overlay titled `Console` and forwards input to the PTY.
   - Background children have individual IDs. `wait` returns needed results; a quick unattended success stays available without starting a turn.
 - Background work / cancellation
-  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings.
+  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings. For an `&` child it returns once that tree has ended, with the child's last output; a child still alive after 2 s is listed under `Still Running`, and its end is delivered later.
   - Cancellation aborts the native run; PTY overlay dismissal also kills the PTY.
   - Interactive unregistered jobs survive turns, not session end. The interactive host reminds the owner about unreported leftovers and terminates owned, unregistered processes at session end, `nohup` included. Named services use their own lease/persistence policy. Non-interactive hosts do not issue leftover reminders or kill children on disconnect. An external process may continue; a builtin still running inside the embedded engine ends when omp exits. A child does not hold a non-interactive final answer unless the run waits (`-p --wait-async`), in which case a child with a finite timeout does: otherwise `wait` before answering if its result matters.
 
