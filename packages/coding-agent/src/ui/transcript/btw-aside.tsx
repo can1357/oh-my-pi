@@ -596,6 +596,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 								(props.host.canFollowUp?.() ?? true) &&
 								tool("reply", "corner-down-right", "Follow up in this thread"),
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							props.host.canBranch(record) && tool("branch", "branch", "Branch into chat"),
 							getBtwCopyText(record, first) !== undefined && tool("copy", "copy", "Copy answer"),
 						],
 						body: folded

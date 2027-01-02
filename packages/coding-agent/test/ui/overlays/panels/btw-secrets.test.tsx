@@ -80,6 +80,7 @@ const emptyHost = (inject?: BtwInjectState) => ({
 	menu: () => [],
 	injectState: () => inject,
 	canSteer: () => false,
+	canBranch: () => false,
 	run: () => {},
 });
 

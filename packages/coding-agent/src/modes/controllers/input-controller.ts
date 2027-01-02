@@ -803,10 +803,6 @@ export class InputController {
 			return true;
 		}
 		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
 			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
 				this.ctx.handleBtwFollowUpKey();
 				return true;

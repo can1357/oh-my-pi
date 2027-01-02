@@ -103,6 +103,20 @@ describe("resize", () => {
 		expect(source.vt.transcript()).toEqual([...LEDGER.flatMap(line => wrapAt(line, 20)), "live", "> prompt"]);
 	});
 
+	it("keeps rows a height shrink pushed into scrollback once when a ConPTY host quits before it settles", () => {
+		const vt = new Vt({ columns: 20, rows: 10, hostOwnsGrid: () => true });
+		vt.present({ viewport: lines("1", 1, 6), cursor: { row: 5, col: 1 } });
+		vt.resize(20, 4);
+		// The last frame before quitting retires the two rows the shrink already pushed into scrollback.
+		vt.present({
+			history: { id: 1, rows: lines("1", 1, 2) },
+			viewport: lines("1", 3, 6),
+			cursor: { row: 3, col: 1 },
+		});
+		vt.writer.stop();
+		expect(vt.transcript()).toEqual(lines("1", 1, 6));
+	});
+
 	it("in place: paints nothing until the drag settles, never borrows, never replays", async () => {
 		const source = open({ resizeScrollback: "rebuild", inPlaceResize: () => true });
 		const mark = source.vt.writes.length;
