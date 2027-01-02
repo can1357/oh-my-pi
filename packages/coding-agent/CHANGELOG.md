@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `model.toolCallLoopGuard.compactAfter` (off by default): once the tool-call loop guard's redirect is ignored, the session compacts and then stops the turn if the model still repeats the same tool call ([#13955](https://github.com/can1357/oh-my-pi/pull/13955) by [@STRML](https://github.com/STRML))
+
 ### Fixed
 
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
