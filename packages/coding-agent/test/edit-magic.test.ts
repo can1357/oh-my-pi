@@ -456,12 +456,17 @@ describe("edit tool in magic mode", () => {
 	/** A session in `magic` mode whose apply model answers each completion turn through `respond`. */
 	function magicTool(
 		cwd: string,
-		respond: (messages: Message[], model: Model<Api>, options?: SimpleStreamOptions) => AssistantMessage,
+		respond: (
+			messages: Message[],
+			model: Model<Api>,
+			options?: SimpleStreamOptions,
+		) => AssistantMessage | Promise<AssistantMessage>,
 		options: {
 			settings?: Record<string, string>;
 			roles?: Record<string, string>;
 			models?: Model<Api>[];
 			sessionManager?: SessionManager;
+			recordFileChange?: ToolSession["recordFileChange"];
 		} = {},
 	) {
 		const settings = Settings.isolated({ "edit.mode": "magic", ...options.settings });
@@ -469,6 +474,7 @@ describe("edit tool in magic mode", () => {
 		for (const role in roles) settings.setModelRole(role, roles[role]);
 		const session = makeSession(cwd, settings, {
 			sessionManager: options.sessionManager,
+			recordFileChange: options.recordFileChange,
 			modelRegistry: {
 				getAvailable: () => options.models ?? [APPLY_MODEL],
 				getApiKey: async () => "test-key",
@@ -591,6 +597,77 @@ describe("edit tool in magic mode", () => {
 		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE);
 		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 2;\n");
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
+	});
+
+	it("reports a per-file abort and keeps completed diffs when the caller cancels during retry backoff", async () => {
+		const cwd = await dirWith({ "first.ts": "export const a = 1;\n", "second.ts": "export const b = 1;\n" });
+		const firstWritten = Promise.withResolvers<void>();
+		const applyFirst = once(replace("a = 1", "a = 2"));
+		const caller = new AbortController();
+		const { tool } = magicTool(
+			cwd,
+			async (messages, _model, options) => {
+				if (textOf(messages[0]!.content).includes("first.ts")) return applyFirst(messages);
+				await firstWritten.promise;
+				const signal = options?.signal;
+				if (!signal) throw new Error("expected completeSimple to receive an AbortSignal");
+				const addEventListener = signal.addEventListener.bind(signal);
+				vi.spyOn(signal, "addEventListener").mockImplementation((...args) => {
+					addEventListener(...args);
+					if (args[0] === "abort") caller.abort();
+				});
+				const failure = createAssistantMessage("");
+				failure.stopReason = "error";
+				failure.errorStatus = 503;
+				failure.errorMessage = "overloaded retry-after-ms=5000";
+				return failure;
+			},
+			{
+				recordFileChange: change => {
+					if (change.path.endsWith("first.ts")) firstWritten.resolve();
+				},
+			},
+		);
+
+		const result = await tool.execute(
+			"call",
+			{ input: "# first.ts\n- Set a to 2.\n# second.ts\n- Set b to 2." },
+			caller.signal,
+		);
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.editedPaths).toEqual(["first.ts"]);
+		expect(result.details?.perFileResults?.[0]?.diff).toContain("export const a = 2;");
+		expect(result.details?.perFileResults?.[1]).toMatchObject({
+			path: "second.ts",
+			isError: true,
+			errorText: "The edit was aborted; the file is unchanged.",
+		});
+		expect(textOf(result.content)).toContain("[second.ts] not applied: The edit was aborted; the file is unchanged.");
+		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe("export const a = 2;\n");
+		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const b = 1;\n");
+	});
+
+	it("preserves an attempt error when caller cancellation races a batch", async () => {
+		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": SOURCE });
+		const caller = new AbortController();
+		const callerReason = new Error("caller cancelled");
+		const attemptError = new DOMException("credential resolver timed out", "TimeoutError");
+		const bothAttempted = Promise.withResolvers<void>();
+		let attempts = 0;
+		const { tool } = magicTool(cwd, () => {
+			caller.abort(callerReason);
+			if (++attempts === 2) bothAttempted.resolve();
+			throw attemptError;
+		});
+
+		const outcome = await tool
+			.execute("call", { input: "# first.ts\n- Change first.\n# second.ts\n- Change second." }, caller.signal)
+			.then(
+				() => ({ error: undefined }),
+				error => ({ error }),
+			);
+		await bothAttempted.promise;
+		expect(outcome.error).toBe(attemptError);
 	});
 
 	it("keeps each file in its own provider session and releases both sessions when finished", async () => {
