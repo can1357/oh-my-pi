@@ -24,6 +24,26 @@ describe("planAdvisorUsageLimitWait", () => {
 	it.each<[string, Input, number | undefined]>([
 		["waits out a transient block within maxDelayMs", { blockedUntilMs: NOW + 50_000, retryAfterMs: 50_000 }, 50_000],
 		[
+			"does not inherit an unrelated longer credential block over an explicit retry hint",
+			{
+				blockedUntilMs: NOW + 16 * 60_000,
+				retryAfterMs: 20_000,
+				requestedBlockedUntilMs: NOW + 20_000,
+				retry: { maxDelayMs: 300_000 },
+			},
+			20_000,
+		],
+		[
+			"keeps the response's usage-report reset authoritative over a shorter hint",
+			{
+				retryAfterMs: 60_000,
+				reportResetAtMs: NOW + 2 * 60 * 60_000,
+				blockedUntilMs: NOW + 2 * 60 * 60_000,
+				retry: { maxDelayMs: 300_000 },
+			},
+			undefined,
+		],
+		[
 			"uses a complete usage-report reset over a longer hintless heuristic block",
 			{
 				blockedUntilMs: NOW + 60_000,

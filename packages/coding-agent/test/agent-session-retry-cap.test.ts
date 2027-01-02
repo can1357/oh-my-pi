@@ -593,6 +593,16 @@ describe("AgentSession retry delay cap", () => {
 			delay: [7_100_000, 7_200_000],
 		},
 		{
+			// A 20s hint with a provider-timed sibling block stored earlier: the wait must come from THIS
+			// response's report reset, not the 20s hint nor the inherited block (#24144).
+			name: "the report-derived reset over a short hint and an inherited sibling block",
+			usage: { weekly: { limited: true, resetInMs: 7_200_000 } },
+			prior: { retryAfterMs: 960_000, providerTimed: true },
+			error: () => `${RATE_LIMIT_ERROR} retry-after-ms=20000`,
+			settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000 },
+			delay: [7_100_000, 7_200_000],
+		},
+		{
 			name: "on a report-derived reset with no error-text hint",
 			usage: { weekly: { limited: true, resetInMs: 7_200_000 } },
 			error: () => QUOTA_ERROR,
