@@ -7,10 +7,13 @@
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
+import * as fs from "node:fs";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import type { IrcDeliveryReceipt } from "./irc-types";
-import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import { type FileLockHandle, isRecord, logger, toError, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
+import { daemonDir, daemonLockPath, daemonMeshWaiterPath } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
@@ -74,6 +77,45 @@ export class WakeBudget {
 
 const RECEIPT_TIMEOUT_MS = 40_000;
 const REJOIN_DELAY_MS = 1_000;
+
+/**
+ * Only the first host waits. The next host starts the daemon as usual, and
+ * the daemon writes its store under the singleton lock, waking the waiter.
+ * Watch before the second lock check so a concurrent start cannot slip by.
+ */
+async function waitForMeshPeer(signal: AbortSignal): Promise<void> {
+	const serverLock = daemonLockPath();
+	let waiting: FileLockHandle | null = null;
+	let watcher: fs.FSWatcher | undefined;
+	try {
+		if (FileLock.isHeld(serverLock)) return;
+		const dir = daemonDir();
+		await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+		if (signal.aborted) return;
+		waiting = tryAcquireFileLock(daemonMeshWaiterPath());
+		if (!waiting) return;
+
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const check = () => {
+			try {
+				if (FileLock.isHeld(serverLock)) resolve();
+			} catch (error) {
+				reject(error);
+			}
+		};
+		watcher = fs.watch(dir, { persistent: false, signal }, check);
+		watcher.on("error", reject);
+		watcher.once("close", resolve);
+		check();
+		await promise;
+	} catch (error) {
+		// Without a reliable wakeup, join eagerly rather than miss incoming messages.
+		if (!signal.aborted) logger.debug("Cannot wait for an agent mesh peer", { error: toError(error).message });
+	} finally {
+		watcher?.close();
+		waiting?.release();
+	}
+}
 
 /** The mesh link of this process. */
 export class AgentMesh {
@@ -213,6 +255,7 @@ export class AgentMesh {
 	async #connect(): Promise<void> {
 		const signal = this.#lifetime.signal;
 		this.#project ??= await canonicalProjectDir(this.#projectDir);
+		if (!this.#client && !signal.aborted) await waitForMeshPeer(signal);
 		if (signal.aborted) return;
 		const client = await daemonClient();
 		if (signal.aborted || client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) return;

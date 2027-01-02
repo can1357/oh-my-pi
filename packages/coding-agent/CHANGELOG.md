@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Cross-instance messaging no longer starts a background daemon when only one omp instance is open ([#24822](https://github.com/can1357/oh-my-pi/pull/24822) by [@wraithen0](https://github.com/wraithen0)).
+
 ### Fixed
 
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
