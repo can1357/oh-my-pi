@@ -175,7 +175,7 @@ describe("smolscan compaction", () => {
 		expect(details.smolscan.artifactId).toBe("42");
 	});
 
-	it("summarizes a parent agent's message as a turn and keeps its newest one live", async () => {
+	it("summarizes a parent agent's message as a turn and keeps its newest ones live together", async () => {
 		const incoming = (text: string, details: Record<string, unknown>): SessionEntry => ({
 			type: "custom_message",
 			id: `smol-e-${++seq}`,
@@ -192,6 +192,7 @@ describe("smolscan compaction", () => {
 			incoming("Check the pump driver, never touch valve 7", { from: "Main", fromParent: true }),
 			assistantText("Checked."),
 			incoming("Now write the report", { from: "Main", fromParent: true }),
+			incoming("List the open valves in it", { from: "Main", fromParent: true }),
 			assistantText("Writing."),
 			incoming("The peer is done", { from: "Peer" }),
 			assistantText("Noted."),

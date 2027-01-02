@@ -27,7 +27,7 @@ import {
 	shakeRegionKey,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
 import { SpotlightError, type SpotlightReply, type SpotlightRequest } from "../../spotlight/client";
@@ -117,6 +117,8 @@ function extractEntryPlainText(entry: SessionEntry): string {
 		return parts.join("\n");
 	}
 	if (entry.type === "custom_message") {
+		// A parent agent's message: `content` adds the sender and reply directions around it.
+		if (isRecord(entry.details) && typeof entry.details.message === "string") return entry.details.message;
 		if (typeof entry.content === "string") return entry.content;
 		return entry.content
 			.filter(

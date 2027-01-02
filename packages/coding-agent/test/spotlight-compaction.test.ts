@@ -307,9 +307,9 @@ describe("planSpotlightCompaction", () => {
 					parentId: `e-${seq - 1}`,
 					timestamp: new Date().toISOString(),
 					customType: "irc:incoming",
-					content: message,
+					content: `<irc>\nIncoming IRC message from agent \`Main\`:\n\n${message}\n\nReply if expected.\n</irc>`,
 					display: true,
-					details: { from: "Main", fromParent: true },
+					details: { from: "Main", message, fromParent: true },
 				});
 			}
 			for (let i = 0; i < 14; i++) {

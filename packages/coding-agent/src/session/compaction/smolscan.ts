@@ -264,7 +264,8 @@ function groupSmolscanTurns(
 		const entry = entries[i];
 		const tokens = estimateShakeEntryTokens(entry, tokenizer);
 		tokensBefore += tokens;
-		const opensTurn = isInstructionEntry(entry);
+		// Requests that arrive together stay in one turn: the newest turn is kept live, and none of them is answered yet.
+		const opensTurn = isInstructionEntry(entry) && current?.records.at(-1)?.kind !== "user";
 		if (opensTurn || !current) {
 			current = {
 				turn: opensTurn ? (turns.at(-1)?.turn ?? 0) + 1 : 0,
