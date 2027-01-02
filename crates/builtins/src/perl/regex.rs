@@ -867,18 +867,16 @@ impl Code {
 					data, context, workspace.as_mut_ptr(), workspace.len())
 			};
 			// 0: more alternative matches than the vector holds; the longest is first.
-			count = if rc >= 0 { 1 } else { rc };
+			// DFA errors (-43..=-38) mean the pattern needs backtracking features (a
+			// back-reference, say): the search stays undecided, and the limit stands.
+			if !(ffi::PCRE2_ERROR_DFA_WSSIZE..=ffi::PCRE2_ERROR_DFA_BADRESTART).contains(&rc) {
+				count = if rc >= 0 { 1 } else { rc };
+			}
 			if callout.cancelled { return Err(CANCELLED.into()); }
 		}
-		// Perl has no backtracking limits; a search that still exhausts a
-		// budget simply fails to match, as perl's eventually would.
-		// DFA errors (-43..=-38) mean the pattern needs backtracking features.
-		if matches!(count, ffi::PCRE2_ERROR_NOMATCH | ffi::PCRE2_ERROR_MATCHLIMIT | ffi::PCRE2_ERROR_DEPTHLIMIT
-			| ffi::PCRE2_ERROR_HEAPLIMIT | ffi::PCRE2_ERROR_NOMEMORY | ffi::PCRE2_ERROR_JIT_STACKLIMIT)
-			|| (ffi::PCRE2_ERROR_DFA_WSSIZE..=ffi::PCRE2_ERROR_DFA_BADRESTART).contains(&count)
-		{
-			return Ok(None);
-		}
+		if count == ffi::PCRE2_ERROR_NOMATCH { return Ok(None); }
+		// Perl has no backtracking limits, so a search that exhausts a budget
+		// may still match in perl: report the limit, not a wrong "no match".
 		if count < 0 { return Err(format!("{} in regex match", error_message(count))); }
 		let pairs = count as usize;
 		// SAFETY: a successful match populated `count` pairs in `data`.

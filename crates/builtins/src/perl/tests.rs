@@ -159,6 +159,58 @@ async fn run_case(case: &Case) -> Result<String, Box<dyn std::error::Error>> {
 	Ok(differences)
 }
 
+/// A search that reaches a PCRE2 limit, and that the DFA fallback cannot
+/// decide because of the back-reference, dies. It used to report "no match",
+/// though the subject ends in a match, and a script took the wrong branch.
+#[tokio::test]
+async fn undecided_regex_search_dies() {
+	const SUBJECT: &str = "my $s = ('foo baz ' x 2000) . 'q1';";
+	let cwd = tempfile::tempdir().unwrap();
+	let run = async |script: &str| {
+		let (status, stdout, stderr) =
+			run_extra_bytes(&["perl", "-e", script], b"", cwd.path(), &[("OMP_PERL_FALLBACK", "0")]).await;
+		(status, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
+	};
+	for search in [
+		"$s =~ PATTERN",
+		"$s !~ PATTERN",
+		"my @all = $s =~ PATTERNg",
+		"$s =~ sPATTERNX/",
+		"my $new = $s =~ sPATTERNX/gr",
+		"my @parts = split PATTERN, $s",
+	] {
+		let search = search.replace("PATTERN", r"/(.)oo.*baz.*\1x|q\d/");
+		let died = "match limit exceeded in regex match at -e line 1.\n";
+		assert_eq!(
+			run(&format!("{SUBJECT} {search}; print 'went on';")).await,
+			(255, String::new(), died.into()),
+			"{search}"
+		);
+		assert_eq!(
+			run(&format!("{SUBJECT} eval {{ {search}; 1 }} or print $@;")).await,
+			(0, died.into(), String::new()),
+			"{search}"
+		);
+	}
+	// An error of the fallback's own is not hidden behind the limit.
+	assert_eq!(
+		run("(('a' x 28) . 'b') =~ /^(?:a+)+$|(?<r>(?&r))/;").await,
+		(255, String::new(), "nested recursion at the same subject position in regex match at -e line 1.\n".into())
+	);
+	// The fallback still decides what it can, and an ordinary miss is a miss.
+	for (search, found) in [
+		("(('a' x 40) . 'b') =~ /^(?:a+)+$|b/", "yes"),
+		("(('a' x 40) . 'b') =~ /^(?:a+)+$/", "no"),
+		("'abc' =~ /(.)\\1/", "no"),
+	] {
+		assert_eq!(
+			run(&format!("print +({search}) ? 'yes' : 'no';")).await,
+			(0, found.into(), String::new()),
+			"{search}"
+		);
+	}
+}
+
 /// A signal's default action ends the program where it stands, as the
 /// kernel kills perl: status 128 + the signal, and no END block, destructor
 /// or buffered output. SIGPIPE stops a print loop into a pipe nobody reads
