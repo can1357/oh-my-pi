@@ -181,10 +181,7 @@ export function isPuppeteerHandle(value: unknown): value is JSHandle {
 	return jsHandleConstructor !== undefined && value instanceof jsHandleConstructor;
 }
 
-/**
- * Recognize Puppeteer's `TimeoutError` by class identity: release builds minify class names,
- * so its `name` reads like `Og` there and never equals "TimeoutError".
- */
+/** Recognize Puppeteer's `TimeoutError` by class identity rather than by its `name`. */
 export function isPuppeteerTimeout(error: unknown): boolean {
 	return timeoutErrorConstructor !== undefined && error instanceof timeoutErrorConstructor;
 }

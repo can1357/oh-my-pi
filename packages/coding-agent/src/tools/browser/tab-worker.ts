@@ -1616,7 +1616,20 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 	};
 }
 
+/** `name`/`stack` of `error` as they should cross the worker boundary: a Puppeteer timeout is
+ * always `TimeoutError`, even if a script rewrote its `name` before rethrowing it. */
+function timeoutNormalized(error: Error): { name: string; stack: string | undefined } {
+	if (!isPuppeteerTimeout(error)) return { name: error.name, stack: error.stack };
+	let stack = error.stack;
+	if (stack !== undefined && error.name !== "") {
+		const prefix = `${error.name}:`;
+		if (stack.startsWith(prefix)) stack = `TimeoutError:${stack.slice(prefix.length)}`;
+	}
+	return { name: "TimeoutError", stack };
+}
+
 function errorPayload(error: unknown): RunErrorPayload {
+	const { name, stack } = error instanceof Error ? timeoutNormalized(error) : { name: "", stack: undefined };
 	const navigationTimeout = error instanceof NavigationTimeoutError || undefined;
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
 	const debuggerDetached =
@@ -1626,13 +1639,13 @@ function errorPayload(error: unknown): RunErrorPayload {
 	const withheld = error instanceof TabWithheldError ? error.page : undefined;
 	const pageLost = error instanceof PageSessionLostError ? { when: error.when, closed: error.closed } : undefined;
 	if (error instanceof ToolAbortError) {
-		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: true };
+		return { name, message: error.message, stack, isToolError: false, isAbort: true };
 	}
 	if (error instanceof ToolError) {
 		return {
-			name: error.name,
+			name,
 			message: error.message,
-			stack: error.stack,
+			stack,
 			isToolError: true,
 			isAbort: false,
 			navigationTimeout,
@@ -1644,9 +1657,9 @@ function errorPayload(error: unknown): RunErrorPayload {
 	}
 	if (error instanceof Error) {
 		return {
-			name: error.name,
+			name,
 			message: error.message,
-			stack: error.stack,
+			stack,
 			isToolError: false,
 			isAbort: false,
 			missingPageGlobal: isMissingPageGlobal(error) || undefined,
@@ -2301,7 +2314,7 @@ export class WorkerCore {
 
 	#floatingRejectionError(reason: unknown): Error {
 		const error = new Error(`Unhandled rejection (missing await?): ${describeThrown(reason)}`, { cause: reason });
-		if (reason instanceof Error) error.name = reason.name;
+		if (reason instanceof Error) error.name = timeoutNormalized(reason).name;
 		return error;
 	}
 
