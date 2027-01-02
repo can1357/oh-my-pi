@@ -34,6 +34,7 @@ import { getActiveRules, onActiveRulesChange, type Rule, setActiveRules } from "
 import { type AnySetting, bindEffects, effectsSettings, lookup as lookupSetting } from "../../config/registry";
 import {
 	isSettingsInitialized,
+	type OverlayLayers,
 	Settings,
 	type SettingsMirrorRefresh,
 	type SettingsMirrorState,
@@ -42,8 +43,36 @@ import {
 import type { AgentStorageApi } from "../../session/agent-storage";
 import type { ThreadId } from "../identity";
 import type { WorkerThreadLink } from "../protocol";
-import { RpcClosedError, type RpcMethod, type RpcServe } from "../rpc";
+import { isRpcProxy, RpcClosedError, type RpcMethod, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
+import type { SessionSettingsSource } from "../session-mirror";
+
+/** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
+export function settingsSource(settings: Settings): SessionSettingsSource {
+	const layers: OverlayLayers[] = [];
+	let current = settings;
+	while (!isRpcProxy(current)) {
+		const parent = current.overlayParent();
+		if (!parent) {
+			layers.reverse();
+			return { base: null, root: current.mirrorState(), layers };
+		}
+		layers.push(current.overlayLayers());
+		current = parent;
+	}
+	layers.reverse();
+	return { base: current, root: null, layers };
+}
+
+/**
+ * Rebuild a `Settings` chain on main from a worker-sent {@link SessionSettingsSource}.
+ * `listen: false` builds a request-local chain that subscribes nothing on the main base.
+ */
+export function restoreSettings(source: SessionSettingsSource, options: { listen?: boolean } = {}): Settings {
+	let settings = source.base ?? (source.root ? Settings.detached(source.root) : Settings.isolated());
+	for (const layers of source.layers) settings = settings.restoreOverlay(layers, options);
+	return settings;
+}
 
 /** Worker-side receiver of main-instance states; returns `false` once its mirror was collected. */
 export type SettingsMirrorListener = (state: SettingsMirrorState) => boolean | Promise<boolean>;

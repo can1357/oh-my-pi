@@ -1,7 +1,6 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { asRecord } from "@oh-my-pi/pi-utils";
-import { isSettingsInitialized, settings } from "../../../config/settings";
 import { cfgProvidersOpenaiExternalWebAccess } from "../../../session/settings";
 import {
 	type SearchCitation,
@@ -11,7 +10,7 @@ import {
 	type SearchUsage,
 } from "../types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
-import { clampNumResults } from "../utils";
+import { clampNumResults, resolveSearchSettings } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { searchReasoningEffort, withHardTimeout } from "./utils";
@@ -35,9 +34,8 @@ function acceptsNamedToolChoice(model: Model<Api>): boolean {
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const { query, sites } = getSearchQuery(params);
 	const tool: Record<string, unknown> = { type: "web_search" };
-	// Sent only when off, since live access is OpenAI's default. One-shot
-	// callers that run before settings load keep that default.
-	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
+	// Sent only when off, since live access is OpenAI's default.
+	if (!cfgProvidersOpenaiExternalWebAccess.get(resolveSearchSettings(params.settings))) {
 		tool.external_web_access = false;
 	}
 	if (sites.length > 0) {
