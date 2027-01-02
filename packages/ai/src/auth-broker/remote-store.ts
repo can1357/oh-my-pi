@@ -9,6 +9,7 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { accessTokenDigest } from "../auth/refresh";
 import { credentialDataMatches } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
@@ -988,6 +989,29 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return true;
 	}
 
+	async tryDisableAuthCredentialIfMatchesAwaited(
+		id: number,
+		expectedData: string,
+		disabledCause: string,
+	): Promise<boolean> {
+		this.#noteActivity();
+		const found = this.#snapshot.credentials.find(entry => entry.id === id);
+		if (!found || !credentialDataMatches(found.provider, found.credential, expectedData)) return false;
+		const outcome = await this.#client.disableCredentialIfMatchesStrict(id, expectedData, disabledCause);
+		if (outcome === "disabled") {
+			this.#removeCredentialById(id);
+			this.#maybeRefreshSnapshot("disable credential");
+			return true;
+		}
+		if (outcome === "unsupported") {
+			logger.warn("auth-broker lacks disable-if-matches; keeping the invalidated credential", { id });
+			await this.refreshSnapshot();
+			return false;
+		}
+		await this.refreshSnapshot();
+		return false;
+	}
+
 	async waitForFreshSnapshot(maxWaitMs: number, opts: { signal?: AbortSignal } = {}): Promise<boolean> {
 		this.#noteActivity();
 		const previousGeneration = this.#generation;
@@ -1009,7 +1033,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return this.waitForFreshSnapshot(MAX_WAIT_MS, opts);
 	}
 
-	async markCredentialSuspect(credentialId: number, opts: { signal?: AbortSignal } = {}): Promise<void> {
+	async markCredentialSuspect(
+		credentialId: number,
+		opts: { signal?: AbortSignal; rejectedAccess?: string } = {},
+	): Promise<void> {
 		this.#noteActivity();
 		// The broker can only refresh OAuth. Asking it to refresh a static key
 		// throws before rotation can try a sibling. Leave unknown ids to the broker.
@@ -1020,7 +1047,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 			return;
 		}
-		await this.#refreshThroughBroker(credentialId, opts.signal, "auth-recovery");
+		await this.#refreshThroughBroker(credentialId, opts.rejectedAccess, opts.signal, "auth-recovery");
 		this.#maybeRefreshSnapshot("suspect credential refresh");
 	}
 
@@ -1417,12 +1444,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async refreshOAuthCredential(
 		_provider: Provider,
 		credentialId: number,
-		_credential: OAuthCredential,
+		credential: OAuthCredential,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials> {
 		this.#noteActivity();
-		const refreshed = await this.#refreshThroughBroker(credentialId, signal, reason);
+		const refreshed = await this.#refreshThroughBroker(credentialId, credential.access, signal, reason);
 		if (!this.#streamingActive) {
 			await this.refreshSnapshot().catch(error => {
 				logger.debug("auth-broker snapshot refresh after credential refresh failed", { error: String(error) });
@@ -1447,12 +1474,18 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	async #refreshThroughBroker(
 		credentialId: number,
+		heldAccess: string | undefined,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<RemoteOAuthCredential> {
 		const local = () => this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
 		const before = JSON.stringify(local()?.credential);
-		let { entry } = await this.#client.refreshCredential(credentialId, signal, reason);
+		let { entry } = await this.#client.refreshCredential(
+			credentialId,
+			signal,
+			reason,
+			heldAccess === undefined ? undefined : accessTokenDigest(heldAccess),
+		);
 		const current = JSON.stringify(local()?.credential);
 		if (current !== before && current !== JSON.stringify(entry.credential)) {
 			await this.refreshSnapshot();

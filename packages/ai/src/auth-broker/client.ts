@@ -23,6 +23,7 @@ import type {
 	CredentialDisableIfMatchesRequest,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
+	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
@@ -377,9 +378,13 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
+		heldAccessDigest?: string,
 	): Promise<CredentialRefreshResponse> {
 		const suffix = reason ? `?reason=${reason}` : "";
+		const body: CredentialRefreshRequest | undefined =
+			heldAccessDigest === undefined ? undefined : { heldAccessDigest };
 		return this.#request<CredentialRefreshResponse>("POST", `/v1/credential/${id}/refresh${suffix}`, {
+			body,
 			schema: "credentialRefreshResponseSchema",
 			signal,
 		});
@@ -407,6 +412,23 @@ export class AuthBrokerClient {
 		cause: string,
 		signal?: AbortSignal,
 	): Promise<"disabled" | "mismatch"> {
+		const outcome = await this.disableCredentialIfMatchesStrict(id, expectedData, cause, signal);
+		if (outcome !== "unsupported") return outcome;
+		await this.disableCredential(id, cause, signal);
+		return "disabled";
+	}
+
+	/**
+	 * Compare-and-set disable without the pre-`disable-if-matches` fallback.
+	 * Returns `"unsupported"` when the broker predates the route, so callers that
+	 * must not disable a row unconditionally can leave it in place.
+	 */
+	async disableCredentialIfMatchesStrict(
+		id: number,
+		expectedData: string,
+		cause: string,
+		signal?: AbortSignal,
+	): Promise<"disabled" | "mismatch" | "unsupported"> {
 		const body: CredentialDisableIfMatchesRequest = { cause, expectedData };
 		try {
 			await this.#request<CredentialDisableResponse>("POST", `/v1/credential/${id}/disable-if-matches`, {
@@ -418,10 +440,9 @@ export class AuthBrokerClient {
 		} catch (error) {
 			if (!(error instanceof AuthBrokerError)) throw error;
 			if (error.status === 409) return "mismatch";
-			if (error.status !== 404 || !isBrokerNoRouteBody(error.body)) throw error;
+			if (error.status === 404 && isBrokerNoRouteBody(error.body)) return "unsupported";
+			throw error;
 		}
-		await this.disableCredential(id, cause, signal);
-		return "disabled";
 	}
 
 	/**

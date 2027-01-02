@@ -898,6 +898,8 @@ export type RotateCredentialOptions = {
 export interface CredentialRotation {
 	switched: boolean;
 	afterSiblingWait?: boolean;
+	/** The target row held a newer bearer than the rejected one, so the retry may use its new bearer once. */
+	adoptedSuccessor?: boolean;
 	retryAtMs?: number;
 	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
 	poolUnavailableReason?: string;
@@ -1239,6 +1241,12 @@ export interface OAuthRefreshByIdOptions {
 	reason?: OAuthRefreshReason;
 	/** The access token a provider 401 rejected; see {@link AuthApiKeyOptions.rejectedAccessToken}. */
 	rejectedAccess?: string;
+	/**
+	 * Digest of the access token the requesting process holds. When the stored
+	 * row already has a fresh successor, that is returned instead of minting
+	 * another, which would revoke the token every other client uses.
+	 */
+	heldAccessDigest?: string;
 }
 
 /** How {@link OAuthApi.signOut} removes a login. */

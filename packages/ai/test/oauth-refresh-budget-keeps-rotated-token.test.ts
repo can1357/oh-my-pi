@@ -205,6 +205,105 @@ describe("OAuth refresh budget", () => {
 		expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
 	});
 
+	test("a late rejection on a non-leased locally minting override adopts the stored successor", async () => {
+		const leaseless = new Proxy(store, {
+			get(target, key) {
+				if (typeof key === "string" && key.endsWith("RefreshLease")) return undefined;
+				if (key === "getCredentialRefreshLeaseExpiresAt") return undefined;
+				const value: unknown = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		let exchanges = 0;
+		const local = new AuthStorage(leaseless, {
+			refreshOAuthCredential: async () => {
+				exchanges += 1;
+				return rotated(`r${exchanges + 1}`);
+			},
+			refreshOAuthCredentialMints: true,
+		});
+		try {
+			await local.credentials.set(PROVIDER, [oauth("r0")]);
+			const [credentialId] = store.listAuthCredentials(PROVIDER);
+			const refreshExpires = Date.now() + HOUR_MS + 60_000;
+			const successor: Extract<AuthCredential, { type: "oauth" }> = {
+				type: "oauth",
+				access: "access-r1",
+				refresh: "r1",
+				expires: Date.now() + HOUR_MS,
+				refreshExpires,
+				apiEndpoint: "https://successor.example.test",
+			};
+			store.updateAuthCredential(credentialId!.id, successor);
+			const recovered = await local.oauth.refresh(credentialId!.id, undefined, {
+				reason: "auth-recovery",
+				rejectedAccess: "access-r0",
+			});
+			expect(recovered.credential).toMatchObject({
+				type: "oauth",
+				access: "access-r1",
+				refreshExpires,
+				apiEndpoint: "https://successor.example.test",
+			});
+			expect(store.listAuthCredentials(PROVIDER)[0]?.credential).toMatchObject({
+				refreshExpires,
+				apiEndpoint: "https://successor.example.test",
+			});
+			expect(exchanges).toBe(0);
+
+			const next = await local.oauth.refresh(credentialId!.id, undefined, {
+				reason: "auth-recovery",
+				reuseRecentMint: true,
+			});
+			expect(next.credential).toMatchObject({ type: "oauth", access: "access-r2" });
+			expect(exchanges).toBe(1);
+
+			store.updateAuthCredential(credentialId!.id, oauth("r3", Date.now() + HOUR_MS));
+			const stored = await local.oauth.refresh(credentialId!.id, undefined, {
+				reason: "auth-recovery",
+				reuseRecentMint: true,
+				rejectedAccess: "access-r0",
+			});
+			expect(stored.credential).toMatchObject({ type: "oauth", access: "access-r3" });
+			expect(exchanges).toBe(1);
+		} finally {
+			local.close();
+		}
+	});
+
+	test("a late rejection exchanges the reloaded expiring successor's refresh token", async () => {
+		const leaseless = new Proxy(store, {
+			get(target, key) {
+				if (typeof key === "string" && key.endsWith("RefreshLease")) return undefined;
+				if (key === "getCredentialRefreshLeaseExpiresAt") return undefined;
+				const value: unknown = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const seenRefreshTokens: string[] = [];
+		const local = new AuthStorage(leaseless, {
+			refreshOAuthCredential: async (_provider, _id, credential) => {
+				seenRefreshTokens.push(credential.refresh);
+				if (credential.refresh !== "r1") throw new Error("invalid_grant");
+				return rotated("r2");
+			},
+			refreshOAuthCredentialMints: true,
+		});
+		try {
+			await local.credentials.set(PROVIDER, [oauth("r0")]);
+			const [credentialId] = store.listAuthCredentials(PROVIDER);
+			store.updateAuthCredential(credentialId!.id, oauth("r1", Date.now() + 30_000));
+			const refreshed = await local.oauth.refresh(credentialId!.id, undefined, {
+				reason: "auth-recovery",
+				rejectedAccess: "access-r0",
+			});
+			expect(refreshed.credential).toMatchObject({ type: "oauth", access: "access-r2" });
+			expect(seenRefreshTokens).toEqual(["r1"]);
+		} finally {
+			local.close();
+		}
+	});
+
 	test("closing auth storage mid-refresh on a store without leases still saves the rotated token", async () => {
 		// A store without the durable lease concern refreshes outside `refreshStored`.
 		const leaseless = new Proxy(store, {

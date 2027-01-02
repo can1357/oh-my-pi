@@ -607,6 +607,7 @@ export async function withOAuthAccess<T>(
 
 		if (signal?.aborted || attemptCount >= AUTH_RETRY_MAX_ATTEMPTS) break;
 		let afterSiblingWait = false;
+		let adoptedSuccessor = false;
 		try {
 			const rotation = await storage.limits.rotate(provider, sessionId, {
 				error: lastError,
@@ -616,15 +617,18 @@ export async function withOAuthAccess<T>(
 			});
 			if (!rotation.switched) break;
 			afterSiblingWait = rotation.afterSiblingWait === true;
+			adoptedSuccessor = rotation.adoptedSuccessor === true;
 			next = await storage.oauth.access(provider, sessionId, { signal });
 		} catch {
 			next = undefined;
 		}
 		if (signal?.aborted || !next) break;
 		const credentialIdentity = oauthCredentialIdentity(next);
+		const repeatedBearer = attemptedBearers.has(next.accessToken);
+		const repeatedIdentity = attemptedCredentialIdentities.has(credentialIdentity);
 		if (
-			(!afterSiblingWait &&
-				(attemptedCredentialIdentities.has(credentialIdentity) || attemptedBearers.has(next.accessToken))) ||
+			(!afterSiblingWait && repeatedBearer) ||
+			(!afterSiblingWait && repeatedIdentity && !adoptedSuccessor) ||
 			attemptCount >= AUTH_RETRY_MAX_ATTEMPTS
 		) {
 			break;
