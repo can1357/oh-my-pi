@@ -428,15 +428,68 @@ describe("isolated auto-learn capture", () => {
 		]);
 	});
 
-	const replayCases = [
-		{ api: "openai-responses", history: "native" },
-		{ api: "openrouter", history: "native" },
-		{ api: "openai-responses", history: "signature-only" },
-		{ api: "openai-responses", history: "cross-model" },
-	] as const;
-	for (const { api, history } of replayCases) {
-		it(`keeps inherited ${api} ${history} history stable after a capture tool round`, async () => {
-			const model = buildModel({
+	const replayCases: ReadonlyArray<{
+		label: string;
+		api: "openai-responses" | "openrouter";
+		history: "native" | "native-payload-only" | "signature-only" | "cross-model" | "encrypted-reasoning-floor";
+		connectionBound: boolean;
+		sourceCold?: boolean;
+		expectSourceReasoning: boolean;
+	}> = [
+		{
+			label: "openai-responses native history (payload-only, resumed session)",
+			api: "openai-responses",
+			history: "native-payload-only",
+			connectionBound: false,
+			expectSourceReasoning: true,
+		},
+		{
+			label: "openrouter responses native history",
+			api: "openrouter",
+			history: "native",
+			connectionBound: false,
+			expectSourceReasoning: true,
+		},
+		{
+			label: "openai-responses signature-only history",
+			api: "openai-responses",
+			history: "signature-only",
+			connectionBound: false,
+			expectSourceReasoning: true,
+		},
+		{
+			label: "openai-responses cross-model history",
+			api: "openai-responses",
+			history: "cross-model",
+			connectionBound: false,
+			expectSourceReasoning: false,
+		},
+		{
+			label: "openai-responses connection-bound native history",
+			api: "openai-responses",
+			history: "native",
+			connectionBound: true,
+			expectSourceReasoning: false,
+		},
+		{
+			label: "openai-responses closed cold primary state",
+			api: "openai-responses",
+			history: "native",
+			connectionBound: false,
+			sourceCold: true,
+			expectSourceReasoning: false,
+		},
+		{
+			label: "openai-responses encrypted-reasoning floor across models",
+			api: "openai-responses",
+			history: "encrypted-reasoning-floor",
+			connectionBound: false,
+			expectSourceReasoning: false,
+		},
+	];
+	for (const { label, api, history, connectionBound, sourceCold, expectSourceReasoning } of replayCases) {
+		it(`keeps inherited ${label} aligned with primary and stable after a capture tool round`, async () => {
+			const baseModel = buildModel({
 				id: "gpt-5-mini",
 				name: "Capture test",
 				api,
@@ -448,11 +501,32 @@ describe("isolated auto-learn capture", () => {
 				contextWindow: 128_000,
 				maxTokens: 8_192,
 			});
+			const model = connectionBound
+				? {
+						...baseModel,
+						compat: { ...baseModel.compat, connectionBoundNativeHistory: true },
+					}
+				: baseModel;
 			const sourceReasoning = {
 				type: "reasoning" as const,
 				id: "rs_source",
 				encrypted_content: "enc_source",
 				summary: [],
+			};
+			const sourceMessageItem = {
+				type: "message" as const,
+				id: "msg_source",
+				role: "assistant" as const,
+				status: "completed" as const,
+				phase: "commentary" as const,
+				content: [{ type: "output_text" as const, text: "Checking source", annotations: [] }],
+			};
+			const sourceToolCallItem = {
+				type: "function_call" as const,
+				id: "fc_source",
+				call_id: "call_read",
+				name: "read",
+				arguments: "{}",
 			};
 			const sourceAssistant: AssistantMessage = {
 				role: "assistant",
@@ -460,7 +534,11 @@ describe("isolated auto-learn capture", () => {
 				provider: model.provider,
 				model: history === "cross-model" ? "other-model" : model.id,
 				content: [
-					{ type: "thinking", thinking: "Source reasoning", thinkingSignature: JSON.stringify(sourceReasoning) },
+					{
+						type: "thinking",
+						thinking: "Source reasoning",
+						thinkingSignature: history === "native-payload-only" ? undefined : JSON.stringify(sourceReasoning),
+					},
 					{
 						type: "text",
 						text: "Checking source",
@@ -472,7 +550,11 @@ describe("isolated auto-learn capture", () => {
 				providerPayload:
 					history === "signature-only"
 						? undefined
-						: createOpenAIResponsesHistoryPayload(model.provider, [sourceReasoning]),
+						: createOpenAIResponsesHistoryPayload(model.provider, [
+								sourceReasoning,
+								sourceMessageItem,
+								sourceToolCallItem,
+							]),
 				usage: ZERO_USAGE,
 				stopReason: "toolUse",
 				timestamp: 2,
@@ -483,8 +565,85 @@ describe("isolated auto-learn capture", () => {
 				learned++;
 				return { content: [{ type: "text", text: "Lesson recorded" }] };
 			};
-			const sourceAgent = source(model, [readTool, learnTool], undefined, [
-				{ role: "user", content: "Inspect source", timestamp: 1 },
+			const sourceProviderState = new Map<string, ProviderSessionState>();
+			const sourceUserMessage: AgentMessage = {
+				role: "user",
+				content: "Inspect source",
+				providerPayload:
+					history === "signature-only"
+						? undefined
+						: createOpenAIResponsesHistoryPayload(model.provider, [
+								{
+									type: "message",
+									role: "user",
+									content: [{ type: "input_text", text: "Inspect source (native)" }],
+								},
+							]),
+				timestamp: 1,
+			};
+			const recoveryMessages: AgentMessage[] = [];
+			if (history === "encrypted-reasoning-floor") {
+				// The marker suppresses earlier blobs only; later same-model history must still replay.
+				const floorPayload = createOpenAIResponsesHistoryPayload(model.provider, [
+					{
+						type: "message",
+						id: "msg_floor",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Recovered without refused reasoning", annotations: [] }],
+					},
+				]);
+				floorPayload.encryptedReasoningFloor = true;
+				const freshReasoning = {
+					...sourceReasoning,
+					id: "rs_fresh",
+					encrypted_content: "enc_fresh",
+				};
+				recoveryMessages.push(
+					{ role: "user", content: "Try another model", timestamp: 4 },
+					{
+						role: "assistant",
+						api,
+						provider: model.provider,
+						model: "other-model",
+						content: [{ type: "text", text: "Recovered without refused reasoning" }],
+						providerPayload: floorPayload,
+						usage: ZERO_USAGE,
+						stopReason: "stop",
+						timestamp: 5,
+					},
+					{ role: "user", content: "Switch back", timestamp: 6 },
+					{
+						role: "assistant",
+						api,
+						provider: model.provider,
+						model: model.id,
+						content: [
+							{
+								type: "thinking",
+								thinking: "Fresh reasoning",
+								thinkingSignature: JSON.stringify(freshReasoning),
+							},
+							{ type: "text", text: "Fresh answer" },
+						],
+						providerPayload: createOpenAIResponsesHistoryPayload(model.provider, [
+							freshReasoning,
+							{
+								type: "message",
+								id: "msg_fresh",
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text: "Fresh answer", annotations: [] }],
+							},
+						]),
+						usage: ZERO_USAGE,
+						stopReason: "stop",
+						timestamp: 7,
+					},
+				);
+			}
+			const sourceAgent = source(model, [readTool, learnTool], { providerSessionState: sourceProviderState }, [
+				sourceUserMessage,
 				sourceAssistant,
 				{
 					role: "toolResult",
@@ -494,56 +653,91 @@ describe("isolated auto-learn capture", () => {
 					isError: false,
 					timestamp: 3,
 				},
+				...recoveryMessages,
 			]);
 			const original = structuredClone(sourceAgent.state.messages);
-			const requests: Array<{
+			type RecordedRequest = {
 				input: ResponseInput;
 				tools: unknown;
 				instructions: unknown;
 				prompt_cache_key: string;
-			}> = [];
+			};
 			const captureReasoning: ResponseOutputItem = {
 				...sourceReasoning,
 				id: "rs_capture",
 				encrypted_content: "enc_capture",
 			};
-			const fetchMock: FetchImpl = async (_input, init) => {
-				requests.push(JSON.parse(String(init?.body)));
-				const items: ResponseOutputItem[] =
-					requests.length === 1
-						? [
-								captureReasoning,
-								{
-									type: "function_call",
-									id: "fc_learn",
-									call_id: "call_learn",
-									name: "learn",
-									arguments: "{}",
-								},
-							]
-						: [
-								{
-									type: "message",
-									id: "msg_capture",
-									role: "assistant",
-									status: "completed",
-									content: [{ type: "output_text", text: "Captured", annotations: [] }],
-								},
-							];
-				const events = [
-					{ type: "response.created", response: { id: `response_capture_${requests.length}` } },
-					...items.flatMap((item, output_index) => [
-						{ type: "response.output_item.added", output_index, item },
-						{ type: "response.output_item.done", output_index, item },
-					]),
-					{
-						type: "response.completed",
-						response: { id: `response_capture_${requests.length}`, status: "completed", output: items },
-					},
-				];
-				return sse(events);
+			const makeFetch = (target: RecordedRequest[]): FetchImpl => {
+				const fn: FetchImpl = async (_input, init) => {
+					target.push(JSON.parse(String(init?.body)));
+					const items: ResponseOutputItem[] =
+						target.length === 1
+							? [
+									captureReasoning,
+									{
+										type: "function_call",
+										id: "fc_learn",
+										call_id: "call_learn",
+										name: "learn",
+										arguments: "{}",
+									},
+								]
+							: [
+									{
+										type: "message",
+										id: "msg_capture",
+										role: "assistant",
+										status: "completed",
+										content: [{ type: "output_text", text: "Captured", annotations: [] }],
+									},
+								];
+					const events = [
+						{ type: "response.created", response: { id: `response_capture_${target.length}` } },
+						...items.flatMap((item, output_index) => [
+							{ type: "response.output_item.added", output_index, item },
+							{ type: "response.output_item.done", output_index, item },
+						]),
+						{
+							type: "response.completed",
+							response: { id: `response_capture_${target.length}`, status: "completed", output: items },
+						},
+					];
+					return sse(events);
+				};
+				return Object.assign(fn, { preconnect: fetch.preconnect });
 			};
-			Object.assign(fetchMock, { preconnect: fetch.preconnect });
+			const primaryRequests: RecordedRequest[] = [];
+			const primaryFetch = makeFetch(primaryRequests);
+			const runPrimary = () =>
+				streamOpenAIResponses(
+					model as Model<"openai-responses">,
+					{
+						systemPrompt: sourceAgent.state.systemPrompt,
+						messages: convertToLlm([
+							...sourceAgent.state.messages,
+							{
+								role: "user",
+								content: "Follow-up prompt",
+								timestamp: history === "encrypted-reasoning-floor" ? 8 : 4,
+							},
+						]),
+					},
+					{
+						apiKey: "test-key",
+						fetch: primaryFetch,
+						providerSessionState: sourceProviderState,
+						statefulResponses: false,
+					},
+				).result();
+			if (sourceCold) {
+				await runPrimary();
+				for (const state of sourceProviderState.values()) state.close();
+				primaryRequests.length = 0;
+			} else {
+				await runPrimary();
+			}
+			const requests: RecordedRequest[] = [];
+			const fetchMock = makeFetch(requests);
 			const runCapture = captureRunner(
 				(_model, context, options) =>
 					streamOpenAIResponses(model as Model<"openai-responses">, context, {
@@ -563,13 +757,49 @@ describe("isolated auto-learn capture", () => {
 			} finally {
 				if (api === "openrouter") restoreEnvValue(env, previous);
 			}
+			if (sourceCold) {
+				await runPrimary();
+			}
+			expect(primaryRequests).toHaveLength(1);
 			expect(requests).toHaveLength(2);
+			const [primary] = primaryRequests;
 			const [first, second] = requests;
 			expect(second.input.slice(0, first.input.length)).toEqual(first.input);
 			expect(second.tools).toEqual(first.tools);
 			expect(second.instructions).toEqual(first.instructions);
 			expect(second.prompt_cache_key).toBe(first.prompt_cache_key);
-			expect(JSON.stringify(second.input)).not.toContain("enc_source");
+			if (expectSourceReasoning) {
+				expect(first.input.slice(0, -1)).toEqual(primary.input.slice(0, -1));
+				expect(first.input).toContainEqual(
+					expect.objectContaining({
+						type: "reasoning",
+						encrypted_content: "enc_source",
+						summary: [],
+					}),
+				);
+				if (history !== "signature-only") {
+					expect(JSON.stringify(first.input)).toContain("Inspect source (native)");
+				}
+			} else {
+				expect(JSON.stringify(second.input)).not.toContain("enc_source");
+				if (sourceCold || history === "cross-model" || history === "encrypted-reasoning-floor") {
+					expect(first.input.slice(0, -1)).toEqual(primary.input.slice(0, -1));
+				}
+				if (connectionBound || sourceCold) {
+					expect(JSON.stringify(first.input)).not.toContain("Inspect source (native)");
+				}
+				if (history === "encrypted-reasoning-floor") {
+					expect(JSON.stringify(primary.input)).not.toContain("enc_source");
+					expect(JSON.stringify(first.input)).not.toContain("enc_source");
+					expect(first.input).toContainEqual(
+						expect.objectContaining({
+							type: "reasoning",
+							encrypted_content: "enc_fresh",
+							summary: [],
+						}),
+					);
+				}
+			}
 			expect(second.input.slice(first.input.length)).toContainEqual(
 				expect.objectContaining({
 					type: "reasoning",
