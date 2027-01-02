@@ -11,6 +11,17 @@ const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 const FILE_URI_REGEX = /^file:\/\//i;
 
 /**
+ * Drive-letter (`C:\`) and UNC (`\\server\`) paths. Their `\` are separators:
+ * cmd, PowerShell and Windows Terminal quote a path, they do not
+ * backslash-escape it. `C:/…` and relative paths (`.\shots\{x}.png`) are left
+ * out: without a drive or server prefix a `\` can still be an escape.
+ */
+const WINDOWS_BACKSLASH_PATH_REGEX = /^(?:[A-Za-z]:\\|\\\\)/;
+
+/** The one escape still undone in such a path: a file name rarely starts with whitespace. */
+const ESCAPED_WHITESPACE_REGEX = /\\(\s)/g;
+
+/**
  * Alternation of the filesystem prefixes that make a path unambiguously
  * absolute (POSIX root, home, `file://`, UNC, Windows drive). Shared by
  * {@link ABSOLUTE_PATH_PREFIX_REGEX} and {@link INTERIOR_PATH_ANCHOR_REGEX} so
@@ -72,6 +83,9 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
+	// Unescaping `…\ScreenClip\{GUID}.png` (a Win+Shift+S screenshot) would
+	// eat the separator before `{` and name a file that does not exist.
+	if (WINDOWS_BACKSLASH_PATH_REGEX.test(unquoted)) return unquoted.replace(ESCAPED_WHITESPACE_REGEX, "$1");
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 
