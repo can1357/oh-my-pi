@@ -73,7 +73,72 @@ describe("change journal", () => {
 		expect(await bytesUnder(dir)).toBeLessThan(versions[0].length);
 	});
 
-	it("continues a path after a restart and drops history written against content it cannot see", async () => {
+	it("keeps the chain coherent across journal instances", async () => {
+		const dir = await artifactsDir();
+		const main = new ChangeJournal(dir);
+		const worker = new ChangeJournal(dir);
+		record(main, null, "v1\n");
+		await main.flush();
+		record(worker, "v1\n", "v2\n");
+		await worker.flush();
+		record(main, "v2\n", "v3\n");
+		await main.flush();
+		expect(await replay(main)).toEqual([
+			[null, "v1\n"],
+			["v1\n", "v2\n"],
+			["v2\n", "v3\n"],
+		]);
+	});
+
+	it("does not turn repeated cross-instance writes into full snapshots", async () => {
+		const dir = await artifactsDir();
+		const main = new ChangeJournal(dir);
+		const worker = new ChangeJournal(dir);
+		const prefix = "x".repeat(1024 * 1024);
+		let before = `${prefix} 0\n`;
+		for (let edit = 0; edit < 40; edit++) {
+			const after = `${prefix} ${edit + 1}\n`;
+			record(edit % 2 === 0 ? main : worker, before, after);
+			before = after;
+		}
+		await main.flush();
+		await worker.flush();
+
+		const records = await main.read();
+		expect(records).toHaveLength(40);
+		expect(records.slice(1).every(record => record.base === undefined)).toBe(true);
+	});
+
+	it("does not lose a path's history when another path was written between its records", async () => {
+		const dir = await artifactsDir();
+		const write = (journal: ChangeJournal, file: string, before: string | null, after: string | null) =>
+			journal.recordChange({ agent: "Main", tool: "edit", path: file, before, after });
+		const main = new ChangeJournal(dir);
+		const worker = new ChangeJournal(dir);
+		const A = "/repo/src/a.ts";
+		const B = "/repo/src/b.ts";
+		write(main, A, null, "a1\n");
+		write(main, B, null, "b1\n");
+		await main.flush();
+		// Another context appends a record for B; the main instance's next write of A
+		// marks the whole journal as seen without touching B's cached tip.
+		write(worker, B, "b1\n", "b2\n");
+		await worker.flush();
+		write(main, A, "a1\n", "a2\n");
+		write(main, B, "b2\n", "b3\n");
+		await main.flush();
+
+		const bRecords = (await main.read()).filter(
+			(entry): entry is ChangeRecord => entry.type === "change" && entry.path === B,
+		);
+		expect((await main.snapshots(bRecords))?.map(w => [w.before, w.after])).toEqual([
+			[null, "b1\n"],
+			["b1\n", "b2\n"],
+			["b2\n", "b3\n"],
+		]);
+	});
+
+	it("continues a path after a restart and keeps history written by other contexts", async () => {
 		const dir = await artifactsDir();
 		const first = new ChangeJournal(dir);
 		record(first, null, "one\n");
@@ -86,15 +151,26 @@ describe("change journal", () => {
 			["one\nuser\n", "one\nuser\ntwo\n"],
 		]);
 
-		// The first process still diffs against "one\n", which is no longer what the journal ends with.
+		// The first process refreshes its tip before appending to the history written by the second.
 		record(first, "one\nuser\ntwo\n", "one\nuser\ntwo\nthree\n");
 		record(first, "one\nuser\ntwo\nthree\n", "one\nuser\ntwo\nthree\nfour\n");
 		await first.flush();
-		expect(await replay(second)).toBeUndefined();
+		expect(await replay(second)).toEqual([
+			[null, "one\n"],
+			["one\nuser\n", "one\nuser\ntwo\n"],
+			["one\nuser\ntwo\n", "one\nuser\ntwo\nthree\n"],
+			["one\nuser\ntwo\nthree\n", "one\nuser\ntwo\nthree\nfour\n"],
+		]);
 
 		const third = new ChangeJournal(dir);
 		record(third, "one\nuser\ntwo\nthree\nfour\n", "five\n");
-		expect(await replay(third)).toEqual([["one\nuser\ntwo\nthree\nfour\n", "five\n"]]);
+		expect(await replay(third)).toEqual([
+			[null, "one\n"],
+			["one\nuser\n", "one\nuser\ntwo\n"],
+			["one\nuser\ntwo\n", "one\nuser\ntwo\nthree\n"],
+			["one\nuser\ntwo\nthree\n", "one\nuser\ntwo\nthree\nfour\n"],
+			["one\nuser\ntwo\nthree\nfour\n", "five\n"],
+		]);
 	});
 
 	it("replays the writes HEAD lacks from HEAD's content, without the committed history before them", async () => {
