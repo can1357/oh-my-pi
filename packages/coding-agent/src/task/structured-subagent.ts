@@ -861,6 +861,12 @@ function buildExecutorOptions(
 		// The opt-in belongs to a restricted parent; plan mode restricting an
 		// unrestricted parent's child does not admit extension tools.
 		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
+		// Only a restricted parent has a ceiling. Plan mode restricts an unrestricted
+		// parent's child without capping it to the parent's active tools.
+		parentToolCeiling:
+			session.restrictToolNames === true
+				? [...(session.toolRegistry?.keys() ?? [])].filter(name => session.isToolActive?.(name) === true)
+				: undefined,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,

@@ -579,6 +579,24 @@ describe("structured subagent dispatch", () => {
 		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
 	});
 
+	it("caps a restricted parent's child at its active tools, not a plan-mode child of an unrestricted parent (#11032)", async () => {
+		mockDiscovery();
+		const toolRegistry = new Map([
+			["read", { name: "read" }],
+			["grep", { name: "grep" }],
+		]) as unknown as ToolSession["toolRegistry"];
+		const isToolActive = (name: string) => name !== "grep";
+		const options = captureDispatch();
+		// Failure mode: plan mode restricts an unrestricted parent's child, and a ceiling
+		// built from the parent's active tools would strip discoverable tools such as grep.
+		await settle({ session: Object.assign(session({ planMode: true }), { toolRegistry, isToolActive }) });
+		await settle({ session: Object.assign(session(), { restrictToolNames: true, toolRegistry, isToolActive }) });
+
+		expect(options[0]?.restrictToolNames).toBe(true);
+		expect(options[0]?.parentToolCeiling).toBeUndefined();
+		expect(options[1]?.parentToolCeiling).toEqual(["read"]);
+	});
+
 	it("forwards a restricted parent's extension-tool opt-in to its children (#20291)", async () => {
 		mockDiscovery();
 		const preparedExtensions = [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: () => {}, error: null }];

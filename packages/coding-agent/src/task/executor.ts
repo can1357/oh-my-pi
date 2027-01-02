@@ -635,6 +635,11 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
+	/**
+	 * Tools the parent session has enabled. With {@link restrictToolNames}, the child's
+	 * tool list is intersected with it, so no auto-added or expanded tool exceeds the parent.
+	 */
+	parentToolCeiling?: string[];
 	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
 	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
@@ -5703,6 +5708,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (backends.python || backends.js) expanded.push("eval");
 		expanded.push("bash");
 		toolNames = Array.from(new Set(expanded));
+	}
+	// A restricted child never exceeds the parent's ceiling, including the `task`
+	// and `exec` expansions above. `yield` is the child's own required tool.
+	if (restrictToolNames && options.parentToolCeiling) {
+		const ceiling = new Set(options.parentToolCeiling);
+		if (toolNames) {
+			toolNames = toolNames.filter(name => name === "yield" || ceiling.has(name));
+		} else if (options.allowRestrictedExtensionTools) {
+			// No list: the child would take every extension tool the host registered, which the
+			// parent may not have. Its active tools are the ceiling itself.
+			toolNames = [...ceiling];
+		}
 	}
 	// Agents that can start background work (`task`, `bash`) need `wait` to block on it;
 	// without it they `sleep`. Runs after `exec` expansion and the max-depth `task` strip.
