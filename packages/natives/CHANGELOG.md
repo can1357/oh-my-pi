@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
 - Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).
 - `perl -i` leaves the file and its backup alone when the script dies or exits with an error partway through ([#25157](https://github.com/can1357/oh-my-pi/issues/25157)).
 - `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` no longer load whole transcripts into memory, and stop promptly when cancelled ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
