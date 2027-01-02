@@ -81,6 +81,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- Unreadable session, memory, advisor and task directories no longer look empty, and one unreadable directory no longer hides the sessions that can still be read: session and memory scans report the read error, while advisor cost restore and task discovery log it ([#11476](https://github.com/can1357/oh-my-pi/issues/11476), [#21553](https://github.com/can1357/oh-my-pi/pull/21553) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

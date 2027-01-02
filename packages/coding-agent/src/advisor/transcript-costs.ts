@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	ADVISOR_TRANSCRIPT_FILENAME,
@@ -57,7 +57,10 @@ export async function loadAdvisorTranscriptCosts(
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		const dirents = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
+		const dirents = await fs.readdir(directory, { withFileTypes: true }).catch(err => {
+			if (!isEnoent(err)) logger.warn("Failed to read advisor transcript directory", { directory, error: err });
+			return [];
+		});
 		for (const dirent of dirents) {
 			if (options.shouldContinue?.() === false) break;
 			if (!dirent.isFile() || !isAdvisorTranscriptName(dirent.name)) continue;

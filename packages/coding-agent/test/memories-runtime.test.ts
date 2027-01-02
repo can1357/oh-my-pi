@@ -165,6 +165,44 @@ describe("memories runtime", () => {
 		expect(open).not.toHaveBeenCalled();
 	});
 
+	// The rollout summary sweep runs before phase 2's failure handler. A listing error there must still be
+	// recorded as a phase-2 failure with retry accounting; otherwise the claimed job stays running until its lease ends.
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"records a phase2 failure when rollout summaries cannot be listed",
+		async () => {
+			const fx = await createFixture();
+			const summaries = path.join(fx.root, "rollout_summaries");
+			await fs.mkdir(summaries, { recursive: true });
+			const db = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
+			memoryStorage.enqueueGlobalWatermark(db, 100, fx.agentDir, { forceDirtyWhenNotAdvanced: true });
+			memoryStorage.closeMemoryDb(db);
+
+			const recorded = Promise.withResolvers<void>();
+			const markFailed = memoryStorage.markGlobalPhase2Failed;
+			vi.spyOn(memoryStorage, "markGlobalPhase2Failed").mockImplementation((database, params) => {
+				const marked = markFailed(database, params);
+				recorded.resolve();
+				return marked;
+			});
+
+			await fs.chmod(summaries, 0o000);
+			try {
+				fx.start();
+				await settle(recorded.promise, "phase2 failure record");
+				const probe = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
+				const job = probe
+					.prepare("SELECT status, last_error, retry_remaining FROM jobs WHERE kind = 'memory_consolidate_global'")
+					.get() as { status: string; last_error: string; retry_remaining: number };
+				memoryStorage.closeMemoryDb(probe);
+				expect(job.status).toBe("error");
+				expect(job.last_error).toContain("EACCES");
+				expect(job.retry_remaining).toBe(2);
+			} finally {
+				await fs.chmod(summaries, 0o755);
+			}
+		},
+	);
+
 	test("startup gating skips when DB is unavailable", async () => {
 		const fx = await createFixture();
 		vi.spyOn(memoryStorage, "openMemoryDb").mockImplementation(() => {
