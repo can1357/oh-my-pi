@@ -31,6 +31,7 @@
 - Plain-text eval `completion()` requests now honor tiny models configured for `@tiny`, `@memory`, and `@judge` instead of skipping them or reporting that the role is unavailable ([#25327](https://github.com/can1357/oh-my-pi/pull/25327) by [@Brown-Sage](https://github.com/Brown-Sage)).
 - `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact ([#24317](https://github.com/can1357/oh-my-pi/pull/24317) by [@jorgoose](https://github.com/jorgoose)).
 - URL previews and their line and character counts no longer drop the text before a `---` separator ([#24316](https://github.com/can1357/oh-my-pi/pull/24316) by [@jorgoose](https://github.com/jorgoose)).
+- `code_actions` now waits for fresh diagnostics after edits on servers that publish unversioned, partial, or fast diagnostics, instead of returning stale or missing quick fixes ([#24526](https://github.com/can1357/oh-my-pi/pull/24526) by [@eggpeat](https://github.com/eggpeat))
 - A script run with `bash x.sh` or `sh x.sh` keeps its own functions, such as `debug()`, when one has the name of a tool command, instead of running the tool ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
 
 ## [19.9.2] - 2027-01-01

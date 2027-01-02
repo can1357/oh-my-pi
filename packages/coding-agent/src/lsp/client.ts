@@ -737,6 +737,10 @@ async function startMessageReader(client: LspClient): Promise<void> {
 								});
 							} else {
 								client.diagnostics.set(params.uri, record);
+								const openFile = client.openFiles.get(params.uri);
+								if (openFile && typeof params.version === "number" && params.version >= openFile.version) {
+									openFile.diagnosticsPending = false;
+								}
 							}
 							client.diagnosticsVersion += 1;
 							if (typeof params.version === "number") client.publishesDocumentVersions = true;
@@ -1273,6 +1277,7 @@ async function reconcileExecutedChanges(
 	const activeClients = Array.from(clients.values()).filter(
 		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
 	);
+	const syncedByClient = new Map<LspClient, Set<string>>();
 
 	for (const activeClient of activeClients) {
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
@@ -1289,9 +1294,15 @@ async function reconcileExecutedChanges(
 		for (const uri of finalUris) {
 			if (!activeClient.openFiles.has(uri)) continue;
 			await refreshFile(activeClient, uriToFile(uri), signal);
+			let synced = syncedByClient.get(activeClient);
+			if (!synced) {
+				synced = new Set();
+				syncedByClient.set(activeClient, synced);
+			}
+			synced.add(uri);
 		}
 	}
-	await notifyWorkspaceWatchedFiles(cwd, watchedFiles, signal);
+	await sendWorkspaceWatchedFiles(cwd, watchedFiles, signal, syncedByClient);
 }
 
 /**
@@ -2160,6 +2171,7 @@ async function openTrackedDocument(
 	languageId: string,
 	content: string,
 	signal: AbortSignal | undefined,
+	invalidateDiagnostics = false,
 ): Promise<OpenFile> {
 	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
 	await sendNotification(
@@ -2168,7 +2180,7 @@ async function openTrackedDocument(
 		{ textDocument: { uri, languageId, version, text: content } },
 		signal,
 	);
-	return trackOpenedFile(client, uri, languageId, version, content);
+	return trackOpenedFile(client, uri, languageId, version, content, invalidateDiagnostics);
 }
 
 /**
@@ -2182,14 +2194,17 @@ function trackOpenedFile(
 	languageId: string,
 	version: number,
 	content: string,
+	invalidateDiagnostics = false,
 ): OpenFile {
 	const reopened = client.idleClosedFiles?.delete(uri) === true;
+	const hasFreshReport = !supportsDocumentDiagnostics(client) && client.diagnostics.get(uri)?.version === version;
 	const document: OpenFile = {
 		version,
 		languageId,
 		syncedHash: documentSignature(content),
 		lastUsedAt: Date.now(),
 		reopenedAt: reopened ? Date.now() : undefined,
+		diagnosticsPending: (reopened || invalidateDiagnostics) && !hasFreshReport ? true : undefined,
 	};
 	client.openFiles.set(uri, document);
 	client.lastActivity = Date.now();
@@ -2370,6 +2385,7 @@ async function syncOpenFileFromDisk(
 		client.diagnostics.delete(uri);
 		client.pulledDiagnostics.delete(uri);
 		const version = ++info.version;
+		info.diagnosticsPending = true;
 		throwIfAborted(signal);
 		await sendNotification(
 			client,
@@ -2509,12 +2525,13 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			const document = await openTrackedDocument(client, uri, languageId, content, signal);
+			const document = await openTrackedDocument(client, uri, languageId, content, signal, true);
 			return { client, uri, document, version: document.version };
 		}
 
 		info.lastUsedAt = Date.now();
 		const version = ++info.version;
+		info.diagnosticsPending = true;
 		throwIfAborted(signal);
 		await sendNotification(
 			client,
@@ -2597,6 +2614,15 @@ export async function notifyWorkspaceWatchedFiles(
 	changes: readonly WatchedFileChange[],
 	signal?: AbortSignal,
 ): Promise<void> {
+	await sendWorkspaceWatchedFiles(cwd, changes, signal);
+}
+
+async function sendWorkspaceWatchedFiles(
+	cwd: string,
+	changes: readonly WatchedFileChange[],
+	signal?: AbortSignal,
+	syncedByClient?: Map<LspClient, Set<string>>,
+): Promise<void> {
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
 
@@ -2612,6 +2638,7 @@ export async function notifyWorkspaceWatchedFiles(
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
+			const syncedUris = syncedByClient?.get(client);
 			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
@@ -2619,20 +2646,26 @@ export async function notifyWorkspaceWatchedFiles(
 				.map(({ change, filePath }) => {
 					const uri = fileToUri(filePath);
 					// Keep a report echoing the open document's version only while OMP's own
-					// write is in flight: the writethrough synced the overlay before writing, so
-					// the report already answers the new disk text, and a publish that beat this
-					// notification must not be lost. Any other write (the ACP bridge, for one)
-					// leaves the overlay on the old text, so its report is stale.
+					// write is in flight or immediately after reconcileExecutedChanges refreshed
+					// the overlay: in both cases the report already answers the new disk text,
+					// and a publish that beat this notification must not be lost. Any other write
+					// (the ACP bridge, for one) leaves the overlay on the old text, so its report is stale.
+					const openFile = client.openFiles.get(uri);
 					const published = client.diagnostics.get(uri);
-					const current =
+					const synced =
 						change.type === FileChangeType.Changed &&
-						pendingDiskWrites.has(uri) &&
-						published !== undefined &&
-						published.version === client.openFiles.get(uri)?.version;
-					if (!current) {
+						(pendingDiskWrites.has(uri) || syncedUris?.has(uri) === true);
+					const current = synced && published !== undefined && published.version === openFile?.version;
+					// A server that numbers nothing cannot prove the report answers the new text,
+					// but the sync dropped the previous report, so this one arrived after it. Keep
+					// it as provisional and leave the document pending: a wait settles on it, or a
+					// newer publish supersedes it, instead of handing the server an empty context.
+					const provisional = synced && !current && openFile !== undefined && published?.version === null;
+					if (!current && !provisional) {
 						client.diagnostics.delete(uri);
 						client.pulledDiagnostics.delete(uri);
 					}
+					if (openFile && !current) openFile.diagnosticsPending = true;
 					return { uri, type: change.type };
 				});
 			if (clientChanges.length === 0) return;
@@ -2713,15 +2746,14 @@ async function refreshDocument(
 		// A pending OMP write's overlay leads disk; reopening or rebuilding from disk would revert it.
 		const fromDisk = purpose === "reopen" || purpose === "rebuild";
 		if (fromDisk && pendingDiskWrites.has(uri)) return;
-		// Drop cached diagnostics for this URI before asking the server to recompute.
-		// Otherwise an unrelated publishDiagnostics notification can advance the global
-		// diagnostics version and cause waiters to accept stale unversioned diagnostics.
-		client.diagnostics.delete(uri);
-		client.pulledDiagnostics.delete(uri);
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
+			if (purpose !== "resync") {
+				client.diagnostics.delete(uri);
+				client.pulledDiagnostics.delete(uri);
+				await ensureFileOpen(client, filePath, signal);
+			}
 			return;
 		}
 		if (purpose !== "resync") info.lastUsedAt = Date.now();
@@ -2737,8 +2769,14 @@ async function refreshDocument(
 			return;
 		}
 		if (fromDisk && pendingDiskWrites.has(uri)) return;
-		const version = ++info.version;
 		throwIfAborted(signal);
+		// Drop cached diagnostics right before advancing the version and queueing didChange,
+		// so an unversioned publish received during readTextFromDisk cannot survive
+		// sendWorkspaceWatchedFiles as a provisional post-sync report.
+		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
+		const version = ++info.version;
+		info.diagnosticsPending = true;
 
 		if (purpose === "reopen") {
 			await closeDocument(client, uri, signal);
@@ -2776,7 +2814,10 @@ async function refreshDocument(
 				signal,
 			);
 			info.syncedHash = documentSignature(detour);
+			client.diagnostics.delete(uri);
+			client.pulledDiagnostics.delete(uri);
 			const restored = ++info.version;
+			info.diagnosticsPending = true;
 			await sendNotification(
 				client,
 				"textDocument/didChange",
