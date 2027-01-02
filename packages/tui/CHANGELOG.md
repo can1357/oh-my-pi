@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
 - Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter ([#25353](https://github.com/can1357/oh-my-pi/pull/25353) by [@Ilm-Alan](https://github.com/Ilm-Alan)).

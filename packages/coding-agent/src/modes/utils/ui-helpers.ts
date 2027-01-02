@@ -493,7 +493,9 @@ export class UiHelpers {
 				return block ? [block] : [];
 			}
 			case "assistant": {
-				const view = ctx.presentAssistant(splitAssistantMessageToolTimeline(message).beforeTools);
+				const view = ctx.presentAssistant(splitAssistantMessageToolTimeline(message).beforeTools, {
+					linkTargets: assistantMessageLinkTargets(message, getAssistantMessageLinkTargets(ctx)),
+				});
 				ctx.transcriptBlocks.set(message, view.block);
 				return [view.block];
 			}

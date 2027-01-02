@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming assistant replies stay fast in long terminal sessions after earlier turns include links or file references ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
+
 ### Fixed
 
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
