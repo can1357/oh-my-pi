@@ -399,6 +399,27 @@ export class Reconciler {
 		return this.#focusDirty || this.#missingRegions.length > 0 || this.#staleRegions.length > 0;
 	}
 
+	/** A reorder or a settled block's replacement can name a row Tern trimmed after the last frame. */
+	get awaitsRetention(): boolean {
+		const main = this.#main;
+		if (!main.kids[0]?.settled || !this.#env.hasFeature("settle")) return false;
+		if (main.dirty && !this.#mainOnlyGrew()) return true;
+		return main.childDirty && (!main.marked || main.marked.some(kid => kid.settled));
+	}
+
+	/** Whether `main` keeps every row in place and adds only after them, so no op names an old row. */
+	#mainOnlyGrew(): boolean {
+		if (this.#renewing) return false;
+		const kids = this.#main.kids;
+		let kept = 0;
+		for (const node of this.#surface.main()) {
+			if (kept === kids.length) return true;
+			if (kids[kept]!.node === node) kept++;
+			else if (!this.#evicted?.has(node)) return false;
+		}
+		return kept === kids.length;
+	}
+
 	/** The wire id `node` is described under, if it is. */
 	idOf(node: UiNode): string | undefined {
 		const rec = this.#byNode.get(node);
@@ -488,7 +509,10 @@ export class Reconciler {
 	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
 	 */
 	resync(): void {
+		// A lost frame doesn't grant a fresh retention budget. Don't replay already trimmed history.
+		const evicted = this.#evicted;
 		this.reset();
+		this.#evicted = evicted;
 		this.#staleRegions = REGION_IDS;
 	}
 

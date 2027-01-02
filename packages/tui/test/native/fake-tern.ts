@@ -123,6 +123,8 @@ export class ModelDocument {
 				const parent = this.nodes.get(parentId);
 				if (!parent) return "no parent";
 				if (node.id !== id) return "id mismatch";
+				if (before !== null && this.nodes.get(before)?.parent !== parentId)
+					return `${before} is not a child of ${parentId}`;
 				const error = this.#mount(node, parentId);
 				if (error) return error;
 				return this.#insert(parent, id, before);
@@ -164,6 +166,8 @@ export class ModelDocument {
 					if (p.id === id) return "move into own subtree";
 				if (before === id) return "before itself";
 				const old = this.nodes.get(node.parent)!;
+				if (before !== null && this.nodes.get(before)?.parent !== parentId)
+					return `${before} is not a child of ${parentId}`;
 				old.c.splice(old.c.indexOf(id), 1);
 				node.parent = parentId;
 				this.settled.delete(id);
