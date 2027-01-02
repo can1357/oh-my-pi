@@ -81,8 +81,8 @@ export function relativeDurationBound(trimmed: string, now: Date): Date | undefi
 
 /**
  * Resolve a search date bound to a GitHub-search-compatible literal. Returns
- * either a `YYYY-MM-DD` date (relative durations and date-only inputs) or a
- * full ISO 8601 datetime string (datetime inputs), so the caller can drop it
+ * either a `YYYY-MM-DD` date (days or longer and date-only inputs) or a
+ * full ISO 8601 datetime (minutes, hours and datetime inputs), so the caller can drop it
  * straight into a qualifier like `created:>=<value>`.
  */
 export function parseSearchDateBound(raw: string, now: Date = new Date()): string {
@@ -91,16 +91,11 @@ export function parseSearchDateBound(raw: string, now: Date = new Date()): strin
 		throw new ToolError("date bound must not be empty");
 	}
 
+	if (ISO_DATE_PATTERN.test(trimmed)) return trimmed;
 	const relativeBound = relativeDurationBound(trimmed, now);
-	if (relativeBound) {
-		return relativeBound.toISOString().slice(0, 10);
-	}
+	if (relativeBound && !/[mh]$/i.test(trimmed)) return relativeBound.toISOString().slice(0, 10);
 
-	if (ISO_DATE_PATTERN.test(trimmed)) {
-		return trimmed;
-	}
-
-	const parsedMs = Date.parse(trimmed);
+	const parsedMs = relativeBound?.getTime() ?? Date.parse(trimmed);
 	if (!Number.isNaN(parsedMs)) {
 		// GitHub search qualifiers accept seconds precision only
 		// (`YYYY-MM-DDTHH:MM:SSZ`); strip the milliseconds toISOString emits.
