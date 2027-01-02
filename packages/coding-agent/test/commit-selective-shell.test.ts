@@ -117,7 +117,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			expect(summary).not.toContain("Unrecorded");
 		} else {
 			expect(summary).toContain("Unrecorded: 1 path(s)");
-			expect(summary).toContain("· external.txt  +1");
+			expect(summary).toContain("· external.txt  new,");
 		}
 
 		const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
