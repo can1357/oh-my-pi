@@ -882,6 +882,7 @@ export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
+	const clientAttestationDenied = isClientAttestationDenialError(error);
 	let link: unknown = error;
 	// A terminal 4xx on an outer link governs its own cause diagnostics: a
 	// wrapped truncation or transport phrase is describing why the deterministic
@@ -996,6 +997,7 @@ export function classify(error: unknown, api?: Api): number {
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	if (clientAttestationDenied) kinds &= ~Flag.AccountPolicy;
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
 }
 
@@ -1256,6 +1258,71 @@ export function isClientAccessDisabledMessage(errorMessage: string | undefined):
 	return errorMessage !== undefined && CLIENT_ACCESS_DISABLED_PATTERN.test(errorMessage);
 }
 
+const MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE = "client_attestation_denied";
+
+const CLIENT_ATTESTATION_DENIED_MESSAGE_PATTERN =
+	/(?:^|[\s({,])(?:code|param)=client_attestation_denied\b|"(?:code|param)"\s*:\s*"client_attestation_denied"|(?:^|\n|\b403\s+)(?:Error Code\s+)?client_attestation_denied:/;
+
+/**
+ * Whether `errorMessage` (under optional HTTP `errorStatus`) is Muse Code's
+ * `client_attestation_denied` refusal. That 403 rejects the request itself
+ * (e.g. a reserved tool name or non-Muse client), not the credential, so
+ * sibling accounts fail identically and must not be rotated or blocked.
+ */
+export function isClientAttestationDenialMessage(errorMessage: string | undefined, errorStatus?: number): boolean {
+	if (errorStatus !== undefined && errorStatus !== 403) return false;
+	if (!errorMessage || !errorMessage.includes(MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE)) return false;
+	const inferredStatus = errorStatus ?? status({ message: errorMessage });
+	if (inferredStatus !== undefined && inferredStatus !== 403) return false;
+	return CLIENT_ATTESTATION_DENIED_MESSAGE_PATTERN.test(errorMessage);
+}
+
+/**
+ * Whether `error` is Muse Code's `client_attestation_denied` refusal. Checks
+ * `error.code`, the formatted message text (`errorClassificationMessage`,
+ * `errorMessage`, or `message`), and the `cause` chain.
+ */
+export function isClientAttestationDenialError(
+	error: unknown,
+	explicitStatus?: number,
+	explicitMessage?: string,
+	depth = 0,
+): boolean {
+	if (depth > 6) return false;
+	const errorObject = typeof error === "object" && error !== null ? error : undefined;
+	const rawErrorStatus =
+		explicitStatus ??
+		status(error) ??
+		(errorObject && "errorStatus" in errorObject && typeof errorObject.errorStatus === "number"
+			? errorObject.errorStatus
+			: undefined);
+	if (rawErrorStatus !== undefined && rawErrorStatus !== 403) return false;
+
+	if (errorObject && "code" in errorObject && errorObject.code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) {
+		return true;
+	}
+
+	const message =
+		explicitMessage ??
+		(typeof error === "string"
+			? error
+			: errorObject &&
+				  "errorClassificationMessage" in errorObject &&
+				  typeof errorObject.errorClassificationMessage === "string"
+				? errorObject.errorClassificationMessage
+				: errorObject && "errorMessage" in errorObject && typeof errorObject.errorMessage === "string"
+					? errorObject.errorMessage
+					: errorObject && "message" in errorObject && typeof errorObject.message === "string"
+						? errorObject.message
+						: undefined);
+	if (isClientAttestationDenialMessage(message, rawErrorStatus)) return true;
+
+	if (errorObject && "cause" in errorObject && errorObject.cause !== undefined) {
+		return isClientAttestationDenialError(errorObject.cause, rawErrorStatus, undefined, depth + 1);
+	}
+	return false;
+}
+
 const GITHUB_COPILOT_POLICY_DENIAL_PATTERN = /GitHub Copilot access denied \(HTTP 403\)/;
 
 /**
@@ -1306,6 +1373,9 @@ export function classifyMessage(message: {
 	);
 
 	let kinds = ((existingId ?? 0) | textId) & KIND_MASK;
+	if (isClientAttestationDenialMessage(classificationMessage, currentStatus)) {
+		kinds &= ~Flag.AccountPolicy;
+	}
 	// Two-phase finalization: drop stale status-inferred payload bit when final text proves token overflow (#9235).
 	if (
 		currentStatus === 413 &&

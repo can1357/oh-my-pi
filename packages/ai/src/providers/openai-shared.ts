@@ -5257,6 +5257,12 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
 	);
 }
 
+function formatErrorParamSuffix(message: unknown, param: unknown): string {
+	const trimmed = typeof param === "string" ? param.trim() : "";
+	if (!trimmed || (typeof message === "string" && message.includes(`param=${trimmed}`))) return "";
+	return ` (param=${trimmed})`;
+}
+
 /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
 export function throwOpenAIResponsesEventError(
 	event: ResponseStreamEvent,
@@ -5268,8 +5274,9 @@ export function throwOpenAIResponsesEventError(
 		const error = isRecord(envelope.error) ? envelope.error : envelope;
 		const inBand = AIError.createInBandProviderError(event);
 		if (inBand) throw inBand;
+		const param = formatErrorParamSuffix(error.message, error.param);
 		throw new AIError.ProviderResponseError(
-			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
+			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}${param}`,
 			{ provider, kind: "output" },
 		);
 	}
@@ -5285,7 +5292,7 @@ export function throwOpenAIResponsesEventError(
 	const inBand = details ? undefined : AIError.createInBandProviderError({ ...response, error });
 	if (inBand) throw inBand;
 	const message = error
-		? `${error.code || "unknown"}: ${error.message || "no message"}`
+		? `${error.code || "unknown"}: ${error.message || "no message"}${formatErrorParamSuffix(error.message, error.param)}`
 		: details?.reason
 			? `incomplete: ${details.reason}`
 			: event.type !== "response.failed" &&
