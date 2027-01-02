@@ -1071,20 +1071,20 @@ export class CredentialSelector {
 				}
 				const credentialId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
 				try {
-					// Hand the refresher a stale clone (expires:0) so its
-					// not-yet-expired short-circuit doesn't suppress the forced
-					// re-mint; an in-flight peer refresh is still awaited via the
-					// per-credential single-flight.
-					const refreshTarget = force
-						? { ...candidate.selection.credential, expires: 0 }
-						: candidate.selection.credential;
+					// Pass `force` explicitly so the not-yet-expired short-circuit
+					// doesn't suppress a forced re-mint while keeping the real
+					// expiry intact for providers without refresh; an in-flight peer
+					// refresh is still awaited via the per-credential single-flight.
 					const refreshedCredentials = await this.#deps.refresher.refresh(
 						provider,
-						refreshTarget,
+						candidate.selection.credential,
 						credentialId,
-						options?.signal,
-						force ? options?.refreshReason : undefined,
-						rejectedAccess,
+						{
+							signal: options?.signal,
+							reason: force ? options?.refreshReason : undefined,
+							rejectedAccess,
+							forceRefresh: force,
+						},
 					);
 					const beforeRefresh = candidate.selection.credential;
 					const updated = mergeRefreshedCredential(beforeRefresh, refreshedCredentials);
@@ -1473,7 +1473,9 @@ export class CredentialSelector {
 			// from the merged row, which keeps provider routing metadata.
 			const refreshed = mergeRefreshedCredential(
 				selection.credential,
-				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, options?.signal),
+				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, {
+					signal: options?.signal,
+				}),
 			);
 			const customProvider = getOAuthProvider(provider);
 			const result = customProvider

@@ -9,7 +9,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger, readSseEvents, VERSION } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
-import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
+import { AuthBrokerError, AuthBrokerStreamUnsupportedError, OAuthError } from "../error";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -41,7 +41,7 @@ import {
 	AUTH_BROKER_VERSION_HEADER,
 	DEFAULT_ADOPT_TIMEOUT_MS,
 } from "./types";
-import { parseGenerationTag } from "./protocol";
+import { CREDENTIAL_REMOVED_ERROR_CODE, parseGenerationTag } from "./protocol";
 import {
 	clientUsageReportResponseSchema,
 	clientUsageSummaryResponseSchema,
@@ -106,6 +106,24 @@ export function isBrokerNoRouteBody(body: string | undefined): boolean {
 		return isRecord(parsed) && typeof parsed.error === "string" && parsed.error.startsWith("No route: ");
 	} catch {
 		return false;
+	}
+}
+
+/**
+ * The broker's message when a refresh 404 confirms the credential row is gone.
+ * Unknown-route 404s (`No route: …`), proxy 404 bodies and other routes' errors return undefined.
+ */
+function credentialRemovedMessage(body: string | undefined): string | undefined {
+	if (!body) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(body);
+		if (!isRecord(parsed) || typeof parsed.error !== "string") return undefined;
+		if (parsed.code === CREDENTIAL_REMOVED_ERROR_CODE || parsed.error.startsWith("No credential with id")) {
+			return parsed.error;
+		}
+		return undefined;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -379,10 +397,19 @@ export class AuthBrokerClient {
 		reason?: OAuthRefreshReason,
 	): Promise<CredentialRefreshResponse> {
 		const suffix = reason ? `?reason=${reason}` : "";
-		return this.#request<CredentialRefreshResponse>("POST", `/v1/credential/${id}/refresh${suffix}`, {
-			schema: "credentialRefreshResponseSchema",
-			signal,
-		});
+		try {
+			return await this.#request<CredentialRefreshResponse>("POST", `/v1/credential/${id}/refresh${suffix}`, {
+				schema: "credentialRefreshResponseSchema",
+				signal,
+			});
+		} catch (error) {
+			if (!(error instanceof AuthBrokerError) || error.status !== 404) throw error;
+			const message = credentialRemovedMessage(error.body);
+			if (message === undefined) throw error;
+			// The broker confirmed the row is gone (disabled by this refresh or already
+			// removed): surface a definitive failure instead of a retryable broker error.
+			throw new OAuthError(message, { kind: "token-refresh", definitive: true, cause: error });
+		}
 	}
 
 	async disableCredential(id: number, cause: string, signal?: AbortSignal): Promise<CredentialDisableResponse> {

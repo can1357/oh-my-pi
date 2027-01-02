@@ -1241,6 +1241,17 @@ export interface OAuthRefreshByIdOptions {
 	rejectedAccess?: string;
 }
 
+/** Options for {@link OAuthRefresher.refresh}: how to refresh and when a token counts as due. */
+export interface OAuthCredentialRefreshOptions {
+	signal?: AbortSignal;
+	/** Why the refresh was requested; undefined means a proactive renewal. */
+	reason?: OAuthRefreshReason;
+	/** The access token a provider 401 rejected; see {@link AuthApiKeyOptions.rejectedAccessToken}. */
+	rejectedAccess?: string;
+	/** Mint even when the current token is still inside the refresh window. */
+	forceRefresh?: boolean;
+}
+
 /** How {@link OAuthApi.signOut} removes a login. */
 export interface OAuthSignOutOptions {
 	signal?: AbortSignal;

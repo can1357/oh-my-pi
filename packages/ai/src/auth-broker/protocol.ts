@@ -3,6 +3,9 @@
  */
 import type { CredentialBlockSnapshot } from "./types";
 
+/** `code` in a refresh-route 404 body: the credential row is gone (disabled or removed), not a transient failure. */
+export const CREDENTIAL_REMOVED_ERROR_CODE = "credential-removed";
+
 /** Parse a snapshot `ETag` / `If-None-Match` value (`"N"`, `W/"N"`, or bare `N`) into a generation. */
 export function parseGenerationTag(header: string | null): number | undefined {
 	if (!header) return undefined;

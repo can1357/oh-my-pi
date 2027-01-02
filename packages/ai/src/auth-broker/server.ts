@@ -46,7 +46,7 @@ import {
 	DEFAULT_SERVER_IDLE_TIMEOUT_S,
 	DEFAULT_STREAM_KEEPALIVE_MS,
 } from "./types";
-import { compareCredentialBlockSnapshots, parseGenerationTag } from "./protocol";
+import { compareCredentialBlockSnapshots, CREDENTIAL_REMOVED_ERROR_CODE, parseGenerationTag } from "./protocol";
 import {
 	clientUsageReportRequestSchema,
 	credentialBlockDeleteRequestSchema,
@@ -1000,8 +1000,16 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker refresh failed", { id, peer, error: message });
-						const status = message.includes("No credential with id") ? 404 : 500;
-						return json(status, { error: message });
+						if (message.includes("No credential with id")) {
+							return json(404, { error: message, code: CREDENTIAL_REMOVED_ERROR_CODE });
+						}
+						// A refresh that disabled the row leaves its tombstone: answer 404 (confirmed
+						// removal) rather than a 500 clients would treat as a retryable broker failure.
+						const disabled = await opts.storage.credentials.listDisabled(undefined, req.signal);
+						if (disabled.some(entry => entry.id === id)) {
+							return json(404, { error: message, code: CREDENTIAL_REMOVED_ERROR_CODE });
+						}
+						return json(500, { error: message });
 					}
 				}
 				const disableMatch = req.method === "POST" ? pathname.match(DISABLE_ROUTE) : null;

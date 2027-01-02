@@ -173,8 +173,19 @@ export async function refreshOAuthToken(
 		});
 	}
 	// Providers without a real refresher (static bearer tokens / API keys that
-	// don't expire) return the credentials unchanged.
-	return def.refreshToken ? def.refreshToken(credentials, signal, reason) : credentials;
+	// don't expire) return unexpired credentials unchanged; expired ones can only
+	// be replaced by signing in again.
+	if (!def.refreshToken) {
+		const current = normalizeOAuthCredentialExpiry(provider, credentials);
+		if (Date.now() >= current.expires) {
+			throw new AIError.OAuthError(
+				`${provider} credentials have expired and cannot be refreshed; run /login ${provider} again`,
+				{ kind: "token-refresh", provider, definitive: true },
+			);
+		}
+		return current;
+	}
+	return def.refreshToken(credentials, signal, reason);
 }
 
 /**
