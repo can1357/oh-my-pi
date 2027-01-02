@@ -4,7 +4,7 @@ export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd 
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
-import type { ServiceTierInheritSettingValue } from "../config/service-tier";
+import { SERVICE_TIER_INHERIT_SETTING_VALUES, type ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
@@ -39,20 +39,23 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+const serviceTierSchema = type.enumerated(...SERVICE_TIER_INHERIT_SETTING_VALUES);
 
 /**
- * Keep a batch item's `model` key through undeclared-key deletion: argument
- * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` (per-call model disabled) is deleted before execute()
- * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * Keep a batch item's gated keys (`model`, `serviceTier`) through
+ * undeclared-key deletion: argument validation re-attaches only root keys, so
+ * without this an undeclared `tasks[].model` or `tasks[].serviceTier` (when
+ * its per-call gate is off) is deleted before execute() instead of reaching
+ * the preflight refusal. Other stale item keys are still deleted, and the wire
+ * schema is unchanged.
  */
-function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
+function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
 		if (Object.hasOwn(input, "model") && !Object.hasOwn(out, "model")) out.model = input.model;
+		if (Object.hasOwn(input, "serviceTier") && !Object.hasOwn(out, "serviceTier"))
+			out.serviceTier = input.serviceTier;
 		return out;
 	});
 }
@@ -118,7 +121,7 @@ const taskSchemaBatch = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchemaIsolated).array(),
+		tasks: keepGatedItemKeys(taskItemSchemaIsolated).array(),
 		"+": "delete",
 	}),
 );
@@ -126,7 +129,7 @@ const taskSchemaBatchNoIsolation = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchema).array(),
+		tasks: keepGatedItemKeys(taskItemSchema).array(),
 		"+": "delete",
 	}),
 );
@@ -157,6 +160,7 @@ function createTaskSchema(options: {
 	structured: boolean;
 	steps: boolean;
 	perCallModel: boolean;
+	perCallServiceTier: boolean;
 }): BaseType {
 	const agent = taskAgentSchemaRule(options.defaultAgent);
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
@@ -165,11 +169,13 @@ function createTaskSchema(options: {
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
-	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls. An
-	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepItemModelKey) and is refused there.
-	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	// `model` and `serviceTier` are declared only when their per-call gates allow
+	// task calls. Undeclared keys still reach preflight (root keys survive lenient
+	// validation; batch items keep them via keepGatedItemKeys) and are refused there.
+	const gatedFields = {
+		...(options.perCallModel ? { "model?": "string" } : {}),
+		...(options.perCallServiceTier ? { "serviceTier?": serviceTierSchema } : {}),
+	};
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -189,7 +195,7 @@ function createTaskSchema(options: {
 				type.raw({
 					context: "string",
 					"wake?": '"each" | "all"',
-					tasks: keepItemModelKey(item).array(),
+					tasks: keepGatedItemKeys(item).array(),
 					"+": "delete",
 				}),
 			);
@@ -210,7 +216,7 @@ function createTaskSchema(options: {
 			type.raw({
 				context: "string",
 				"wake?": '"each" | "all"',
-				tasks: keepItemModelKey(item).array(),
+				tasks: keepGatedItemKeys(item).array(),
 				"+": "delete",
 			}),
 		);
@@ -256,6 +262,8 @@ export function getTaskSchema(options: {
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
+	/** Advertise the per-call `serviceTier` field (`task.perCallServiceTier` allows task calls); default off. */
+	perCallServiceTier?: boolean;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
 	const effortEnabled = options.effortEnabled ?? false;
@@ -263,11 +271,20 @@ export function getTaskSchema(options: {
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
+	const perCallServiceTier = options.perCallServiceTier ?? false;
+	if (
+		defaultAgent === "task" &&
+		!effortEnabled &&
+		evalToolsEnabled &&
+		structured &&
+		!steps &&
+		!perCallModel &&
+		!perCallServiceTier
+	) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${perCallServiceTier ? "tier" : "notier"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
@@ -278,6 +295,7 @@ export function getTaskSchema(options: {
 		structured,
 		defaultAgent,
 		perCallModel,
+		perCallServiceTier,
 	});
 	taskSchemaCache.set(key, schema);
 	return schema;

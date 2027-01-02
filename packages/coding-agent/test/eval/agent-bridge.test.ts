@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { SERVICE_TIER_INHERIT_SETTING_VALUES } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { runEvalBudget } from "@oh-my-pi/pi-coding-agent/eval/budget-bridge";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -41,12 +43,12 @@ function createResult(output: number, overrides: Partial<SingleResult> = {}): Si
 	};
 }
 
-function createBudgetSession(sessionManager: SessionManager): ToolSession {
+function createBudgetSession(sessionManager: SessionManager, config?: Record<string, unknown>): ToolSession {
 	const asyncJobManager = new AsyncJobManager({});
 	managers.add(asyncJobManager);
 	return {
 		cwd: "/tmp",
-		settings: Settings.isolated(),
+		settings: Settings.isolated(config),
 		asyncJobManager,
 		getSessionSpawns: () => "*",
 		getSessionFile: () => null,
@@ -114,6 +116,58 @@ describe("runEvalAgent turn budget", () => {
 		else expect(snapshot?.status).toBe("completed");
 		expect(sessionManager.getTurnBudget()).toEqual({ total: 100_000, spent, hard: true });
 	});
+
+	it("gates per-spawn serviceTier on task.perCallServiceTier and respects operator pins", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const disabledSession = createBudgetSession(sessionManager);
+		await expect(
+			runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session: disabledSession }),
+		).rejects.toThrow(/task\.perCallServiceTier: off/);
+
+		const session = createBudgetSession(sessionManager, { "task.perCallServiceTier": "eval" });
+		mockTaskAgent();
+		const tiers: Array<unknown> = [];
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			tiers.push(options.serviceTierOverride);
+			return createResult(1);
+		});
+
+		const explicit = await runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session });
+		const [explicitSnap] = (await runEvalWait({ items: [{ kind: "agent", id: explicit.id }] }, { session })).items;
+		expect(explicitSnap?.status).toBe("completed");
+
+		const omitted = await runEvalAgent({ prompt: "do work", agent: "task" }, { session });
+		const [omittedSnap] = (await runEvalWait({ items: [{ kind: "agent", id: omitted.id }] }, { session })).items;
+		expect(omittedSnap?.status).toBe("completed");
+
+		expect(tiers).toEqual(["ultrafast", undefined]);
+
+		const pinnedSession = createBudgetSession(sessionManager, {
+			"task.perCallServiceTier": "eval",
+			"task.agentServiceTierOverrides": { task: "flex" },
+		});
+		await expect(
+			runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session: pinnedSession }),
+		).rejects.toThrow(/task\.agentServiceTierOverrides/);
+	});
+
+	it.each(["turbo", "", 123, { tier: "priority" }])(
+		"rejects invalid serviceTier %j before spawning when enabled",
+		async value => {
+			const session = createBudgetSession(SessionManager.inMemory(), { "task.perCallServiceTier": "eval" });
+			const discover = vi.spyOn(taskDiscovery, "discoverAgents");
+			const run = vi.spyOn(taskExecutor, "runSubprocess");
+
+			await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toBeInstanceOf(
+				ToolError,
+			);
+			await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toThrow(
+				SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "),
+			);
+			expect(discover).not.toHaveBeenCalled();
+			expect(run).not.toHaveBeenCalled();
+		},
+	);
 
 	it("blocks agent() once the Goal Mode budget budget() reports as hard is exhausted", async () => {
 		const discover = vi.spyOn(taskDiscovery, "discoverAgents");

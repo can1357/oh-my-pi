@@ -292,6 +292,21 @@ it("sends an exact workpool model selector through the shipped helper", async ()
 	]);
 });
 
+it("sends serviceTier to agent and workpool bridges and omits it by default", async () => {
+	const { calls, run } = prelude({
+		__agent__: () => ({ id: "a-1", agent: "task" }),
+		__workpool__: () => ({ name: "picked", agent: "scout", limit: 2 }),
+	});
+	await run('(async () => { await agent("go", { serviceTier: "ultrafast" }); })()');
+	await run('(async () => { await agent("plain"); })()');
+	await run('(async () => { await workpool("scout", { name: "picked", serviceTier: "priority" }); })()');
+	expect(calls).toEqual([
+		{ name: "__agent__", args: { prompt: "go", serviceTier: "ultrafast" } },
+		{ name: "__agent__", args: { prompt: "plain" } },
+		{ name: "__workpool__", args: { op: "create", agent: "scout", name: "picked", serviceTier: "priority" } },
+	]);
+});
+
 describe("eval js output() options (issue #17455)", () => {
 	afterEach(() => {
 		AgentRegistry.resetGlobalForTests();

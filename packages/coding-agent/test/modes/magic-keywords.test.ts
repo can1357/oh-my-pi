@@ -120,4 +120,17 @@ describe("workflow notice", () => {
 			expect(text.match(/, model(, freshAgents)? \}\)/g) ?? []).toHaveLength(count);
 		}
 	});
+
+	it("lists the per-call serviceTier option only when task.perCallServiceTier admits it for eval", () => {
+		const off = renderWorkflowNotice(base);
+		const on = renderWorkflowNotice({ ...base, perCallServiceTier: true });
+
+		for (const [text, count] of [
+			[off, 0],
+			[on, 2],
+		] as const) {
+			expect(text.match(/service_tier=None[,)]/g) ?? []).toHaveLength(count);
+			expect(text.match(/, serviceTier \}\)/g) ?? []).toHaveLength(count);
+		}
+	});
 });

@@ -58,6 +58,7 @@ import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
+	invalidServiceTierReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
@@ -84,8 +85,10 @@ import {
 	cfgTaskSteps,
 	cfgTaskStructured,
 	perCallModelEnabled,
+	perCallServiceTierEnabled,
 } from "./settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { isServiceTierInheritSettingValue } from "../config/service-tier";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
 
 function createUsageTotals(): Usage {
@@ -152,6 +155,7 @@ interface TaskDescriptionOptions {
 	batchEnabled: boolean;
 	effortEnabled: boolean;
 	perCallModelEnabled: boolean;
+	perCallServiceTierEnabled: boolean;
 	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	evalToolsEnabled: boolean;
 	structured: boolean;
@@ -213,6 +217,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		batchEnabled: options.batchEnabled,
 		effortEnabled: options.effortEnabled,
 		perCallModelEnabled: options.perCallModelEnabled,
+		perCallServiceTierEnabled: options.perCallServiceTierEnabled,
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
@@ -293,6 +298,9 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
 	if (batchEnabled && params.tasks !== undefined && params.model !== undefined) {
 		return "Top-level `model` is not part of the batch shape. Set `tasks[].model` instead.";
 	}
+	if (batchEnabled && params.tasks !== undefined && params.serviceTier !== undefined) {
+		return "Top-level `serviceTier` is not part of the batch shape. Set `tasks[].serviceTier` instead.";
+	}
 	if (!batchEnabled) {
 		const disallowed = (["tasks", "context"] as const).filter(field => params[field] !== undefined);
 		if (disallowed.length > 0) {
@@ -323,6 +331,10 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 function validateWake(wake: TaskParams["wake"], label: string): string | undefined {
 	if (wake === undefined || wake === "each" || wake === "all") return undefined;
 	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
+}
+
+function validateServiceTier(serviceTier: unknown, label: string, settings: Settings): string | undefined {
+	return invalidServiceTierReason(serviceTier, label, { settings, invocationKind: "task" });
 }
 
 /**
@@ -383,6 +395,8 @@ function validateSpawnParams(
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
+			const serviceTierError = validateServiceTier(item.serviceTier, label, settings);
+			if (serviceTierError) return serviceTierError;
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
@@ -406,6 +420,7 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
+		validateServiceTier(params.serviceTier, "The call", settings) ??
 		validateModel(params, "The call", settings)
 	);
 }
@@ -417,6 +432,10 @@ function validateModel(item: TaskItem | TaskParams, label: string, settings: Set
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
 	// `validateModel` rejected anything but one string before dispatch.
 	return typeof params.model === "string" ? { perCallModel: params.model } : {};
+}
+
+function spawnServiceTierFields(params: TaskParams): Pick<StructuredSubagentRequest, "serviceTier"> {
+	return isServiceTierInheritSettingValue(params.serviceTier) ? { serviceTier: params.serviceTier } : {};
 }
 
 /**
@@ -438,6 +457,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("model" in params) item.model = params.model;
+	if ("serviceTier" in params) item.serviceTier = params.serviceTier;
 	return [item];
 }
 
@@ -462,6 +482,7 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
 	if ("model" in item) spawn.model = item.model;
+	if ("serviceTier" in item) spawn.serviceTier = item.serviceTier;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
@@ -918,6 +939,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
+			perCallServiceTier: perCallServiceTierEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
 		});
 	}
@@ -957,6 +979,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			batchEnabled: this.#isBatchEnabled(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
+			perCallServiceTierEnabled: perCallServiceTierEnabled(this.session.settings, "task"),
 			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
@@ -1143,6 +1166,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
 			...spawnModelFields(params),
+			...spawnServiceTierFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
 			...this.#sessionRunParams(params),
@@ -2023,6 +2047,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				steps: params.steps,
 				agent: params.agent,
 				...spawnModelFields(params),
+				...spawnServiceTierFields(params),
 				...this.#resultParams(params),
 				...this.#effortParams(params),
 				solutionSpace: params.solutionSpace,

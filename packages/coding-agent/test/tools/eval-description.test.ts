@@ -128,6 +128,25 @@ describe("eval tool description", () => {
 		}
 	});
 
+	it("advertises agent()/workpool() serviceTier only while task.perCallServiceTier is not off", () => {
+		for (const mode of ["off", "on", "eval"] as const) {
+			const tool = new EvalTool(
+				makeSession({
+					readActive: false,
+					settings: { "task.perCallServiceTier": mode },
+				}),
+			);
+			const agentsDoc = tool.docTopics().agents ?? "";
+			if (mode === "off") {
+				expect(agentsDoc).not.toContain("service_tier");
+				expect(agentsDoc).not.toContain("serviceTier");
+			} else {
+				expect(agentsDoc.match(/service_tier\?=None/g)).toHaveLength(2);
+				expect(agentsDoc).toContain("serviceTier");
+			}
+		}
+	});
+
 	it("renders helper syntax only for available runtimes", () => {
 		const jsOnly = getEvalDocTopics({ py: false, js: true });
 		expect(jsOnly.helpers).toContain("%bun add");

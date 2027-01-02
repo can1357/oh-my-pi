@@ -1,8 +1,10 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	invalidModelSelectorReason,
+	invalidServiceTierReason,
 	normalizeModelSelector,
 	resolveEffectiveSubagentPolicy,
 } from "../task/structured-subagent";
@@ -82,6 +84,12 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const context = optionalString(record, "context");
 		const tools = optionalTools(record);
 		const freshAgents = optionalBoolean(record, "freshAgents");
+		const serviceTierProblem = invalidServiceTierReason(record.serviceTier, "workpool()", {
+			settings: options.session.settings,
+			invocationKind: "eval",
+		});
+		if (serviceTierProblem) throw new ToolError(serviceTierProblem);
+		const serviceTier = record.serviceTier as ServiceTierInheritSettingValue | undefined;
 		const model = normalizeModelSelector(record.model);
 		const modelProblem = invalidModelSelectorReason(model, "workpool()", {
 			settings: options.session.settings,
@@ -99,6 +107,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
 			...(agent ? { agent } : {}),
 			...(perCallModel !== undefined ? { perCallModel } : {}),
+			...(serviceTier !== undefined ? { serviceTier } : {}),
 		});
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))
@@ -117,6 +126,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			name,
 			policy,
 			...(perCallModel !== undefined ? { model: perCallModel } : {}),
+			...(serviceTier !== undefined ? { serviceTier } : {}),
 			...(context ? { context } : {}),
 			...(freshAgents !== undefined ? { freshAgents } : {}),
 			customTools,

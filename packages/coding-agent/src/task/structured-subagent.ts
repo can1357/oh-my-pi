@@ -23,7 +23,12 @@ import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import {
+	isServiceTierInheritSettingValue,
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+	validateAgentServiceTierOverrides,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -94,8 +99,10 @@ import {
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
 	cfgTaskPerCallModel,
+	cfgTaskPerCallServiceTier,
 	ovnfsCommand,
 	perCallModelEnabled,
+	perCallServiceTierEnabled,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
@@ -150,6 +157,12 @@ export interface StructuredSubagentRequest {
 	 * operator-approved models.
 	 */
 	perCallModel?: string;
+	/**
+	 * Per-spawn service tier (`"inherit"`, `"none"`, `"priority"`, …) from model-facing
+	 * surfaces (`task`, eval `agent()` and `workpool()`): gated by `task.perCallServiceTier`
+	 * and rejected when it conflicts with a user-tagged tier or `task.agentServiceTierOverrides`.
+	 */
+	serviceTier?: ServiceTierInheritSettingValue;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -215,7 +228,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
-	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
+	/** User-tagged tier, else exact-name `task.agentServiceTierOverrides`, else opt-in per-spawn `serviceTier`; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
@@ -368,6 +381,36 @@ function perCallModelDisabledReason(settings: Settings, invocationKind: "task" |
 	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
 }
 
+/** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallServiceTier` allows them. */
+function perCallServiceTierDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
+	if (perCallServiceTierEnabled(settings, invocationKind)) return undefined;
+	const mode = cfgTaskPerCallServiceTier.get(settings);
+	const operatorMode = cfgTaskPerCallServiceTier.get(settings.grantAuthority());
+	// Project settings can turn the gate off but never on, so name both values when they differ.
+	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
+	return `Per-call serviceTier is disabled for ${invocationKind} calls (task.perCallServiceTier: ${setting}). Omit serviceTier to use the agent's configured tier.`;
+}
+
+/**
+ * Why a per-call `serviceTier` cannot be used before dispatch: the `task.perCallServiceTier`
+ * gate first, so a caller is never told to fix a tier it may not send, then membership in
+ * {@link SERVICE_TIER_INHERIT_SETTING_VALUES}. `undefined` when valid or omitted.
+ */
+export function invalidServiceTierReason(
+	serviceTier: unknown,
+	label: string,
+	gate: { settings: Settings; invocationKind: "task" | "eval" },
+): string | undefined {
+	if (serviceTier === undefined) return undefined;
+	const disabled = perCallServiceTierDisabledReason(gate.settings, gate.invocationKind);
+	if (disabled) return disabled;
+	if (!isServiceTierInheritSettingValue(serviceTier)) {
+		const received = typeof serviceTier === "string" ? JSON.stringify(serviceTier) : String(serviceTier);
+		return `${label} has an invalid \`serviceTier\` value ${received}. Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`;
+	}
+	return undefined;
+}
+
 /**
  * A blank `model` is absence, not a selector: callers that emit JSON pad optional
  * fields with `""` or `[]`, and whitespace alone names no model.
@@ -502,10 +545,15 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 export async function resolveEffectiveSubagentPolicy(
 	request: StructuredSubagentRequest,
 ): Promise<EffectiveSubagentPolicy> {
-	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
+	// Per-call model and serviceTier gates check operator settings behind any overlay, so reload those too.
 	await request.session.settings.reloadFromDisk({
-		includeParents: request.perCallModel !== undefined,
+		includeParents: request.perCallModel !== undefined || request.serviceTier !== undefined,
 	});
+	const serviceTierProblem = invalidServiceTierReason(request.serviceTier, "The call", {
+		settings: request.session.settings,
+		invocationKind: request.invocationKind,
+	});
+	if (serviceTierProblem) throw new StructuredSubagentError("preflight", serviceTierProblem);
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
@@ -555,9 +603,23 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
+	const hasServiceTierOverride = Object.hasOwn(agentServiceTierOverrides, agentName);
+	if (request.serviceTier !== undefined) {
+		if (agent.serviceTier !== undefined) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`Per-call serviceTier conflicts with the user's tagged service tier for agent "${agent.name}". Omit serviceTier to use the tagged tier.`,
+			);
+		}
+		if (hasServiceTierOverride) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`Per-call serviceTier conflicts with task.agentServiceTierOverrides for agent "${agent.name}". Omit serviceTier to use the configured override.`,
+			);
+		}
+	}
 	const serviceTierOverride =
-		agent.serviceTier ??
-		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
+		agent.serviceTier ?? (hasServiceTierOverride ? agentServiceTierOverrides[agentName] : request.serviceTier);
 	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
 		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
 	);

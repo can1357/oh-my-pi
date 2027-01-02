@@ -66,7 +66,7 @@ import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
-import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, perCallModelEnabled, perCallServiceTierEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
@@ -296,6 +296,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			firstCallGuides: session.noteEvalPreludeCall !== undefined,
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
 			perCallModel,
+			perCallServiceTier: perCallServiceTierEnabled(session.settings, "eval"),
 			perCallModelAdvertisement,
 			toolNames: session.getAdvertisedEvalToolNames?.(),
 			maxTimeout: cfgToolsMaxTimeout.get(session.settings),

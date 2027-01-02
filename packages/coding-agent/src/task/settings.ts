@@ -409,6 +409,37 @@ export function perCallModelEnabled(settings: Settings, invocationKind: "task" |
 	});
 }
 
+export const cfgTaskPerCallServiceTier = register({
+	id: "task.perCallServiceTier",
+	type: "enum",
+	values: ["off", "eval", "on"] as const,
+	default: "off",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Per-Call Service Tier",
+		description:
+			"Whether a subagent call may pick a per-spawn service tier (for example standard vs ultrafast). Explicit operator pins (`task.agentServiceTierOverrides`) and user-tagged agent tiers still take precedence and reject conflicting per-call tiers. Project settings can turn it off but not on.",
+		options: [
+			{ value: "off", label: "Off", description: "Reject `serviceTier` on task items and eval agent()/workpool()" },
+			{ value: "eval", label: "Eval only", description: "Accept `serviceTier` in eval agent() and workpool() only" },
+			{ value: "on", label: "On", description: "Accept `serviceTier` on task items and in eval agent()/workpool()" },
+		],
+	},
+});
+
+/**
+ * Whether `task.perCallServiceTier` accepts a per-call `serviceTier` for this invocation kind.
+ * The operator's layers ({@link Settings.grantAuthority}) must enable it; project and
+ * subagent-injected settings can only turn it off.
+ */
+export function perCallServiceTierEnabled(settings: Settings, invocationKind: "task" | "eval"): boolean {
+	return [settings.grantAuthority(), settings].every(layers => {
+		const mode = cfgTaskPerCallServiceTier.get(layers);
+		return mode === "on" || (mode === "eval" && invocationKind === "eval");
+	});
+}
+
 /**
  * Validates `task.perCallModelAllow`: a list of exact `provider/model-id` strings. A non-string
  * entry fails load and writes instead of reaching approval as an entry that matches nothing.

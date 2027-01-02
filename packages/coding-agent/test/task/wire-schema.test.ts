@@ -67,9 +67,9 @@ describe("task wire schema", () => {
 		["isolated fast path", { isolationEnabled: true, batchEnabled: true }],
 		["custom default agent", { isolationEnabled: false, batchEnabled: true, defaultAgent: "scout" }],
 		["isolated custom default agent", { isolationEnabled: true, batchEnabled: true, defaultAgent: "scout" }],
-	] as const)("deletes stale keys from batch items but keeps model (%s)", (_path, options) => {
+	] as const)("deletes stale keys from batch items but keeps gated keys (%s)", (_path, options) => {
 		const batch = getTaskSchema(options);
-		const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m" };
+		const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m", serviceTier: "ultrafast" };
 		const items = parsedItems(
 			batch({
 				context: "ctx",

@@ -32,6 +32,8 @@ export interface MagicKeywordContext {
 	freshAgents: boolean;
 	/** `task.perCallModel` admits `model` on eval `agent()`/`workpool()` (`eval` or `on`). */
 	perCallModel: boolean;
+	/** `task.perCallServiceTier` admits `serviceTier` on eval `agent()`/`workpool()` (`eval` or `on`). */
+	perCallServiceTier?: boolean;
 }
 
 /** One magic keyword: trigger word, gradient, settings copy, and the notice it injects. */
@@ -77,11 +79,23 @@ export function renderWorkflowNotice({
 	js,
 	freshAgents,
 	perCallModel,
+	perCallServiceTier = false,
 }: Pick<
 	MagicKeywordContext,
-	"tools" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel"
+	"tools" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel" | "perCallServiceTier"
 >): string {
-	return prompt.render(workflowNotice, { tools, scoutAvailable, evalTools, py, js, freshAgents, perCallModel }).trim();
+	return prompt
+		.render(workflowNotice, {
+			tools,
+			scoutAvailable,
+			evalTools,
+			py,
+			js,
+			freshAgents,
+			perCallModel,
+			perCallServiceTier,
+		})
+		.trim();
 }
 
 export const MAGIC_KEYWORDS = [
