@@ -1598,6 +1598,7 @@ export class UiHelpers {
 			}
 		}
 		const queue = this.ctx.hud.queue;
+		queue.sent.set(queued.liveSteered);
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
 		queue.onEdit = () => this.ctx.handleDequeue();
 		const groups: QueuedMessageGroup[] = [
