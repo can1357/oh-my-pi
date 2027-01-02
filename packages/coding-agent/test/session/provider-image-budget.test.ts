@@ -206,6 +206,7 @@ describe("provider context image budgets", () => {
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
 		["Stencil Cloud", getBundledModel("stencil", "anthropic/claude-opus-5-5"), 90],
+		["DeepSeek V4.1 Flash on Stencil Cloud", getBundledModel("stencil", "deepseek/deepseek-v4.1-flash"), 8],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
 		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],

@@ -81,6 +81,9 @@ describe("image-count-budget", () => {
 		["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "default", 20],
+		// Stencil Cloud caps DeepSeek V4.1 Flash at 8 images per request; other models keep 90.
+		["stencil", "openai-completions", "https://cloud.stencil.so/v1", "deepseek/deepseek-v4.1-flash", 8],
+		["stencil", "anthropic-messages", "https://cloud.stencil.so", "anthropic/claude-opus-5-5", 90],
 		["ramp", "anthropic-messages", ANTHROPIC_API, "claude-opus-5-5", undefined],
 	] as const)("%s %s/%s carries %p images", (provider, api, baseUrl, id, images) => {
 		expect(budgets(provider, api, baseUrl, id).images).toBe(images);

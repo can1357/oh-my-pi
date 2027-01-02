@@ -35,11 +35,12 @@ provider "stencil" {
 	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
 	// Cloud forwards each wire to hosts whose strictest image cap is 90 (Claude
-	// on Bedrock, the OpenRouter fallbacks); without a budget the 5-image floor
-	// evicted an early image on every new screenshot and rewrote the cached
-	// prompt from it. Cloud caps request bodies on /v1/{messages,responses,
-	// chat/completions} and the tunnel at 64 MiB; the image budget keeps an
-	// 8 MiB reserve under it, as DeepSeek's rule does.
+	// on Bedrock, the OpenRouter fallbacks), except DeepSeek V4.1 Flash below;
+	// without a budget the 5-image floor evicted an early image on every new
+	// screenshot and rewrote the cached prompt from it. Cloud caps request
+	// bodies on /v1/{messages,responses,chat/completions} and the tunnel at
+	// 64 MiB; the image budget keeps an 8 MiB reserve under it, as DeepSeek's
+	// rule does.
 	catalog-endpoint-budgets #true
 	image-count-budget 90
 	inline-image-byte-budget 58720256
@@ -49,6 +50,12 @@ provider "stencil" {
 	// back to on OpenRouter (DeepInfra, Fireworks) accept the keyword and ignore it.
 	models "deepseek/deepseek-v4.1-flash" "meta/muse-glimmer-1.5" {
 		supports-argument-grammars #true
+	}
+
+	// Stencil Cloud's DeepSeek V4.1 Flash backend rejects requests carrying more
+	// than 8 image_url blocks with HTTP 422.
+	models "deepseek/deepseek-v4.1-flash" {
+		image-count-budget 8
 	}
 
 	// The Messages route serves Claude's 5-minute cache and takes the

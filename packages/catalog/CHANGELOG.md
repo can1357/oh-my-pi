@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- DeepSeek V4.1 Flash sessions on Stencil Cloud no longer fail with HTTP 422 when holding more than 8 images: image clamping now caps requests at 8 images while other Stencil models keep 90 ([#25388](https://github.com/can1357/oh-my-pi/pull/25388) by [@OP017](https://github.com/OP017)).
 - DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 - Kimi K3.2 Flash on Amazon Bedrock now appears in `/model`, with its `low` to `max` thinking levels, instead of being skipped as a model that failed to build ([#25383](https://github.com/can1357/oh-my-pi/issues/25383)).
 
