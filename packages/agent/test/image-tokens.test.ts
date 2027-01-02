@@ -76,6 +76,46 @@ describe("image pricing by the reading model", () => {
 	});
 });
 
+test("remote compaction sizes inline audio as media, not as its base64 text", () => {
+	const model = reader("openai-codex", "gpt-6.3-astra");
+	const contextWindow = model.contextWindow;
+	if (!contextWindow) throw new Error("model has no context window");
+	const clip = (byte: number) => `data:audio/pcm;base64,${Buffer.alloc(480_000, byte).toString("base64")}`;
+	const trim = (text: string, audioUrl?: string) => {
+		const audio = audioUrl
+			? [{ type: "input_audio", audio_url: audioUrl, format: { type: "audio/pcm", sample_rate: 16000 } }]
+			: [];
+		const input = [{ type: "message", role: "user", content: [{ type: "input_text", text }, ...audio] }];
+		return trimRemoteCompactionInputToContextWindow(input, new Tokenizer(model), contextWindow, "compact");
+	};
+
+	const silent = trim("transcribe", clip(0));
+	const noisy = trim("transcribe", clip(1));
+
+	expect(noisy.estimatedTokensBefore).toBe(silent.estimatedTokensBefore);
+	expect(noisy.estimatedTokensBefore).toBeGreaterThan(trim("transcribe").estimatedTokensBefore);
+	expect(noisy.fits).toBe(true);
+	expect(noisy.input).toMatchObject([{ content: [{}, { audio_url: clip(1) }] }]);
+
+	// A video_read soundtrack is the same data URL on a record with no `type`.
+	const soundtrack = (byte: number) =>
+		countResponsesHistoryTokens(
+			[
+				{
+					type: "video_read_call_output",
+					call_id: "c",
+					output: { frames: [], audio: { start_seconds: 0, audio_url: clip(byte) } },
+				},
+			],
+			new Tokenizer(model),
+		);
+	expect(soundtrack(1)).toBe(soundtrack(0));
+	expect(soundtrack(1)).toBeLessThan(1_000);
+
+	const overflow = Array.from({ length: contextWindow }, (_, index) => `word${index}`).join(" ");
+	expect(trim(overflow, clip(1)).fits).toBe(false);
+});
+
 describe("image-heavy remote compaction sizing", () => {
 	// 1568px is omp's default resize cap, so this is what screenshots look like on the wire.
 	const screenshot = pngWithSize(1568, 882);
