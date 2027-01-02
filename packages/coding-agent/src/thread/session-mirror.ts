@@ -49,6 +49,7 @@ import type {
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
+	CustomPromptOptions,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
@@ -429,6 +430,13 @@ export interface SessionAbortOptions {
  */
 export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
+	promptCustomMessage: RpcMethod<
+		[
+			message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+			options?: CustomPromptOptions,
+		],
+		boolean
+	>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
