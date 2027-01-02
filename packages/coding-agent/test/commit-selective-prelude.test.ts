@@ -151,6 +151,17 @@ describe("commit draft output in eval", () => {
 			expect(await refusal("")).toContain(`${cwd} (not inside a git repository) from ${cwd}, ${fromOther}`);
 		});
 	}
+
+	it("names the branch a commit went to when that changed since the draft", async () => {
+		const { cwd, run } = await start("js");
+		await git(cwd, ["commit", "-q", "--allow-empty", "-m", "base"]);
+		await Bun.write(path.join(cwd, "note.txt"), "hello\n");
+		await run('const d = await commit.draft({ silent: true });\nawait d.take("note.txt", { silent: true })');
+		await git(cwd, ["switch", "-q", "-c", "side"]);
+
+		expect(await run('await d.commit("feat: add note")')).toMatch(/^\[side [0-9a-f]{10}\] feat: add note\n/);
+		expect((await git(cwd, ["log", "-1", "--format=%s", "side"])).trim()).toBe("feat: add note");
+	});
 });
 
 /** The shipped JS facade, wired to a host that records every call it receives and answers `diff` with `diff`. */

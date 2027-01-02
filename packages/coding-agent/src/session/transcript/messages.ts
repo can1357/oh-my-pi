@@ -33,6 +33,13 @@ export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
  */
 export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 
+export interface BtwInjectDetails {
+	/** The subagent it went to; absent for main. */
+	readonly agent?: string;
+	/** The aside turn that sent it (`getBtwTurnKey`). A worker's messages are copies, so its card is found by this. */
+	readonly turn?: string;
+}
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";

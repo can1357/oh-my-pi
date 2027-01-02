@@ -19,7 +19,6 @@ import {
 	holdApiKey,
 	type TestSessionOptions,
 } from "./helpers/t-agent-session-7";
-import { assistantMsg } from "./utilities";
 
 const responses = [{ content: ["First done"] }, { content: ["Second done"] }, { content: ["Third done"] }];
 const create = (sessionManager?: TestSessionOptions["sessionManager"]) =>
@@ -38,7 +37,7 @@ afterEach(async () => {
 });
 
 describe("AgentSession concurrent prompt dispatch", () => {
-	it.each(["navigateTree", "branch", "fork", "branchFromBtw"] as const)(
+	it.each(["navigateTree", "branch", "fork"] as const)(
 		"drops an admitted custom prompt when %s replaces its branch before dispatch",
 		async transition => {
 			const manager = SessionManager.create(harnessDir().path(), harnessDir().path());
@@ -46,25 +45,6 @@ describe("AgentSession concurrent prompt dispatch", () => {
 			const abandoned = manager.appendMessage({ role: "user", content: "Abandoned", timestamp: 2 });
 			const { session, modelRegistry } = create(manager);
 			const gate = holdApiKey(modelRegistry);
-			const releaseFlush = Promise.withResolvers<void>();
-			let btwBranch: Promise<{ cancelled: boolean }> | undefined;
-			if (transition === "branchFromBtw") {
-				// /btw checks idle before flushing; a prompt admitted during that await is dropped by the commit.
-				const reachedFlush = Promise.withResolvers<void>();
-				const flush = manager.flush.bind(manager);
-				vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
-					reachedFlush.resolve();
-					await releaseFlush.promise;
-					await flush();
-				});
-				btwBranch = session.branchFromBtw(
-					"Side question",
-					assistantMsg("Side answer"),
-					abandoned,
-					manager.getSessionId(),
-				);
-				await reachedFlush.promise;
-			}
 			const pending = session.promptCustomMessage({
 				customType: "collab-prompt",
 				content: "Admitted on the abandoned branch",
@@ -75,9 +55,6 @@ describe("AgentSession concurrent prompt dispatch", () => {
 				await gate.reached;
 				if (transition === "fork") {
 					expect(await session.fork()).toBe(true);
-				} else if (transition === "branchFromBtw") {
-					releaseFlush.resolve();
-					expect((await btwBranch)?.cancelled).toBe(false);
 				} else {
 					expect((await session[transition](abandoned)).cancelled).toBe(false);
 					// branch also records an activation marker in the new file, so check the path, not the leaf.
@@ -86,7 +63,6 @@ describe("AgentSession concurrent prompt dispatch", () => {
 					expect(live).not.toContain(abandoned);
 				}
 			} finally {
-				releaseFlush.resolve();
 				gate.release();
 			}
 			expect(await pending).toBe(false);

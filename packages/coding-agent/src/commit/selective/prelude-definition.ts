@@ -212,7 +212,8 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				drafts.delete(draft.id);
 				const remaining = await draftFor(context(signal, draft.root), scope);
 				remember(remaining, scope);
-				const lines = [`[${draft.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
+				// The draft may predate a branch switch; the commit went to the branch checked out now.
+				const lines = [`[${remaining.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
 				if (outcome.amended) {
 					lines.push(
 						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})${outcome.messageOnly ? "; message only, no changes added" : ""}`,
