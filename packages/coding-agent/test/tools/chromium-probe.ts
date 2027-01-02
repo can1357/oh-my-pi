@@ -2,8 +2,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { findFreeCdpPort, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
+import { type ChildProcess, errorMessage, ptree } from "@oh-my-pi/pi-utils";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+
+/**
+ * Report why the probe found no usable Chromium, and return `false`. A skipped suite records nothing else, so
+ * without this line a log cannot tell a host where Chrome cannot run from a probe that failed for another reason.
+ */
+function unavailable(reason: string): false {
+	process.stderr.write(`chromium probe: unavailable: ${reason.replace(/\r?\n/g, " ")}\n`);
+	return false;
+}
 
 /**
  * Whether the Chromium puppeteer resolves can actually execute on this host.
@@ -14,7 +23,7 @@ import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browse
 async function chromiumCanLaunch(): Promise<boolean> {
 	try {
 		const executable = await ensureChromiumExecutable();
-		if (!executable) return false;
+		if (!executable) return unavailable("no Chromium executable resolved");
 		// Only Linux runs the exec probe. Elsewhere the resolved candidate is a
 		// GUI application path, and running it is the hazard
 		// `isChromiumExecutable()` already refuses for the same reason (#8445): a
@@ -26,16 +35,21 @@ async function chromiumCanLaunch(): Promise<boolean> {
 		// launch.
 		if (process.platform !== "linux") return (await fs.stat(executable)).isFile();
 		return await chromiumCdpAvailable(executable);
-	} catch {
-		return false;
+	} catch (error) {
+		return unavailable(errorMessage(error));
 	}
 }
 
 /**
- * A disposable headless launch must actually answer CDP, not just --version.
- * Chrome exiting first (e.g. code 127 for missing libnspr4) fails the probe at
- * once: polling on would let a concurrent test server that grabs the freed
- * port answer `/json/version` with 200 and pass the probe falsely.
+ * Whether a disposable headless launch of `executable` can run on this host. Only evidence that it cannot
+ * skips the browser suites: the spawn fails, or Chrome exits before its CDP endpoint answers (code 127 for a
+ * missing libnspr4, or a wrapper that prints a version without starting Chrome). An exit ends the wait at once:
+ * polling on would let a concurrent test server that grabs the freed port answer `/json/version` with 200 and
+ * pass the probe falsely.
+ *
+ * A wait that runs out while the launched browser is still running is no such evidence: a loaded host starts
+ * Chrome slowly, and skipping then would read as a pass. It counts as available, so the suites run and fail
+ * for real if the browser is broken.
  */
 export async function chromiumCdpAvailable(executable: string, timeoutMs = 5000): Promise<boolean> {
 	const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-chromium-probe-"));
@@ -55,15 +69,22 @@ export async function chromiumCdpAvailable(executable: string, timeoutMs = 5000)
 			],
 			{ stdin: "ignore", detached: true, subreaper: true },
 		);
-		const exitedEarly = new AbortController();
+		const exited = new AbortController();
 		child.exited.then(
-			() => exitedEarly.abort(),
-			() => exitedEarly.abort(),
+			() => exited.abort(),
+			() => exited.abort(),
 		);
-		await waitForCdp(`http://127.0.0.1:${port}`, timeoutMs, exitedEarly.signal);
+		try {
+			await waitForCdp(`http://127.0.0.1:${port}`, timeoutMs, exited.signal);
+		} catch {
+			// The wait ends on Chrome's exit or on running out; only the exit says Chrome cannot run here.
+			if (!exited.signal.aborted && child.exitCode === null) return true;
+			const code = child.exitCode === null ? "a signal" : `code ${child.exitCode}`;
+			return unavailable(`${executable} exited (${code}) before its CDP endpoint answered`);
+		}
 		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		return unavailable(`the launch of ${executable} failed: ${errorMessage(error)}`);
 	} finally {
 		if (child) {
 			child.kill(undefined, -1);

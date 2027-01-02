@@ -168,11 +168,12 @@ describe("Collab CLI", () => {
 	});
 
 	it.each([
-		[[ALPHA.snapshot.instanceId], [ALPHA.controlUrl]],
-		[[ALPHA.snapshot.instanceId, "--view"], [ALPHA.viewUrl]],
+		["link by instance id prints exactly the requested link", [ALPHA.snapshot.instanceId], [ALPHA.controlUrl]],
+		["link in view mode prints exactly the requested link", [ALPHA.snapshot.instanceId, "--view"], [ALPHA.viewUrl]],
 		// A unique PID selects the host too.
-		[[String(process.pid)], [ALPHA.controlUrl]],
+		["link by PID prints exactly the requested link", [String(process.pid)], [ALPHA.controlUrl]],
 		[
+			"link in JSON mode prints exactly the requested link",
 			[ALPHA.snapshot.instanceId, "-j"],
 			[
 				JSON.stringify(
@@ -188,7 +189,7 @@ describe("Collab CLI", () => {
 				),
 			],
 		],
-	])("link %j prints exactly the requested link", async (args, expected) => {
+	])("%s", async (_label, args, expected) => {
 		expect(await runCommand(["link", ...args], await registryWith(ALPHA))).toEqual(expected);
 	});
 
