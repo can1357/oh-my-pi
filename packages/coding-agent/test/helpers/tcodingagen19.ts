@@ -10,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgSpellingAutocomplete } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -75,6 +76,9 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		modelRegistry,
 		...options.session?.({ dir, modelRegistry, sessionManager }),
 	});
+	// Ghost words come from an n-gram model of the machine's prompt history (served by the user's daemon).
+	// Set on the session's settings, since a caller may supply its own.
+	cfgSpellingAutocomplete.override(session.settings, "off");
 	const term = createModeTerminal(options.terminal);
 	if (options.startTerminal) await term.start();
 	const eventBus = new EventBus();
