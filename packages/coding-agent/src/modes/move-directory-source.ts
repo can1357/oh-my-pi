@@ -7,12 +7,13 @@ import type { MoveDirectorySource, MoveDirectoryEntry } from "./view-model/overl
 const DIR_CACHE_TTL = 500;
 const dirCache = new Map<string, { time: number; entries: fs.Dirent[] }>();
 
+/** Entries of `dir` sorted by name, so callers can stop at their result limit and still return the first matches. */
 function readDirCached(dir: string): fs.Dirent[] {
 	const now = Date.now();
 	const cached = dirCache.get(dir);
 	if (cached && now - cached.time < DIR_CACHE_TTL) return cached.entries;
 	try {
-		const entries = fs.readdirSync(dir, { withFileTypes: true });
+		const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
 		dirCache.set(dir, { time: now, entries });
 		return entries;
 	} catch {
@@ -70,7 +71,6 @@ function listChildDirectories(dirPath: string, max: number, includeHidden = fals
 		if (!entryIsDirectory(dirPath, entry)) continue;
 		results.push({ value: path.join(dirPath, name), label: `${name}/` });
 	}
-	results.sort((a, b) => a.label.localeCompare(b.label));
 	return results;
 }
 

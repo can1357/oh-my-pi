@@ -126,6 +126,27 @@ describe("MoveOverlay", () => {
 		);
 	});
 
+	it.each([
+		["unfiltered", ""],
+		["filtered", "proj"],
+	])("limits %s suggestions to the alphabetically first directories", (_, query) => {
+		const names = Array.from({ length: 12 }, (_, i) => `proj-${String(i + 1).padStart(2, "0")}`);
+		const cwd = path.join(tmp, "alpha");
+		for (const name of names) fs.mkdirSync(path.join(cwd, name));
+		// Enumeration order depends on the filesystem; pin the worst case.
+		const reversed = fs
+			.readdirSync(cwd, { withFileTypes: true })
+			.sort((a, b) => names.indexOf(b.name) - names.indexOf(a.name));
+		const readdirSpy = spyOn(fs, "readdirSync").mockReturnValue(reversed as never);
+		try {
+			expect(moveDirectorySource.search(query, cwd, 8).map(entry => entry.label)).toEqual(
+				names.slice(0, 8).map(name => `${name}/`),
+			);
+		} finally {
+			readdirSpy.mockRestore();
+		}
+	});
+
 	it("does not stat every directory entry per keystroke", () => {
 		// Regression: entries are classified via `Dirent`; only symlinks fall back to `statSync`.
 		for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(tmp, `f_${i}.txt`), "x");
