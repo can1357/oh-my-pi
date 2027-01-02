@@ -9,6 +9,8 @@ export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
 /** Persisted boundary between activations of a top-level session. */
 export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
+/** Marks the queued user messages a closing session recorded (`AgentSession.dispose`); data is `{ count: number }`. */
+export const SAVED_QUEUE_CUSTOM_TYPE = "saved_queue";
 
 /** Record a persisted root session becoming active before it starts new work. */
 export function recordSessionActivation(manager: SessionManager): void {
@@ -120,7 +122,46 @@ export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
  * its last user prompt: the batch a restored turn would otherwise replay.
  */
 export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
-	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+	return lastToolBatch(withoutSavedQueue(entries))?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+}
+
+/** How many saved-queue user messages a {@link SAVED_QUEUE_CUSTOM_TYPE} entry announces, or undefined for other entries. */
+function readSavedQueueCount(entry: SessionEntry): number | undefined {
+	if (entry.type !== "custom" || entry.customType !== SAVED_QUEUE_CUSTOM_TYPE || !isObject(entry.data)) {
+		return undefined;
+	}
+	const { count } = entry.data;
+	return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : undefined;
+}
+
+/**
+ * `entries` without the user messages a closing process saved for the input it never delivered
+ * (`AgentSession.dispose`): the `count` user messages that precede each {@link SAVED_QUEUE_CUSTOM_TYPE} entry are
+ * dropped, their non-user companions stay. The marker is postfix, so a branch cut inside the saved records has no
+ * marker and leaves them as ordinary prompts; no prompt of a turn started them, so they end no tool batch, and the
+ * batch the close cut off is still the last one. Sessions without the marker have nothing saved.
+ */
+function withoutSavedQueue(entries: readonly SessionEntry[]): readonly SessionEntry[] {
+	let kept: SessionEntry[] | undefined;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		const count = readSavedQueueCount(entry);
+		if (count === undefined) {
+			kept?.push(entry);
+			continue;
+		}
+		if (kept) kept.push(entry);
+		else kept = entries.slice(0, index + 1);
+		let remaining = count;
+		for (let i = kept.length - 2; i >= 0 && remaining > 0; i--) {
+			const candidate = kept[i]!;
+			if (candidate.type === "message" && candidate.message.role === "user") {
+				kept.splice(i, 1);
+				remaining--;
+			}
+		}
+	}
+	return kept ?? entries;
 }
 
 /**
@@ -128,7 +169,8 @@ export function continuingFromLastBatch(entries: readonly SessionEntry[], contin
  * running (a `tool_execution_start` marker follows the batch). Its effects may have
  * landed even when its result did not, so a restored turn must not replay the batch.
  */
-export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+export function lastBatchStarted(allEntries: readonly SessionEntry[]): boolean {
+	const entries = withoutSavedQueue(allEntries);
 	const batch = lastToolBatch(entries);
 	if (!batch) return false;
 	const callIds = new Set(batch.callIds);
