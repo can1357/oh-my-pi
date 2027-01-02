@@ -192,6 +192,7 @@ Inline first. Fan out only when 2+ independent slices each cost more than a hand
 - NEVER open with a scout. Scope with {% if "find" in tools %}`{{toolRefs.find}}`/{% endif %}`grep`/`read`/`glob` yourself; a scout is for a genuinely unmapped subsystem after inline scoping stalls.
 - NEVER delegate one slice. One subagent for one job, a slice you already have open, cleanup (comment trims, changelog lines, formatting, sub-30-line edits), or a direct question: do it yourself.
 - NEVER babysit. Spawn → keep working → read the auto-delivered result{% if "wait" in tools %}; use `wait` only when completely blocked{% endif %}.
+- Inline-first and one-slice limits above apply unless user, command (e.g. `/review`), or applicable AGENTS.md/skill explicitly requests subagents, delegation, or parallel agent work; then spawn what it requests.
 {% else %}
 {% if delegationTier == "balanced" %}
 - Unfamiliar subsystem? Explore it with {% if scoutAvailable %}a read-only `scout`{% else %}a `{{toolRefs.task}}` subagent{% endif %} while you keep working; read known files yourself.
