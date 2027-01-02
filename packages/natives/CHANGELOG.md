@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed concurrent `commitCreate` calls overwriting the shared `.git/COMMIT_EDITMSG` that a `commit-msg` hook reads, so a legacy hook could validate another call's message ([#20626](https://github.com/can1357/oh-my-pi/pull/20626) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- npm and Bun installs on macOS now get the Developer ID-signed and notarized native addon, as the standalone binary already did.
+- Fixed the `computer` tool's background clicks on macOS 27 stretching a resizable window to the screen's top-left corner, and background drags pressing the control a second time ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS computer use reporting a press as failed after the app had carried it out, as on a Contacts card's Company box: `press()`, `perform()` and `raise()` now throw `AxUnconfirmed` ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed slow macOS `computer` screenshots, zooms and window lookups, which repeated a Screen Recording permission check that takes longer than listing every window ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 ### Changed
 
 - The first `countTokens(..., Encoding.Gemma4)` call (Gemini 3.1 and 3.5) no longer blocks the JS thread for hundreds of milliseconds: the tokenizer loads more than 10 times faster and takes about 110 MB less memory.
