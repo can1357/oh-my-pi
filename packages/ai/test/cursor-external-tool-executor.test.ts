@@ -695,6 +695,21 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 		}, states);
 	});
 
+	it("refuses tool-call markup in a step that hands off a call, and does not carry it past the park (issue 8495)", async () => {
+		const states = new Map<string, ProviderSessionState>();
+		await relay(async ({ cursor, request }) => {
+			const handedOff = request([user]);
+			const run = await cursor.run(0);
+			// The markup leads the step that hands off `call-read-1`.
+			run.end(Buffer.concat([textDelta('<|open|>toolscall tool="Shell" index="1"<|sep|>'), ...handOffFrames]));
+
+			const reply = await handedOff;
+			expect(reply.stopReason).toBe("error");
+			expect(reply.errorMessage).toContain("tool-call markup");
+			expect(states.size).toBe(0);
+		}, states);
+	});
+
 	it.each<{
 		cause: string;
 		setup(): { states?: Map<string, ProviderSessionState>; giveUp?(): void };
