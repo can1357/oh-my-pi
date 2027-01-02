@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `web/olostep` search model ([#24400](https://github.com/can1357/oh-my-pi/pull/24400) by [@Olostep-devs](https://github.com/Olostep-devs))
 - Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways
 
 ### Fixed

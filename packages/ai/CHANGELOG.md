@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `OLOSTEP_API_KEY` as the env key for the `olostep` provider ([#24400](https://github.com/can1357/oh-my-pi/pull/24400) by [@Olostep-devs](https://github.com/Olostep-devs))
+
 ### Fixed
 
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).
