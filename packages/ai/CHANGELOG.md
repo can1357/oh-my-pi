@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed `400 string_above_max_length` on GPT models (targets that limit tool-call ID length, also settable as `compat.maxToolCallIdLength` in models.yml) after switching models mid-session: longer tool-call IDs from the other model are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).
 - On Linux, a locked keyring no longer makes omp wait at startup or replace its encryption key, which made saved logins and secrets unreadable. Until you unlock it and restart omp, new logins and secrets are refused instead of saved unencrypted ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
 - Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
