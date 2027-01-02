@@ -21,7 +21,7 @@ Every method returns `{ files: [{ path, size, contentType?, field?, width?, heig
 {% elif hosted_image %}
 - Omit `model` for the default image model; pass a catalog selector or any `fal/<slug>` (discover with `media.job.models(query, { kind: "image" })`).
 {% else %}
-- Omit `model` for the default image role; pass a catalog selector `provider/model-id` to choose a specific configured model (Gemini, GPT-Image, Codex hosted, xAI, OpenRouter, ...). Role-based runs drop unsupported knobs (e.g. `seed`, `steps`) and report them in `adjustments`.
+- Omit `model` for the default image role; pass a catalog selector `provider/model-id` to choose a specific configured model (Gemini, GPT-Image, Codex hosted, xAI, OpenRouter, …). Role-based runs drop unsupported knobs (e.g. `seed`, `steps`) and report them in `adjustments`.
 {% endif %}
 
 ```js

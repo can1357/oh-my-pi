@@ -118,4 +118,41 @@ describe("history fill", () => {
 		expect(vt.writes.length - mark).toBe(1);
 		expect(vt.transcript()).toEqual([...lines("h", 1, 40), "live"]);
 	});
+
+	it.each(["rebuild", "append"] as const)(
+		"drops shrink-pushed rows before a long %s replay fill so retiring them keeps every line",
+		async mode => {
+			const history = longHistory(350, 70);
+			const numbered = lines("line-", 1, 19);
+			const long80 = ["A".repeat(80), "A".repeat(10), "B".repeat(80), "B".repeat(10)];
+			const long100 = ["A".repeat(90), "B".repeat(90)];
+			const vp80 = [...numbered, ...long80, "> prompt"];
+			const vp100 = [...numbered, ...long100, "> prompt"];
+			const vt = new Vt({
+				columns: 80,
+				rows: 24,
+				resizeScrollback: mode,
+				resizeAvoidsAlternate: () => true,
+				canReplay: () => true,
+			});
+			vt.present({ history: { id: 1, rows: history }, viewport: vp80, cursor: { row: vp80.length - 1, col: 8 } });
+			vt.resize(100, 24);
+			vt.present({ viewport: vp100, cursor: { row: vp100.length - 1, col: 8 } });
+			vt.resize(100, 22);
+			await vt.settle();
+			expect(vt.invalidations.at(-1)).toBe("replay");
+			vt.present({
+				history: { id: 2, rows: history, kind: "replay" },
+				viewport: vp100,
+				cursor: { row: vp100.length - 1, col: 8 },
+			});
+			await drain(vt);
+			vt.present({ history: { id: 3, rows: [...numbered, ...long100, "> prompt"] }, viewport: [], cursor: null });
+			vt.writer.stop();
+			const transcript = vt.transcript();
+			const afterReplay =
+				mode === "append" ? transcript.slice(transcript.lastIndexOf(history.at(-1)!) + 1) : transcript;
+			expect(afterReplay.filter(row => row.startsWith("line-"))).toEqual(numbered);
+		},
+	);
 });

@@ -23,6 +23,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LinuxKeyringState, linuxKeyringState } from "@oh-my-pi/pi-natives";
 import { acquireFileLock, type FileLockHandle, getBaseConfigRoot, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
@@ -83,8 +84,34 @@ export class CredentialCipher {
 	}
 }
 
+/** The Linux keyring may hold the master key but is locked: nothing may be created, replaced or saved unencrypted. */
+export class CredentialVaultLockedError extends Error {
+	constructor() {
+		super("The system keyring is locked or not responding. Unlock it and restart omp.");
+		this.name = "CredentialVaultLockedError";
+	}
+}
+
 let unlocked: CredentialCipher | undefined;
 let trusted: boolean | undefined;
+
+/**
+ * Every vault access starts here. With a locked Linux keyring `Bun.secrets` reports
+ * a stored key as missing or waits on an unlock dialog, and a write replaces the key.
+ * @throws {CredentialVaultLockedError} when the Linux keyring is locked.
+ * @throws {Error} when Linux has no keyring.
+ */
+async function requireVault(): Promise<void> {
+	if (process.platform !== "linux") return;
+	const state = await linuxKeyringState(VAULT_ENTRY.service, VAULT_ENTRY.name);
+	if (state === LinuxKeyringState.Locked) throw new CredentialVaultLockedError();
+	if (state === LinuxKeyringState.Unavailable) throw new Error("No Secret Service keyring");
+}
+
+async function readVaultKey(): Promise<string | null> {
+	await requireVault();
+	return Bun.secrets.get(VAULT_ENTRY);
+}
 
 /**
  * Whether this process may reach the OS vault without a password dialog nobody
@@ -134,12 +161,13 @@ async function vaultWritable(): Promise<boolean> {
  * when the vault is unavailable or, without `create`, holds no key, or when
  * another process is still creating it. Test processes and
  * {@link vaultTrusted untrusted} builds get no cipher.
+ * @throws {CredentialVaultLockedError} when the key may exist but the keyring is locked.
  */
 export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
 	if (unlocked) return unlocked;
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
 	try {
-		let stored = await Bun.secrets.get(VAULT_ENTRY);
+		let stored = await readVaultKey();
 		if (stored === null && options.create && (await vaultWritable())) stored = await createVaultKey();
 		if (stored === null) return undefined;
 		const key = Buffer.from(stored, "base64");
@@ -153,6 +181,7 @@ export async function loadCredentialCipher(options: { create?: boolean } = {}): 
 		unlocked = new CredentialCipher(key);
 		return unlocked;
 	} catch (error) {
+		if (error instanceof CredentialVaultLockedError) throw error;
 		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
 		return undefined;
 	}
@@ -181,7 +210,7 @@ async function createVaultKey(): Promise<string | null> {
 		return null;
 	}
 	try {
-		const stored = await Bun.secrets.get(VAULT_ENTRY);
+		const stored = await readVaultKey();
 		if (stored !== null) return stored;
 		await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
 		// Seal under what the vault returns, not what was handed to it.
@@ -192,8 +221,8 @@ async function createVaultKey(): Promise<string | null> {
 }
 
 /**
- * Whether this host's OS vault can hold the master key without asking anyone:
- * a read of the (possibly missing) entry, which never prompts, must succeed.
+ * Whether this host's OS vault can hold the master key: a read of the (possibly
+ * missing) entry, which never prompts, must succeed, or the keyring be locked.
  * Headless hosts (SSH sessions, CI, Linux without a display), tests and
  * {@link vaultTrusted untrusted} builds answer `false` without touching the vault.
  */
@@ -204,9 +233,10 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 		(process.platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY);
 	if (TEST_PROCESS || headless || !vaultTrusted()) return false;
 	try {
-		await Bun.secrets.get(VAULT_ENTRY);
+		await readVaultKey();
 		return true;
 	} catch (error) {
+		if (error instanceof CredentialVaultLockedError) return true;
 		logger.debug("OS credential vault unavailable; new credentials stay unencrypted", { error });
 		return false;
 	}
@@ -219,7 +249,7 @@ export async function credentialVaultAvailable(): Promise<boolean> {
  */
 export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
-	return Bun.secrets.get(VAULT_ENTRY);
+	return readVaultKey();
 }
 
 /**
@@ -230,6 +260,7 @@ export async function readCredentialMasterKey(): Promise<string | null> {
 export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<CredentialCipher> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
 	const cipher = new CredentialCipher(masterKey);
+	await requireVault();
 	await Bun.secrets.set({ ...VAULT_ENTRY, value: Buffer.from(masterKey).toString("base64") });
 	unlocked = cipher;
 	return cipher;

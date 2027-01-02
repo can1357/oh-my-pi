@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	countContextOverrun,
@@ -34,7 +35,8 @@ const deepseek: Model = {
 	contextWindow: 1_000_000,
 	maxTokens: 384_000,
 };
-const SLACK = MESSAGE_FRAMING_TOKENS + OUTPUT_FIT_HEADWAY_TOKENS;
+const HEADWAY = outputFitHeadway(deepseek) ?? OUTPUT_FIT_HEADWAY_TOKENS;
+const SLACK = MESSAGE_FRAMING_TOKENS + HEADWAY;
 
 describe("fitOutputTokensToContextWindow", () => {
 	const tokenizer = new Tokenizer();
@@ -75,14 +77,14 @@ describe("fitOutputTokensToContextWindow", () => {
 			384_000,
 			1_000_000 - 991_100 - SLACK,
 		],
-		// room = 200,050 >= requested 200,000, but room - headway = 199,986 < 200,000, and a
+		// room = 200,050 >= requested 200,000, but room - headway = 199,026 < 200,000, and a
 		// host counting the headway's worth of framing would 400.
 		[
 			"clamps when room lands between requested and requested + headway",
 			deepseek,
 			{ messages: [reported(799_950, 1)] },
 			200_000,
-			199_986,
+			200_050 - HEADWAY,
 		],
 	])("%s", (_name, model, context, requested, expected) => {
 		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens).toBe(expected);
@@ -220,6 +222,15 @@ describe("fitOutputTokensToContextWindow", () => {
 		expect(fitOutputTokensToContextWindow(opus41, promptOf(199_000), undefined, tokenizer).maxTokens).toBe(
 			MIN_FITTED_OUTPUT_TOKENS,
 		);
+	});
+
+	test("leaves DeepSeek room for the 400 tokens its context check adds to completion", () => {
+		// Logged deepseek-flash 400s on 2026-12-29: 387731 sent, 388131 counted in the
+		// completion, 660774 prompt tokens — 329 past the 1,048,576-token window.
+		const model: Model = { ...deepseek, contextWindow: 1_048_576, maxTokens: 393_216 };
+		const context: Context = { messages: [reported(660_774, 1)] };
+		const { maxTokens } = fitOutputTokensToContextWindow(model, context, undefined, tokenizer);
+		expect(maxTokens).toBeLessThanOrEqual(1_048_576 - 660_774 - 400);
 	});
 
 	test.each([
