@@ -19,6 +19,8 @@ export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
 export const JUDGMENT_CACHE_WORKER_ARG = "__omp_worker_judgment_cache";
 /** Mnemopi store worker selector shared by the CLI dispatcher and `mnemopi/bank.ts`. */
 export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
+/** Keeps the composed model catalog; see `config/composed-catalog.ts`. */
+export const COMPOSED_CATALOG_WORKER_ARG = "__omp_worker_composed_catalog";
 /** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
 /** Probe-only session ownership and move-control daemon bridge. */

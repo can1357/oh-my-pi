@@ -387,10 +387,6 @@ function initializeDb(db: Database): void {
 		lease_id TEXT,
 		expires_at INTEGER NOT NULL
 	)`);
-	db.run(`CREATE TABLE IF NOT EXISTS composed_catalog (
-		slot INTEGER PRIMARY KEY CHECK(slot = 1), inputs TEXT NOT NULL, created_at INTEGER NOT NULL,
-		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
-	)`);
 	migrateCacheSchema(db);
 	// `models_hash` is the only payload-change detector for the read memo and the
 	// unchanged-write skip. Writers here replace whole rows; this keeps an
@@ -533,27 +529,6 @@ export function areModelCacheRowsAbsent(providerIds: readonly string[], dbPath?:
 	}
 }
 
-/** Descriptor only: constructing a registry for a scoped lookup never reads the large catalog blob. */
-export interface ComposedCatalogDescriptor {
-	inputs: string;
-	created_at: number;
-	expires_at: number;
-}
-
-export function readComposedCatalogDescriptor(dbPath?: string): ComposedCatalogDescriptor | null {
-	try {
-		return withModelCacheDb(dbPath, db =>
-			db
-				.query<ComposedCatalogDescriptor, []>(
-					"SELECT inputs, created_at, expires_at FROM composed_catalog WHERE slot=1",
-				)
-				.get(),
-		);
-	} catch {
-		return null;
-	}
-}
-
 function payloadIdentity(row: CacheRowMeta): string | undefined {
 	return row.models_hash
 		? JSON.stringify([
@@ -609,40 +584,6 @@ export function staticCatalogSources(
 		});
 	} catch {
 		return undefined;
-	}
-}
-
-export function readComposedCatalog(inputs: string, now: number, dbPath?: string): Uint8Array | undefined {
-	try {
-		return withModelCacheDb(dbPath, db => {
-			const row = db
-				.query<{ payload: Uint8Array; checksum: string }, [string, number]>(
-					"SELECT payload, checksum FROM composed_catalog WHERE slot=1 AND inputs=?1 AND created_at<=?2 AND expires_at>?2",
-				)
-				.get(inputs, now);
-			return row && Bun.hash(row.payload).toString(36) === row.checksum ? row.payload : undefined;
-		});
-	} catch {
-		return undefined;
-	}
-}
-
-export function writeComposedCatalog(
-	inputs: string,
-	createdAt: number,
-	expiresAt: number,
-	payload: Uint8Array,
-	dbPath?: string,
-): void {
-	try {
-		withModelCacheDb(dbPath, db =>
-			db.run(
-				"INSERT OR REPLACE INTO composed_catalog (slot,inputs,created_at,expires_at,checksum,payload) VALUES (1,?,?,?,?,?)",
-				[inputs, createdAt, Math.min(expiresAt, Number.MAX_SAFE_INTEGER), Bun.hash(payload).toString(36), payload],
-			),
-		);
-	} catch {
-		// A derived catalog may always be rebuilt, including on a read-only or busy database.
 	}
 }
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `readComposedCatalogDescriptor`, `readComposedCatalog`, `writeComposedCatalog` and `ComposedCatalogDescriptor` from `@oh-my-pi/pi-catalog/model-cache`. The coding agent keeps its composed catalog in a database of its own. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
+
 ### Added
 
 - Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways

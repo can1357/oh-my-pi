@@ -143,6 +143,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	readonly #schemaSource: ConfigSchemaSource;
 	#resolvedSchema?: Type;
 	#cache?: LoadResult<T>;
+	#readMtimeMs?: number | null;
 	#auxValidate?: (value: T) => void;
 	#normalize?: ConfigNormalizer;
 
@@ -214,6 +215,11 @@ export class ConfigFile<T> implements IConfigFile<T> {
 			if (isEnoent(err)) return null;
 			throw err;
 		}
+	}
+
+	/** {@link getMtimeMs} just before the read behind the cached {@link tryLoad} result. */
+	get readMtimeMs(): number | null | undefined {
+		return this.#readMtimeMs;
 	}
 
 	withValidation(name: string, validate: (value: T) => void): this {
@@ -320,6 +326,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 
 		let content: string;
 		try {
+			this.#readMtimeMs = this.getMtimeMs();
 			content = fs.readFileSync(this.#resolveReadPath(), "utf-8").trim();
 		} catch (error) {
 			if (isEnoent(error)) {
