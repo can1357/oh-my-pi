@@ -135,6 +135,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { AcpMessageIds } from "./acp-message-ids";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -264,6 +265,7 @@ type PromptTurnState = {
 	 */
 	cleanup: Promise<void> | undefined;
 	publishedToolCalls: Map<string, { name: string; delivered: Promise<void> }>;
+	messageIds: AcpMessageIds;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
@@ -1414,6 +1416,7 @@ export class AcpAgent implements Agent {
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					publishedToolCalls: new Map(),
+					messageIds: new AcpMessageIds(),
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
@@ -2424,7 +2427,7 @@ export class AcpAgent implements Agent {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}
 
-		this.#prepareLiveAssistantMessage(record, event);
+		this.#prepareLiveAssistantMessage(record, promptTurn.messageIds, event);
 		const imageDataCache = new Map<string, string>();
 		const resolveImageDataForAcp = (data: string, mimeType: string | undefined): string => {
 			const key = `${mimeType ?? ""}\u0000${data}`;
@@ -2609,14 +2612,24 @@ export class AcpAgent implements Agent {
 		if (!promptTurn.settled && !promptTurn.cancelRequested) await record.session.waitForIdle();
 	}
 
-	#prepareLiveAssistantMessage(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+	#prepareLiveAssistantMessage(
+		record: ManagedSessionRecord,
+		messageIds: AcpMessageIds,
+		event: AgentSessionEvent,
+	): void {
 		if (
 			(event.type === "message_start" || event.type === "message_update" || event.type === "message_end") &&
 			event.message.role === "assistant" &&
 			(event.type === "message_start" || !record.liveMessageId || !record.liveMessageProgress)
 		) {
-			record.liveMessageId = crypto.randomUUID();
+			record.liveMessageId = messageIds.next();
 			record.liveMessageProgress = { textEmitted: false, thoughtEmitted: false };
+		}
+		if (event.type === "message_end") {
+			messageIds.record(event.message);
+		} else if (event.type === "agent_pause") {
+			const reply = event.messages.findLast(message => message.role === "assistant");
+			if (reply) messageIds.record(reply);
 		}
 	}
 
@@ -3435,16 +3448,19 @@ export class AcpAgent implements Agent {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
+		const messageIds = new AcpMessageIds();
+		for (const message of record.session.sessionManager.buildSessionContext().messages) {
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
-				message,
+				message as ReplayableMessage,
 				cwd,
+				messageIds,
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
 				await this.#connection.sessionUpdate(notification);
 			}
+			messageIds.record(message);
 		}
 	}
 
@@ -3452,11 +3468,19 @@ export class AcpAgent implements Agent {
 		sessionId: string,
 		message: ReplayableMessage,
 		cwd: string,
+		messageIds: AcpMessageIds,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
 		if (message.role === "assistant") {
-			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
+			return this.#replayAssistantMessage(
+				sessionId,
+				message,
+				cwd,
+				messageIds.next(),
+				replayedToolCallIds,
+				replayedToolCallArgs,
+			);
 		}
 		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (message.role === "user") return buildUserMessageChunks(sessionId, message.content);
@@ -3496,11 +3520,11 @@ export class AcpAgent implements Agent {
 		sessionId: string,
 		message: ReplayableMessage,
 		cwd: string,
+		messageId: string,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
 		const notifications: SessionNotification[] = [];
-		const messageId = crypto.randomUUID();
 		if (Array.isArray(message.content)) {
 			for (const item of message.content) {
 				if (typeof item !== "object" || item === null || !("type" in item)) {
@@ -3578,7 +3602,8 @@ export class AcpAgent implements Agent {
 				update: {
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: message.errorMessage },
-					messageId,
+					// The error is not part of a reply this attempt was to continue.
+					messageId: crypto.randomUUID(),
 				},
 			});
 		}

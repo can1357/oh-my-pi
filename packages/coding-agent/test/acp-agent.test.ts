@@ -513,6 +513,8 @@ interface HarnessOptions {
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
 	undiscoveredModels?: Model[];
+	/** Builds the session the factory returns, in place of a {@link FakeAgentSession}. */
+	createSession?: (cwd: string) => AgentSession;
 }
 
 interface AgentHarness {
@@ -623,6 +625,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const initialSession = new FakeAgentSession(cwdA);
 	sessions.push(initialSession);
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
+		if (options.createSession) return { session: options.createSession(cwd), setToolUIContext: vi.fn() };
 		const session = new FakeAgentSession(cwd);
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
@@ -2617,6 +2620,124 @@ describe("ACP agent", () => {
 		expect(toolUpdates(updates, "toolu_custom")[0]).toMatchObject({
 			sessionUpdate: "tool_call",
 			rawInput: "raw custom payload",
+		});
+	});
+
+	describe("a reply continued after its stream dropped", () => {
+		afterEach(disposeTestSessions);
+
+		const dropped = (text: string): MockResponse => ({
+			content: [text],
+			stopReason: "error",
+			errorMessage: "Anthropic stream stalled while waiting for the next event",
+		});
+		const probe: AgentTool = {
+			name: "probe",
+			label: "Probe",
+			description: "Return a result",
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text", text: "Tool succeeded." }], details: undefined }),
+		};
+
+		/** Assistant chunks as `<n>: <text>`, where `n` counts the distinct message ids in order. */
+		function assistantChunks(updates: SessionUpdate[]): string[] {
+			const ids: Array<string | undefined> = [];
+			return updates.flatMap(update => {
+				if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk")
+					return [];
+				if (update.content.type !== "text") return [];
+				const id = getChunkMessageId(update);
+				if (!ids.includes(id)) ids.push(id);
+				return [`${ids.indexOf(id) + 1}: ${update.content.text}`];
+			});
+		}
+
+		/** Runs one prompt against `responses`, then loads what it stored. */
+		async function runAndReload(responses: MockResponse[], steer?: string) {
+			let session: AgentSession | undefined;
+			const harness = await createHarness({
+				createSession: cwd => {
+					session = createTestSession({
+						responses,
+						sessionManager: SessionManager.inMemory(cwd),
+						settings: { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.modelFallback": false },
+						tools: [probe],
+						config: { toolRegistry: new Map([[probe.name, probe]]) },
+					}).session;
+					return session;
+				},
+			});
+			const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			if (!session) throw new Error("Expected session/new to create the session");
+			if (steer !== undefined) {
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "message_update") return;
+					unsubscribe();
+					void session?.steer(steer);
+				});
+			}
+			const outcome = await promptText(harness, sessionId, "Explain it.").then(
+				response => response.stopReason,
+				() => "error",
+			);
+			const live = assistantChunks(harness.updates.map(n => n.update));
+			const stored = session.sessionManager.buildSessionContext().messages as StoredMessage[];
+			const loaded = assistantChunks((await replay(stored)).updates);
+			return { outcome, live, loaded };
+		}
+
+		it("keeps the messageId, also when the model thinks again first", async () => {
+			const chunks = ["1: PART1 goes on and", "1: Where was I?", "1: the rest."];
+			expect(
+				await runAndReload([
+					dropped("PART1 goes on and"),
+					{ content: [{ type: "thinking", thinking: "Where was I?" }, "the rest."] },
+				]),
+			).toEqual({ outcome: "end_turn", live: chunks, loaded: chunks });
+		});
+
+		it("keeps the messageId when the first attempt to continue fails and is retried", async () => {
+			const chunks = ["1: PART1 goes on and", "1: the rest."];
+			expect(
+				await runAndReload([
+					dropped("PART1 goes on and"),
+					{ throw: "503 service unavailable: overloaded_error" },
+					{ content: ["the rest."] },
+				]),
+			).toEqual({ outcome: "end_turn", live: chunks, loaded: chunks });
+		});
+
+		it("gives the message after the continued reply's tool call an id of its own", async () => {
+			const chunks = ["1: PART1 goes on and", "1: the rest.", "2: Tool is done."];
+			expect(
+				await runAndReload([
+					dropped("PART1 goes on and"),
+					{ content: ["the rest.", { type: "toolCall", id: "toolu_probe", name: "probe", arguments: {} }] },
+					{ content: ["Tool is done."] },
+				]),
+			).toEqual({ outcome: "end_turn", live: chunks, loaded: chunks });
+		});
+
+		it("starts a new message when a user message came in between", async () => {
+			const chunks = ["1: PART1 goes on and", "2: Tests pass."];
+			expect(
+				await runAndReload(
+					[dropped("PART1 goes on and"), { content: ["Tests pass."] }],
+					"Check the tests instead.",
+				),
+			).toEqual({ outcome: "end_turn", live: chunks, loaded: chunks });
+		});
+
+		it("reports the error past the retry cap outside the reply", async () => {
+			const { outcome, live } = await runAndReload(["a", "b", "c", "d"].map(dropped));
+			expect(outcome).toBe("error");
+			expect(live).toEqual([
+				"1: a",
+				"1: b",
+				"1: c",
+				"1: d",
+				"2: Anthropic stream stalled while waiting for the next event",
+			]);
 		});
 	});
 
