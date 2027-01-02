@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- An agent no longer gets stuck, using more and more memory, when a stream rule checks an edit whose broken TypeScript or TSX the parser cannot finish: the rule is skipped after 10 seconds and the log says so ([#25356](https://github.com/can1357/oh-my-pi/pull/25356) by [@jaredlyon](https://github.com/jaredlyon)).
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
 - `$_` in `bash` is now the last argument of the previous command, so `mkdir -p dir && cd $_` enters the new directory instead of going home ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
 - Switching between main and a subagent no longer drops a `/btw` waiting to be sent, or sends a queued aside straight to the working agent ([#25266](https://github.com/can1357/oh-my-pi/pull/25266) by [@eggpeat](https://github.com/eggpeat)).

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed a hang that used more and more memory until the machine ran out when syntax-checking some broken source, most often TypeScript and TSX: each parse now stops after 10 seconds, searches skip that source with a warning, and edits say their syntax was not checked ([#25356](https://github.com/can1357/oh-my-pi/pull/25356) by [@jaredlyon](https://github.com/jaredlyon)).
 - On Windows, pasting a Win+Shift+S screenshot attaches it again instead of failing with "Image not found" or "Clipboard is empty" ([#24970](https://github.com/can1357/oh-my-pi/issues/24970)).
 - Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
 - Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).

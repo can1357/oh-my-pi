@@ -9,15 +9,16 @@ use std::collections::{HashMap, HashSet};
 use super::{
 	clipboard::resolve_clipboard_edits,
 	messages::{
-		BoundaryFix, BoundarySide, UNRESOLVED_BLOCK_INTERNAL, UNRESOLVED_CLIPBOARD_INTERNAL,
-		after_insert_landing_message, after_insert_opener_message, ambiguous_boundary_echo_message,
-		ambiguous_boundary_placement_message, block_insert_landing_message,
-		boundary_echo_outcome_message, boundary_fix_message, edit_broke_parse_warning,
-		repeated_boundary_echo_message, trailing_comma_replacement_message,
+		BoundaryFix, BoundarySide, SYNTAX_NOT_CHECKED, UNRESOLVED_BLOCK_INTERNAL,
+		UNRESOLVED_CLIPBOARD_INTERNAL, after_insert_landing_message, after_insert_opener_message,
+		ambiguous_boundary_echo_message, ambiguous_boundary_placement_message,
+		block_insert_landing_message, boundary_echo_outcome_message, boundary_fix_message,
+		edit_broke_parse_warning, repeated_boundary_echo_message, trailing_comma_replacement_message,
 		two_sided_boundary_echo_message,
 	},
 	syntax::{
-		enclosing_boundaries, has_syntax_oracle, node_chain, parses_cleanly, syntax_error_spans,
+		SyntaxStatus, enclosing_boundaries, has_syntax_oracle, node_chain, parses_cleanly,
+		syntax_error_spans, syntax_status,
 	},
 	types::{Anchor, ApplyResult, BlockResolution, Cursor, Edit},
 };
@@ -1305,7 +1306,8 @@ pub fn apply_edits(
 	let mut changed = Vec::new();
 	let (result, first_changed_line) = render(&lines, &target, Some(&mut changed));
 	let baseline = parses_cleanly(options.path, text);
-	let authored_parses = parses_cleanly(options.path, &result);
+	let authored = syntax_status(options.path, &result);
+	let authored_parses = authored == SyntaxStatus::Clean;
 	let (ambiguities, literal) = classify_echoes(&target, &lines, options.path, authored_parses);
 	if let Some(ambiguity) = ambiguities.first() {
 		return Err(ambiguity.refusal());
@@ -1313,7 +1315,10 @@ pub fn apply_edits(
 	if let Some(error) = echo_outcome(&target, &lines, options.path, &literal) {
 		return Err(error);
 	}
-	let broke_parse = baseline && !authored_parses;
+	if authored == SyntaxStatus::Unfinished {
+		warnings.push(SYNTAX_NOT_CHECKED.to_owned());
+	}
+	let broke_parse = baseline && authored == SyntaxStatus::NotClean;
 	if broke_parse && let Some(path) = options.path.filter(|path| has_syntax_oracle(path)) {
 		if let Some(error) = landing_rejection(&target, &lines, path) {
 			return Err(error);

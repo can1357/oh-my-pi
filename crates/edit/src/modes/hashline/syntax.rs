@@ -12,8 +12,7 @@ use omp_ast::{
 		BlockRangeOptions, EnclosingBoundaryOptions, LineRange, NodeSpan, enclosing_block_boundaries,
 		node_chain_at,
 	},
-	parse_cache::parse_cached,
-	summary::parse_code_status,
+	parse_cache::{Parsed, parse_cached, parse_status},
 };
 use xxhash_rust::xxh64::xxh64;
 
@@ -26,7 +25,7 @@ struct SyntaxCache {
 	chain_order:    VecDeque<Key>,
 	boundaries:     HashMap<Key, Vec<u32>>,
 	boundary_order: VecDeque<Key>,
-	parses:         HashMap<Key, bool>,
+	parses:         HashMap<Key, SyntaxStatus>,
 	parse_order:    VecDeque<Key>,
 }
 
@@ -117,12 +116,31 @@ pub fn enclosing_boundaries(lines: &[&str], path: &str, start: u32, end: u32) ->
 	boundaries
 }
 
+/// What a parse says about a text being valid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyntaxStatus {
+	Clean,
+	/// It has syntax errors, or nothing can judge it: it is empty or too large,
+	/// or its path has no syntax oracle or installed grammar.
+	NotClean,
+	/// The parser gave up on it.
+	Unfinished,
+}
+
 /// Whether text parses cleanly for the supplied path language.
 pub fn parses_cleanly(path: Option<&str>, text: &str) -> bool {
-	let Some(path) =
-		path.filter(|path| text.len() <= MAX_PARSED_SOURCE_BYTES && has_syntax_oracle(path))
-	else {
-		return false;
+	syntax_status(path, text) == SyntaxStatus::Clean
+}
+
+/// The [`SyntaxStatus`] of `text` in the language of `path`.
+pub(crate) fn syntax_status(path: Option<&str>, text: &str) -> SyntaxStatus {
+	let Some(path) = path.filter(|path| {
+		!text.is_empty() && text.len() <= MAX_PARSED_SOURCE_BYTES && has_syntax_oracle(path)
+	}) else {
+		return SyntaxStatus::NotClean;
+	};
+	let Some(language) = SupportLang::from_path(Path::new(path)) else {
+		return SyntaxStatus::NotClean;
 	};
 	let cache_key = key(text, path, 0, 0);
 	if let Ok(cache) = CACHE.lock()
@@ -130,12 +148,16 @@ pub fn parses_cleanly(path: Option<&str>, text: &str) -> bool {
 	{
 		return *cached;
 	}
-	let parsed = parse_code_status(text, None, Some(path)).is_ok_and(|language| language.is_some());
+	let status = match parse_status(text, language, Some(path)) {
+		Ok(Parsed::Tree(tree)) if !tree.root_node().has_error() => SyntaxStatus::Clean,
+		Ok(Parsed::Unfinished) => SyntaxStatus::Unfinished,
+		_ => SyntaxStatus::NotClean,
+	};
 	if let Ok(mut cache) = CACHE.lock() {
 		let SyntaxCache { parses, parse_order, .. } = &mut *cache;
-		insert_fifo(parses, parse_order, cache_key, parsed);
+		insert_fifo(parses, parse_order, cache_key, status);
 	}
-	parsed
+	status
 }
 
 /// 1-indexed line spans of the syntax errors (`ERROR` and `MISSING` nodes) in

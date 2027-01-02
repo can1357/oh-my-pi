@@ -26,14 +26,16 @@ use std::{cell::RefCell, sync::LazyLock};
 use std::{
 	error::Error,
 	fmt,
+	ops::ControlFlow,
 	path::PathBuf,
 	sync::{Mutex, OnceLock, PoisonError, RwLock},
+	time::{Duration, Instant},
 };
 
 #[cfg(feature = "wasm")]
 use anyhow::Context;
 use anyhow::Result;
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{Language, ParseOptions, Parser, Tree};
 #[cfg(feature = "wasm")]
 use tree_sitter::{WasmStore, wasmtime::Engine};
 
@@ -224,8 +226,13 @@ fn test_stand_in(language: &str) -> Option<Language> {
 	})
 }
 
+/// Longest one parse may run. tree-sitter's error recovery can loop forever on
+/// broken source, allocating as it goes; 905 KB of TypeScript takes ~50 ms.
+const PARSE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
 /// Parses `source` as `language`, on this thread's wasm-capable parser when
-/// `language` is a wasm grammar.
+/// `language` is a wasm grammar. `None` when the parse ran past
+/// [`PARSE_LIMIT`] or a wasm grammar crashed.
 ///
 /// `old_tree`, when given, must already carry a [`Tree::edit`] describing the
 /// change from its source to `source`; tree-sitter then reuses its unchanged
@@ -241,7 +248,34 @@ pub fn parse(language: &Language, source: &str, old_tree: Option<&Tree>) -> Resu
 	}
 	let mut parser = Parser::new();
 	parser.set_language(language)?;
-	Ok(parser.parse(source, old_tree))
+	Ok(parse_within(&mut parser, source, old_tree, PARSE_LIMIT))
+}
+
+/// [`Parser::parse`], giving up after `limit`.
+fn parse_within(
+	parser: &mut Parser,
+	source: &str,
+	old_tree: Option<&Tree>,
+	limit: Duration,
+) -> Option<Tree> {
+	let bytes = source.as_bytes();
+	let started = Instant::now();
+	let tree = parser.parse_with_options(
+		&mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+		old_tree,
+		Some(ParseOptions::new().progress_callback(&mut |_| {
+			if started.elapsed() > limit {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		})),
+	);
+	if tree.is_none() {
+		// A stopped parser would resume this source on its next parse.
+		parser.reset();
+	}
+	tree
 }
 
 #[cfg(feature = "wasm")]
@@ -258,9 +292,36 @@ fn parse_wasm(language: &Language, source: &str, old_tree: Option<&Tree>) -> Res
 		let tree = wasm
 			.parser
 			.set_language(language)
-			.map(|()| wasm.parser.parse(source, old_tree));
+			.map(|()| parse_within(&mut wasm.parser, source, old_tree, PARSE_LIMIT));
 		wasm.parsed += source.len();
 		*slot = Some(wasm);
 		Ok(tree?)
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::language::SupportLang;
+
+	/// Broken sources whose error recovery never ends in tree-sitter 0.26.
+	#[test]
+	fn gives_up_on_endless_error_recovery() {
+		for (lang, source) in [
+			(SupportLang::Tsx, "<S{[>y:0s\",\n"),
+			(SupportLang::TypeScript, "e|class type /*/*:?[}ys0,>.#!]"),
+		] {
+			let mut parser = Parser::new();
+			parser
+				.set_language(&lang.grammar().load().unwrap())
+				.unwrap();
+			let limit = Duration::from_millis(200);
+			assert!(parse_within(&mut parser, source, None, limit).is_none(), "{lang:?}");
+
+			// The same parser starts the next source afresh.
+			let next = parse_within(&mut parser, "const a = 1;", None, PARSE_LIMIT).unwrap();
+			assert!(!next.root_node().has_error());
+			assert_eq!(next.root_node().end_byte(), 12);
+		}
+	}
 }
