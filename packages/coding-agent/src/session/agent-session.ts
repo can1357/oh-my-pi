@@ -16214,6 +16214,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Restart auto at the provisional level rather than inheriting the last classification.
 				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
 			}
+			this.settings.releaseSessionHeld();
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
@@ -19019,6 +19020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			if (switchingToDifferentSession) this.settings.releaseSessionHeld();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);

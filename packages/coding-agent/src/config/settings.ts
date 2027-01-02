@@ -871,7 +871,7 @@ export class Settings {
 	#overlayShellPathSource: string | undefined;
 	/** Runtime overrides (not persisted) */
 	#overrides: RawSettings = {};
-	/** Settings whose runtime override is a soft-pinned default ({@link pinDefaultValue}). */
+	/** Settings whose runtime override is a soft-pinned default ({@link pinDefaultValue}) or a `sessionHeld` value. */
 	#softPins = new Set<AnySetting>();
 	/** Merged view (global + project + overrides) */
 	#merged: RawSettings = {};
@@ -1543,13 +1543,14 @@ export class Settings {
 
 	/**
 	 * Removes from `layers.overrides` (replaced by a copy) every soft pin the persisted `layers`
-	 * (global, project, `--config` overlay, parent) now configure; returns the settled settings.
+	 * (global, project, `--config` overlay, parent) now configure; returns the settled settings. A
+	 * `sessionHeld` value yields only to the project layer, which a move brings in.
 	 */
 	#settlePins(layers: OwnLayers): AnySetting[] {
 		if (this.#softPins.size === 0) return [];
 		const persisted = this.#mergeOverParent(this.#mergeOwnLayers({ ...layers, overrides: {} }));
 		const settled = [...this.#softPins].filter(setting => {
-			const value = getByPath(persisted, setting.segments);
+			const value = getByPath(setting.definition.sessionHeld ? layers.project : persisted, setting.segments);
 			return value !== undefined && value !== null;
 		});
 		if (settled.length === 0) return settled;
@@ -1574,6 +1575,28 @@ export class Settings {
 	/** Effective value of every setting (in registration order), captured before a bulk layer refresh. */
 	#snapshot(): unknown[] {
 		return allSettings().map(setting => setting.get(this));
+	}
+
+	/**
+	 * Merges layers just re-read from disk and notifies every setting that moved from `previous`. A
+	 * `sessionHeld` setting keeps its previous value as a soft pin, so the edit waits for the next session.
+	 */
+	#applyReread(previous: readonly unknown[]): void {
+		this.#remerge();
+		const settings = allSettings();
+		for (let i = 0; i < previous.length; i++) {
+			const setting = settings[i];
+			if (!setting.definition.sessionHeld || settingValuesEqual(setting.get(this), previous[i])) continue;
+			setByPath(this.#overrides, setting.segments, previous[i]);
+			this.#softPins.add(setting);
+		}
+		this.#rebuildMerged();
+		this.#fireChangesSince(previous);
+	}
+
+	/** Another session takes over this instance: every `sessionHeld` setting follows the config again. */
+	releaseSessionHeld(): void {
+		for (const setting of this.#softPins) if (setting.definition.sessionHeld) this.clearOverrideValue(setting);
 	}
 
 	/**
@@ -1821,6 +1844,7 @@ export class Settings {
 		cloned.#overrides = layers.overrides;
 		cloned.#sessionModelPreset = this.#sessionModelPreset;
 		cloned.#rebuildMerged();
+		cloned.releaseSessionHeld();
 		inheritWarnings(cloned, this);
 		cloned.#validateAll();
 		return cloned;
@@ -1965,8 +1989,7 @@ export class Settings {
 			this.#configOverlay = layers.configOverlay;
 			this.#overrides = layers.overrides;
 			for (const setting of settled) this.#softPins.delete(setting);
-			this.#rebuildMerged();
-			this.#fireChangesSince(previous);
+			this.#applyReread(previous);
 			return;
 		}
 	}
@@ -4732,8 +4755,7 @@ export class Settings {
 		this.#global = saved;
 		this.#configOverlay = layers.configOverlay;
 		if (overlay) this.#overlayShellPathSource = overlay.shellPathSource;
-		this.#rebuildMerged();
-		this.#fireChangesSince(previous);
+		this.#applyReread(previous);
 	}
 
 	/** Re-applies every global write still pending a save onto `target`, a global layer read from disk. */

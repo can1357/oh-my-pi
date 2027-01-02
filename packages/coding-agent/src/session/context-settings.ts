@@ -134,6 +134,7 @@ export const cfgCompactionExperimentalContextManagement = register({
 	id: "compaction.experimentalContextManagement",
 	type: "boolean",
 	default: false,
+	sessionHeld: true,
 	ui: {
 		tab: "context",
 		group: "Compaction",
