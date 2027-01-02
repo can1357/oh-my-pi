@@ -101,14 +101,14 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  * a bare `429` whose payload did not preserve a richer quota code. Transient
  * 429s (`Too many requests`, per-minute caps) stay in the upstream-backoff lane.
  */
-export function isAuthRetryableError(error: unknown): boolean {
+export function isAuthRetryableError(error: unknown, provider?: string): boolean {
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	const { status, message } = upstreamFailure(error);
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.
 	if (isClientAccessDisabledMessage(message)) return false;
 	if (isUsageLimit(error)) return true;
-	if (isAccountPolicyError(error)) return true;
+	if (isAccountPolicyError(error, undefined, provider)) return true;
 	if (isInvalidatedOAuthTokenError(error)) return true;
 	if (isConcurrencyCapExclusion(status, message)) return false;
 	// A Cline surface-gate 403 is per-model client policy, not a credential

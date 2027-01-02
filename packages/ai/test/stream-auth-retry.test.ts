@@ -436,6 +436,15 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(["old-key"]);
 	});
 
+	it("does not rotate credentials on a status-less permission_error from a non-Anthropic provider", async () => {
+		const original = new Error("permission_error");
+		const attempts = provider(() => original);
+		const { thrown, contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(thrown).toBe(original);
+		expect(contexts).toHaveLength(1);
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
+	});
+
 	it("fails the stream when the initial resolve yields no key", async () => {
 		const attempts = provider(() => "ok");
 		const { thrown } = await run(async () => undefined);

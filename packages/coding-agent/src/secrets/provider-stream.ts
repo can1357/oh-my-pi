@@ -83,7 +83,11 @@ export function obfuscateRawSseEvent(
 }
 
 /** Mask a transport rejection without forwarding its potentially raw stack, body or cause. */
-export function obfuscateProviderError(obfuscator: SecretObfuscator | undefined, error: unknown): unknown {
+export function obfuscateProviderError(
+	obfuscator: SecretObfuscator | undefined,
+	error: unknown,
+	provider?: string,
+): unknown {
 	// A local refusal never reached the provider; callers consume its typed budget data.
 	if (!obfuscator?.obfuscates() || error instanceof CostCapError) return error;
 	const message =
@@ -96,7 +100,7 @@ export function obfuscateProviderError(obfuscator: SecretObfuscator | undefined,
 	if (error instanceof Error) projected.name = obfuscator.obfuscate(error.name);
 	const status = AIError.status(error);
 	if (status !== undefined) Object.assign(projected, { status });
-	return AIError.attach(projected, AIError.classify(error));
+	return AIError.attach(projected, AIError.classify(error, undefined, provider));
 }
 
 /** Redact provider content before it crosses into agent events, tools, or history. */
@@ -104,6 +108,7 @@ export function obfuscateProviderStream(
 	obfuscator: SecretObfuscator | undefined,
 	inner: AssistantMessageEventStream,
 	canonicalize?: (text: string) => string,
+	provider?: string,
 ): AssistantMessageEventStream {
 	if (!obfuscator?.obfuscates() || projectedStreams.has(inner)) return inner;
 	const out = new AssistantMessageEventStream();
@@ -125,7 +130,7 @@ export function obfuscateProviderStream(
 			}
 			out.end(projector.finish(await inner.result()));
 		} catch (error) {
-			out.fail(obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error)));
+			out.fail(obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error, provider)));
 		} finally {
 			out.forwardLocalWorkFrom(undefined);
 		}

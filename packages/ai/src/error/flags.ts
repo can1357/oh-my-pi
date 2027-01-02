@@ -762,6 +762,7 @@ function classifyText(
 	api?: Api,
 	provider?: string,
 	modelId?: string,
+	governingStatus?: number,
 ): number {
 	let kinds = 0;
 	if (errorMessage) {
@@ -782,7 +783,7 @@ function classifyText(
 			kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
 		}
 		if (
-			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
+			isAnthropicAccountPolicyText(errorMessage, provider, statusClean ?? governingStatus) ||
 			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage) ||
 			isGeminiVerificationRequiredText(errorMessage)
 		) {
@@ -878,7 +879,7 @@ function classifyText(
 	return fallbackStatus ?? 0;
 }
 
-export function classify(error: unknown, api?: Api): number {
+export function classify(error: unknown, api?: Api, provider?: string): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
@@ -892,26 +893,35 @@ export function classify(error: unknown, api?: Api): number {
 	// The outermost status on the chain. A 429 never becomes governingTerminalStatus, so the
 	// overflow-code guard reads this for a status-less cause: finalize puts a captured 429 on the outer link.
 	let governingStatus: number | undefined;
+	let governingProvider: string | undefined = provider;
 	while (link !== undefined && link !== null) {
 		if (typeof link === "object") {
 			if (seen.has(link)) break;
 			seen.add(link);
-
+		}
+		const linkStatus = status(link);
+		const linkProvider =
+			typeof link === "object" && "provider" in link && typeof link.provider === "string"
+				? link.provider
+				: undefined;
+		const effectiveProvider = governingProvider ?? linkProvider;
+		const effectiveStatus = linkStatus ?? governingStatus;
+		if (typeof link === "object") {
 			if ("errorId" in link && typeof (link as { errorId: unknown }).errorId === "number") {
 				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
 			}
 			if ("code" in link && typeof link.code === "string") {
 				if (ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
-				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
+				} else if (isAnthropicAccountPolicyText(link.code, effectiveProvider, effectiveStatus)) {
 					kinds |= Flag.AccountPolicy;
 				}
-				if (CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) && !isUsageLimitStatus(status(link) ?? governingStatus)) {
+				if (CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) && !isUsageLimitStatus(effectiveStatus)) {
 					kinds |= Flag.ContextOverflow;
 				}
 				if (
 					isTransientErrnoCode(link.code) &&
-					!isTerminalClientErrorStatus(status(link) ?? governingTerminalStatus)
+					!isTerminalClientErrorStatus(linkStatus ?? governingTerminalStatus)
 				) {
 					kinds |= Flag.Transient;
 				}
@@ -953,13 +963,6 @@ export function classify(error: unknown, api?: Api): number {
 				linkKinds |= Flag.Transient;
 			}
 			if (
-				code === "oauth_not_allowed_for_organization" ||
-				code === "permission_error" ||
-				(codeStatus === 403 && ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.message))
-			) {
-				linkKinds |= Flag.AccountPolicy;
-			}
-			if (
 				(codeStatus === 401 || codeStatus === 403) &&
 				!(codeStatus === 403 && parseRateLimitReason(link.message) === "CONCURRENT_LIMIT")
 			) {
@@ -987,11 +990,19 @@ export function classify(error: unknown, api?: Api): number {
 			}
 		}
 
-		const linkStatus = status(link);
-		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
+		const textId = classifyText(
+			linkMessage,
+			linkStatus ?? governingTerminalStatus,
+			causeTokenEvidence,
+			api,
+			effectiveProvider,
+			undefined,
+			governingStatus,
+		);
 		kinds |= textId & KIND_MASK;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 		if (governingStatus === undefined) governingStatus = linkStatus;
+		if (governingProvider === undefined) governingProvider = linkProvider;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
@@ -1010,8 +1021,8 @@ export function isUsageLimit(error: unknown, api?: Api): boolean {
 }
 
 /** Whether an upstream rejection is an account-scoped policy denial worth retrying with a sibling credential. */
-export function isAccountPolicyError(error: unknown, api?: Api): boolean {
-	return is(classify(error, api), Flag.AccountPolicy);
+export function isAccountPolicyError(error: unknown, api?: Api, provider?: string): boolean {
+	return is(classify(error, api, provider), Flag.AccountPolicy);
 }
 
 /**

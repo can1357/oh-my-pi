@@ -1746,7 +1746,11 @@ function streamCursorWithWireMode(
 				endTextBlocks(output, stream, openBlockState);
 				flushOpenToolCalls(output, stream, openBlockState);
 			}
-			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				signal: options?.signal,
+			});
 			// #8345/#15830: a server-side per-conversation rejection (a bare resource_exhausted, or PROVIDER_ERROR after a
 			// mid-turn cut) with zero tokens means the conversation is poisoned, not the account.
 			const currentRotated =
