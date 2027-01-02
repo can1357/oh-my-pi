@@ -5,6 +5,12 @@
 ### Changed
 
 - Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
+### Fixed
+
+- Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter ([#25353](https://github.com/can1357/oh-my-pi/pull/25353) by [@Ilm-Alan](https://github.com/Ilm-Alan)).
+- Fixed long prompts sent from Tern being lost and their JSON typed into the composer when part of the message arrived late ([#25279](https://github.com/can1357/oh-my-pi/issues/25279)).
+- Fixed repeated screen switches and transcript redraws when resizing Warp on Windows or WSL ([#25303](https://github.com/can1357/oh-my-pi/pull/25303) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
