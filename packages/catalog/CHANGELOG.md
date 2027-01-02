@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI model discovery now uses each signed-in account's ACP roster as authoritative, maps advertised effort variants back to bundled models, advertises only ladders every tagged account can serve, and scopes its cache to the signed-in account set ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 ### Added
 
 - Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways

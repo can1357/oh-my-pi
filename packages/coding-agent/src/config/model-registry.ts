@@ -6,6 +6,7 @@ import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-reg
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
+import { listAntigravityCliModels } from "@oh-my-pi/pi-ai/providers/antigravity-cli/acp";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
@@ -82,6 +83,8 @@ import {
 	getBundledProviders,
 } from "@oh-my-pi/pi-catalog/models";
 import {
+	antigravityCliAccountScope,
+	antigravityCliModelManagerOptions,
 	getDefaultModelDiscoveryBaseUrl,
 	isCredentialScopedModelCacheProvider,
 	kiroModelManagerOptions,
@@ -4476,6 +4479,31 @@ export class ModelRegistry {
 			resolveKey: (value: string | undefined) => string | undefined;
 			createOptions: (key: string, raw: string | undefined) => ModelManagerOptions<Api>;
 		}> = [
+			{
+				providerId: "antigravity-cli",
+				resolveKey: value => value,
+				createOptions: apiKey =>
+					antigravityCliModelManagerOptions({
+						apiKey,
+						// Scope the union cache to the full set of signed-in accounts, not
+						// the single key peek resolved for preflight.
+						accountKeys: getOAuthCredentialsForProvider(this.authStorage, "antigravity-cli")
+							.map(credential => antigravityCliAccountScope(credential))
+							.filter((key): key is string => key !== undefined),
+						resolveAccounts: async () => {
+							const accounts = await resolveOAuthDiscoveryAccounts(this.authStorage, "antigravity-cli", apiKey);
+							return (
+								accounts?.map(account => ({
+									// `accessAll` returns the policy-encoded key (`api-key-format "structured"`).
+									apiKey: account.apiKey,
+									accountKey: oauthAccountKey(account),
+									cacheKey: antigravityCliAccountScope(account),
+								})) ?? null
+							);
+						},
+						listModels: listAntigravityCliModels,
+					}),
+			},
 			{
 				providerId: "kiro",
 				resolveKey: value => value,

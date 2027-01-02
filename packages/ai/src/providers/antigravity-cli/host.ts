@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type {
 	ContentBlock,
@@ -25,9 +26,11 @@ import type {
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import {
+	AGY_BRIDGE_AGENT,
 	type AgyAcpProcess,
 	FINAL_NOTICE,
 	mapAgyError,
+	modelValues,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
@@ -59,7 +62,7 @@ import {
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
 
-const AGENT_NAME = "bridge";
+const AGENT_NAME = AGY_BRIDGE_AGENT;
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -1273,24 +1276,30 @@ function thoughtLevel(options: SessionConfigOption[] | null | undefined): string
 	return option?.type === "select" ? option.currentValue : undefined;
 }
 
-function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
-	const option = options?.find(candidate => candidate.id === "model");
-	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
-}
-
 /**
  * agy's `model` value for an omp model. Depending on sign-in, agy advertises
  * either bare ids with a separate `thought_level` or only effort-suffixed ids
  * such as `gemini-4-hydrogen-high` (#19638). The bare id is kept when agy offers
- * it; otherwise the requested effort's suffix, then the model's default level's,
- * and the bare id only when agy advertises neither.
+ * it; otherwise match the requested effort (or the model's default level, then
+ * its ladder, when no effort was requested) against the actual advertised
+ * options using the same suffix collapse discovery uses, so aliases such as
+ * `-extra-high` resolve to their advertised value. When a returned roster offers
+ * none of those levels, fail before sending `session/set_config_option` so
+ * account rotation can try another account; only an unknown roster falls back
+ * to the bare id.
  */
 function agyModelValue(model: Model, effort: string | undefined, advertised: string[] | undefined): string {
 	if (!advertised || advertised.includes(model.id)) return model.id;
-	for (const level of [effort, model.thinking?.defaultLevel]) {
-		if (level && advertised.includes(`${model.id}-${level}`)) return `${model.id}-${level}`;
+	const levels = effort !== undefined ? [effort] : [model.thinking?.defaultLevel, ...(model.thinking?.efforts ?? [])];
+	for (const level of levels) {
+		if (!level) continue;
+		const match = advertised.find(value => {
+			const collapsed = collapseVariantId("antigravity-cli", value);
+			return collapsed.logicalId === model.id && collapsed.effort === level;
+		});
+		if (match !== undefined) return match;
 	}
-	return model.id;
+	throw new Error(`Unknown model ID: ${model.id}`);
 }
 
 /** Project a tool onto MCP `tools/list`; the official CLI owns any provider-specific schema conversion. */
