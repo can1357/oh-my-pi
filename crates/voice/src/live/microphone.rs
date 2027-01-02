@@ -16,7 +16,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use opus::{Application, Channels, Encoder};
+use etude::{Application, Channels, Encoder};
 
 use super::{CLOSE_TASK_TIMEOUT, MAX_ENCODED_OPUS_BYTES};
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
 /// One Opus frame: 20 ms at the processing rate.
 const MIC_FRAME_SAMPLES: usize = PROCESSING_SAMPLE_RATE as usize / 50;
 /// Expected loss the encoder protects against with in-band FEC.
-const EXPECTED_PACKET_LOSS_PERCENT: i32 = 10;
+const EXPECTED_PACKET_LOSS_PERCENT: u8 = 10;
 /// Samples per level report: 50 ms.
 const LEVEL_SAMPLES: usize = PROCESSING_SAMPLE_RATE as usize / 20;
 /// A capture pause this long means the device stalled or changed.
@@ -108,10 +108,10 @@ impl MicPipeline {
 		dumps: MicDumps,
 	) -> VoiceResult<Self> {
 		let fail =
-			|error: opus::Error| format!("Failed to initialize the live Opus encoder: {error}");
+			|error: etude::Error| format!("Failed to initialize the live Opus encoder: {error}");
 		let mut encoder =
 			Encoder::new(PROCESSING_SAMPLE_RATE, Channels::Mono, Application::Voip).map_err(fail)?;
-		encoder.set_inband_fec(true).map_err(fail)?;
+		encoder.set_inband_fec(true);
 		encoder
 			.set_packet_loss_perc(EXPECTED_PACKET_LOSS_PERCENT)
 			.map_err(fail)?;
@@ -316,7 +316,7 @@ impl<S: MicSink> MicWorker<S> {
 
 #[cfg(test)]
 mod tests {
-	use opus::Decoder;
+	use etude::Decoder;
 
 	use super::*;
 

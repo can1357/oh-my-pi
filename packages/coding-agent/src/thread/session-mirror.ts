@@ -42,16 +42,19 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	InheritedContext,
 	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
+	CustomPromptOptions,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	HeadReload,
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
@@ -65,6 +68,7 @@ import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
@@ -426,6 +430,13 @@ export interface SessionAbortOptions {
  */
 export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
+	promptCustomMessage: RpcMethod<
+		[
+			message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+			options?: CustomPromptOptions,
+		],
+		boolean
+	>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
@@ -433,7 +444,8 @@ export type SessionHostProtocol = {
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
-	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
+	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
+	inheritableContext: RpcMethod<[], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -445,6 +457,7 @@ export type SessionHostProtocol = {
 	 * never be delivered.
 	 */
 	popQueuedMessage: RpcMethod<[id: string], void>;
+	withdrawQueuedInput: RpcMethod<[], RestoredQueuedMessage[]>;
 	setTodoPhases: RpcMethod<[phases: TodoPhase[]], void>;
 	appendCustomEntry: RpcMethod<[customType: string, data: unknown], void>;
 	appendModelUsage: RpcMethod<[usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }], void>;
@@ -475,6 +488,8 @@ export type SessionHostProtocol = {
 	watchRawSse: RpcMethod<[sink: (delta: RawSseDebugDelta) => void], () => void>;
 	/** The session's captured raw SSE stream as text. */
 	rawSseText: RpcMethod<[], string>;
+	/** Render the session's full branch transcript on its home thread. */
+	renderTranscript: RpcMethod<[options: TranscriptViewOptions], string>;
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */
@@ -517,6 +532,7 @@ export type SessionBridgeProtocol = {
 	closed: RpcMethod<[key: string], void>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
+	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
@@ -528,7 +544,8 @@ export type SessionBridgeProtocol = {
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
-	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
+	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], HeadReload>;
+	inheritableContext: RpcMethod<[session: AgentSessionHandle], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 

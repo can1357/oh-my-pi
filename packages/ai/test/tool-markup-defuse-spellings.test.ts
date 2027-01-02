@@ -7,12 +7,14 @@ import {
 } from "@oh-my-pi/pi-ai/dialect";
 import { messageContentText } from "@oh-my-pi/pi-ai/dialect/rendering";
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect/owned-stream";
-import type { Api, Context, Model, ModelSpec, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model, ModelSpec, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import {
 	defuseInbandMessages,
+	defuseToolMarkup,
 	inbandSystemPrompt,
+	restoreReplyText,
 	restoreToolMarkup,
 	withDefusedToolMarkup,
 } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
@@ -35,6 +37,58 @@ function heal(reply: string) {
 	const events = [...scanner.feed(reply), ...scanner.flush()];
 	return { calls: events.filter(event => event.type === "toolEnd").length };
 }
+
+// A host may bind a turn's signature to its text: a byte more or less and it refuses the session for good.
+describe("replaying a signed Anthropic Messages turn", () => {
+	const proxy = buildModel({
+		id: "gemini-proxy",
+		name: "gemini-proxy",
+		api: "anthropic-messages",
+		provider: "genai-bridge",
+		baseUrl: "http://127.0.0.1:8080",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8_192,
+	} as ModelSpec<"anthropic-messages">) as Model<Api>;
+	const tools: Tool[] = [{ name: "edit", description: "", parameters: {}, editPayload: true }];
+	const signed = { type: "thinking" as const, thinking: "plan", thinkingSignature: "sig" };
+	const reply = (content: AssistantMessage["content"], api: Api = "anthropic-messages") =>
+		assistant(content, { api, provider: "genai-bridge", model: "gemini-proxy" });
+	const sentText = (message: AssistantMessage) =>
+		messageContentText(defuseToolMarkup(proxy, { messages: [message], tools }).messages[0]!.content);
+	const own = "Example <thinking>plan</thinking> and @@:open foo.ts";
+
+	it("sends markup the model wrote itself as written, only where a signature covers it", () => {
+		const text = { type: "text" as const, text: own };
+		expect(sentText(reply([signed, text]))).toBe(own);
+		expect(sentText(reply([{ type: "redactedThinking", data: "opaque" }, text]))).toBe(own);
+		const defused = "Example <\u200bthinking>plan</thinking> and @@\u200b:open foo.ts";
+		expect(sentText(reply([{ ...signed, thinkingSignature: "" }, text]))).toBe(defused);
+		// Another API's signature never reaches this host.
+		expect(sentText(reply([signed, text], "openai-responses"))).toBe(defused);
+	});
+
+	it("sends markup the model copied defused again, beside its own, after a resume", () => {
+		const written = "File: <\u200bthinking> <\u200b\u200bthink> @@\u200b:open a.ts\nMine: <thinking> @@:find";
+		const message = reply([signed, { type: "text", text: written }]);
+		restoreReplyText(message, proxy, undefined, true);
+		expect(messageContentText(message.content)).toBe(
+			"File: <thinking> <\u200bthink> @@:open a.ts\nMine: <thinking> @@:find",
+		);
+		const resumed: AssistantMessage = JSON.parse(JSON.stringify(message));
+		expect(sentText(resumed)).toBe(written);
+	});
+
+	it("defuses a signed turn in full once its text was rewritten", () => {
+		const message = reply([signed, { type: "text", text: "File: <\u200bthinking>" }]);
+		restoreReplyText(message, proxy, undefined, true);
+		const block = message.content[1]!;
+		if (block.type === "text") block.text = `Edited. ${block.text}`;
+		expect(sentText(message)).toBe("Edited. File: <\u200bthinking>");
+	});
+});
 
 describe("defusing beyond the canonical spelling", () => {
 	const host = buildModel({

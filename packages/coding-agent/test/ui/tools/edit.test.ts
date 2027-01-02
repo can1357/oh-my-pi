@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -58,4 +60,57 @@ test("a partly rejected edit is error-styled yet still shows the diff that lande
 	expect(view.term).toMatchObject({
 		edit: { cards: [{ phase: "error", body: [{ k: "diff" }, { k: "error", text: rejected }] }] },
 	});
+});
+
+test("edit errors shorten home paths in the native and terminal views", () => {
+	const home = path.join(os.tmpdir(), "omp-edit-home");
+	const target = path.join(home, "repo", "a.txt");
+	const spy = spyOn(os, "homedir").mockReturnValue(home);
+	const state = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
+	try {
+		const previewError = `No changes would be made to ${target}.`;
+		const preview = editToolPresenter.call!(
+			{ file_path: target },
+			{ ...state, renderContext: { editDiffPreview: { error: previewError } } },
+		);
+		if (!preview) throw new Error("no preview view");
+		const previewTree = JSON.stringify(
+			describeTree(
+				toolNode("edit", preview, bodyNodes(preview.body), "pending", state),
+				staticEnvironment(currentTheme()),
+			),
+		);
+		expect(previewTree).toContain("No changes would be made to ~/repo/a.txt.");
+		expect(previewTree).not.toContain(previewError);
+		expect(preview.term).toMatchObject({
+			edit: { cards: [{ body: [{ k: "error", text: expect.stringContaining("~/repo/a.txt") }] }] },
+		});
+
+		const resultError = `Update operation requires diff (hunks): ${target} has no diff. No file was changed.`;
+		const result = editToolPresenter.result!(
+			{
+				content: [{ type: "text", text: resultError }],
+				details: { diff: "", op: "update", path: target },
+				isError: true,
+			},
+			state,
+			{ path: target },
+		);
+		if (!result) throw new Error("no result view");
+		const resultTree = JSON.stringify(
+			describeTree(
+				toolNode("edit", result, bodyNodes(result.body), "error", state),
+				staticEnvironment(currentTheme()),
+			),
+		);
+		expect(resultTree).toContain(
+			"Update operation requires diff (hunks): ~/repo/a.txt has no diff. No file was changed.",
+		);
+		expect(resultTree).not.toContain(resultError);
+		expect(result.term).toMatchObject({
+			edit: { cards: [{ body: [{ k: "error", text: expect.stringContaining("~/repo/a.txt") }] }] },
+		});
+	} finally {
+		spy.mockRestore();
+	}
 });

@@ -37,7 +37,10 @@ export interface RelayInstallRegistry {
 	lastSynced?: string;
 }
 
-/** Outcome for one directory during a sync, including directories left intact. */
+/**
+ * Outcome for one directory during a sync, including directories left intact. A browser's native host manifest that
+ * could not be updated is a `failed` entry of its own, with the manifest's path as `dir`.
+ */
 export type RelayInstallSyncResult = { dir: string } & (
 	| { status: "written" | "up to date"; ompVersion: string }
 	| { status: "missing" }
@@ -283,13 +286,18 @@ export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): 
 		}
 		if (mode !== "relay") {
 			try {
-				await refreshRelayNativeHost(
+				const failures = await refreshRelayNativeHost(
 					registry.installs.map(row => extensionIdForPath(row.dir)),
 					{ dir: path.dirname(registryFile) },
 				);
+				// A browser location the user cannot write does not heal between startups: it is reported once per
+				// omp build, not retried on each start. `omp browser-relay sync` always retries it.
 				if (registry.lastSynced !== stamp && !results.some(result => result.status === "failed")) {
 					registry.lastSynced = stamp;
 					changed = true;
+				}
+				for (const { manifest, error } of failures) {
+					results.push({ dir: manifest, status: "failed", error: errorMessage(error) });
 				}
 			} catch (error) {
 				logger.warn("browser relay native host refresh failed", { error: String(error) });

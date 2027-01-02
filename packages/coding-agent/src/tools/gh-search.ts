@@ -379,7 +379,7 @@ export function formatSearchCodeResults(query: string, repo: string | undefined,
 		lines.push("");
 		lines.push(`- ${item.path ?? "(unknown path)"}`);
 		pushLine(lines, "  Repo", item.repository?.nameWithOwner);
-		pushLine(lines, "  Commit", formatShortSha(item.sha));
+		pushLine(lines, "  Blob SHA", formatShortSha(item.sha));
 		pushLine(lines, "  URL", item.url);
 		pushLine(lines, "  Match", extractCodeMatchLine(item.textMatches?.find(match => match.fragment)));
 	}

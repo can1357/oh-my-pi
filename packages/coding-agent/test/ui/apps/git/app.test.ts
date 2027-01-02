@@ -1,13 +1,17 @@
-import { afterAll, beforeAll, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { GitTuiHost } from "../../../../src/cli/git-tui/model/git-tui";
 import type {
 	AssetFileContents,
 	ChangedFile,
 	FileContents,
+	FileStreamUpdate,
 	GitTuiModel,
 	GitViewState,
 } from "../../../../src/cli/git-tui/model/state";
 import { GitAppModel } from "../../../../src/ui/apps/git";
+import { unifiedText } from "../../../../src/ui/apps/git/diff-pane";
+import { DiffPaneModel } from "../../../../src/ui/apps/git/diff-pane-model";
+import { buildDiffDocument } from "../../../../src/ui/apps/git/document";
 import { presentGitApp } from "../../../../src/cli/git-tui";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { ensureTheme } from "../../../../src/ui/theme/service";
@@ -200,6 +204,47 @@ it("keeps Git keyboard focus across the responsive breakpoint, including under h
 		expect(hover()).not.toBe(""); // The session's all-motion reporting is back.
 	}));
 
+describe("a file of 700,000 lines", () => {
+	const count = 700_000;
+	const text = Array.from({ length: count }, (_, line) => `${line}\n`).join("");
+
+	it("is shown when it was added", () => {
+		const doc = buildDiffDocument("", text, "long.txt");
+		expect([doc.rows.length, doc.additions, doc.deletions]).toEqual([count, count, 0]);
+		expect(unifiedText(doc, true).split("\n").length).toBe(1 + count);
+	});
+
+	it("is shown while it loads, though all of it arrives at once", () => {
+		const pane = new DiffPaneModel();
+		pane.startStream("long.txt");
+		const lines = text.split("\n").slice(0, count);
+		const progress = { stableCommonLines: 0 } as FileStreamUpdate["progress"];
+		pane.updateStream({ oldLineOffset: 0, oldLines: ["1", "2"], newLineOffset: 0, newLines: [], progress });
+		pane.updateStream({ oldLineOffset: 1, oldLines: lines, newLineOffset: 0, newLines: lines, progress });
+		expect(pane.streaming?.oldLines.length).toBe(count + 1);
+		expect(pane.streaming?.newLines.length).toBe(count);
+	});
+});
+
+it("shows only the reason in the native pane when the picked file cannot be shown", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	const model = fixtureModel({
+		kind: "text",
+		newText: "",
+		get oldText(): string {
+			throw new Error("this file cannot be aligned");
+		},
+	});
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	const shown = ui.children(ui.node("col", "empty"));
+	expect(JSON.stringify(shown.map(node => node.p))).toContain("this file cannot be aligned");
+	expect(shown).toHaveLength(1);
+	ui.type("q");
+	await closed;
+});
+
 it("routes bracketed paste to the active Git field only", () =>
 	withGitScreen(async (term, app) => {
 		term.paste("cqs");
@@ -264,6 +309,32 @@ it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close",
 	expect(ui.node("button", "unstage-all").p.text).toBe("Unstage all");
 
 	ui.click("button", "close");
+	await closed;
+	expect(ui.shell.overlays.open()).toBe(false);
+});
+
+it("keeps typing in the Git commit summary after a click into the field", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	const model = fixtureModel({ kind: "text", oldText: "a\n", newText: "b\n" });
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	ui.click("text", "summary");
+	await settle();
+	const field = () => ui.node("input");
+	expect(ui.surface().focus).toBe(field().id);
+	ui.send({ ev: "focus", sf: ui.sf, id: field().id });
+	for (const letter of "fix") {
+		ui.type(letter);
+		await settle();
+		expect(ui.surface().focus).toBe(field().id);
+	}
+	expect(field().p.text).toBe("fix");
+	// The keys still reach the app's own shortcuts from the field.
+	ui.type("\t");
+	await settle();
+	expect(ui.surface().focus).toBeNull();
+	ui.type("q");
 	await closed;
 	expect(ui.shell.overlays.open()).toBe(false);
 });

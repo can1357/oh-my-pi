@@ -4,6 +4,7 @@ import {
 	type ShakeActionLevel,
 	type ShakeApplicationItem,
 	type ShakeApplicationRegion,
+	stampShakeRewrite,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -240,9 +241,13 @@ function validAnchor(value: unknown): value is NonNullable<ShakeDelta["anchor"]>
 		isRecord(snapshot) &&
 		nonnegative(snapshot.promptTokens) &&
 		nonnegative(snapshot.nonMessageTokens) &&
-		["toolSchemaTokens", "historyRewriteTokensRemoved", "compactionEpoch", "lastMessageTimestamp"].every(
-			key => snapshot[key] === undefined || nonnegative(snapshot[key]),
-		)
+		[
+			"toolSchemaTokens",
+			"historyRewriteTokensRemoved",
+			"compactionEpoch",
+			"lastMessageTimestamp",
+			"archiveFrames",
+		].every(key => snapshot[key] === undefined || nonnegative(snapshot[key]))
 	);
 }
 
@@ -319,11 +324,14 @@ class ShakePass {
 		if (entry.type !== "message" && entry.type !== "custom_message") return;
 		switch (op.kind) {
 			case "images":
-				this.path[pos] = applyShakeImages(entry).entry;
+			case "suppressNote": {
+				const rewritten = op.kind === "images" ? applyShakeImages(entry).entry : suppressNote(entry);
+				if (rewritten !== entry && (rewritten.type === "message" || rewritten.type === "custom_message")) {
+					stampShakeRewrite(rewritten.type === "message" ? rewritten.message : rewritten, this.at);
+					this.path[pos] = rewritten;
+				}
 				return;
-			case "suppressNote":
-				this.path[pos] = suppressNote(entry);
-				return;
+			}
 			case "block":
 			case "prose": {
 				const slot = spliceSlot(entry, op);

@@ -12,7 +12,7 @@ use image::RgbaImage;
 
 use super::{
 	CapturedFrame, Connection, FRAME_TIMEOUT, ScreenCast, StreamListener, loaded, open_screencast,
-	rgba_from_buffer,
+	rgba_from_plane,
 };
 use crate::desktop::{
 	control,
@@ -190,15 +190,13 @@ unsafe extern "C" fn on_state_changed(
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: as in `on_state_changed`.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	if let Some(format) = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) }) {
-		listener.format = Some(format);
-	}
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_remove_buffer(data: *mut c_void, buffer: *mut pipewire::Buffer) {
@@ -244,8 +242,8 @@ trait Feed {
 	fn interrupted(&self) -> bool;
 	/// The negotiated frame size, once known.
 	fn extent(&self) -> Option<(u32, u32)>;
-	/// The newest frame in RGBA, once one arrived.
-	fn image(&self) -> Option<CoreResult<CapturedFrame>>;
+	/// The newest frame in RGBA, once one arrived, ready by `deadline`.
+	fn image(&self, deadline: Instant) -> Option<CoreResult<CapturedFrame>>;
 }
 
 /// A `PipeWire` stream connected to the portal's node, dispatched on the
@@ -308,7 +306,7 @@ impl Feed for PipeWireFeed {
 			.map(|format| (format.width, format.height))
 	}
 
-	fn image(&self) -> Option<CoreResult<CapturedFrame>> {
+	fn image(&self, deadline: Instant) -> Option<CoreResult<CapturedFrame>> {
 		let listener = self.listener();
 		if listener.held.is_null() {
 			return None;
@@ -322,18 +320,14 @@ impl Feed for PipeWireFeed {
 		Some(match (format, plane) {
 			(None, _) => Err(DesktopError::capture_failed("PipeWire negotiated an empty frame")),
 			(Some(_), None) => Err(DesktopError::capture_failed("PipeWire frame has no data plane")),
-			(Some(format), Some(plane)) => plane
-				.with_memory(|bytes| rgba_from_buffer(format, plane.chunk, bytes))
-				.unwrap_or_else(|| {
-					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
-				})
-				.map(|image| CapturedFrame {
+			(Some(format), Some(plane)) => {
+				rgba_from_plane(&plane, format, deadline).map(|image| CapturedFrame {
 					received: listener.received,
 					image:    Some(image),
 					width:    format.width,
 					height:   format.height,
 				})
-				.map_err(DesktopError::capture_failed),
+			},
 		})
 	}
 }
@@ -426,12 +420,13 @@ fn answer(feed: &impl Feed, pending: &Pending, now: Instant) -> Option<CoreResul
 		}
 	}
 	let waited = now.saturating_duration_since(pending.asked);
+	let deadline = pending.asked + FRAME_TIMEOUT;
 	if !pending.request.pixels {
 		if let Some((width, height)) = feed.extent() {
 			return Some(Ok(CapturedFrame { received: None, image: None, width, height }));
 		}
 	} else if (feed.frames() > pending.seen || (feed.frames() > 0 && waited >= NEWER_FRAME_WAIT))
-		&& let Some(image) = feed.image()
+		&& let Some(image) = feed.image(deadline)
 	{
 		return Some(image);
 	}
@@ -748,7 +743,7 @@ mod tests {
 			Some((1, 1))
 		}
 
-		fn image(&self) -> Option<CoreResult<CapturedFrame>> {
+		fn image(&self, _deadline: Instant) -> Option<CoreResult<CapturedFrame>> {
 			self.held.then(|| Ok(frame()))
 		}
 	}

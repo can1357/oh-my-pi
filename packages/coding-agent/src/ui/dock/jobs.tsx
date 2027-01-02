@@ -31,8 +31,11 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import { previewLine, shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import "../styles/dock";
+import { type ConsoleLine, minimizedConsoles } from "../../tools/minimized-consoles";
 import { jobWidgetGlance } from "../tools/jobs/widget";
 import { trayKey } from "./tray";
+
+export { type ConsoleLine, minimizedConsoles };
 
 /** Lines shown before the rest are counted. */
 export const JOB_LINES_SHOWN = 2;
@@ -53,28 +56,6 @@ export interface JobLine {
 	/** The turn stays open for its result; an observed job's result is only noted. */
 	readonly holds: boolean;
 }
-
-/** A minimized interactive console as its line shows it. */
-export interface ConsoleLine {
-	readonly id: string;
-	/** The command line it runs. */
-	readonly command: string;
-	/** Its state: running, then how it ended (reactive). */
-	readonly state: Accessor<{ readonly tone: string; readonly text: string }>;
-	/** Epoch ms its clock counts from. */
-	readonly start: number;
-	/** Show the console's sheet again. */
-	show(): void;
-	/** Force-kill the program. */
-	kill(): void;
-}
-
-/**
- * The consoles whose sheet is minimized, oldest first: the interactive `bash` runner adds one while
- * its program runs on with the sheet hidden, and takes it out when the sheet shows again or the
- * program ends.
- */
-export const minimizedConsoles = signal<readonly ConsoleLine[]>([]);
 
 /** What a job line reads from a job. */
 export type JobLineSource = Pick<

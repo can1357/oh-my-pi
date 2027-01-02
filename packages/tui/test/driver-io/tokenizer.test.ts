@@ -77,6 +77,23 @@ describe("InputTokenizer reassembly", () => {
 		],
 	]);
 
+	describe.each(["\x07", "\x1b\\"])("a short reply after a long one read in two parts (%j)", end => {
+		const data = `\x1b]5522;type=read:status=DATA;${"A".repeat(200)}${end}`;
+		const done = `\x1b]5522;type=read:status=DONE${end}`;
+
+		it("completes when its ESC ended the last read of the long one", () => {
+			const { tokenizer, run } = setup();
+			run(data.slice(0, 150), `${data.slice(150)}\x1b`, done.slice(1), [data, done]);
+			expect(tokenizer.pending).toBe("");
+		});
+
+		it.each(["\r", "\x1b[13u"])("completes when it waits behind an Enter (%j)", enter => {
+			const { tokenizer, run } = setup();
+			run(data.slice(0, 150), data.slice(150) + enter + done, [data, enter], 0, [data, enter, done]);
+			expect(tokenizer.pending).toBe("");
+		});
+	});
+
 	it("decodes UTF-8 split inside a code point across byte reads", () => {
 		const { tokenizer, log } = setup();
 		for (const byte of new TextEncoder().encode("é🙂")) tokenizer.process(new Uint8Array([byte]));
@@ -256,6 +273,7 @@ describe("InputTokenizer keys behind an Enter", () => {
 describe("InputTokenizer stalled reply strings", () => {
 	const head = "\x1b]5522;type=read:status=DATA;SGVsbG8s";
 	const whole = `${head}IHdvcmxk\x1b\\`;
+	const tspHead = '\x1b_tsp;e;{"ev":"send","sf":"s:1","text":"second line';
 	cases([
 		["completes a string whose payload stalls for seconds", [head, 4000, "IHdvcmxk\x1b", "\\", [whole]]],
 		["drops the head when a key interrupts it and delivers the key", [head, "\x1b[Aa", ["\x1b[A", "a"]]],
@@ -266,6 +284,14 @@ describe("InputTokenizer stalled reply strings", () => {
 			{ stringAbandonMs: 5000 },
 		],
 		["abandons on a space typed after a stall", [head, 200, " ", [" "]]],
+		[
+			"completes a TSP message whose late reads start with a space or are one",
+			[tspHead, 25, " of", 25, " ", 25, "the prompt", 25, '"}\x1b\\', [`${tspHead} of the prompt"}\x1b\\`]],
+		],
+		[
+			"replays keys typed into a TSP message that never ends, spaces included",
+			[tspHead, 200, "a", 200, " ", 200, "b", [], "\r", ["a", " ", "b", "\r"]],
+		],
 		["keeps spaces of a streaming reply", [..."\x1bP>|WezTerm 2024\x1b\\", ["\x1bP>|WezTerm 2024\x1b\\"]]],
 		[
 			"keeps CR/LF format effectors of a DCS reply split across reads",

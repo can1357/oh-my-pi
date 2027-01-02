@@ -41,6 +41,9 @@ export default class Plugin extends Command {
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
 		fix: Flags.boolean({ description: "Attempt to fix issues (doctor)" }),
+		"load-extensions": Flags.boolean({
+			description: "Import and initialize enabled plugins' extensions during doctor (executes plugin code)",
+		}),
 		force: Flags.boolean({ description: "Force install" }),
 		"dry-run": Flags.boolean({
 			description:
@@ -67,6 +70,7 @@ export default class Plugin extends Command {
 			flags: {
 				json: flags.json,
 				fix: flags.fix,
+				loadExtensions: flags["load-extensions"],
 				force: flags.force,
 				dryRun: flags["dry-run"],
 				local: flags.local,

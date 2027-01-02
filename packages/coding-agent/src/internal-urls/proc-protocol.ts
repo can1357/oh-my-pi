@@ -12,6 +12,7 @@ import {
 	describeEvictedJob,
 	executeCancel,
 	runningAgentsOutsideJobs,
+	runningTaskAgentSuffix,
 	runningTaskProgressSuffix,
 	settledJobIds,
 	snapshotJobs,
@@ -388,9 +389,10 @@ export class ProcProtocolHandler implements ProtocolHandler {
 						job.endTime === undefined
 							? `up ${formatDuration(now - job.startTime)}`
 							: `in ${formatDuration(job.endTime - job.startTime)}`;
+					const agent = runningTaskAgentSuffix(snapshots[index]);
 					const progress = runningTaskProgressSuffix(snapshots[index], { duration: false });
 					const intent = job.intent ? `${job.intent} — ` : "";
-					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
+					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${agent}${progress}`;
 				}),
 				...runningAgentsOutsideJobs(session).map(
 					agent =>
@@ -533,6 +535,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const result = await executeCancel(session, session.asyncJobManager, ownerId, [job?.id ?? id], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				signal: context?.signal,
 			});
 			return { content: result.content, details: { proc: result.details } };
 		}

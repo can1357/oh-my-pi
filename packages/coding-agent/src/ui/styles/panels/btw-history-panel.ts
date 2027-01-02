@@ -12,7 +12,6 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { getBtwCopyText, getBtwLatestTurn } from "../../../session/btw-history-model";
 import {
@@ -98,7 +97,7 @@ function listRows(theme: Theme, model: BtwHistoryModel, width: number, height: n
 			: " ";
 		const prefix = `${cursor} ${theme.fg("dim", listStamp(record.createdAt, now))} ${theme.fg(status.color, status.label)} `;
 		const snippet = truncate(
-			sanitizeDisplayLine(topicLabel(record)),
+			topicLabel(record, model.options.obfuscator),
 			Math.max(0, content - (span === 2 ? 2 : visibleWidth(prefix))),
 		);
 		const question = picked ? theme.style("strong", snippet) : snippet;
@@ -129,12 +128,15 @@ function readerLines(cx: PaintContext, model: BtwHistoryModel, sheet: UiNode, in
 			?.children()
 			.find(child => roleOf(child) === "omp.btw.answer")
 			?.children()[0];
+		const thinkingNode = node?.children().find(child => roleOf(child)?.startsWith("omp.thinking"));
+		const thinkingRows = thinkingNode ? cx.paint(thinkingNode, inner).rows : [];
 		lines.push(
 			...wrap(theme.fg(status.color, `${status.label} · ${DATE_FORMAT.format(turn.createdAt)}`), inner),
 			"",
 			theme.style("strong", theme.fg("accent", "Question")),
 			...(question ? cx.paint(question, inner).rows : []),
 			"",
+			...(thinkingRows.length > 0 ? [...thinkingRows, ""] : []),
 			theme.style("strong", theme.fg("accent", "Answer")),
 		);
 		const block = model.injectBlock(record, turn, index);
@@ -232,7 +234,7 @@ defineRolePainter("col", "omp.btw.sheet", (node, cx): Block => {
 		const available = Math.max(1, height - chrome - 1);
 		if (available >= 2)
 			composerLines.push(
-				theme.fg("dim", truncate(`Topic: ${sanitizeDisplayLine(record ? topicLabel(record) : "")}`, inner)),
+				theme.fg("dim", truncate(`Topic: ${record ? topicLabel(record, model.options.obfuscator) : ""}`, inner)),
 			);
 		if (composer.notice && available >= 3)
 			composerLines.push(theme.fg(model.followUpPending ? "dim" : "warning", truncate(composer.notice, inner)));

@@ -18,7 +18,9 @@ import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { AdvisorMessageDetails, AdvisorNote, AdvisorSeverity } from "../../../session/transcript/messages";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { cardExpansion } from "../expansion";
+import { providerDisplayText } from "../provider-text";
 
 /** Notes a collapsed card shows. */
 export const COLLAPSED_ADVISOR_NOTES = 3;
@@ -80,8 +82,13 @@ export function AdvisorMessage(props: {
 	onToggle?: (expanded: boolean) => void;
 	/** Most note rows the terminal shows under a collapsed card's head; 0 or absent: no cap. */
 	collapsedLines?: Reactive<number>;
+	obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
-	const notes = props.details?.notes ?? [];
+	const obfuscator = props.obfuscator?.();
+	const notes = (props.details?.notes ?? []).map(note => ({
+		...note,
+		note: providerDisplayText(note.note, obfuscator),
+	}));
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const look = RANK_LOOK[RANKS.find(rank => notes.some(note => rankOf(note) === rank)) ?? "note"];
 	const sources = new Set(notes.map(noteSource));

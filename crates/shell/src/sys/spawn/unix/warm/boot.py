@@ -1,8 +1,9 @@
 # The interpreter side of a warm spare (`warm.rs` documents the protocol).
 #
-# The spawner starts `python [options] -c <this> '' ...` with the control
-# socket on fd 3 and the pad variable last in the environment. Booted, the
-# spare answers b"R" and waits for one job. It applies the job's descriptors,
+# The spawner starts `python [options] -c <this> PATH '' ...`, PATH being the
+# program it executes, with the control socket on fd 3 and the pad variable
+# last in the environment. Booted, the spare answers b"R" and waits for one
+# job. It applies the job's descriptors,
 # directory, umask, ignored signals and per-command variables, answers b"A"
 # (or b"D": the spawner then starts the program itself), and on b"G" runs the
 # program as CPython's own main would (Modules/main.c, Py_RunMain).
@@ -29,6 +30,10 @@ def _omp_warm():
     import os
 
     if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
+        return
+    # Started through a launcher (a version manager's shim), which chose this
+    # interpreter for the spare's directory: a job elsewhere may need another.
+    if sys.executable and not os.path.samefile(sys.executable, sys.argv[1]):
         return
     import _socket
     import ctypes
