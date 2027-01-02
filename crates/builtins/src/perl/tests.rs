@@ -193,6 +193,8 @@ async fn unfinished_in_place_edit_is_published_only_on_success() {
 		("die", 255, original, "old"),
 		("exit 3", 3, original, "old"),
 		("last", 0, "One\n", original),
+		("exec 'true'", 0, original, "old"),
+		("END { $? = 3 } last", 3, original, "old"),
 	] {
 		let cwd = tempfile::tempdir().unwrap();
 		fs::write(cwd.path().join("f"), original).unwrap();
