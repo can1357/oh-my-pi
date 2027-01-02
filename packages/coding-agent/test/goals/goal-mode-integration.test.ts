@@ -19,7 +19,7 @@ import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-com
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -44,6 +44,7 @@ describe("InteractiveMode goal mode integration", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let tempDir: TempDir;
+	let originalProject: string;
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	let toolSession: ToolSession;
@@ -63,6 +64,10 @@ describe("InteractiveMode goal mode integration", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-goal-mode-");
+		// The status line reads the project dir's repository: move it first, or the mode reads the checkout running the
+		// tests.
+		originalProject = getProjectDir();
+		setProjectDir(tempDir.path());
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
@@ -99,12 +104,18 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	afterEach(async () => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		mode.stop();
-		await session.dispose();
-		tempDir.removeSync();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			mode.stop();
+			await session.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			tempDir.removeSync();
+		}
 	});
 
 	async function toolNames(): Promise<string[]> {
