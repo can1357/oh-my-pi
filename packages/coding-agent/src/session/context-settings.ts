@@ -3,6 +3,7 @@ import {
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
 import { combine, register, type SettingValueOf } from "../config/registry";
+import type { Settings } from "../config/settings";
 import {
 	COMPACTION_METHOD_CHOICES,
 	DEFAULT_COMPACTION_METHOD_ORDER,
@@ -141,6 +142,16 @@ export const cfgCompactionExperimentalContextManagement = register({
 		description: "Keep persistent notes and searchable raw history across context windows.",
 	},
 });
+
+/** Whether `session` runs in notes-backed context windows: its own mode, or the configured one while it starts. */
+export function usesContextNotes(session: {
+	settings: Settings;
+	getAgentSession?: () => { readonly contextNotesMode?: boolean } | undefined;
+}): boolean {
+	return (
+		session.getAgentSession?.()?.contextNotesMode ?? cfgCompactionExperimentalContextManagement.get(session.settings)
+	);
+}
 
 export const cfgCompactionMidTurnEnabled = register({
 	id: "compaction.midTurnEnabled",

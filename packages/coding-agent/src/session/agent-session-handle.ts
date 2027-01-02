@@ -130,6 +130,8 @@ export interface AgentModelSelectionState {
 
 /** The surface other agents' code uses on a session obtained from the registry, lifecycle, or IRC delivery. */
 export interface AgentSessionHandle {
+	/** Whether the session runs in notes-backed context windows; unset for a session on another thread. */
+	readonly contextNotesMode?: boolean;
 	/** Cross-thread identity token: `${homeThreadId}:${snowflake}`, unique per session object. */
 	readonly instanceKey: string;
 	/** Agent loop pause flag and live state. */

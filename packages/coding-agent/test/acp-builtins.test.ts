@@ -72,6 +72,8 @@ function createRuntime() {
 		dispose: async () => {},
 		setTitleSystemPrompt: () => {},
 		refreshSkillsAndCommands: async () => {},
+		holdContextNotesMode: () => {},
+		moveContextNotesMode: async () => {},
 		refreshProjectScope: async () => {},
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,

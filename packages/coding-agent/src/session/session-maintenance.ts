@@ -637,6 +637,7 @@ export interface SessionMaintenanceHost {
 	goalModeState(): GoalModeState | undefined;
 	planReferencePath(): string;
 	nonMessageTokenSource(): NonMessageTokenSource;
+	contextNotesMode(): boolean;
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
 	queueExperimentalContextNotesReminder(prompt: string): void;
@@ -1014,10 +1015,7 @@ export class SessionMaintenance {
 
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
 	#usesExperimentalContextManagement(): boolean {
-		return (
-			this.#compactionSettings.experimentalContextManagement === true &&
-			this.#host.hasExperimentalContextRolloverTools()
-		);
+		return this.#host.contextNotesMode() && this.#host.hasExperimentalContextRolloverTools();
 	}
 
 	/**

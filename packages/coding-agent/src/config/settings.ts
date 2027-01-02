@@ -888,6 +888,8 @@ export class Settings {
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
 	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
 	#anyChangeListeners = new Set<SettingChangeListener>();
+	/** Listeners of deliberate writes ({@link onWrite}). */
+	#writeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -1442,7 +1444,10 @@ export class Settings {
 	unsetGlobalValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetGlobalValue", id: setting.id });
 		const current = getByPath(this.#global, setting.segments);
-		if (current === undefined && !this.#softPins.has(setting)) return;
+		if (current === undefined && !this.#softPins.has(setting)) {
+			runChangeListeners(this.#writeListeners, setting);
+			return;
+		}
 		const prev = setting.get(this);
 		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#releaseSoftPin(setting);
@@ -1599,6 +1604,7 @@ export class Settings {
 	}
 
 	#fireIfChanged(setting: AnySetting, prev: unknown, presetPrev?: [roles: unknown, thinking: unknown]): void {
+		runChangeListeners(this.#writeListeners, setting);
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 		if (!presetPrev) return;
 		if (!settingValuesEqual(cfgModelRoles.get(this), presetPrev[0])) this.#notifyChange(cfgModelRoles);
@@ -1632,6 +1638,20 @@ export class Settings {
 		this.#anyChangeListeners.add(listener);
 		return () => {
 			this.#anyChangeListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` for every write, unset or override of a setting on this instance or an overlay parent,
+	 * also one that leaves its value as it is, and never for a re-read of the config. Returns the unsubscribe.
+	 * A worker {@link mirror} does not call it: the state it adopts does not tell a write from a re-read.
+	 */
+	onWrite(listener: SettingChangeListener): () => void {
+		const stopParent = this.#parent?.onWrite(listener);
+		this.#writeListeners.add(listener);
+		return () => {
+			stopParent?.();
+			this.#writeListeners.delete(listener);
 		};
 	}
 

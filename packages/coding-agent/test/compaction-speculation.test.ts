@@ -138,6 +138,7 @@ describe("async speculative compaction", () => {
 			model: () => model,
 			promptGeneration: () => 0,
 			getContextBreakdown: () => (prePromptTokens === undefined ? undefined : { usedTokens: prePromptTokens }),
+			contextNotesMode: () => experimental,
 			hasExperimentalContextRolloverTools: () => recoveryTools,
 			queueExperimentalContextNotesReminder: () => events.push("notes-reminder"),
 			sessionId: () => sessionManager.getSessionId(),

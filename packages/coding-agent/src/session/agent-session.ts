@@ -832,6 +832,7 @@ import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
+	cfgCompactionExperimentalContextManagement,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionSnapcompactReminder,
@@ -1607,6 +1608,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queuedMessageDrainScheduled = false;
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
+	/** Whether this session runs in notes-backed windows. A config edit waits for the next transcript. */
+	#contextNotesMode = false;
+	/** {@link #contextNotesMode} before the last move, for a move that fails. */
+	#contextNotesModeBeforeMove = false;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
 	#preciseModeState: PreciseModeState | undefined;
@@ -4018,6 +4023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			goalModeState: () => this.#goalModeState,
 			planReferencePath: () => this.#planReferencePath,
 			nonMessageTokenSource: () => this,
+			contextNotesMode: () => this.#contextNotesMode,
 			hasExperimentalContextRolloverTools: () => {
 				const enabled = this.#tools.getEnabledToolNames();
 				for (const name in EXPERIMENTAL_CONTEXT_REQUIRED_TOOLS) {
@@ -4428,6 +4434,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#skillfulApplied = cfgSkillful.get(this.settings);
 		cfgSkillful.listen(this, skillful => this.#applySkillful(skillful));
+		this.#contextNotesMode = cfgCompactionExperimentalContextManagement.get(this.settings);
+		this.addDisposer(
+			this.settings.onWrite(setting => {
+				if (setting !== cfgCompactionExperimentalContextManagement) return;
+				void this.#setContextNotesMode(cfgCompactionExperimentalContextManagement.get(this.settings));
+			}),
+		);
 	}
 
 	/** Keeps workspace roots, the auto-QA prompt note, and the held power assertion in step with live settings. */
@@ -10232,6 +10245,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	reconcileBuiltinTools(options?: { refreshPrompt?: boolean }): Promise<void> {
 		return this.#tools.reconcileBuiltinTools(options);
+	}
+
+	get contextNotesMode(): boolean {
+		return this.#contextNotesMode;
+	}
+
+	async #setContextNotesMode(enabled: boolean): Promise<void> {
+		if (enabled === this.#contextNotesMode) return;
+		this.#contextNotesMode = enabled;
+		if (this.restrictToolNames) return;
+		try {
+			await this.reconcileBuiltinTools();
+		} catch (error) {
+			this.emitNotice("error", `Failed to apply the context mode: ${error}`);
+		}
+	}
+
+	/** Another transcript starts here: it takes the mode the config files hold now. */
+	async #adoptConfiguredContextNotesMode(): Promise<void> {
+		try {
+			await this.settings.reloadFromDisk();
+		} catch (error) {
+			logger.warn("Config not re-read for the new transcript", { error: String(error) });
+		}
+		await this.#setContextNotesMode(cfgCompactionExperimentalContextManagement.get(this.settings));
+	}
+
+	/** Before a move: remembers the mode, for a move that fails. */
+	holdContextNotesMode(): void {
+		this.#contextNotesModeBeforeMove = this.#contextNotesMode;
+	}
+
+	/** After a move re-scoped the settings: a project that sets the mode decides it, a return gives back the old one. */
+	async moveContextNotesMode(restore: boolean): Promise<void> {
+		if (restore) await this.#setContextNotesMode(this.#contextNotesModeBeforeMove);
+		else if (cfgCompactionExperimentalContextManagement.provenance(this.settings) === "project") {
+			await this.#setContextNotesMode(cfgCompactionExperimentalContextManagement.get(this.settings));
+		}
 	}
 
 	/** Seeds the startup head's signature after SDK session closures finish binding. */
@@ -16245,6 +16296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Restart auto at the provisional level rather than inheriting the last classification.
 				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
 			}
+			await this.#adoptConfiguredContextNotesMode();
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
@@ -16689,6 +16741,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		// A move can still fail before it re-scopes the settings, and its rollback restores this mode.
+		this.holdContextNotesMode();
 	}
 
 	// =========================================================================
@@ -19050,6 +19104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			if (switchingToDifferentSession) await this.#adoptConfiguredContextNotesMode();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
