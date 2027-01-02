@@ -12062,7 +12062,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
+				const route = options?.onInputRoute;
+				const command = await this.#tryExecuteExtensionCommand(
+					text,
+					route
+						? () => {
+								route("extension");
+								options.onPromptAdmitted?.();
+							}
+						: options?.onPromptAdmitted,
+				);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -12072,7 +12081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
-				const customResult = await this.#tryExecuteCustomCommand(text);
+				const customResult = await this.#tryExecuteCustomCommand(text, route);
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
@@ -12091,8 +12100,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.synthetic ? undefined : options?.richText,
 			value => {
 				if (!expandPromptTemplates) return value;
-				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
-				return expandPromptTemplate(command, [...this.#promptTemplates]);
+				const route = options?.onInputRoute;
+				const onExpand = route && (() => route("template"));
+				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands, onExpand) : value;
+				return expandPromptTemplate(command, this.#promptTemplates, onExpand);
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
@@ -13350,7 +13361,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, onRoute?: PromptOptions["onInputRoute"]): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -13363,6 +13374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#customCommands.find(c => c.command.name === commandName) ??
 			this.#mcpPromptCommands.find(c => c.command.name === commandName);
 		if (!loaded) return null;
+		onRoute?.("custom");
 
 		// Get command context from extension runner (includes session control methods)
 		const baseCtx = this.#createCommandContext();
@@ -13904,12 +13916,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "restoreOnDrop"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.restoreOnDrop === false) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),

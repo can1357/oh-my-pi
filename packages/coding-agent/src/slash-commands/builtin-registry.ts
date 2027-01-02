@@ -242,7 +242,7 @@ async function dispatchBuiltinSlashCommand(
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
-		if (runtime.draftDetached) {
+		if (runtime.draftDetached && !runtime.programmatic) {
 			restoreDetachedDraft(
 				runtime.ctx.composer,
 				runtime.input?.richText ?? parsed.text,
@@ -254,6 +254,7 @@ async function dispatchBuiltinSlashCommand(
 		}
 		return true;
 	}
+	runtime.onDispatch?.();
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {

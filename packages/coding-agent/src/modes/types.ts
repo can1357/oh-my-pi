@@ -16,6 +16,7 @@ import type { Settings } from "../config/settings";
 import type { AiuTotals } from "../session/aiu-billing";
 import type {
 	AutocompleteProviderFactory,
+	ComposerSubmitResult,
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
 	ExtensionUIContext,
@@ -111,6 +112,7 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	programmatic?: boolean;
 };
 
 /**
@@ -880,7 +882,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; programmatic?: boolean },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -889,6 +891,7 @@ export interface InteractiveModeContext {
 	restoreCompactionQueueToEditor(status?: string): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
+	submitComposerText(text: string): Promise<ComposerSubmitResult>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean;
 	/** Move the `!`/`$` runs deferred by {@link presentExecRun} from the `pendingShell` slot into the transcript. */
@@ -1172,6 +1175,7 @@ export interface InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		programmatic?: boolean,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
@@ -1193,7 +1197,7 @@ export interface InteractiveModeContext {
 	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */
 	stageBtwAside?(message: BtwSpanMessage): BtwAsideStage | undefined;
 	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
+	askBtwWhileWorking(message: BtwSpanMessage, onQueued?: () => void): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */

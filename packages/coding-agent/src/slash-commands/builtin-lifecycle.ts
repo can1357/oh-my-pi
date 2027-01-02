@@ -218,7 +218,7 @@ function relocateHandler(
 	run: (ctx: InteractiveModeContext, arg: string | undefined) => Promise<unknown>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText);
+		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText, { programmatic: runtime.programmatic });
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, command.args || undefined);
 	};

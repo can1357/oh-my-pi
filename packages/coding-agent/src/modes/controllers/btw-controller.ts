@@ -826,15 +826,21 @@ export class BtwController {
 	 * run's side topic. False when no turn started and nothing queued behind it: the caller steers the
 	 * message instead.
 	 */
-	async askWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+	async askWhileWorking(message: BtwSpanMessage, onQueued?: () => void): Promise<boolean> {
 		if (!message.question.trim() || this.ctx.collabGuest) return false;
 		const span = this.#ensureSpan();
-		return this.#enqueueInSpan(span, message, this.#openSpanCard(span, message, AUTO_STEER));
+		return this.#enqueueInSpan(span, message, this.#openSpanCard(span, message, AUTO_STEER), onQueued);
 	}
 
-	async #enqueueInSpan(span: BtwSpan, message: BtwSpanMessage, card: SideCardView): Promise<boolean> {
+	async #enqueueInSpan(
+		span: BtwSpan,
+		message: BtwSpanMessage,
+		card: SideCardView,
+		onQueued?: () => void,
+	): Promise<boolean> {
 		if (span.answering) {
 			span.queue.push({ message, card });
+			onQueued?.();
 			this.#foldAsides(span, card);
 			return true;
 		}

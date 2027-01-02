@@ -205,7 +205,11 @@ export async function loadPromptTemplates(options: LoadPromptTemplatesOptions = 
  * Expand a prompt template if it matches a template name.
  * Returns the expanded content or the original text if not a template.
  */
-export function expandPromptTemplate(text: string, templates: PromptTemplate[]): string {
+export function expandPromptTemplate(
+	text: string,
+	templates: readonly PromptTemplate[],
+	onExpand?: () => void,
+): string {
 	if (!text.startsWith("/")) return text;
 
 	const spaceIndex = text.indexOf(" ");
@@ -213,5 +217,8 @@ export function expandPromptTemplate(text: string, templates: PromptTemplate[]):
 	const argsString = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 	const template = templates.find(t => t.name === templateName);
-	return template ? renderArgTemplate(template.content, parseCommandArgs(argsString), `/${template.name}`) : text;
+	if (!template) return text;
+	const expanded = renderArgTemplate(template.content, parseCommandArgs(argsString), `/${template.name}`);
+	onExpand?.();
+	return expanded;
 }

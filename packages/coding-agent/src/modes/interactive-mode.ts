@@ -59,6 +59,7 @@ import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
+	ComposerSubmitResult,
 	ContextUsage,
 	ExtensionCustomOptions,
 	ExtensionRunner,
@@ -7648,7 +7649,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; programmatic?: boolean },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -8259,6 +8260,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#inputController.waitForSubmissionDispatches();
 	}
 
+	submitComposerText(text: string): Promise<ComposerSubmitResult> {
+		return this.#inputController.submitComposerText(text);
+	}
+
 	handleImagePaste(): Promise<boolean> {
 		return this.#inputController.handleImagePaste();
 	}
@@ -8271,8 +8276,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		programmatic?: boolean,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, programmatic);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
@@ -8331,8 +8337,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.stageAside(message);
 	}
 
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
-		return this.#btwController.askWhileWorking(message);
+	askBtwWhileWorking(message: BtwSpanMessage, onQueued?: () => void): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message, onQueued);
 	}
 
 	canCopyBtw(): boolean {
