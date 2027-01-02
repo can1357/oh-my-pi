@@ -25,8 +25,8 @@ import type {
 import { mentionScopeStyle } from "../../../autocomplete/mentions/scopes";
 import { mentionStyle } from "../../../autocomplete/mentions/style";
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 
 /** Terminal-only layout facts of the popup (its `term` prop). */
 export type PopupTerm = {
@@ -34,6 +34,11 @@ export type PopupTerm = {
 	readonly columns?: readonly [min: number, max: number];
 	/** Wrap descriptions to this many rows (one cut row otherwise). */
 	readonly descriptionRows?: number;
+	/**
+	 * Wrap whole messages instead of laying out command and path columns. The selected one starts at its
+	 * line `scroll`; painting sets `overflow.max` to the furthest it scrolls (0 while it fits).
+	 */
+	readonly predictions?: { readonly scroll: number; readonly overflow: { max: number } };
 };
 
 /** Kept apart from the native label, which may already include the fallback glyph. */
@@ -143,6 +148,55 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 		entries.findIndex(entry => entry.key === listProps.selected),
 	);
 	const visible = Math.max(1, listProps.max?.lines ?? 10);
+	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
+	const cursorWidth = visibleWidth(marker);
+	const cursor: CursorColumn = { marker, blank: " ".repeat(cursorWidth), width: cursorWidth };
+	if (term.predictions) {
+		const room = cx.height ?? Infinity;
+		if (room < 1) return EMPTY_BLOCK;
+		const chrome = node.children()[0]!.children();
+		const title = chrome.find(child => child.key() === "title");
+		const divider = chrome.find(child => child.key() === "divider");
+		const hint = chrome.find(child => child.key() === "hint");
+		const rows = title && room >= 3 ? [...cx.paint(title, cx.width).rows] : [];
+		const footer = hint && room >= 2 ? cx.paint(hint, cx.width).rows : [];
+		const messages = entries.map(entry => wrap(entry.label, Math.max(1, cx.width - cursorWidth - 1)));
+		const selectedRow = (line: string, j: number, bar = "") => {
+			const width = cx.width - visibleWidth(bar);
+			const prefix = j === 0 ? cx.theme.fg("accent", marker) : cursor.blank;
+			return cx.theme.bg("selectedBg", padTo(truncate(prefix + line, width), width) + bar);
+		};
+		const blocks = messages.map((message, i) =>
+			message.map((line, j) => (i === selected ? selectedRow(line, j) : truncate(cursor.blank + line, cx.width))),
+		);
+		// Keep the highlighted message together, even when it exceeds the usual list height.
+		let first = selected;
+		let used = blocks[selected]!.length;
+		const limit = Math.min(room - rows.length - footer.length, Math.max(visible, used));
+		// One taller than the room scrolls, with a scrollbar in the column its text leaves free.
+		const { scroll, overflow } = term.predictions;
+		overflow.max = Math.max(0, used - limit);
+		if (overflow.max > 0) {
+			const from = Math.min(scroll, overflow.max);
+			const thumb = Math.max(1, Math.floor((limit * limit) / used));
+			const at = Math.round((from / overflow.max) * (limit - thumb));
+			blocks[selected] = messages[selected]!.slice(from, from + limit).map((line, j) =>
+				selectedRow(line, j, j >= at && j < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│")),
+			);
+		}
+		while (first > 0 && used + blocks[first - 1]!.length <= limit) used += blocks[--first]!.length;
+		const hits: Hit[] = [];
+		const end = rows.length + limit;
+		for (let i = first; i < blocks.length && rows.length < end; i++) {
+			const block = blocks[i]!;
+			const height = Math.min(block.length, end - rows.length);
+			hits.push({ row: rows.length, col: 0, width: cx.width, height, node: list, item: entries[i]!.key });
+			for (let j = 0; j < height; j++) rows.push(block[j]!);
+		}
+		if (divider && rows.length + footer.length < room) rows.push(...cx.paint(divider, cx.width).rows);
+		rows.push(...footer);
+		return { rows, hits };
+	}
 	const [min, max] = term.columns ?? [DEFAULT_COLUMN, DEFAULT_COLUMN];
 	let widest = 0;
 	let widestGlyph = 0;
@@ -150,9 +204,6 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 		widest = Math.max(widest, visibleWidth(entry.label) + PRIMARY_GAP);
 		widestGlyph = Math.max(widestGlyph, entry.glyphWidth);
 	}
-	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
-	const cursorWidth = visibleWidth(marker);
-	const cursor: CursorColumn = { marker, blank: " ".repeat(cursorWidth), width: cursorWidth };
 	const column = Math.max(min, Math.min(max, widest));
 	const layout = (width: number): string[][] => {
 		// Even on a narrow screen leave space for the cursor, gap, a label cell and the end margin.

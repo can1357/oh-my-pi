@@ -11,7 +11,14 @@
  * keys are away at an ask above).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	type Cell,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -68,7 +75,19 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const reserve = shape.sideBorders && paddingX === 0 ? 1 : 0;
 	const wrapWidth = Math.max(1, contentWidth - reserve);
 	const field = composerField(node);
-	const block = field ? cx.paint(field, wrapWidth + caretOverflow(shape, paddingX)) : EMPTY_BLOCK;
+	const count = node
+		.children()
+		.find(child => child.key() === "line")
+		?.children()
+		.find(child => child.key() === "predictions");
+	// A clipped count is less useful than the suggestion it would displace.
+	const button = count ? cx.paint(count, contentWidth) : EMPTY_BLOCK;
+	const badge = button.rows[0] ?? "";
+	const measured = badge ? visibleWidth(badge) : 0;
+	const badgeWidth = measured + 1 <= contentWidth / 2 ? measured : 0;
+	const fieldWidth = badgeWidth ? contentWidth - badgeWidth - 1 : wrapWidth + caretOverflow(shape, paddingX);
+	const block = field ? cx.paint(field, fieldWidth) : EMPTY_BLOCK;
+	let hits: Hit[] | undefined;
 
 	// A status source draws for the shape's attachment at the cells inside its side chrome.
 	const status =
@@ -97,8 +116,12 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
-		const text = fieldRows[i]!;
-		const width = visibleWidth(text);
+		let text = fieldRows[i]!;
+		let width = visibleWidth(text);
+		if (i === 0 && badgeWidth) {
+			text += " ".repeat(Math.max(0, contentWidth - width - badgeWidth)) + badge;
+			width = contentWidth;
+		}
 		const rendered = shape.row({
 			...chrome,
 			text,
@@ -110,6 +133,10 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 			overflow: Math.max(0, width - contentWidth),
 		});
 		const textFirst = Array.isArray(rendered);
+		if (i === 0 && badgeWidth) {
+			const row = rows.length + (textFirst ? 0 : rendered.textRow);
+			hits = button.hits?.map(hit => ({ ...hit, row, col: cx.width - side - badgeWidth }));
+		}
 		if (block.cursor?.row === i) {
 			cursor = {
 				row: rows.length + (textFirst ? 0 : rendered.textRow),
@@ -128,11 +155,16 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		const childProps = child.props();
 		return "modal" in childProps && childProps.modal === false;
 	});
-	const covering = popup ? cx.paint(popup, cx.width).rows : [];
+	const overlay = popup
+		? cx.paint(popup, cx.width, cx.height === undefined ? undefined : Math.max(0, cx.height - rows.length))
+		: EMPTY_BLOCK;
+	if (overlay.hits) hits = overlay.hits.map(hit => ({ ...hit, row: rows.length + hit.row }));
+	const covering = overlay.rows;
 	rows.push(...covering);
 	return {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),
+		...(hits ? { hits } : {}),
 		...(cursor ? { cursor } : {}),
 	};
 }

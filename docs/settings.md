@@ -1144,6 +1144,8 @@ The `tree` segment (in no preset; add it yourself) shows where the session sits 
 
 #### Composer predictions
 
+With `composer.predictionAlternatives` enabled, press `Down` in an empty composer to compare suggestions before inserting one. You can also click the count in Tern, in fullscreen mode, or with `tui.mouse` enabled. `Up` and `Down` move through the list. `Enter` or `Tab` inserts the highlighted message for editing. `Esc` closes the list without changing your draft. Browsing uses the suggestions already returned.
+
 If the composer is empty when a turn ends, omp can ask the active model to predict your next message. The model uses the conversation to match your writing style. This extra request can incur charges even if you ignore the suggestion.
 
 | Key                               | Type    | Default | Values                                                                                                                         |

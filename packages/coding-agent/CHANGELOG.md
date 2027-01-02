@@ -18,6 +18,7 @@
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer to compare follow-ups before inserting one. With mouse support, you can also click the count ([#25379](https://github.com/can1357/oh-my-pi/pull/25379) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 

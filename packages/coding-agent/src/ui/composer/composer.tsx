@@ -378,7 +378,20 @@ export interface ComposerOptions {
 }
 
 const NATIVE_PLACEHOLDER = "What are we cooking?";
+/** The keys an open list of predictions handles. */
+const PICKER_KEYS = [
+	"tui.input.submit",
+	"tui.input.tab",
+	"tui.editor.cursorRight",
+	"tui.select.cancel",
+	"tui.select.up",
+	"tui.select.down",
+	"tui.select.pageUp",
+	"tui.select.pageDown",
+] as const;
 const HISTORY_LIMIT = 100;
+/** How long a list of predictions that closed by itself still takes its keys: they were pressed at what it showed. */
+const RETIRED_PICKER_MS = 500;
 type EditKind = "type" | "edit" | "history" | "vim" | "relabel";
 type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
 
@@ -568,6 +581,10 @@ export class Composer {
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
 	#completionRequest: AbortController | undefined;
+	/** When the keys of a list of predictions that closed by itself reach the draft again ({@link #retirePicker}). */
+	#pickerKeysUntil = 0;
+	/** How far the highlighted prediction scrolls, set as the terminal paints it (0 while it fits). */
+	readonly #predictionOverflow = { max: 0 };
 	#forceFiles = false;
 	/** Offset of the `@` scoped to Files, the scope without a token: that mention lists files until it ends. */
 	#filesAt: number | undefined;
@@ -1588,8 +1605,7 @@ export class Composer {
 	}
 
 	/** Insert the rest of the shown prediction (never submits). */
-	#acceptPrediction(): boolean {
-		const shown = this.#shownPrediction();
+	#acceptPrediction(shown = this.#shownPrediction()): boolean {
 		if (!shown) return false;
 		this.#insert(shown.suffix);
 		this.#insertedPrediction = this.#text();
@@ -2062,8 +2078,29 @@ export class Composer {
 		return true;
 	}
 
+	#previewChoices(): readonly string[] | undefined {
+		if (this.#text() || this.#faint() || this.#notice() || !this.#shownPrediction()) return;
+		const choices = this.#predictions()?.choices();
+		if (choices && choices.length > 1) return choices;
+	}
+
+	/** The draft is empty, so each alternative is a complete suffix for the normal ghost insertion path. */
+	#browsePredictions(): boolean {
+		const choices = this.#previewChoices();
+		const shown = this.#shownPrediction();
+		if (!choices || !shown) return false;
+		this.#closeCompletion();
+		this.#completion.set({
+			items: choices.map(value => ({ value })),
+			prefix: "",
+			selected: shown.index,
+			acceptPreview: index => this.#acceptPrediction({ ...shown, index, suffix: choices[index]! }),
+		});
+		return true;
+	}
+
 	#historyDown(): boolean {
-		if (this.#historyIndex === -1) return false;
+		if (this.#historyIndex === -1) return this.#browsePredictions();
 		const at = this.#caretRow();
 		if (at.row !== at.rows - 1) return false;
 		this.#recall(this.#historyIndex - 1, "down");
@@ -2079,7 +2116,28 @@ export class Composer {
 		this.#completionRequest = undefined;
 		this.#forceFiles = false;
 		this.#filesAt = undefined;
+		this.#predictionOverflow.max = 0;
 		if (this.#completion() !== null) this.#completion.set(null);
+	}
+
+	/** Close a list whose predictions are gone. Keys already on their way to it must not act on the draft instead. */
+	#retirePicker(): void {
+		this.#closeCompletion();
+		this.#pickerKeysUntil = Date.now() + RETIRED_PICKER_MS;
+	}
+
+	/** Whether `key` was meant for a list that just retired. Any other key shows the user moved on. */
+	#takesRetiredKey(key: KeyEvent): boolean {
+		if (this.#pickerKeysUntil === 0) return false;
+		const bindings = getKeybindings();
+		if (
+			!this.completing() &&
+			Date.now() < this.#pickerKeysUntil &&
+			(key.raw === "\n" || PICKER_KEYS.some(action => bindings.matches(key, action)))
+		)
+			return true;
+		this.#pickerKeysUntil = 0;
+		return false;
 	}
 
 	/** Ask the provider about the token before the caret; a request the text moved past is dropped. */
@@ -2323,6 +2381,18 @@ export class Composer {
 		const item = open.items[index];
 		if (this.#completion() !== open || !item) return;
 		const value = item.value;
+		if ((open.acceptPreview || this.#predictionPopup) && this.#predictions.peek()?.choices()?.[index] !== value) {
+			this.#retirePicker();
+			return;
+		}
+		const acceptPreview = open.acceptPreview;
+		if (acceptPreview) {
+			batch(() => {
+				this.#closeCompletion();
+				acceptPreview(index);
+			});
+			return;
+		}
 		const replacing = this.#replacing;
 		if (replacing) {
 			this.#closeCompletion();
@@ -2635,6 +2705,8 @@ export class Composer {
 				return true;
 			}
 		}
+		// Ahead of the app's handlers too: Escape pressed at a retired list must not interrupt the turn.
+		if (this.#takesRetiredKey(key)) return true;
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
@@ -2647,6 +2719,7 @@ export class Composer {
 	/** Editor-local keys, without the app shortcuts that can replace a dialog owning the draft. */
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
+		if (this.#takesRetiredKey(key)) return true;
 		if (this.#finishJump(key)) return true;
 		const bindings = getKeybindings();
 		const open = this.#completion();
@@ -2673,7 +2746,18 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			// Let the advertised Down key open the list before Vim translates it to j.
+			// A pending operator or a step back through history still belongs to Vim.
+			if (
+				!open &&
+				vim.mode() === "normal" &&
+				!vim.pendingText() &&
+				this.#historyIndex === -1 &&
+				bindings.matches(key, "tui.editor.cursorDown") &&
+				this.#historyDown()
+			)
+				return true;
+			// An open menu owns its navigation keys before Vim treats them as motions.
 			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
@@ -2717,6 +2801,15 @@ export class Composer {
 					return true;
 				}
 			}
+			// A prediction too tall to show whole scrolls to its end before the next one is highlighted.
+			const overflow = this.#predictionOverflow;
+			if (overflow.max > 0 && (completionNav === "prev" || completionNav === "next")) {
+				const scroll = Math.min(open.scroll ?? 0, overflow.max) + (completionNav === "next" ? 1 : -1);
+				if (scroll >= 0 && scroll <= overflow.max) {
+					this.#completion.set({ ...open, scroll });
+					return true;
+				}
+			}
 			const count = open.items.length;
 			let selected: number;
 			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
@@ -2740,7 +2833,8 @@ export class Composer {
 				return false;
 			}
 			const effortOverride = selected === open.selected ? open.effortOverride : undefined;
-			this.#completion.set({ ...open, selected, chosen: true, effortOverride });
+			overflow.max = 0;
+			this.#completion.set({ ...open, selected, chosen: true, effortOverride, scroll: 0 });
 			return true;
 		}
 		if (submit && key.raw !== "\n") {
@@ -3087,6 +3181,14 @@ export class Composer {
 			this.#cursor();
 			untrack(() => this.#chipPreview.set(undefined));
 		});
+		// A turn or session change can retire the suggestions without editing the draft.
+		effect(() => {
+			const open = this.#completion();
+			if (!open || !(open.acceptPreview || this.#predictionPopup)) return;
+			const choices = this.#predictions()?.choices();
+			if (choices?.length !== open.items.length || open.items.some((item, i) => item.value !== choices[i]))
+				this.#retirePicker();
+		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
 		const mode = computed(() => this.#vim?.mode() ?? null);
@@ -3173,7 +3275,9 @@ export class Composer {
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
-					(this.#shownPrediction() || (terminal && this.#faint()) ? null : (this.#placeholder() ?? null)),
+					(this.#shownPrediction() || this.#completion()?.acceptPreview || (terminal && this.#faint())
+						? null
+						: (this.#placeholder() ?? null)),
 				...(sel ? { selection: { from: sel.from, to: sel.to } } : {}),
 				caretOverflow: caretOverflow(shape(), paddingX),
 				...(glyph !== undefined ? { caretGlyph: glyph } : {}),
@@ -3342,6 +3446,21 @@ export class Composer {
 					title={this.#options.dictating?.() ? "Finish dictation before sending" : "Send  ⏎"}
 				/>
 			);
+		const predictionCount = (): JSXNode => {
+			const choices = this.#previewChoices();
+			if (!choices) return null;
+			const down = actionKey("tui.editor.cursorDown");
+			return (
+				<button
+					key="predictions"
+					text={`${down ? `${down} ` : ""}${choices.length - 1} more`}
+					title="Browse suggested follow-ups"
+					variant="quiet"
+					size="sm"
+					actions={{ click: "composer.predictions" }}
+				/>
+			);
+		};
 		const popup = (): JSXNode => {
 			const open = this.#completion();
 			if (!open) return null;
@@ -3473,9 +3592,12 @@ export class Composer {
 				open.items[0]?.inlineAction?.accept === "pick"
 					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
 					: this.#completionMark(open.prefix);
-			const popupTerm: PopupTerm = open.prefix.startsWith("/")
-				? { columns: [12, 32], descriptionRows: 2 }
-				: { columns: [32, 32] };
+			const predictions = open.acceptPreview || this.#predictionPopup;
+			const popupTerm: PopupTerm = predictions
+				? { predictions: { scroll: open.scroll ?? 0, overflow: this.#predictionOverflow } }
+				: open.prefix.startsWith("/")
+					? { columns: [12, 32], descriptionRows: 2 }
+					: { columns: [32, 32] };
 			return (
 				<CompletionPopup
 					items={open.items}
@@ -3486,6 +3608,7 @@ export class Composer {
 					term={popupTerm}
 					onPick={index => this.#accept(open, "complete", index)}
 					onRun={index => {
+						if (predictions) return this.#accept(open, "complete", index);
 						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
 						// before an edit run nothing (Enter would send the draft as typed).
 						if (open.revision !== this.#revision) return;
@@ -3514,7 +3637,7 @@ export class Composer {
 				}}
 				decor={nativeDecor}
 				placeholder={() =>
-					this.#text() === "" && !this.#shownPrediction()
+					this.#text() === "" && !this.#shownPrediction() && !this.#completion()?.acceptPreview
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)
 						: undefined
 				}
@@ -3558,6 +3681,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "composer.predictions") {
+						this.#browsePredictions();
 					} else if (act === "composer.to.clear") {
 						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {
@@ -3572,6 +3697,7 @@ export class Composer {
 				<row key="line" role="omp.composer.line" align="start" gap="sm">
 					{modeChip}
 					{field}
+					{predictionCount}
 				</row>
 				<row
 					key="bar"
