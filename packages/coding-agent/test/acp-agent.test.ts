@@ -11,7 +11,9 @@ import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -52,7 +54,7 @@ import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-brid
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -332,8 +334,10 @@ class FakeAgentSession {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
 		if (changing) {
-			this.autoResolvedLevel = undefined;
 			this.emit({ type: "model_changed" });
+			if (this.thinkingLevel === AUTO_THINKING && this.autoResolvedLevel !== undefined) {
+				this.setThinkingLevel(AUTO_THINKING);
+			}
 		}
 	}
 
@@ -2050,11 +2054,12 @@ describe("ACP agent", () => {
 		const beforeModel = harness.updates.length;
 		await session.setModel(TEST_MODELS[1]!);
 		const modelUpdates = updatesOf(harness, "config_option_update", sessionId, beforeModel);
-		expect(modelUpdates).toHaveLength(1);
+		expect(modelUpdates).toHaveLength(2);
 		expectAcpNotifications(harness.updates);
-		expect(configValue(modelUpdates[0]!, "model")).toBe(MODEL_B);
-		expect(configValue(modelUpdates[0]!, "thinking")).toBe(AUTO_THINKING);
-		expect(configMeta(modelUpdates[0]!, "thinking")).toBeUndefined();
+		const lastModelUpdate = modelUpdates.at(-1)!;
+		expect(configValue(lastModelUpdate, "model")).toBe(MODEL_B);
+		expect(configValue(lastModelUpdate, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(lastModelUpdate, "thinking")).toBeUndefined();
 	});
 
 	it("omits _meta on the thinking option when auto thinking has no resolved level", async () => {
@@ -2108,6 +2113,177 @@ describe("ACP agent", () => {
 		expect(configValue(updates[1]!, "thinking")).toBe(AUTO_THINKING);
 		expect(configMeta(updates[1]!, "thinking")).toEqual({
 			[OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: Effort.Low },
+		});
+	});
+
+	describe("auto-resolved thinking metadata with live AgentSession", () => {
+		afterEach(async () => {
+			vi.restoreAllMocks();
+			await disposeTestSessions();
+		});
+
+		it("clears stale _meta on model switch when resolved effort equals target model provisional level", async () => {
+			const cwd = harnessDir().path();
+			const modelA = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const modelB = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!modelA || !modelB) throw new Error("Expected bundled Anthropic reasoning models to exist");
+			const targetProvisional = resolveProvisionalAutoLevel(modelB);
+			if (!targetProvisional) throw new Error("Expected target model to have a provisional auto thinking level");
+
+			spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(targetProvisional);
+			const { session } = createTestSession({
+				model: modelA,
+				responses: [{ content: ["Done."] }],
+				sessionManager: SessionManager.inMemory(cwd),
+			});
+			const notifications: SessionNotification[] = [];
+			const clientToAgent = new TransformStream<Uint8Array>();
+			const agentToClient = new TransformStream<Uint8Array>();
+			const client = new ClientSideConnection(
+				() => ({
+					requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+					sessionUpdate: async notification => {
+						notifications.push(notification);
+					},
+				}),
+				ndJsonStream(clientToAgent.writable, agentToClient.readable),
+			);
+			const server = createAcpConnection(
+				ndJsonStream(agentToClient.writable, clientToAgent.readable),
+				async () => session,
+			);
+
+			try {
+				await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				await client.setSessionConfigOption({ sessionId, configId: "thinking", value: AUTO_THINKING });
+				expect((await client.prompt({ sessionId, prompt: [{ type: "text", text: "Hello." }] })).stopReason).toBe(
+					"end_turn",
+				);
+				expect(session.autoResolvedThinkingLevel()).toBe(targetProvisional);
+
+				const entriesBefore = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "thinking_level_change").length;
+				const updatesBefore = notifications.length;
+				const switched = await client.setSessionConfigOption({
+					sessionId,
+					configId: "model",
+					value: `${modelB.provider}/${modelB.id}`,
+				});
+				expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+				expect(configValue(switched, "model")).toBe(`${modelB.provider}/${modelB.id}`);
+				expect(configValue(switched, "thinking")).toBe(AUTO_THINKING);
+				const switchedThinking = switched.configOptions?.find(option => option.id === "thinking");
+				expect(switchedThinking).toBeDefined();
+				expect("_meta" in switchedThinking!).toBe(false);
+
+				const switchUpdates = notifications
+					.slice(updatesBefore)
+					.filter(
+						(n): n is SessionNotification & { update: UpdateOf<"config_option_update"> } =>
+							n.update.sessionUpdate === "config_option_update",
+					)
+					.map(n => n.update);
+				expect(switchUpdates.length).toBeGreaterThanOrEqual(2);
+				expectAcpNotifications(notifications);
+				const lastUpdate = switchUpdates.at(-1)!;
+				expect(configValue(lastUpdate, "model")).toBe(`${modelB.provider}/${modelB.id}`);
+				expect(configValue(lastUpdate, "thinking")).toBe(AUTO_THINKING);
+				const lastThinking = lastUpdate.configOptions.find(option => option.id === "thinking");
+				expect(lastThinking).toBeDefined();
+				expect("_meta" in lastThinking!).toBe(false);
+				expect(
+					session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change"),
+				).toHaveLength(entriesBefore);
+
+				await client.closeSession({ sessionId });
+			} finally {
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			}
+		});
+
+		it("clears _meta with a config_option_update when re-selecting auto on a live session", async () => {
+			const cwd = harnessDir().path();
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic reasoning model to exist");
+			const provisional = resolveProvisionalAutoLevel(model);
+			if (!provisional) throw new Error("Expected model to have a provisional auto thinking level");
+
+			spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(provisional);
+			const { session } = createTestSession({
+				model,
+				responses: [{ content: ["Done."] }],
+				sessionManager: SessionManager.inMemory(cwd),
+			});
+			const notifications: SessionNotification[] = [];
+			const clientToAgent = new TransformStream<Uint8Array>();
+			const agentToClient = new TransformStream<Uint8Array>();
+			const client = new ClientSideConnection(
+				() => ({
+					requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+					sessionUpdate: async notification => {
+						notifications.push(notification);
+					},
+				}),
+				ndJsonStream(clientToAgent.writable, agentToClient.readable),
+			);
+			const server = createAcpConnection(
+				ndJsonStream(agentToClient.writable, clientToAgent.readable),
+				async () => session,
+			);
+
+			try {
+				await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				await client.setSessionConfigOption({ sessionId, configId: "thinking", value: AUTO_THINKING });
+				expect((await client.prompt({ sessionId, prompt: [{ type: "text", text: "Hello." }] })).stopReason).toBe(
+					"end_turn",
+				);
+				expect(session.autoResolvedThinkingLevel()).toBe(provisional);
+
+				const entriesBefore = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "thinking_level_change").length;
+				const updatesBefore = notifications.length;
+				const reselected = await client.setSessionConfigOption({
+					sessionId,
+					configId: "thinking",
+					value: AUTO_THINKING,
+				});
+				expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+				expect(configValue(reselected, "thinking")).toBe(AUTO_THINKING);
+				const reselectedThinking = reselected.configOptions?.find(option => option.id === "thinking");
+				expect(reselectedThinking).toBeDefined();
+				expect("_meta" in reselectedThinking!).toBe(false);
+
+				const reselectUpdates = notifications
+					.slice(updatesBefore)
+					.filter(
+						(n): n is SessionNotification & { update: UpdateOf<"config_option_update"> } =>
+							n.update.sessionUpdate === "config_option_update",
+					)
+					.map(n => n.update);
+				expect(reselectUpdates).toHaveLength(1);
+				expectAcpNotifications(notifications);
+				expect(configValue(reselectUpdates[0]!, "thinking")).toBe(AUTO_THINKING);
+				const updateThinking = reselectUpdates[0]!.configOptions.find(option => option.id === "thinking");
+				expect(updateThinking).toBeDefined();
+				expect("_meta" in updateThinking!).toBe(false);
+				expect(
+					session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change"),
+				).toHaveLength(entriesBefore);
+
+				await client.closeSession({ sessionId });
+			} finally {
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			}
 		});
 	});
 
