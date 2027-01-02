@@ -1080,7 +1080,10 @@ export class ModelHubState {
 	async #refreshProvider(providerId: string, refreshCommandCredentials = false): Promise<void> {
 		try {
 			if (refreshCommandCredentials)
-				await this.registry.refreshProvider(providerId, "online", { refreshCommandCredentials: true });
+				await this.registry.refreshProvider(providerId, "online", {
+					refreshCommandCredentials: true,
+					explicitProviderRefresh: true,
+				});
 			else await this.registry.refreshProvider(providerId, "online");
 			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {

@@ -1140,7 +1140,7 @@ describe("ModelHub", () => {
 	// Real waits: the hub debounces provider refreshes with a real 120ms setTimeout and the
 	// fetch completion is a promise chain — fake timers cannot drive the mixed path.
 	describe("provider refresh lifecycle", () => {
-		const CREDENTIALS = { refreshCommandCredentials: true };
+		const CREDENTIALS = { refreshCommandCredentials: true, explicitProviderRefresh: true };
 
 		test("a fresh catalog opens without discovery; providers auto-refresh once per process; F5 re-fetches", async () => {
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(async () => {});

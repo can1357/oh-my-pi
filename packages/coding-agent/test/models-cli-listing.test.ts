@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/models-cli";
 import Models from "@oh-my-pi/pi-coding-agent/commands/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 import { testModel } from "./helpers/t-model-3";
@@ -70,6 +71,95 @@ describe("omp models kind filtering", () => {
 			{ id: "image-runner", kind: "image" },
 		]);
 		expect(requested).toEqual(["chat", "image", "all"]);
+	});
+});
+
+describe("omp models explicit provider refresh", () => {
+	it("scopes a refresh to an extension provider registered after parsing", async () => {
+		const tmp = TempDir.createSync("models-cli-extension-scope-");
+		const authStorage = await AuthStorage.create(":memory:");
+		const registry = new ModelRegistry(authStorage, tmp.join("models.yml"), {
+			settings: Settings.isolated(),
+			fetch: async () => {
+				throw new Error("unexpected built-in discovery");
+			},
+		});
+		try {
+			const ext = tmp.join("ext.ts");
+			await Bun.write(
+				ext,
+				`export default pi => {
+				for (const provider of ["specific-proxy", "other-proxy"]) {
+					pi.registerProvider(provider, {
+						baseUrl: "https://example.invalid/v1",
+						api: "openai-completions",
+						apiKey: "dummy",
+						fetchDynamicModels: async () => {
+							await Bun.write(${JSON.stringify(tmp.path())} + "/" + provider, "requested");
+							return [];
+						},
+					});
+				}
+			};`,
+			);
+			await captureStdout(() =>
+				runModelsListing({
+					modelRegistry: registry,
+					cwd: tmp.path(),
+					action: "refresh",
+					pattern: "specific-proxy",
+					json: true,
+					disableExtensionDiscovery: true,
+					additionalExtensionPaths: [ext],
+					refreshCatalog: true,
+				}),
+			);
+			expect(await Bun.file(tmp.join("specific-proxy")).exists()).toBe(true);
+			expect(await Bun.file(tmp.join("other-proxy")).exists()).toBe(false);
+		} finally {
+			registry.dispose();
+			authStorage.close();
+			await tmp.remove();
+		}
+	});
+	it.each([
+		["ZENMUX", true],
+		["zen", false],
+		[undefined, false],
+	] as const)("scopes an exact provider id, not a listing substring (%s)", async (pattern, explicit) => {
+		const tmp = TempDir.createSync("models-cli-scope");
+		const authStorage = await AuthStorage.create(":memory:");
+		const calls: string[] = [];
+		const modelRegistry = new ModelRegistry(authStorage, tmp.join("models.yml"), {
+			settings: Settings.isolated(),
+			fetch: async input => {
+				const url = String(input);
+				calls.push(url);
+				return url.startsWith("https://catalog.stencil.so/")
+					? Response.json({})
+					: new Response("", { status: 404 });
+			},
+		});
+		try {
+			await captureStdout(() =>
+				runModelsListing({
+					modelRegistry,
+					cwd: tmp.path(),
+					action: "refresh",
+					pattern,
+					json: true,
+					disableExtensionDiscovery: true,
+					refreshCatalog: true,
+				}),
+			);
+			expect(calls.some(url => url.startsWith("https://zenmux.ai/api/v1/models"))).toBe(explicit);
+			expect(calls.some(url => url.includes("127.0.0.1:11434"))).toBe(!explicit);
+			expect(calls.some(url => url.startsWith("https://api.kilo.ai/"))).toBe(false);
+		} finally {
+			modelRegistry.dispose();
+			authStorage.close();
+			await tmp.remove();
+		}
 	});
 });
 

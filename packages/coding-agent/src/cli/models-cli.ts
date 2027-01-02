@@ -1,7 +1,7 @@
 /**
  * `omp models` — list (`ls`, default), search (`find <substring>`), and `refresh` available models.
  * `ls`/`find` use the cache when fresh (`online-if-uncached`); only `refresh` forces the network
- * (`online`), the supported replacement for deleting `~/.omp/models.db` when the 24h cache lags.
+ * (`online`) for permitted providers. An exact provider id scopes the explicit refresh.
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -26,7 +26,7 @@ export type ModelsAction = "ls" | "find" | "refresh";
 
 export interface ModelsCommandArgs {
 	action: ModelsAction;
-	/** Search substring for `find`, or optional filter for `ls`. */
+	/** Search substring for listing, or exact provider id for a scoped refresh. */
 	pattern?: string;
 	flags: {
 		json?: boolean;
@@ -217,7 +217,7 @@ export function renderProviderModels(
 /**
  * Options for {@link runModelsListing}: render the catalog from a caller-supplied registry after loading
  * extensions (CLI `-e` paths and `settings.extensions`) and discovering their providers (issue #905).
- * The caller is responsible for refreshing built-in providers.
+ * With `refreshCatalog`, refresh built-ins too, once extensions have supplied their provider registrations.
  */
 export interface RunModelsListingOptions {
 	modelRegistry: ModelRegistry;
@@ -235,6 +235,8 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Resolve a standalone refresh filter after extension provider registrations. */
+	refreshCatalog?: boolean;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -265,8 +267,32 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 			modelRegistry.registerProvider(name, config, sourceId);
 		}
 		runtime.pendingProviderRegistrations = [];
-		// Discover runtime (extension) provider catalogs now that they are registered.
-		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
+		if (options.refreshCatalog) {
+			const refresh = action === "refresh";
+			const provider = refresh && options.pattern ? modelRegistry.getRefreshProviderId(options.pattern) : undefined;
+			if (refresh && !options.json && process.stderr.isTTY) {
+				process.stderr.write(
+					provider
+						? `Refreshing models from ${provider}…\n`
+						: "Refreshing models from all enabled discovery sources…\n",
+				);
+			}
+			if (provider) {
+				await modelRegistry.refreshProvider(provider, "online", {
+					refreshCommandCredentials: true,
+					explicitProviderRefresh: true,
+				});
+			} else {
+				// A non-provider substring keeps the existing global refresh + listing filter.
+				await modelRegistry.refresh(
+					refresh ? "online" : "online-if-uncached",
+					refresh ? { refreshCommandCredentials: true } : undefined,
+				);
+			}
+		} else {
+			// Embedded callers own their built-in refresh.
+			await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
+		}
 
 		for (const warning of modelRegistry.drainConfigWarnings()) {
 			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
@@ -306,13 +332,19 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 	if (!refresh) setCommandConfigValuesEnabled(false);
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
-		if (refresh && !flags.json && process.stderr.isTTY) {
-			process.stderr.write("Refreshing models from all providers…\n");
+		// Preserve the usual start-up order for unfiltered refreshes and listings.
+		// A refresh with a filter may name an extension provider: resolve it only
+		// once extensions have registered, before issuing any live refresh.
+		const resolveRefreshScope = refresh && Boolean(pattern);
+		if (!resolveRefreshScope) {
+			if (refresh && !flags.json && process.stderr.isTTY) {
+				process.stderr.write("Refreshing models from all enabled discovery sources…\n");
+			}
+			await modelRegistry.refresh(
+				refresh ? "online" : "online-if-uncached",
+				refresh ? { refreshCommandCredentials: true } : undefined,
+			);
 		}
-		await modelRegistry.refresh(
-			refresh ? "online" : "online-if-uncached",
-			refresh ? { refreshCommandCredentials: true } : undefined,
-		);
 		await runModelsListing({
 			modelRegistry,
 			cwd,
@@ -324,6 +356,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
+			refreshCatalog: resolveRefreshScope,
 		});
 	} finally {
 		setCommandConfigValuesEnabled(true);

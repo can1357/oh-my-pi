@@ -203,7 +203,7 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
 import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
-import { cfgDisabledProviders } from "./model-settings";
+import { cfgDisabledProviders, cfgOperatorUnauthenticatedModelDiscoveryProviders } from "./model-settings";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -318,6 +318,7 @@ function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 		options.modelsDev?.additiveOnly,
 		options.modelsDev !== undefined,
 		options.fetchDynamicModels !== undefined,
+		options.skipDynamicFetch,
 	]);
 }
 
@@ -494,6 +495,14 @@ function tagModel<T>(row: Model<Api>, key: symbol, state: T): T {
  */
 type ModifyModelsHook = (models: Model<Api>[], credentials: OAuthCredentials) => Model<Api>[];
 
+function getUnauthenticatedModelDiscoveryProviders(settingsInstance?: Settings): ReadonlySet<string> {
+	try {
+		return new Set(cfgOperatorUnauthenticatedModelDiscoveryProviders.get(settingsInstance ?? settings));
+	} catch {
+		return new Set();
+	}
+}
+
 function getDisabledProviderIdsFromSettings(settingsInstance?: Settings): Set<string> {
 	try {
 		return new Set(cfgDisabledProviders.get(settingsInstance ?? settings));
@@ -596,6 +605,8 @@ interface EndpointProbeTarget {
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
+	/** Allow public endpoint discovery for a deliberately requested provider, not background selection or credential minting. */
+	explicitProviderRefresh?: boolean;
 	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
 	keepSuppressedSelectors?: boolean;
 }
@@ -1739,9 +1750,9 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
 		if (this.#owner) return this.#owner.refreshProvider(providerId, strategy, options);
-		// Hover / auto-refresh uses `"online"` for a live catalog. Only F5 (and
-		// other explicit callers) pass refreshCommandCredentials to re-mint
-		// `!command` keys and headers for this provider.
+		// Hover / auto-refresh uses `"online"` for permitted catalogs. F5 and an
+		// exact CLI provider refresh can also permit that provider's public
+		// endpoint and independently re-mint its `!command` keys and headers.
 		this.#reloadStaticModelsForRefresh(options, providerId);
 		for (const selector of this.#suppressedSelectors.keys()) {
 			if (selector.startsWith(`${providerId}/`)) {
@@ -1753,18 +1764,22 @@ export class ModelRegistry {
 			new Set([providerId]),
 			undefined,
 			options?.refreshCommandCredentials === true,
+			options?.explicitProviderRefresh === true,
 		);
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
 		// fetchDynamicModels results live only in #models + the SQLite cache, not
 		// in #loadModels' static inputs). Restore them from cache with the default
-		// online-if-uncached strategy: no network while their cached row is
-		// fresh, so the scoped refresh above stays the only forced fetch.
+		// online-if-uncached strategy (or offline for a deliberately scoped
+		// user refresh, where unrelated extension endpoints must not be probed).
 		const otherRuntimeProviderIds = new Set(
 			[...this.#runtimeModelManagers.keys()].filter(runtimeId => runtimeId !== providerId),
 		);
 		if (otherRuntimeProviderIds.size > 0) {
-			await this.#refreshRuntimeDiscoveries("online-if-uncached", otherRuntimeProviderIds);
+			await this.#refreshRuntimeDiscoveries(
+				options?.explicitProviderRefresh ? "offline" : "online-if-uncached",
+				otherRuntimeProviderIds,
+			);
 		}
 	}
 
@@ -3405,9 +3420,16 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
+		explicitProviderRefresh = false,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+			await this.#runRuntimeDiscoveries(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				forceLocalProbe,
+				explicitProviderRefresh,
+			);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3502,6 +3524,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
+		explicitProviderRefresh: boolean,
 	): Promise<void> {
 		// Credential-scoped hydration composes a separate runtime layer. It may
 		// precede getAll(), but cannot replace a synchronous standard-cache input.
@@ -3542,7 +3565,13 @@ export class ModelRegistry {
 					return result;
 				}),
 			),
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, partial),
+			this.#discoverBuiltInProviderModels(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				partial,
+				explicitProviderRefresh && providerFilter?.size === 1,
+			),
 		]);
 		const landing = partial?.close();
 		if (landing) await landing;
@@ -4233,6 +4262,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		partial: PartialDiscoveryLandings | undefined,
+		explicitProviderRefresh: boolean,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
@@ -4241,6 +4271,7 @@ export class ModelRegistry {
 			providerFilter,
 			configuredDiscoveryProviders,
 			credentialScoped,
+			explicitProviderRefresh,
 		);
 		const writesBefore = getModelCacheWriteStats();
 		// Online, each provider fetches as soon as its own key resolves: an OAuth
@@ -4440,6 +4471,7 @@ export class ModelRegistry {
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
+		explicitProviderRefresh = false,
 	): ModelManagerOptions<Api> {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
@@ -4461,7 +4493,25 @@ export class ModelRegistry {
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
-		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+		const options = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+		const { providerId } = descriptor;
+		// A public endpoint accepting anonymous requests is not consent to contact it.
+		// Continue shared-catalog discovery and retain the endpoint's prior cache
+		// without updating the endpoint's freshness on a shared-only refresh.
+		// An extension-supplied discovery callback is explicit configuration.
+		if (
+			options.fetchDynamicModels &&
+			!isAuthenticated(apiKey) &&
+			!this.#hasStartupDiscoveryAuth(providerId) &&
+			!this.#runtimeDiscoveries.has(providerId) &&
+			!this.#runtimeProviderOverrides.has(providerId) &&
+			!this.#providerOverrides.has(providerId) &&
+			!explicitProviderRefresh &&
+			!getUnauthenticatedModelDiscoveryProviders(this.#settings).has(providerId)
+		) {
+			return { ...options, skipDynamicFetch: true };
+		}
+		return options;
 	}
 
 	/** The model managers a discovery pass asks, each resolving its own credential. */
@@ -4470,6 +4520,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		explicitProviderRefresh: boolean,
 	): BuiltInDiscoverySource[] {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -4558,7 +4609,7 @@ export class ModelRegistry {
 				descriptor.dynamicModelsAuthoritative ?? false,
 			);
 			return isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)
-				? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
+				? this.#createDescriptorModelManagerOptions(descriptor, apiKey, explicitProviderRefresh)
 				: undefined;
 		};
 		const specialOptions = async (descriptor: (typeof specialProviderDescriptors)[number]) => {
@@ -4703,7 +4754,7 @@ export class ModelRegistry {
 			const status =
 				result.source === "cache"
 					? "cached"
-					: result.source === "bundled" && result.stale && strategy !== "offline"
+					: result.source === "bundled" && result.stale && strategy !== "offline" && !options.skipDynamicFetch
 						? "unavailable"
 						: result.source === "bundled"
 							? "idle"
@@ -5760,6 +5811,17 @@ export class ModelRegistry {
 		return this.#discoverableProviders
 			.filter(provider => !disabledProviders.has(provider.provider))
 			.map(provider => provider.provider);
+	}
+
+	/** Exact provider id for user-requested refresh, including discovery-only built-ins. */
+	getRefreshProviderId(requestedId: string): string | undefined {
+		const normalized = requestedId.toLowerCase();
+		const configured = this.getDiscoveryProviderId(requestedId);
+		if (configured) return configured;
+		return (
+			PROVIDER_DESCRIPTORS.find(descriptor => descriptor.providerId.toLowerCase() === normalized)?.providerId ??
+			this.#knownStaticProviders().find(provider => provider.toLowerCase() === normalized)
+		);
 	}
 
 	/** Canonical id of a configured or extension-backed discovery provider. */

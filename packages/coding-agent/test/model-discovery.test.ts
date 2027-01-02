@@ -14,13 +14,14 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
+	zenmuxModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -38,7 +39,7 @@ import {
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -198,6 +199,13 @@ const ISOLATED_ENV = [
 	"OLLAMA_CONTEXT_LENGTH",
 	"OLLAMA_HOST",
 	"ZENMUX_API_KEY",
+	"ALIBABA_CODING_PLAN_API_KEY",
+	"CHARM_HYPER_API_KEY",
+	"HYPER_API_KEY",
+	"COMMAND_CODE_API_KEY",
+	"COMMANDCODE_API_KEY",
+	"KILO_API_KEY",
+	"VENICE_API_KEY",
 ];
 
 function setEnv(name: string, value: string | undefined) {
@@ -239,8 +247,8 @@ describe("ModelRegistry runtime discovery", () => {
 		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
-	function newRegistry(fetch?: FetchImpl) {
-		return new ModelRegistry(authStorage, modelsJsonPath, fetch && { fetch });
+	function newRegistry(fetch?: FetchImpl, settings?: Settings) {
+		return new ModelRegistry(authStorage, modelsJsonPath, { fetch, settings });
 	}
 
 	function writeRawModelsJson(providers: Record<string, unknown>) {
@@ -913,7 +921,177 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.getApiKey(model!)).toBe(kNoAuth);
 	});
 
-	test("auto-updates zenmux models keylessly and caches to models.db", async () => {
+	test("does not contact unconfigured remote catalogs from a background or global refresh", async () => {
+		const urls = [
+			"https://zenmux.ai/api/v1/models",
+			"https://coding-intl.dashscope.aliyuncs.com/v1/models",
+			"https://hyper.charm.land/v1/models",
+			"https://api.commandcode.ai/provider/v1/models",
+			"https://api.kilo.ai/api/gateway/models",
+			"https://api.venice.ai/api/v1/models",
+		];
+		const fetch = routes({
+			...Object.fromEntries(urls.map(url => [url, { data: [] }])),
+			"https://catalog.stencil.so/models.json.zstd": {},
+			...ollamaRoutes(["local-coder"]),
+		});
+		const registry = newRegistry(fetch);
+		registry.refreshInBackground();
+		await registry.awaitBackgroundRefresh();
+		await registry.refresh("online", { refreshCommandCredentials: true });
+		await registry.refreshDiscoverableProviders(["zenmux"], "online");
+		for (const url of urls) expect(fetch.to(url)).toHaveLength(0);
+		expect(fetch.to("https://catalog.stencil.so/models.json.zstd").length).toBeGreaterThan(0);
+		expect(registry.find("ollama", "local-coder")).toBeDefined();
+		expect(registry.getProviderDiscoveryState("zenmux")?.status).not.toBe("unavailable");
+
+		// Positive controls on exactly the same endpoints: opt in is not a no-op.
+		const optIn = Settings.isolated({
+			"modelDiscovery.unauthenticatedProviders": [
+				"zenmux",
+				"alibaba-coding-plan",
+				"charm-hyper",
+				"commandcode",
+				"kilo",
+				"venice",
+			],
+		});
+		await newRegistry(fetch, optIn).refresh("online");
+		for (const url of urls) expect(fetch.to(url).length).toBeGreaterThan(0);
+	});
+
+	test("refreshes an explicitly configured keyless public catalog", async () => {
+		writeRawModelsJson({ zenmux: { baseUrl: "https://configured.example/v1", auth: "none" } });
+		const url = "https://configured.example/v1/models";
+		const fetch = routes({ [url]: { data: [] } });
+		const registry = newRegistry(fetch);
+		expect(registry.getError()).toBeUndefined();
+		await registry.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(fetch.to(url)).toHaveLength(1);
+		expect(fetch.to("https://zenmux.ai/")).toHaveLength(0);
+	});
+
+	test("refreshes a remote catalog when the provider has credentials", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const fetch = routes({ [url]: { data: [] } });
+		authStorage.keys.setRuntime("zenmux", "test-key");
+		await newRegistry(fetch).refreshDiscoverableProviders(["zenmux"], "online");
+		expect(auth(fetch.to(url))).toEqual(["Bearer test-key"]);
+	});
+
+	test("allows explicit per-provider refresh but not a disabled provider", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const fetch = routes({ [url]: { data: [] } });
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("zenmux", "online", { refreshCommandCredentials: true });
+		expect(fetch.to(url)).toHaveLength(0);
+		await registry.refreshProvider("zenmux", "online", { explicitProviderRefresh: true });
+		expect(fetch.to(url)).toHaveLength(1);
+		const disabled = Settings.isolated({
+			"modelDiscovery.unauthenticatedProviders": ["zenmux"],
+			disabledProviders: ["zenmux"],
+		});
+		await newRegistry(fetch, disabled).refreshProvider("zenmux", "online", { explicitProviderRefresh: true });
+		expect(fetch.to(url)).toHaveLength(1);
+	});
+
+	test("preserves an installed extension discovery callback without credentials", async () => {
+		const fetch = routes({ "https://catalog.stencil.so/models.json.zstd": {} });
+		const registry = newRegistry(fetch);
+		const discover = vi.fn(async () => [
+			{
+				id: "claude-extension-catalog",
+				name: "Extension catalog",
+				provider: "anthropic",
+				api: "anthropic-messages" as const,
+				baseUrl: "https://api.anthropic.com/v1",
+				input: ["text"] as ("text" | "image")[],
+				reasoning: false,
+				cost: ZERO_COST,
+				contextWindow: 32_768,
+				maxTokens: 4096,
+			},
+		]);
+		registry.registerProvider("anthropic", { discoverModels: discover });
+		await registry.refreshDiscoverableProviders(["anthropic"], "online");
+		expect(discover).toHaveBeenCalledTimes(1);
+		expect(discover).toHaveBeenCalledWith(expect.objectContaining({ accounts: [] }));
+		expect(registry.find("anthropic", "claude-extension-catalog")).toBeDefined();
+		expect(fetch.to("https://api.anthropic.com/")).toHaveLength(0);
+	});
+
+	test("a metadata-only model override does not opt a public provider into endpoint discovery", async () => {
+		writeRawModelsJson({ zenmux: { modelOverrides: { "anthropic/claude-opus-5": { contextWindow: 32_768 } } } });
+		const fetch = routes({ "https://zenmux.ai/api/v1/models": { data: [] } });
+		const registry = newRegistry(fetch);
+		expect(registry.getError()).toBeUndefined();
+		await registry.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(fetch.to("https://zenmux.ai/api/v1/models")).toHaveLength(0);
+		expect(registry.find("zenmux", "anthropic/claude-opus-5")?.contextWindow).toBe(32_768);
+	});
+
+	test("refreshes shared metadata for a gated provider without changing endpoint cache provenance", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const sharedUrl = "https://catalog.stencil.so/models.json.zstd";
+		const liveId = "openai/gpt-zenmux-regression-live";
+		const sharedId = "openai/gpt-zenmux-regression-shared";
+		const shared = {
+			zenmux: {
+				models: {
+					[sharedId]: {
+						id: sharedId,
+						name: "Shared regression model",
+						tool_call: true,
+						limit: { context: 65_536, output: 4096 },
+					},
+				},
+			},
+		};
+		const full = routes({
+			[url]: { data: [{ id: liveId, context_length: 32_768, max_completion_tokens: 4096 }] },
+			[sharedUrl]: shared,
+		});
+		const snapshot = () =>
+			readModelCache<Api>(zenmuxModelManagerOptions().cacheProviderId ?? "zenmux", 7_200_000, Date.now, cacheDbPath);
+		const restricted = newRegistry(full);
+		await restricted.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(full.to(url)).toHaveLength(0);
+		expect(full.to(sharedUrl)).toHaveLength(1);
+		expect(restricted.find("zenmux", sharedId)).toBeDefined();
+		expect(snapshot()).toBeNull();
+
+		// A successful shared-only refresh must not delay the first opt-in request.
+		const optIn = Settings.isolated({ "modelDiscovery.unauthenticatedProviders": ["zenmux"] });
+		const enabled = newRegistry(full, optIn);
+		await enabled.refreshDiscoverableProviders(["zenmux"], "online-if-uncached");
+		expect(full.to(url)).toHaveLength(1);
+		expect(enabled.find("zenmux", liveId)).toBeDefined();
+		const original = snapshot()!;
+		expect(original).not.toBeNull();
+
+		const sharedOnly = routes({ [sharedUrl]: shared });
+		const noLongerEnabled = newRegistry(sharedOnly);
+		await noLongerEnabled.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(sharedOnly.to(url)).toHaveLength(0);
+		expect(sharedOnly.to(sharedUrl)).toHaveLength(1);
+		expect(noLongerEnabled.find("zenmux", liveId)).toBeDefined();
+		expect(snapshot()).toMatchObject({
+			updatedAt: original.updatedAt,
+			authoritative: original.authoritative,
+			payloadAuthoritative: original.payloadAuthoritative,
+			payloadIdentity: original.payloadIdentity,
+		});
+
+		// On restart a failed shared refresh still replays the genuine endpoint rows.
+		const failed = routes({});
+		const restarted = newRegistry(failed);
+		await restarted.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(failed.to(url)).toHaveLength(0);
+		expect(restarted.find("zenmux", liveId)).toBeDefined();
+		expect(snapshot()?.updatedAt).toBe(original.updatedAt);
+	});
+
+	test("auto-updates explicitly opted-in zenmux models keylessly and caches to models.db", async () => {
 		const fable = "anthropic/claude-fable-5-free";
 		const fetch = routes({
 			"https://zenmux.ai/api/v1/models*": {
@@ -928,10 +1106,15 @@ describe("ModelRegistry runtime discovery", () => {
 				],
 			},
 		});
-		const online = newRegistry(fetch);
-		await online.refreshProvider("zenmux", "online");
-		const cached = newRegistry(offline);
-		await cached.refreshProvider("zenmux", "offline");
+		const optIn = Settings.isolated({ "modelDiscovery.unauthenticatedProviders": ["zenmux"] });
+		const online = newRegistry(fetch, optIn);
+		await online.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(fetch.to("https://zenmux.ai/api/v1/models")).toHaveLength(1);
+		const cachedFetch = routes({ "https://zenmux.ai/api/v1/models": { data: [] } });
+		const cached = newRegistry(cachedFetch);
+		// A later ordinary refresh with opt-in removed keeps the previous rows without fetching.
+		await cached.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(cachedFetch.to("https://zenmux.ai/api/v1/models")).toHaveLength(0);
 
 		expect(fetch.calls.some(call => call.headers.has("authorization"))).toBe(false);
 		for (const registry of [online, cached]) {
@@ -983,7 +1166,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry(fetch);
 		await registry.refresh("online");
 
-		// The built-in openrouter provider reads the same roster; no request may carry the gateway key.
+		// The configured gateway reads the public roster; no request may carry the gateway key.
 		const roster = fetch.to(rosterUrl);
 		expect(roster.length).toBeGreaterThan(0);
 		expect(roster.some(call => [...call.headers.values()].some(value => value.includes("gateway-secret")))).toBe(

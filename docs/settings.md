@@ -445,6 +445,34 @@ The default is an empty array (nothing disabled). For the two subsystems' provid
 
 Native project `modelRoles` are also read directly from `.omp/config.yml`; disabling the `native` discovery provider does not suppress that model-role layer.
 
+### Public remote catalog discovery
+
+OMP refreshes live provider-specific model catalogs when the provider has credentials, explicit
+transport/discovery configuration, an extension-supplied discovery callback, or a manual
+per-provider refresh. A metadata-only `modelOverrides` entry does not authorize a network request.
+Unconfigured remote providers with public listing endpoints use bundled and cached provider rows and
+the shared model-metadata catalog instead of contacting their own endpoints automatically. Local
+engine discovery and explicitly configured keyless endpoints continue to work as before.
+
+The providers currently affected are `alibaba-coding-plan`, `charm-hyper`, `commandcode`, `kilo`,
+`venice`, and `zenmux`.
+
+To opt in to background refresh of selected public catalogs, add their provider IDs to the global
+profile's config (or a trusted `--config` overlay):
+
+```yaml
+modelDiscovery:
+   unauthenticatedProviders:
+      - zenmux
+```
+
+The default list is empty. Project settings cannot opt a provider into this list. A disabled
+provider still cannot be refreshed. An explicit provider refresh from the model hub (F5) or
+`omp models refresh <exact-provider-id>` may contact that provider without adding it to the list.
+A substring filter or a global refresh does not opt in any otherwise unconfigured provider.
+This is not an offline mode: the shared metadata catalog and configured providers can still refresh
+over the network. A shared-only refresh does not mark the provider's own endpoint cache fresh.
+
 ### Paused providers
 
 Some providers are paused in their auth rules because using them puts accounts at risk. A paused provider offers no login, refuses token refresh and requests, and ignores stored and env credentials. `auth.unpausedProviders` turns listed ones back on, accepting the risk the pause reason names; stored logins come back as they were. Only your global config, `--config` files and runtime overrides count: a project's `.omp/config.yml` cannot unpause a provider. Pick them under **Unpaused Providers** in `/settings`, or in `~/.omp/agent/config.yml`:

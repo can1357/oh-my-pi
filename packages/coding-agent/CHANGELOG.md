@@ -76,6 +76,7 @@
 
 ### Changed
 
+- Unconfigured remote provider endpoints, including ZenMux, no longer make live discovery requests by default; opt in per provider with `modelDiscovery.unauthenticatedProviders` or explicitly refresh the provider with `omp models refresh <provider>` ([#24180](https://github.com/can1357/oh-my-pi/issues/24180), [#24189](https://github.com/can1357/oh-my-pi/pull/24189) by [@doublepi123](https://github.com/doublepi123)).
 - `/tan` and `/plan-review` are now built-in commands in RPC mode and take precedence over your own commands with those names; ACP and RPC hosts that cannot run them use your own command, or answer that they are not available instead of sending them to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 - Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer

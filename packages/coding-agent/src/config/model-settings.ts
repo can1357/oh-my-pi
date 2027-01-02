@@ -179,6 +179,17 @@ export const cfgDisabledProviders = register({
 	pathScoped: { valuesKey: "providers" },
 });
 
+/** Public remote catalogs allowed to probe without a configured provider or credential. */
+export const cfgUnauthenticatedModelDiscoveryProviders = register({
+	id: "modelDiscovery.unauthenticatedProviders",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+/** Only operator layers can opt in to additional outbound discovery. */
+export const cfgOperatorUnauthenticatedModelDiscoveryProviders = operatorValue(
+	cfgUnauthenticatedModelDiscoveryProviders,
+);
+
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
