@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` no longer load whole transcripts into memory, and stop promptly when cancelled ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
+- The embedded `find` no longer stops with `internal error` when a long name almost matches a pattern with many wildcards, such as `-iname '*a*a*a*a*b'` ([#25307](https://github.com/can1357/oh-my-pi/pull/25307) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
+- Fixed Linux `el.parent()` losing accessibility for the rest of the session (`Broken pipe` from every later `ax()`, `find()` and element action) when called past the application: the desktop's parent is now `null` ([#24720](https://github.com/can1357/oh-my-pi/pull/24720) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `find({ role })` matching nothing, and `ax()` showing no roles, in apps that use AccessKit, such as the Godot editor and Slint apps ([#24724](https://github.com/can1357/oh-my-pi/pull/24724) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Embedded `tar -h` now archives circular directory symlinks as links instead of following them until the disk is full ([#25088](https://github.com/can1357/oh-my-pi/issues/25088), [#25257](https://github.com/can1357/oh-my-pi/pull/25257) by [@bengidev](https://github.com/bengidev)).
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 
 ## [19.9.1] - 2026-12-30
