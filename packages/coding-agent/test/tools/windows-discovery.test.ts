@@ -1,4 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	discoverWindowsRelay,
 	type WindowsRelayDiscoveryOptions,
@@ -106,6 +109,51 @@ describe("discoverWindowsRelay", () => {
 		await expect(
 			discoverWindowsRelay(undefined, { command: [`${process.execPath}-missing-windows-helper`] }),
 		).rejects.toBeInstanceOf(ToolError);
+	});
+
+	it.skipIf(process.platform === "win32").each([
+		["the PowerShell on PATH", true],
+		["PowerShell where the distro mounts Windows when PATH has none", false],
+	] as const)("launches %s", async (_description, onPath) => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-powershell-"));
+		const installed = path.join(dir, "powershell.exe");
+		const realSpawn = Bun.spawn;
+		const realPath = process.env.PATH;
+		const launched: string[] = [];
+		try {
+			if (onPath) {
+				await Bun.write(installed, "#!/bin/sh\n");
+				await fs.chmod(installed, 0o755);
+			}
+			// Record the chosen executable and answer with a real process, so no Windows is needed.
+			const spawn = spyOn(Bun, "spawn").mockImplementation(((
+				command: string[],
+				options?: Bun.SpawnOptions.OptionsObject<"ignore", "pipe", "pipe">,
+			) => {
+				launched.push(command[0]!);
+				return realSpawn(helper(`${tuple}\n`), options);
+			}) as typeof Bun.spawn);
+			const mounted = "/win/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+			const wslpath = spyOn(Bun, "spawnSync").mockImplementation((() => ({
+				exitCode: 0,
+				stdout: Buffer.from(`${mounted}\n`),
+			})) as unknown as typeof Bun.spawnSync);
+			let pending: Promise<unknown>;
+			try {
+				process.env.PATH = dir;
+				// The launch is synchronous, so PATH and the spy never outlive this call.
+				pending = discoverWindowsRelay();
+			} finally {
+				if (realPath === undefined) delete process.env.PATH;
+				else process.env.PATH = realPath;
+				spawn.mockRestore();
+				wslpath.mockRestore();
+			}
+			await expect(pending).resolves.toMatchObject({ windowsInstance: instance });
+			expect(launched).toEqual([onPath ? installed : mounted]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	it.skipIf(process.platform === "win32").each(["deadline", "caller"] as const)(
