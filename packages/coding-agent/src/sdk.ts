@@ -136,12 +136,7 @@ import {
 } from "./extensibility/custom-commands";
 import { createAnnotationsAPI } from "./extensibility/custom-commands/bundled/annotate/api";
 import { discoverCustomToolPaths, loadCustomTools, type ToolPathWithSource } from "./extensibility/custom-tools";
-import type {
-	CustomTool,
-	CustomToolContext,
-	CustomToolSessionEvent,
-	LoadedCustomTool,
-} from "./extensibility/custom-tools/types";
+import type { CustomTool, CustomToolSessionEvent, LoadedCustomTool } from "./extensibility/custom-tools/types";
 import {
 	bindPreparedExtensions,
 	discoverAndLoadExtensions,
@@ -150,6 +145,7 @@ import {
 	type ExtensionAgentIdentity,
 	type Extension,
 	type ExtensionContext,
+	createCustomToolContext,
 	type ExtensionFactory,
 	ExtensionRunner,
 	ExtensionToolWrapper,
@@ -1568,22 +1564,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 }
 
 // Internal Helpers
-
-function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
-	return {
-		sessionManager: ctx.sessionManager,
-		modelRegistry: ctx.modelRegistry,
-		model: ctx.model,
-		isIdle: ctx.isIdle,
-		hasQueuedMessages: ctx.hasPendingMessages,
-		abort: ctx.abort,
-		localProtocolOptions: ctx.localProtocolOptions,
-		// The call's own UI, not the extension's: plain RPC mode gives tools none.
-		ui: ctx.toolContext?.ui,
-		hasUI: ctx.toolContext?.hasUI,
-		toolCall: ctx.toolContext?.toolCall,
-	};
-}
 
 function isCustomTool(tool: CustomTool | ToolDefinition): tool is CustomTool {
 	// To distinguish, we mark converted tools with a hidden symbol property.
