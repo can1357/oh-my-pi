@@ -113,10 +113,7 @@ export function getCodexProviderSessionState(
 
 /** Forget append baselines after a history rewrite without closing the live connection. */
 export function resetCodexWebSocketAppendState(state: CodexWebSocketSessionState): void {
-	state.canAppend = false;
-	state.lastRequest = undefined;
-	state.lastResponseId = undefined;
-	state.lastResponseItems = undefined;
+	state.baseline = undefined;
 }
 
 /** Current Codex transport selection and connection status for host diagnostics. */
@@ -198,7 +195,7 @@ export function getOpenAICodexTransportDetails(
 		websocketDisabled: state?.disableWebsocket ?? false,
 		websocketConnected: state?.connection?.isOpen() ?? false,
 		fallbackCount: state?.fallbackCount ?? 0,
-		canAppend: state?.canAppend ?? false,
+		canAppend: state?.baseline !== undefined,
 		prewarmed: state?.prewarmed ?? false,
 		hasSessionState: state !== undefined,
 		hasTurnState,

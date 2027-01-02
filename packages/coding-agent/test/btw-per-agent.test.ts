@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -293,6 +293,30 @@ describe("/btw and asides per agent, on real sessions with mock models", () => {
 		const { sessionManager, sessionId } = worker.session;
 		const store = await BtwHistoryStore.open(sessionManager.getArtifactsDir()!, sessionId);
 		expect(store.getRecords().map(record => record.status)).toEqual(["cancelled"]);
+	});
+
+	it("keeps an aside sent after a subagent took its prompt but before its run opened", async () => {
+		const [main, worker] = [rig("Main"), rig("Worker")];
+		await main.work();
+		const start = Promise.withResolvers<void>();
+		const prompt = worker.session.agent.prompt.bind(worker.session.agent) as (...args: unknown[]) => Promise<void>;
+		vi.spyOn(worker.session.agent, "prompt").mockImplementation(async (...args: unknown[]) => {
+			await start.promise;
+			return prompt(...args);
+		});
+		const working = worker.work();
+		await waitFor(() => worker.session.isStreaming);
+		expect(worker.session.runStartedAt).toBeUndefined();
+
+		const { controller, view } = host(main);
+		await view("Worker", worker.session);
+		expect(await controller.askWhileWorking(said("also check the footer"))).toBe(true);
+		start.resolve();
+		await working;
+		await waitFor(() => worker.answers.length === 1);
+		expect(worker.side.calls[0]!.options!.signal!.aborted).toBe(false);
+		worker.answers[0]!.resolve({ content: ["<inject>Check the footer.</inject>"] });
+		await waitFor(() => worker.session.getQueuedMessages().steering.length === 1);
 	});
 
 	it("ends the asides of a killed subagent, whose run closes without an end event", async () => {
