@@ -528,29 +528,34 @@ impl Shell {
 	/// started — foreground commands, pipeline stages, and `&` background
 	/// jobs — but not builtins, which run in-process. Empty when no run is
 	/// executing (including one still waiting for a previous run to release
-	/// the session). Never blocks on the session lock held by a running
+	/// the session). Waits for a program being started, never for a running
 	/// command.
 	#[must_use]
 	pub fn pids(&self) -> Vec<i32> {
 		self
-			.active
-			.lock()
-			.as_ref()
-			.map_or_else(Vec::new, |active| active.children.pids())
+			.children()
+			.map_or_else(Vec::new, |children| children.pids())
 	}
 
 	/// Every live external the session holds, in or between runs, with
 	/// whether it runs in a detached (`nohup`) tree
 	/// ([`crate::session::Children::held`]): the background jobs earlier runs
-	/// left running included. Empty once the session is gone. Never blocks on
-	/// the session lock held by a running command.
+	/// left running included. Empty once the session is gone. Waits for a
+	/// program being started, never for a running command.
 	#[must_use]
 	pub fn held_processes(&self) -> Vec<(i32, bool, Option<JobToken>)> {
+		self
+			.children()
+			.map_or_else(Vec::new, |children| children.held())
+	}
+
+	/// A clone, so that a reader waiting out a launch does not hold `active`.
+	fn children(&self) -> Option<Children> {
 		self
 			.active
 			.lock()
 			.as_ref()
-			.map_or_else(Vec::new, |active| active.children.held())
+			.map(|active| active.children.clone())
 	}
 
 	fn units(&self) -> Option<UnitControl> {
@@ -1786,11 +1791,12 @@ async fn run_shell_command_single(
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
-/// left side of `&&`, where bash ignores errexit. `&& :` puts the segment in
-/// that position without changing its status, and the braces keep a trailing
-/// comment from swallowing it.
+/// left side of `&&`, where bash ignores errexit. `&& ((1))` puts the segment
+/// in that position without changing its status or `$_` (`:` is a simple
+/// command and would set it), and the braces keep a trailing comment from
+/// swallowing it.
 fn errexit_suppressed(command: &str) -> String {
-	format!("{{ {command}\n}} && :")
+	format!("{{ {command}\n}} && ((1))")
 }
 
 async fn run_shell_command_segmented_chain(

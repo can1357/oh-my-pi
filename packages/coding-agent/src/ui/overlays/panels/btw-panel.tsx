@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The `/btw` side-answer sheet: the question as head (spinner while streaming or branching), the answer, and a
+ * The `/btw` side-answer sheet: the question as head (spinner while streaming), the answer, and a
  * footer of status and key hints. Capability checks (`canFollowUp`, …) are asked when the state changes.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -17,7 +17,7 @@ import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block"
 import { interruptKbd } from "../../keys/hints";
 import { providerDisplayText } from "../../transcript/provider-text";
 
-export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" | "error";
+export type BtwPanelStatus = "streaming" | "complete" | "aborted" | "error";
 
 /** The panel's live state, driven by the btw controller; frozen once closed. */
 export class BtwPanelState {
@@ -49,7 +49,6 @@ export class BtwPanelState {
 	markComplete = (): void => this.#set(this.status, "complete");
 	markCopied = (): void => this.#set(this.copied, true);
 	setInjected = (injected: boolean): void => this.#set(this.injected, injected);
-	markBranching = (): void => this.#set(this.status, "branching");
 	markAborted = (): void => this.#set(this.status, "aborted");
 	markError(message: string): void {
 		if (this.#closed) return;
@@ -72,29 +71,24 @@ export interface BtwPanelProps {
 	readonly state: BtwPanelState;
 	readonly obfuscator?: SideAnswerSecrets;
 	canFollowUp(): boolean;
-	/** Absent: branching is always offered. */
-	canBranch?(): boolean;
 	/** Absent: the panel never shows `<inject>` blocks apart. */
 	canInject?(): boolean;
 	onCancel?(): void;
 	onClose?(): void;
 	onCopy?(): void;
-	onBranch?(): void;
 	onInject?(): void;
 	onFollowUp?(): void;
 }
 
-/** What the footer says beside its hints; `note` replaces both (branching). */
+/** What the footer says beside its hints. */
 interface Footer {
 	readonly status?: TspSpan;
 	readonly hints: readonly KeyHint[];
-	readonly note?: TspSpan;
 }
 
 /** Keys that act on a complete answer. */
-const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onBranch" | "onFollowUp" | "onInject">> = {
+const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onFollowUp" | "onInject">> = {
 	c: "onCopy",
-	b: "onBranch",
 	f: "onFollowUp",
 	"alt+i": "onInject",
 };
@@ -110,8 +104,6 @@ function footerOf(props: BtwPanelProps): Footer {
 		switch (status) {
 			case "streaming":
 				return { hints: [{ keys: interruptKbd(), label: "to cancel" }] };
-			case "branching":
-				return { hints: [], note: { s: "muted", t: `${symbols.symbol("status.pending")} Branching to chat…` } };
 			case "aborted":
 				return { status: { s: "warning", t: `${symbols.symbol("status.warning")} Cancelled` }, hints: [close] };
 			case "error":
@@ -121,7 +113,6 @@ function footerOf(props: BtwPanelProps): Footer {
 		const hints: KeyHint[] = [];
 		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to steer" });
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
-		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
 		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
 		hints.push(close);
 		return copied ? { status: { s: "success", t: "✓ Copied to clipboard" }, hints } : { hints };
@@ -208,14 +199,13 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 			}}
 		>
 			<row role="omp.sheet.head" align="center" gap="sm">
-				{() => (state.status() === "streaming" || state.status() === "branching") && <spinner />}
+				{() => state.status() === "streaming" && <spinner />}
 				<text lines={1} truncate="end" spans={head} />
 			</row>
 			<BtwImages images={props.images} showImages={props.showImages} />
 			{body}
 			{() => {
-				const { status, hints, note } = footerOf(props);
-				if (note) return <text spans={[note]} />;
+				const { status, hints } = footerOf(props);
 				if (!status) return <Hints hints={hints} />;
 				return (
 					<row align="center" gap="md" wrap>
