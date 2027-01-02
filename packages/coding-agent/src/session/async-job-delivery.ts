@@ -68,6 +68,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
+	/** When the job's run settled (epoch ms); with `jobId`, the run its receipt names. */
+	endTime?: number;
 	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
 	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
@@ -226,6 +228,7 @@ export function buildAsyncResultBatchMessage(
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			endTime: entry.job?.endTime,
 			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
@@ -248,6 +251,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.intent ? { intent: job.intent } : {}),
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			...(job.endTime !== undefined ? { endTime: job.endTime } : {}),
 			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),

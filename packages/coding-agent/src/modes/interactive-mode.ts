@@ -1122,15 +1122,18 @@ export class InteractiveMode implements InteractiveModeContext {
 	#recordFleetRow(row: FleetRow): void {
 		const timestamp = Date.now();
 		if (this.focusedAgentId === undefined) {
-			this.#presenter.presentMessage({
-				role: "custom",
-				customType: row.customType,
-				content: row.content,
-				display: true,
-				details: row.details,
-				excludeFromContext: true,
-				timestamp,
-			});
+			// Batched: the shown transcript's watchers read the row once its message is registered.
+			batch(() =>
+				this.#presenter.presentMessage({
+					role: "custom",
+					customType: row.customType,
+					content: row.content,
+					display: true,
+					details: row.details,
+					excludeFromContext: true,
+					timestamp,
+				}),
+			);
 		}
 		this.session.sessionManager.appendCustomMessageEntry(
 			row.customType,
@@ -2104,6 +2107,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			toolCall: block => {
 				const entry = this.#presenter.transcriptEntry(block);
 				return entry?.kind === "tool" ? entry.tool.call : undefined;
+			},
+			message: block => {
+				const entry = this.#presenter.transcriptEntry(block);
+				return entry?.kind === "message" ? entry.message : undefined;
 			},
 			receipts: () => this.drawsFleetReceipts(),
 			record: row => this.#recordFleetRow(row),

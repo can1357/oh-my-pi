@@ -6,6 +6,10 @@
 
 - `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
 
+### Added
+
+- Added `formatElapsed` to format a running duration as `12.3s`, `4m 05s` or `1h 02m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).

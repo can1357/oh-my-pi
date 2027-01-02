@@ -31,6 +31,18 @@ export function formatDuration(ms: number): string {
 }
 
 /**
+ * Format a duration the way Tern's `elapsed` kind reads it (its `short` format), the time its
+ * work folds and tool lines show. Examples: "0.9s", "12.3s", "4m 05s", "1h 02m"
+ */
+export function formatElapsed(ms: number): string {
+	if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+	// Tenths rounded down, as Tern's timer never runs ahead of the clock.
+	if (ms < MIN) return `${(Math.floor(ms / 100) / 10).toFixed(1)}s`;
+	if (ms < HOUR) return `${Math.floor(ms / MIN)}m ${String(Math.floor((ms % MIN) / SEC)).padStart(2, "0")}s`;
+	return `${Math.floor(ms / HOUR)}h ${String(Math.floor((ms % HOUR) / MIN)).padStart(2, "0")}m`;
+}
+
+/**
  * Format a number with K/M/B suffix for compact display.
  * Uses 1 decimal for small leading digits when non-zero, rounded otherwise.
  * Values below 1,000 print as-is unless `maxFractionDigits` caps their decimals.
