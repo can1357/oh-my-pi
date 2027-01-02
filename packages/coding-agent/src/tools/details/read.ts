@@ -1,5 +1,6 @@
 import type { ToolFileTargets } from "@oh-my-pi/pi-agent-core";
 import type { SummaryResult } from "@oh-my-pi/pi-natives";
+import type { ShapeInput } from "../../spotlight/types";
 import { formatNumberedLine } from "../hashline-format";
 import { parseLineRanges } from "../line-ranges";
 import type { OutputRows } from "../../edit/store";
@@ -11,6 +12,8 @@ import type { ProcReadDetails } from "./proc-render";
 /** Read result metadata retains truncation statistics, not a second copy of the body. */
 export type ReadTruncationStats = Omit<TruncationResult, "content">;
 
+/** The source window a text read showed, on the result's details (never serialized), for Spotlight shaping. */
+export const kSpotlightWindow = Symbol("read.spotlightWindow");
 /** The rows a text read returned from editable files, until `read` credits them. Never serialized. */
 export const kReadRows = Symbol("read.rows");
 
@@ -33,6 +36,8 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	suffixResolution?: { from: string; to: string; raw?: boolean };
 	/** Raw source output keeps descriptive diagnostics in details, not in the body. */
 	raw?: boolean;
+	/** Internal Spotlight source window; symbol-keyed so it is not serialized with the tool result. */
+	[kSpotlightWindow]?: ShapeInput["read"];
 	[kReadRows]?: OutputRows[];
 	url?: string;
 	finalUrl?: string;

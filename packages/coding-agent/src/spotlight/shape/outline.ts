@@ -388,7 +388,16 @@ async function readPath(cwd: string, file: string): Promise<string> {
 export async function trackReadRecovery(run: Run): Promise<boolean> {
 	const read = run.input.read;
 	if (!read || !run.state.folded.size) return false;
-	return trackWindowRecovery(run, await readPath(run.cwd, read.path), read.firstLine, read.shown.length, 0);
+	const abs = await readPath(run.cwd, read.path);
+	if (!read.lineNumbers) return trackWindowRecovery(run, abs, read.firstLine, read.shown.length, 0);
+	let found = false;
+	let from = 0;
+	for (let i = 1; i <= read.lineNumbers.length; i++) {
+		if (i < read.lineNumbers.length && read.lineNumbers[i] === read.lineNumbers[i - 1] + 1) continue;
+		found = trackWindowRecovery(run, abs, read.lineNumbers[from], i - from, from) || found;
+		from = i;
+	}
+	return found;
 }
 
 /**

@@ -119,6 +119,8 @@ export interface ShapeInput {
 		shown: string[];
 		/** 1-based file line of `lines[0]`. */
 		firstLine: number;
+		/** 1-based source line of each entry in `lines` and `shown`, for disjoint multi-range reads. */
+		lineNumbers?: number[];
 		/** The agent asked for this range (`path:A-B`): a source range it chose. */
 		selected: boolean;
 	};
