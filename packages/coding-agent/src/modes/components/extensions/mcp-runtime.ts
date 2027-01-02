@@ -1,12 +1,12 @@
 import type { SourceMeta } from "../../../capability/types";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
 import { applyExaApiKeyEnv, type LoadMCPConfigsOptions, loadAllMCPConfigs } from "../../../mcp/config";
-import type { MCPLoadResult } from "../../../mcp/manager";
+import type { MCPLoadResult, MCPManager, MCPToolRefreshOptions } from "../../../mcp/manager";
 import type { McpConnectionStatusEvent } from "../../../mcp/startup-events";
 import type { MCPServerConfig } from "../../../mcp/types";
 
 /** Manager methods `/extensions` needs to match `/mcp enable` / `/mcp disable`. */
-export interface MCPToggleManager {
+export interface MCPToggleManager extends Pick<MCPManager, "getConnectionAttempts"> {
 	getConnectionStatus(name: string): "connected" | "connecting" | "disconnected";
 	getTools(): CustomTool[];
 	disconnectServer(name: string): Promise<void>;
@@ -18,7 +18,7 @@ export interface MCPToggleManager {
 }
 
 export interface MCPToggleSession {
-	refreshMCPTools(tools: CustomTool[]): Promise<void> | void;
+	refreshMCPTools(tools: CustomTool[], options?: MCPToolRefreshOptions): Promise<void> | void;
 }
 
 export interface ApplyMcpToggleRuntimeOptions {
@@ -49,7 +49,7 @@ export async function applyMcpToggleRuntime(options: ApplyMcpToggleRuntimeOption
 	}
 
 	if (manager.getConnectionStatus(name) !== "disconnected") {
-		await session?.refreshMCPTools(manager.getTools());
+		await session?.refreshMCPTools(manager.getTools(), { userServers: manager.getConnectionAttempts([name]) });
 		return;
 	}
 
@@ -61,6 +61,8 @@ export async function applyMcpToggleRuntime(options: ApplyMcpToggleRuntimeOption
 		return;
 	}
 	const source = sources[name];
-	await manager.connectServers({ [name]: config }, source ? { [name]: source } : {}, onStatus);
-	await session?.refreshMCPTools(manager.getTools());
+	const connecting = manager.connectServers({ [name]: config }, source ? { [name]: source } : {}, onStatus);
+	const userServers = manager.getConnectionAttempts([name]);
+	await connecting;
+	await session?.refreshMCPTools(manager.getTools(), { userServers });
 }

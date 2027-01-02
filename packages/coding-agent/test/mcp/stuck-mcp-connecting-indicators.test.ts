@@ -105,6 +105,7 @@ describe("PR 5: MCP connecting banners, spinners, and wizard health checks", () 
 		try {
 			const fakeManager = {
 				waitForConnection: async () => ({}) as never,
+				getConnectionAttempts: () => [],
 				getConnectionStatus: () => "connected",
 				getTools: () => [],
 				getEnabledServers: () => ["srv"],

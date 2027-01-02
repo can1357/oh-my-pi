@@ -206,6 +206,7 @@ import {
 	type MCPToolScope,
 	type MCPToolsLoadResult,
 	reconnectMCPServers,
+	refreshOwnerMcpTools,
 	resolveMCPTransformContext,
 	shouldFilterBrowserMCPForPrelude,
 } from "./mcp";
@@ -6578,7 +6579,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Tool-gating settings add or remove the tools they gate and refresh the
 		// prompt once per coalesced change. Restricted (structured) sessions keep the
 		// exact host-provided tool list they were built with.
-		const reconcileGatedTools = async (options?: { refreshPrompt?: boolean }): Promise<void> => {
+		const reconcileGatedTools = async (options?: {
+			refreshPrompt?: boolean;
+			userInitiated?: boolean;
+		}): Promise<void> => {
 			try {
 				await session.reconcileBuiltinTools(options);
 			} catch (error) {
@@ -6604,7 +6608,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		});
 		if (!restrictToolNames) {
-			cfgSessionToolGates.listen(session, () => reconcileGatedTools());
+			cfgSessionToolGates.listen(session, (_gates, _previous, origin) =>
+				reconcileGatedTools({ userInitiated: origin === "write" && !isSubagentSession }),
+			);
 			const invalidateMedia = (): void => {
 				mediaCapabilities = undefined;
 			};
@@ -7522,7 +7528,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const ownedManager = ownedMcpManager;
 			ownedMcpManager.setOnToolsChanged(async tools => {
 				try {
-					await session.refreshMCPTools(tools);
+					await refreshOwnerMcpTools(ownedManager, session, tools);
 				} catch (error) {
 					logger.warn("MCP tool refresh failed", {
 						error: error instanceof Error ? error.message : String(error),

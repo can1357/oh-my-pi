@@ -225,6 +225,7 @@ export function createMcpManagerStub(overrides?: McpManagerOverrides): MCPManage
 		waitForConnection: vi.fn(async () => STUB_CONNECTION),
 		getTools: vi.fn(() => []),
 		getConnection: vi.fn(() => undefined),
+		getConnectionAttempts: vi.fn(() => []),
 		getConnectionStatus: vi.fn(() => "connected" as const),
 		getConnectedServers: vi.fn(() => []),
 		getAllServerNames: vi.fn(() => []),

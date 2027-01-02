@@ -146,6 +146,30 @@ describe("interactive /mcp test", () => {
 		expect(ctx.showStatus).not.toHaveBeenCalledWith(CANCELLED);
 	});
 
+	it("records the pending selection when the direct test succeeds but the manager is still connecting", async () => {
+		connectSucceeds();
+		let status: "connected" | "connecting" | "disconnected" = "disconnected";
+		const signal = new AbortController().signal;
+		const refreshMCPTools = vi.fn(async () => {});
+		const { controller, ctx } = createController({
+			session: { refreshMCPTools },
+			mcpManager: {
+				getConnectionStatus: vi.fn(() => status),
+				connectServers: vi.fn(async () => {
+					status = "connecting";
+					return { tools: [], errors: new Map<string, string>(), connectedServers: [], exaApiKeys: [] };
+				}),
+				getConnectionAttempts: vi.fn(() => [{ name: "github", signal }]),
+				getTools: vi.fn(() => []),
+			},
+		});
+
+		await controller.handle("/mcp test github");
+
+		expect(transcript(ctx)).toContain(`Successfully connected to "github"`);
+		expect(refreshMCPTools).toHaveBeenCalledWith([], { userServers: [{ name: "github", signal }] });
+	});
+
 	it("cancels while the awaited lookup is still pending, without ever advertising esc", async () => {
 		// The config read never settles (e.g. config on a stuck network FS).
 		vi.spyOn(mcpConfigWriter, "readMCPConfigFile").mockReturnValue(Promise.withResolvers<MCPConfigFile>().promise);
