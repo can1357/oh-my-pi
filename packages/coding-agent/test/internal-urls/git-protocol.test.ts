@@ -15,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+import { resultText, toolSession } from "../helpers/ucodingagen7";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -278,6 +279,24 @@ describe("GitProtocolHandler", () => {
 
 		const image = await read.execute("show-image", { path: "git://show/feat/unified-selector:nested/x%231.png" });
 		expect(image.content.some(block => block.type === "image")).toBe(true);
+	});
+
+	it("reads committed git://show paths named like selectors and applies selectors after the path", async () => {
+		await Bun.write(path.join(repoDir, "raw"), "first\nsecond\n");
+		await Bun.write(path.join(repoDir, "1"), "numeric file\n");
+		await Bun.write(path.join(repoDir, "img/inside.txt"), "inside\n");
+		git(repoDir, "add", "raw", "1", "img");
+		git(repoDir, "commit", "-m", "Add paths named like read selectors");
+		git(repoDir, "branch", "demo/topic");
+		await Bun.write(path.join(repoDir, "raw"), "working copy\n");
+
+		const read = new ReadTool(toolSession(repoDir));
+		const show = async (target: string) => resultText(await read.execute("show", { path: `git://show/${target}` }));
+		expect(await show("HEAD:raw")).toBe(git(repoDir, "show", "HEAD:raw"));
+		expect(await show("HEAD:1")).toBe(git(repoDir, "show", "HEAD:1"));
+		expect(await show("HEAD:img")).toBe(git(repoDir, "ls-tree", "--name-only", "HEAD:img"));
+		const firstLine = git(repoDir, "show", "demo/topic:raw").split("\n")[0];
+		expect(await show("demo/topic:raw:raw:1")).toBe(`${firstLine}\n`);
 	});
 
 	describe("git show JSON selectors", () => {

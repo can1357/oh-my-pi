@@ -6,6 +6,10 @@
 
 - `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
 
+### Added
+
+- URL schemes can now use `selectorStart` to keep a prefix such as `show/HEAD:` out of read selector parsing ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+
 ### Fixed
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).

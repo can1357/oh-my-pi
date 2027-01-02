@@ -1111,7 +1111,12 @@ async function resolveShow(
  */
 export class GitProtocolHandler implements ProtocolHandler {
 	readonly scheme = "git";
-	readonly spec: SchemeSpec = { backing: "virtual", selectors: "lines", immutable: false };
+	readonly spec: SchemeSpec = {
+		backing: "virtual",
+		selectors: "lines",
+		selectorStart: rest => /^show\/[^:?#]*?(?::|%3a)/i.exec(rest)?.[0].length ?? 0,
+		immutable: false,
+	};
 
 	promptDoc(): string {
 		return gitDoc.trim();

@@ -11,6 +11,9 @@ it.each(["1-100", "50+150", "50-", "raw", "raw:1-100", "1-100:raw", "raw:-100", 
 
 it.each([
 	["skill://plugin:name:1-5", "skill://plugin:name", "1-5"],
+	["git://show/HEAD:raw:1,2", "git://show/HEAD:raw", "1,2"],
+	["git://show/HEAD:1:2,4", "git://show/HEAD:1", "2,4"],
+	["git://show/HEAD%3Araw:1", "git://show/HEAD%3Araw", "1"],
 	["ssh://host:2222/etc/hosts:1-5", "ssh://host:2222/etc/hosts", "1-5"],
 	["local:/notes.md:2-2", "local://notes.md", "2-2"],
 ])("peels a read selector from %s without losing URI identity", (input, path, sel) => {

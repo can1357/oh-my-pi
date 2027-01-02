@@ -15,6 +15,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { ShellFsDirEntry } from "@oh-my-pi/pi-natives";
+import type { InternalUrlSelectorSpec } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { Rule } from "../capability/rule";
 import type { Skill } from "../extensibility/skills";
@@ -121,7 +122,7 @@ export interface SchemeWritePolicy {
  * Declared facts about a scheme. Consumed by tools (routing, approval, gates),
  * the TUI (selector peeling, transcript cards), and renderers (hyperlinks).
  */
-export interface SchemeSpec {
+export interface SchemeSpec extends InternalUrlSelectorSpec {
 	backing: SchemeBacking;
 	selectors: SchemeSelectors;
 	/** A trailing `:N` with no path after the authority is a port, not a selector (ssh://host:2222). */
