@@ -20,6 +20,10 @@
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
+### Added
+
+- Added radare2 as a third `dsm` backend alongside IDA and Ghidra, with the same open, view, exec, annotate, save and close actions, managed radare2 projects, and a free scriptable option for binary analysis ([#19612](https://github.com/can1357/oh-my-pi/pull/19612) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Branching a `/btw` answer works again, with `b` in the `/btw` history instead of under the answer, where it also caught the first letter of a new message. It now also works after the main chat has moved on, includes follow-ups, and works for saved topics. While the agent works, the branch waits for the turn to end.
