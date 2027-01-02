@@ -10,6 +10,7 @@
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
 - `parseFrontmatter` with `normalize: false` still skips HTML comments before the opening `---` instead of treating the whole file as body ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
+- `parseFrontmatter` with `normalize: false` reads the same frontmatter from files with CRLF or CR line endings as from LF files, including malformed YAML it has to recover ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 - `parseFrontmatter` takes `strictDelimiters` to accept only whole-line `---` delimiters, so a longer Markdown rule such as `----` is never read as frontmatter ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.1] - 2026-12-30

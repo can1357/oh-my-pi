@@ -111,7 +111,10 @@ export interface FrontmatterOptions {
 	source?: unknown;
 	/** Fallback frontmatter values */
 	fallback?: Record<string, unknown>;
-	/** Normalize the content */
+	/**
+	 * Convert CRLF and CR line endings in the returned body to LF. Default `true`.
+	 * `false` keeps the body's own endings; the metadata is parsed with LF either way.
+	 */
 	normalize?: boolean;
 	/** Level of error handling */
 	level?: "off" | "warn" | "fatal";
@@ -144,12 +147,16 @@ interface FrontmatterBlock {
 	bodyStart: number;
 }
 
+// Either newline character, so content that keeps its CRLF or CR endings closes too.
+const CLOSING_DELIMITER = /[\r\n]---/g;
+
 /** Delimiters matched by prefix: `---` opens the content and the first line starting with `---` closes it. */
 function findFrontmatterBlock(content: string): FrontmatterBlock | undefined {
 	if (!content.startsWith("---")) return undefined;
-	const endIndex = content.indexOf("\n---", 3);
-	if (endIndex === -1) return undefined;
-	return { metadataStart: 4, metadataEnd: endIndex, bodyStart: endIndex + 4 };
+	CLOSING_DELIMITER.lastIndex = 3;
+	const closing = CLOSING_DELIMITER.exec(content);
+	if (!closing) return undefined;
+	return { metadataStart: 4, metadataEnd: closing.index, bodyStart: closing.index + 4 };
 }
 
 const STRICT_OPENING_DELIMITER = /^---[ \t]*\r?\n/;
@@ -202,7 +209,9 @@ export function parseFrontmatter(
 		return { frontmatter, body: normalized };
 	}
 
-	const rawMetadata = normalized.slice(block.metadataStart, block.metadataEnd);
+	const metadataSlice = normalized.slice(block.metadataStart, block.metadataEnd);
+	// The recovery paths below split on `\n`, so only the body may keep other endings.
+	const rawMetadata = normalize ? metadataSlice : metadataSlice.replace(/\r\n?/g, "\n");
 	const metadata = repairHtmlComments ? rawMetadata.replace(/<!--[\s\S]*?-->/g, "") : rawMetadata;
 	const body = normalized.slice(block.bodyStart).trim();
 

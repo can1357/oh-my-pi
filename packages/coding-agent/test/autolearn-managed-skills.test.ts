@@ -283,6 +283,45 @@ describe("managed-skills primitives", () => {
 			expect(parseFrontmatter(raw, { source: "test" }).frontmatter.description).toBe("New.");
 		});
 
+		it.each([
+			["CRLF", "\r\n"],
+			["CR", "\r"],
+		])("updates of a stored %s skill with malformed YAML keep it disabled and hidden", async (_label, eol) => {
+			const storedDescription = '"build","test" steps';
+			const storedBody = ["# Foo", "", "Step one."].join(eol);
+			const stored = [
+				"---",
+				"name: foo",
+				`description: ${storedDescription}`,
+				"enabled: false",
+				"hide: true",
+				"disable-model-invocation: true",
+				"---",
+				"",
+				storedBody,
+				"",
+			].join(eol);
+			const flags = { enabled: false, hide: true, disableModelInvocation: true };
+			const file = skillFile("foo");
+
+			await Bun.write(file, stored);
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "New.", body: "new" });
+			let parsed = await parseSkill("foo");
+			expect(parsed.frontmatter).toMatchObject({ ...flags, description: "New." });
+			expect(parsed.body).toBe("new");
+
+			await Bun.write(file, stored);
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "New." });
+			expect((await parseSkill("foo")).frontmatter).toMatchObject({ ...flags, description: "New." });
+			expect(await Bun.file(file).text()).toEndWith(`\n---\n\n${storedBody}\n`);
+
+			await Bun.write(file, stored);
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "new" });
+			parsed = await parseSkill("foo");
+			expect(parsed.frontmatter).toMatchObject({ ...flags, description: storedDescription });
+			expect(parsed.body).toBe("new");
+		});
+
 		it("rejects an update without fields, a create missing one, and an update of a missing skill", async () => {
 			await write("create", "foo");
 			await expect(writeManagedSkill({ origin, action: "update", name: "foo" })).rejects.toThrow(/requires/);
