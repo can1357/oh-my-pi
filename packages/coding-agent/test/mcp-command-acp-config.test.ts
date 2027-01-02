@@ -8,11 +8,13 @@ import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import { cfgMcpEnableProjectConfig } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import type { MCPConfigFile } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { getMCPConfigPath, removeWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
+import { startFlakyHttpMcpServer } from "./fixtures/flaky-http-mcp";
 import {
 	type AcpHarness,
 	acceptConnect,
 	type ConnectSpy,
 	acpRuntime,
+	freshAuthStorage,
 	readMcpConfig,
 	useMcpTestEnv,
 	userConfigPath,
@@ -23,6 +25,30 @@ const OK = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
 
 const stdio = (command: string, enabled?: boolean) => ({ type: "stdio" as const, command, enabled });
+
+describe("ACP /mcp live connection", () => {
+	const env = useMcpTestEnv();
+
+	test("expands the server URL and authorization before connecting", async () => {
+		const server = startFlakyHttpMcpServer({ authorization: () => "Bearer mcp.example.com" });
+		try {
+			await writeMcpConfig(userConfigPath(env.projectDir), {
+				mcpServers: {
+					repro: {
+						type: "http",
+						url: `\${OMP_MCP_REPRO_URL:-${server.url}}`,
+						headers: { Authorization: `Bearer \${MCP_HOST}` },
+					},
+				},
+			});
+			const acp = acpRuntime({ cwd: env.projectDir, authStorage: freshAuthStorage() });
+			expect(await acp.run("test repro")).toEqual(OK);
+			expect(acp.outputs.join("\n")).toContain("  - ping");
+		} finally {
+			server.stop();
+		}
+	});
+});
 
 describe("ACP /mcp config resolution", () => {
 	const env = useMcpTestEnv();
