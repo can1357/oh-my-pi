@@ -6,6 +6,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -271,6 +272,49 @@ describe("AgentSession retry recovery", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after local overlap" }],
 		});
+	});
+
+	// A turn started by a background result leaves the session idle during its retry wait, so an arrival
+	// starts a turn of its own. When that fails too, it takes over the wait and must still be retried (#25102).
+	it.each([
+		{ arrival: "background result", error: RETRIABLE_SERVER_ERROR },
+		{ arrival: "typed prompt", error: RETRIABLE_SERVER_ERROR },
+		{ arrival: "background result", error: "429 Usage limit reached. retry-after-ms=2000" },
+	])("still retries after a $arrival fails during the retry wait ($error)", async ({ arrival, error }) => {
+		const jobs = new AsyncJobManager({});
+		const { session, agent, mock, retryEndEvents, prompt, schedulerWait } = start({
+			agentId: "Main",
+			asyncJobManager: jobs,
+			retry: { "retry.maxRetries": 3, "retry.waitForUsageReset": true },
+			mock: {
+				responses: [{ content: ["started"] }, { throw: error }, { throw: error }, { content: ["recovered"] }],
+			},
+		});
+		const advanceClock = schedulerWait.getMockImplementation()!;
+		const firstWait = Promise.withResolvers<void>();
+		let held = false;
+		schedulerWait.mockImplementation(async (delayMs, options) => {
+			if (!held && session.isRetrying) {
+				// Hold the first retry's wait until another turn takes it over.
+				held = true;
+				firstWait.resolve();
+				await abortableDelay(60_000, undefined, options);
+			}
+			// The turn that lost the wait settles before a real wait would end.
+			await Bun.sleep(5);
+			return advanceClock(delayMs, options);
+		});
+		await prompt("Start the jobs");
+		jobs.register("bash", "build", async () => "build passed", { ownerId: "Main" });
+		await firstWait.promise;
+		if (arrival === "typed prompt") await session.prompt("Any progress?");
+		else jobs.register("bash", "tests", async () => "tests passed", { ownerId: "Main" });
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(4);
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 2, success: true })]);
+		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "recovered" }] });
 	});
 
 	it("does not issue another provider request when a retry races session abort", async () => {
