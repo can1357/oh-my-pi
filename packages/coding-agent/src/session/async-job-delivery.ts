@@ -70,6 +70,8 @@ type AsyncResultJobDetails = {
 	durationMs?: number;
 	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
 	holdsRun?: false;
+	/** When the job's run settled ({@link AsyncJob.endTime}); restore compares it with the child's last transcript message. */
+	endTime?: number;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -227,6 +229,7 @@ export function buildAsyncResultBatchMessage(
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			holdsRun: entry.job?.holdsRun,
+			endTime: entry.job?.endTime,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
@@ -249,6 +252,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
 			...(job.holdsRun === false ? { holdsRun: false } : {}),
+			...(job.endTime === undefined ? {} : { endTime: job.endTime }),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
