@@ -6,13 +6,15 @@ import * as path from "node:path";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { sqlite } from "./bun/builtin";
 import { getDbBusyTimeoutMs } from "./env";
-import { withFileLockSync } from "./file-lock";
+import { acquireFileLock, type FileLockHandle, type FileLockOptions, withFileLockSync } from "./file-lock";
 import { isEnoent } from "./fs-error";
 import { toError } from "./type-guards";
 import * as logger from "./logger";
 
 const BUSY_MAX_ATTEMPTS = 4;
 const BUSY_BASE_DELAY_MS = 100;
+/** Wait for a peer creating the store: its syncs can take seconds on a busy disk (#25408). */
+const CREATION_LOCK_WAIT: FileLockOptions = { retries: 600, retryDelayMs: 50 };
 const SQLITE_STORE_SUFFIXES = ["-wal", "-shm", "-journal", ""];
 
 function openBunDatabase(filename: string, options?: Record<string, unknown>): Database {
@@ -193,10 +195,42 @@ function revealHiddenCorruption(db: Database | undefined, error: unknown): unkno
 	return Object.assign(new Error(`${detail}; initialization failed: ${original}`, { cause: error }), { code, errno });
 }
 
+/** True while `dbPath` names a store no opener has written yet: no file, or an empty one. */
+function isUnwrittenStore(dbPath: string): boolean {
+	if (dbPath === ":memory:") return false;
+	const stat = fs.statSync(dbPath, { throwIfNoEntry: false });
+	return stat === undefined || stat.size === 0;
+}
+
+/**
+ * Takes the store's creation lock when nothing has been written at `dbPath` yet.
+ * Returns undefined when the store exists, including one a peer created during the wait.
+ */
+async function lockStoreCreation(dbPath: string): Promise<FileLockHandle | undefined> {
+	if (!isUnwrittenStore(dbPath)) return;
+	const lock = await acquireFileLock(dbPath, CREATION_LOCK_WAIT);
+	if (isUnwrittenStore(dbPath)) return lock;
+	lock.release();
+}
+
 async function openWithBusyRetries<T>(
 	dbPath: string,
 	initialize: (db: Database) => T | Promise<T>,
 	options: SqliteOpenOptions,
+): Promise<T> {
+	const creation = await lockStoreCreation(dbPath);
+	try {
+		return await attemptOpen(dbPath, initialize, options, creation);
+	} finally {
+		creation?.release();
+	}
+}
+
+async function attemptOpen<T>(
+	dbPath: string,
+	initialize: (db: Database) => T | Promise<T>,
+	options: SqliteOpenOptions,
+	creation: FileLockHandle | undefined,
 ): Promise<T> {
 	for (let attempt = 0; ; attempt++) {
 		let db: Database | undefined;
@@ -218,6 +252,9 @@ async function openWithBusyRetries<T>(
 				throw new SqliteAttemptFailure(error, identity);
 			}
 			await Bun.sleep(BUSY_BASE_DELAY_MS * 2 ** attempt);
+			// A creator writes the file before its last sync, so a store that already has
+			// content can still be locked by its creation. Wait that out before retrying.
+			if (!creation) (await acquireFileLock(dbPath, CREATION_LOCK_WAIT)).release();
 		}
 	}
 }
@@ -355,6 +392,10 @@ function recoverCorruptDatabase(dbPath: string, error: unknown, options: SqliteO
  * Opens and initializes a store, retrying BUSY failures up to four total attempts.
  * Installs the busy handler before initialization and closes failed connections.
  * The initializer may run again on a fresh connection; on success it owns the handle.
+ *
+ * One opener at a time creates a new store: it holds a file lock until its
+ * initializer settles, and peers wait for it. Initializers MUST NOT wait on the
+ * user or on another opener of the same store.
  *
  * With corruption recovery enabled, recovery is serialized across processes.
  * The identity observed by the failed handle is checked under that lock, so a

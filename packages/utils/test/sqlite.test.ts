@@ -59,6 +59,35 @@ async function failureOf(run: () => unknown): Promise<Error> {
 	throw new Error("expected SQLite initialization to fail");
 }
 
+describe("store creation", () => {
+	test("a second opener of a new store waits until the first has created it", async () => {
+		await using dir = await TempDir.create("omp-sqlite-create-");
+		const dbPath = dir.join("store.db");
+		const creating = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const events: string[] = [];
+		const first = openSqliteDatabase(dbPath, async db => {
+			db.run("BEGIN EXCLUSIVE");
+			creating.resolve();
+			await finish.promise;
+			db.run("CREATE TABLE entries (value TEXT)");
+			db.run("INSERT INTO entries VALUES ('created')");
+			db.run("COMMIT");
+			db.close();
+			events.push("created");
+		});
+		await creating.promise;
+		const second = openSqliteDatabase(dbPath, db => {
+			events.push("second");
+			return readValues(db, "entries");
+		});
+		finish.resolve();
+		await first;
+		expect(await second).toEqual([{ value: "created" }]);
+		expect(events).toEqual(["created", "second"]);
+	});
+});
+
 const readValues = (db: Database, table: string) => {
 	try {
 		return db.query<{ value: string }, []>(`SELECT value FROM ${table} ORDER BY value`).all();

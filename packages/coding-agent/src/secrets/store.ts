@@ -46,12 +46,14 @@ interface SecretRow {
 	salt: string | null;
 }
 
-async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise<CredentialCipher | undefined> {
-	if (explicit) return explicit;
-	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
-	const encrypt = hasSealed || (await credentialVaultAvailable());
-	if (!encrypt) return undefined;
-	return loadCredentialCipher({ create: true });
+async function resolveCipher(hasSealed: boolean): Promise<CredentialCipher | CredentialVaultLockedError | undefined> {
+	try {
+		if (!hasSealed && !(await credentialVaultAvailable())) return undefined;
+		return await loadCredentialCipher({ create: true });
+	} catch (error) {
+		if (error instanceof CredentialVaultLockedError) return error;
+		throw error;
+	}
 }
 
 /**
@@ -79,23 +81,27 @@ export class UserSecretStore {
 	static async open(agentDir = getAgentDir(), options: { cipher?: CredentialCipher } = {}): Promise<UserSecretStore> {
 		const dbPath = getAgentDbPath(agentDir);
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-		return openSqliteDatabase(
+		const { db, hasSealed } = await openSqliteDatabase(
 			dbPath,
-			async db => {
+			db => {
 				try {
 					fs.chmodSync(dbPath, 0o600);
 				} catch {
 					// Ignore chmod failures (e.g., Windows)
 				}
 				db.run(SCHEMA);
-				const cipher = await resolveCipher(db, options.cipher).catch(error => {
-					if (error instanceof CredentialVaultLockedError) return error;
-					throw error;
-				});
-				return new UserSecretStore(db, cipher);
+				const sealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get();
+				return { db, hasSealed: sealed !== null };
 			},
 			{ recoverCorruption: true },
 		);
+		// The vault can wait on an unlock prompt, so ask it only once the store is open to other processes.
+		try {
+			return new UserSecretStore(db, options.cipher ?? (await resolveCipher(hasSealed)));
+		} catch (error) {
+			db.close();
+			throw error;
+		}
 	}
 
 	listMeta(): StoredSecretMeta[] {

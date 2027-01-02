@@ -82,7 +82,7 @@ describe("SqliteAuthCredentialStore.open SQLITE_BUSY handling", () => {
 
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
-			expect(statements[0]?.sql).toContain("CREATE TABLE");
+			expect(statements[0]?.sql).toContain("journal_mode=WAL");
 			expect(statements.filter(({ busyTimeoutMs }) => busyTimeoutMs !== getDbBusyTimeoutMs())).toEqual([]);
 			expect(store.listAuthCredentials()).toEqual([]);
 		} finally {
