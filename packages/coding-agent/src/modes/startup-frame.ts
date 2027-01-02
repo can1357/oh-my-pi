@@ -17,6 +17,8 @@ interface PendingFrame {
 	readonly cache: StartupCache | undefined;
 	/** Drops the prepaint key handler (emergency Ctrl+C / Ctrl+D). */
 	readonly releaseKeys: (replay?: boolean) => void;
+	/** Ends the emergency Ctrl+C / Ctrl+D exits once the mode's own key handlers exist. */
+	readonly retireEmergencyKeys: () => void;
 }
 
 let pending: PendingFrame | undefined;
@@ -33,21 +35,29 @@ export class ComposerLease {
 	/** Settles once the frame drew its first frame (the interactive mode adopts a started frame). */
 	readonly ready: Promise<void>;
 	readonly #releaseKeys: (replay?: boolean) => void;
+	readonly #retireEmergencyKeys: () => void;
 	#adopted = false;
 
-	constructor(frame: AppFrame, ready: Promise<void>, releaseKeys: (replay?: boolean) => void) {
+	constructor(
+		frame: AppFrame,
+		ready: Promise<void>,
+		releaseKeys: (replay?: boolean) => void,
+		retireEmergencyKeys: () => void,
+	) {
 		this.frame = frame;
 		this.ready = ready;
 		this.#releaseKeys = releaseKeys;
+		this.#retireEmergencyKeys = retireEmergencyKeys;
 	}
 
 	/**
 	 * The interactive mode owns the frame from now on. The emergency keys stay live until its own key
-	 * handlers are installed ({@link AppFrame.releaseStartupInput}): a stalled startup still exits.
+	 * handlers are installed ({@link AppFrame.retireStartupEmergencyKeys}); the held composer input
+	 * waits for {@link AppFrame.releaseStartupInput}: a stalled startup still exits.
 	 */
 	adopt(): void {
 		if (this.#adopted) return;
-		this.frame.holdStartupKeys(this.#releaseKeys);
+		this.frame.holdStartupKeys(this.#releaseKeys, this.#retireEmergencyKeys);
 		this.#adopted = true;
 	}
 
@@ -63,7 +73,9 @@ export class ComposerLease {
 export function takeStartupComposerLease(): ComposerLease | undefined {
 	const current = pending;
 	pending = undefined;
-	return current ? new ComposerLease(current.frame, current.started, current.releaseKeys) : undefined;
+	return current
+		? new ComposerLease(current.frame, current.started, current.releaseKeys, current.retireEmergencyKeys)
+		: undefined;
 }
 
 /** Stop and forget a prepaint frame that never reached InteractiveMode. */
