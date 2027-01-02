@@ -17,10 +17,10 @@ import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../src/modes/runtime-init";
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
-import { USER_INTERRUPT_LABEL } from "../src/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
-import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
+import { createExtensionSession, createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -960,6 +960,39 @@ test("marks triggerTurn extension custom messages as agent work", async () => {
 	await flushFrames();
 	expect(markCount).toBe(1);
 	expect(sentOptions).toEqual({ triggerTurn: true });
+});
+
+test.each([true, false])("RPC slash command starts its own guarded turn (await admission: %s)", async wait => {
+	const tracker = new RpcExtensionUserMessageTracker();
+	let admission: Promise<boolean> | undefined;
+	const { session, mock } = await createExtensionSession(
+		pi => {
+			pi.registerCommand("wake", {
+				handler: async () => {
+					admission = pi.tryStartTurn(custom);
+					if (wait) await admission;
+				},
+			});
+		},
+		{ agent: { convertToLlm }, responses: [{ content: ["awake"] }] },
+	);
+	await initializeExtensions(session, {
+		mode: "rpc",
+		reportSendError: (_, error) => {
+			throw error;
+		},
+		reportRuntimeError: event => {
+			throw event.error;
+		},
+		trackAgentInvokingMessage: task => tracker.trackAgentMessageTask(task),
+	});
+	const scope = tracker.watchPrompt(() => session.prompt("/wake"));
+	await scope.prompt;
+	expect(await admission).toBe(true);
+	await scope.waitForAgentMessageTasks();
+	expect(scope.hasAgentMessageTask()).toBe(true);
+	expect(mock.calls).toHaveLength(1);
+	expect(JSON.stringify(mock.calls[0].context.messages)).toContain(custom.content);
 });
 
 test("a no-turn extension send outside a prompt scope does not leak a rejection", async () => {

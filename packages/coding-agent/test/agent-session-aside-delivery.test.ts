@@ -62,11 +62,11 @@ function createSlowTool() {
 	return { tool, started, release, state };
 }
 
-/** Holds image normalization (every aside awaits it) until released. */
+/** Hold only the first normalization so concurrent operator input can proceed. */
 function holdNormalize() {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+	spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
 		started.resolve();
 		await release.promise;
 		return images;
@@ -194,6 +194,68 @@ describe("AgentSession aside delivery", () => {
 		if (!file) throw new Error("Expected target session file");
 		await target.close();
 		return file;
+	}
+
+	it("admits one idle wake before completion and never steers competing messages", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, mock } = createSession({ responses: [stall(started)] });
+		const first = session.tryStartTurn(extAside("FIRST_WAKE"));
+		const second = session.tryStartTurn(extAside("COMPETING_WAKE"));
+		expect(await Promise.all([first, second])).toEqual([true, false]);
+		await started.promise;
+		expect(await session.tryStartTurn("BUSY_WAKE")).toBe(false);
+		expect(sent(mock, 0)).toContain("FIRST_WAKE");
+		expect(session.queuedMessageCount).toBe(0);
+		await session.abort();
+		expect(transcriptCount(session, "COMPETING_WAKE")).toBe(0);
+		expect(transcriptCount(session, "BUSY_WAKE")).toBe(0);
+	});
+
+	it("propagates predicate failures without delivering the wake or blocking the next prompt", async () => {
+		const { session, mock } = createSession();
+		const failure = new Error("eligibility unavailable");
+		await expect(
+			session.tryStartTurn("FAILED_WAKE", {
+				shouldStart: () => {
+					throw failure;
+				},
+			}),
+		).rejects.toBe(failure);
+		await session.prompt("human");
+		expect(sent(mock, 0)).toContain("human");
+		expect(sent(mock, 0)).not.toContain("FAILED_WAKE");
+	});
+
+	for (const takeover of ["draft", "stop", "new session", "operator prompt", "custom turn"] as const) {
+		it(`drops an idle wake without recording or queueing it after ${takeover} during setup`, async () => {
+			const { session, mock } = createSession();
+			const normalize = holdNormalize();
+			let draft = "";
+			const wake = session.tryStartTurn(
+				{
+					customType: "worker",
+					content: [
+						{ type: "text", text: "STALE_WAKE" },
+						{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+					],
+				},
+				{ shouldStart: () => !draft },
+			);
+			await normalize.started.promise;
+			try {
+				if (takeover === "draft") draft = "unsent";
+				if (takeover === "stop") await session.abort({ reason: USER_INTERRUPT_LABEL });
+				if (takeover === "new session") await session.newSession();
+				if (takeover === "operator prompt") await session.prompt("human");
+				if (takeover === "custom turn") await session.sendCustomMessage("other", { triggerTurn: true });
+			} finally {
+				normalize.release.resolve();
+			}
+			expect(await wake).toBe(false);
+			expect(session.queuedMessageCount).toBe(0);
+			expect(transcriptCount(session, "STALE_WAKE")).toBe(0);
+			expect(mock.calls).toHaveLength(takeover === "operator prompt" || takeover === "custom turn" ? 1 : 0);
+		});
 	}
 
 	const asideVia: Record<string, (session: AgentSession) => Promise<unknown>> = {

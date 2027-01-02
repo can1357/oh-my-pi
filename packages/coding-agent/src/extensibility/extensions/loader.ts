@@ -147,6 +147,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
+	tryStartTurn(): Promise<boolean> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
 	sendUserMessage(): Promise<void> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
@@ -469,6 +473,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void {
 		this.#runtime.sendMessage(message, options);
+	}
+
+	tryStartTurn(message: CustomMessagePayload, options?: { shouldStart?: () => boolean }): Promise<boolean> {
+		return this.#runtime.tryStartTurn?.(message, options) ?? Promise.resolve(false);
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {

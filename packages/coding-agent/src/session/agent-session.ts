@@ -1972,6 +1972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  commands, image normalization) runs before #promptInFlightCount is
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
+	readonly #commandSubmission = new AsyncLocalStorage<{ active: boolean }>();
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
@@ -5129,13 +5130,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#reloadScope.getStore() === this.#reloadGate ? undefined : this.#reloadGate;
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+	async #admitSubmission<T>(work: () => Promise<T>, command?: { active: boolean }): Promise<T> {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
+			if (command) command.active = false;
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
 			this.#projectMoveWake?.();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
@@ -11723,7 +11725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		return this.#admitSubmission(async () => {
+		const work = async () => {
 			const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
 			if (cancelledYieldAsk && !options?.streamingBehavior) {
 				await this.#drainAgentEndMaintenance();
@@ -11734,7 +11736,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			return this.#prompt(text, options);
-		});
+		};
+		if (!text.startsWith("/")) return this.#admitSubmission(work);
+		const command = { active: false };
+		return this.#commandSubmission.run(command, () => this.#admitSubmission(work, command));
 	}
 
 	/**
@@ -13234,6 +13239,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
 
 		try {
+			const commandSubmission = this.#commandSubmission.getStore();
+			if (commandSubmission) commandSubmission.active = true;
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
 			return "ran";
 		} catch (err) {
@@ -14222,13 +14229,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Leave the session available to the operator throughout setup. Only the final
+	 * synchronous claim may take ownership; a declined wake has no delivery fallback. */
+	async tryStartTurn(
+		message: CustomMessagePayload,
+		options?: { shouldStart?: () => boolean },
+		onStarted?: (run: Promise<boolean>) => void,
+	): Promise<boolean> {
+		const generation = this.#promptGeneration;
+		const session = this.#sessionGeneration;
+		const sequence = this.#promptSequence;
+		const runEpoch = this.#runEpoch;
+		const available = () =>
+			!this.#isDisposed &&
+			!this.#abortInProgress &&
+			!this.#collabReplica &&
+			!this.isSessionTransitioning &&
+			!this.isBusyForSnapshot &&
+			!this.#agentInitiatedTurnsSuppressed() &&
+			this.#runEpoch === runEpoch &&
+			this.queuedMessageCount === 0 &&
+			this.#promptGeneration === generation &&
+			this.#sessionGeneration === session &&
+			this.#promptSequence === sequence;
+		// A slash command may start its own turn. Its submission can settle during
+		// normalization if the handler doesn't await admission.
+		const command = this.#commandSubmission.getStore();
+		const otherSubmissions = () => this.#admittedSubmissionCount - (command?.active ? 1 : 0);
+		if (!available() || otherSubmissions() !== 0) return false;
+		const payload = normalizeCustomMessagePayload(message);
+		if (payload.attribution !== "agent" || payload.excludeFromContext) return false;
+		return this.#admitSubmission(async () => {
+			const prepared: CustomMessage = { ...payload, role: "custom", timestamp: Date.now() };
+			if (this.activeVoiceCall) markDuringLiveCall(prepared);
+			const normalized = await this.#normalizeAgentMessageImages(prepared);
+			if (!available() || otherSubmissions() !== 1) return false;
+			// Finish cold resume before the guard: an interrupted guarded wake must never be requeued.
+			const coldPass = this.#runWakeColdPass();
+			if (coldPass) {
+				await coldPass;
+				if (!available() || otherSubmissions() !== 1) return false;
+			}
+			if (options?.shouldStart) {
+				// A synchronous predicate can itself submit input.
+				if (options.shouldStart() !== true || !available() || otherSubmissions() !== 1) return false;
+			}
+			const run = this.#promptAgentInitiatedMessage(normalized, { guarded: true });
+			if (!this.agent.state.isStreaming) return run;
+			if (onStarted) onStarted(run);
+			else run.catch(error => logger.error("Agent-initiated turn failed", { error }));
+			return true;
+		});
+	}
+
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; guarded?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -14237,14 +14297,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			// Guarded turns rely on the before-model-call hook: reserve prompts and
+			// fallback model changes must only happen after the synchronous claim.
+			if (!options?.guarded && !(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const promptGeneration = this.#promptGeneration;
-			const coldPass = this.#runWakeColdPass();
+			const coldPass = options?.guarded ? undefined : this.#runWakeColdPass();
 			if (coldPass) {
 				await coldPass;
 				if (this.#isDisposed) return false;
@@ -14253,7 +14315,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				}
 			}
-			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
+			// The guarded path has already validated agent attribution. No await between its guard and claim.
+			const prepared = options?.guarded
+				? [message]
+				: await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).

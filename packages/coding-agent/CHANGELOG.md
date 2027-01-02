@@ -8,6 +8,19 @@
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
 ### Added
 
+- Extensions can use `pi.tryStartTurn()` to start a turn only if the session is still idle and an optional condition still holds, without queueing the message on refusal ([#23749](https://github.com/can1357/oh-my-pi/pull/23749) by [@ValTM](https://github.com/ValTM)).
+- RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+- RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
+- With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+
+### Changed
+
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
 
 ### Fixed
