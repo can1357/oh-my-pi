@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
@@ -12,6 +13,7 @@ import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -226,6 +228,53 @@ describe("restoreSession (omp --restore)", () => {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual(["Fresh"]);
 		expect(followUp).toHaveBeenCalledTimes(1);
+		await active.close();
+	});
+
+	it("reads a transcript last written before the previous process only when that process had revived it", async () => {
+		tempDir = TempDir.createSync("pi-restore-unread-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		const old = new Date("2026-10-10T00:00:00Z");
+		setSystemTime(old);
+		const done = await writeSubagent(mainFile, cwd, "Done", cutOff);
+		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		for (const file of [done, cut]) await fs.utimes(file, old, old);
+		setSystemTime(new Date("2026-10-11T00:00:00Z"));
+		recordSessionActivation(main);
+		main.appendCustomEntry("subagent_reactivation", "Cut");
+		// The file server's clock runs behind: the mtime trails the message by seconds.
+		setSystemTime(new Date("2026-10-11T00:00:05Z"));
+		const fresh = await writeSubagent(mainFile, cwd, "Fresh", cutOff);
+		const trailing = new Date("2026-10-10T23:59:55Z");
+		await fs.utimes(fresh, trailing, trailing);
+		setSystemTime(new Date("2026-10-22T00:00:00Z"));
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		manager = new AsyncJobManager({});
+		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async ({ id }) =>
+			taskResult(id, id, { agentSource: "user", task: `${id} task` }),
+		);
+		const load = vi.spyOn(sessionLoader, "loadSessionFile");
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => false,
+		} as unknown as AgentSession;
+
+		expect((await restoreSession(session)).subagents).toEqual(["Cut", "Fresh"]);
+		const read = load.mock.calls.map(([file]) => file);
+		expect(read).toContain(cut);
+		expect(read).toContain(fresh);
+		expect(read).not.toContain(done);
+		await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Fresh")!.promise]);
 		await active.close();
 	});
 
