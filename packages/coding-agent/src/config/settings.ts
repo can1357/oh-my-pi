@@ -1444,7 +1444,10 @@ export class Settings {
 	unsetGlobalValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetGlobalValue", id: setting.id });
 		const current = getByPath(this.#global, setting.segments);
-		if (current === undefined && !this.#softPins.has(setting)) return;
+		if (current === undefined && !this.#softPins.has(setting)) {
+			runChangeListeners(this.#writeListeners, setting);
+			return;
+		}
 		const prev = setting.get(this);
 		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#releaseSoftPin(setting);

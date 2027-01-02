@@ -126,6 +126,18 @@ describe("the context mode of a running session", () => {
 		expect(await contextTools(session)).toEqual([]);
 	});
 
+	test("ends when the setting is reset after its key left the config file", async () => {
+		await using kit = new LeanSessionKit("omp-context-mode-reset-");
+		const { settings, open } = await start(kit);
+		const session = await open();
+
+		await Bun.write(path.join(kit.dir.join("agent"), "config.yml"), "{}");
+		await settings.reloadFromDisk();
+		expect(await contextTools(session)).toEqual(CONTEXT_TOOLS);
+		cfgCompactionExperimentalContextManagement.unset(settings);
+		expect(await contextTools(session)).toEqual([]);
+	});
+
 	test("moves with the session unless the new project sets it, and comes back when a resume there fails", async () => {
 		await using kit = new LeanSessionKit("omp-context-mode-move-");
 		const { cwd, settings, open, transcript, writeUser, write } = await start(kit);
