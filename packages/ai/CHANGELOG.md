@@ -19,6 +19,10 @@
 - OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
 - Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
 
+### Changed
+
+- Claude Haiku 5.5 judgments over Anthropic's Messages API send the answer schema as a forced strict tool on the first attempt, and fall back to keyword replies when the provider rejects that schema; judges on other APIs keep keyword replies ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

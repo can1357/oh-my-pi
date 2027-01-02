@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import { buildAnswerSchema, type Questions } from "@oh-my-pi/pi-ai";
 import { normalizeAnthropicToolSchema, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { Tool } from "@oh-my-pi/pi-ai/types";
-import { inspectPayload, modelFixture, userContext } from "./helpers/uai9";
+import type { Context, Tool } from "@oh-my-pi/pi-ai/types";
+import { captureFetch, inspectPayload, modelFixture, userContext } from "./helpers/uai9";
 
 // One refused name fails the whole request, so Claude gets the other tools; hosts with other rules get them all.
 it.each([
@@ -290,5 +291,158 @@ describe("normalizeAnthropicToolSchema — parity with anthropic-sdk-python tran
 		expect(out.type).toBe("object");
 		const props = out.properties as Record<string, unknown>;
 		expect(props.self).toBe(out); // memoized → same reference
+	});
+});
+
+describe("normalizeAnthropicToolSchema — judgment question ids as property names", () => {
+	it("normalizes a normal question batch on the wire instead of passing it through", async () => {
+		const questions = JSON.parse(
+			'{"alpha":{"type":"noul","instructions":"Ok?"},"beta":{"type":"noul","instructions":"Fine?"}}',
+		) as Questions;
+		// A batch that needs normalization: `minLength` is not an Anthropic-supported
+		// string keyword, and the root does not yet pin `additionalProperties`.
+		// Identity normalization would send both through unchanged.
+		const parameters = buildAnswerSchema(questions) as unknown as Record<string, unknown>;
+		const properties = parameters.properties as Record<string, Record<string, unknown>>;
+		properties.alpha = { ...properties.alpha, minLength: 2 };
+		delete parameters.additionalProperties;
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters }],
+		};
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { fetch, requests } = captureFetch(
+			() =>
+				new Response('{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}', {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		await streamAnthropic(model, context, { apiKey: "sk-ant-api-test", isOAuth: false, fetch }).result();
+		const body = requests[0]?.body as {
+			tools: Array<{
+				name: string;
+				strict?: boolean;
+				input_schema: Record<string, unknown>;
+			}>;
+		};
+		const tool = body.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (!tool) throw new Error("No submit_judgment_answers tool sent on the wire");
+		expect(tool.strict).toBe(true);
+		expect(tool.input_schema).toEqual({
+			type: "object",
+			properties: {
+				alpha: { type: "string", enum: ["yes", "no"], description: "{minLength: 2}" },
+				beta: { type: "string", enum: ["yes", "no"] },
+			},
+			required: ["alpha", "beta"],
+			additionalProperties: false,
+		});
+	});
+});
+
+describe("strict tool schema — prototype-safe question ids", () => {
+	it("keeps a `__proto__` question id as an own property and lists it in required", async () => {
+		const parameters = JSON.parse(
+			'{"type":"object","properties":{"__proto__":{"type":"string"}},"required":["__proto__"]}',
+		) as Record<string, unknown>;
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters }],
+		};
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { payload } = await inspectPayload<{
+			tools: Array<{
+				name: string;
+				strict?: boolean;
+				input_schema: { properties: Record<string, unknown>; required: string[] };
+			}>;
+		}>(observer => streamAnthropic(model, context, { ...observer, apiKey: "sk-ant-api-test", isOAuth: false }));
+		const tool = payload.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (!tool) throw new Error("No submit_judgment_answers tool sent");
+		expect(tool.strict).toBe(true);
+		expect(Object.hasOwn(tool.input_schema.properties, "__proto__")).toBe(true);
+		expect(Object.keys(tool.input_schema.properties)).toEqual(["__proto__"]);
+		expect(tool.input_schema.required).toEqual(["__proto__"]);
+	});
+
+	it.each<[string, string, boolean | "dropped" | undefined]>([
+		[
+			"drops the tool when a question id holds `$`, which Claude refuses as a parameter name",
+			'{"type":"object","properties":{"allOf":{"type":"string"},"$ref":{"type":"string"}},"required":["allOf","$ref"]}',
+			"dropped",
+		],
+		[
+			"drops strict mode when a property schema uses `allOf`",
+			'{"type":"object","properties":{"allOf":{"allOf":[{"type":"string"}]}},"required":["allOf"]}',
+			undefined,
+		],
+		[
+			"drops strict mode when a `$defs` entry uses `$ref`",
+			'{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"$defs":{"b":{"$ref":"#/$defs/c"},"c":{"type":"string"}}}',
+			undefined,
+		],
+	])("%s", async (_name, schema, strict) => {
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters: JSON.parse(schema) }],
+		};
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { payload } = await inspectPayload<{ tools: Array<{ name: string; strict?: boolean }> }>(observer =>
+			streamAnthropic(model, context, { ...observer, apiKey: "sk-ant-api-test", isOAuth: false }),
+		);
+		const tool = payload.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (strict === "dropped") {
+			expect(tool).toBeUndefined();
+			return;
+		}
+		if (!tool) throw new Error("No submit_judgment_answers tool sent");
+		expect(tool.strict).toBe(strict);
+	});
+
+	it("keeps a `__proto__` question id in the body sent on the wire when a sibling string is repaired", async () => {
+		const parameters = JSON.parse(
+			'{"type":"object","properties":{"__proto__":{"type":"string"},"normal":{"type":"string","description":"lone \\ud800 surrogate"}},"required":["__proto__","normal"]}',
+		) as Record<string, unknown>;
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters }],
+		};
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { fetch, requests } = captureFetch(
+			() =>
+				new Response('{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}', {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		await streamAnthropic(model, context, { apiKey: "sk-ant-api-test", isOAuth: false, fetch }).result();
+		const body = requests[0]?.body as {
+			tools: Array<{ name: string; input_schema: { properties: Record<string, unknown>; required: string[] } }>;
+		};
+		const tool = body.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (!tool) throw new Error("No submit_judgment_answers tool sent on the wire");
+		expect(Object.hasOwn(tool.input_schema.properties, "__proto__")).toBe(true);
+		expect(tool.input_schema.required).toEqual(["__proto__", "normal"]);
 	});
 });
