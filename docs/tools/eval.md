@@ -221,11 +221,12 @@ bare strings for text-only results without details.
 A stateless, tool-free one-shot model call that returns a `CompletionHandle` immediately:
 
 - JS: `completion(prompt, { model?, system?, schema? })`; Python: keyword form with `model`, `system`, and `schema`.
-- `model`: `"smol"`, `"default"`, or `"slow"` tier; default is the active/default tier.
+- `model`: a tier (`"smol"`, `"default"`, or `"slow"`), a configured role (`"@role"`), or a tagged model (`"m<N>"`). Defaults to the active/default tier.
+- Plain-text requests can use a tiny model when the role accepts one, including `@tiny`, `@memory`, and `@judge`. Native judge models cannot generate text. Local tiny models generate at most 1,024 new tokens per request. Longer answers may be cut off without a separate truncation signal.
 - For the `"slow"` tier, configured role selectors honor explicit concrete effort suffixes including `:max` and `:off`; `:max` is clamped to the target model's supported levels. Bare, `:auto`, and `:inherit` primary selectors retain tier-default behavior, including recomputing the default for root fallback models. With an explicit concrete or `:off` primary effort, bare and `:auto` root fallbacks inherit that effective setting and clamp it for their model. Nested fallbacks inherit their immediate parent candidate's effective setting. An explicit concrete effort or `:off` fallback suffix overrides inheritance. `"smol"` and `"default"` retain their existing provider-option behavior.
 - Effort extraction follows the shared selector grammar: strict suffixes such as `:low` and `:off` take precedence even when model matching retains that suffix in an exact model ID. Literal-ID protection applies to the ambiguous `:max` and `:auto` suffixes, with case-insensitive provider and model ID matching.
 - `attempts` lists the fallback candidates tried so far, in order, without waiting: JS `await handle.attempts()`, Python `handle.attempts`. Each entry is `{ model, effort, outcome, error? }`: `effort` is the reasoning effort sent (`"off"` = disabled, `null` = provider default); `outcome` is `running`, `no-credentials`, `succeeded`, `failed`, or `cancelled`. The `succeeded` entry is the model that answered.
-- `schema`: JSON Schema for a synthetic `respond` tool; `.wait()` then returns parsed data.
+- `schema`: JSON Schema for a synthetic `respond` tool; `.wait()` then returns parsed data. Structured output requires a chat model. If the role lists only a tiny model, add a chat model to the role or omit `schema`.
 - Unresolved tier and invalid arguments fail handle allocation; JS's immediate pending-handle wrapper exposes that rejection when awaited/used. Missing credentials, error/abort stops, empty output, and invalid structured output surface from `.wait()`.
 - Handles are process-local, owned by the calling agent, and evicted 30 minutes after settling (or when the owner session ends).
 
