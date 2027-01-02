@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).
+- The first `countTokens(..., Encoding.Gemma4)` call (Gemini 3.1 and 3.5) no longer blocks the JS thread for hundreds of milliseconds: the tokenizer loads more than 10 times faster and takes about 110 MB less memory.
+
+### Fixed
+
+- On Windows, pasting a Win+Shift+S screenshot attaches it again instead of failing with "Image not found" or "Clipboard is empty" ([#24970](https://github.com/can1357/oh-my-pi/issues/24970)).
+- Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
+- Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).
+- `perl -i` leaves the file and its backup alone when the script dies or exits with an error partway through ([#25157](https://github.com/can1357/oh-my-pi/issues/25157)).
+- `transcriptCalls`, `transcriptGrep`, `transcriptStats` and `transcriptMessages` no longer load whole transcripts into memory, and stop promptly when cancelled ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
+- The embedded `find` no longer stops with `internal error` when a long name almost matches a pattern with many wildcards, such as `-iname '*a*a*a*a*b'` ([#25307](https://github.com/can1357/oh-my-pi/pull/25307) by [@y-u-s-u-f](https://github.com/y-u-s-u-f)).
+- Fixed Linux `el.parent()` losing accessibility for the rest of the session (`Broken pipe` from every later `ax()`, `find()` and element action) when called past the application: the desktop's parent is now `null` ([#24720](https://github.com/can1357/oh-my-pi/pull/24720) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `find({ role })` matching nothing, and `ax()` showing no roles, in apps that use AccessKit, such as the Godot editor and Slint apps ([#24724](https://github.com/can1357/oh-my-pi/pull/24724) by [@will-bogusz](https://github.com/will-bogusz))
+- A shell nested in `Shell.run` (`bash x.sh`, `sh -c …`) runs its own function or alias when one has the name of a host command from `commands` ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
+- Embedded `awk` no longer slows down sharply when a script assigns many fields of one line ([#25091](https://github.com/can1357/oh-my-pi/issues/25091), [#25357](https://github.com/can1357/oh-my-pi/pull/25357) by [@reincarnationet-hue](https://github.com/reincarnationet-hue)).
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
+- Embedded `tar -h` now archives circular directory symlinks as links instead of following them until the disk is full ([#25088](https://github.com/can1357/oh-my-pi/issues/25088), [#25257](https://github.com/can1357/oh-my-pi/pull/25257) by [@bengidev](https://github.com/bengidev)).
+- Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
+## [19.9.1] - 2026-12-30
+
+### Breaking Changes
+
+- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
+
 ### Fixed
 
 - On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
@@ -2345,28 +2376,4 @@
 
 - Fixed background bash jobs pinning the JS main thread at ~200% CPU when the child process emits output in many tiny writes (printf-style progress, llama-cli token streams). `pi_shell`'s pipe reader forwarded every chunk through a separate `ThreadsafeFunction::call` per kernel `read(2)`, so a chatty child produced millions of cross-thread napi callbacks that the JS main thread had to drain serially — even after the child exited, the queue kept the process saturated for seconds. The bridge now greedily coalesces every chunk already in the mpsc queue into a single batched call (capped at 64 KiB) before crossing into JS, collapsing 1-byte writes into one napi dispatch and bringing the steady-state callback rate back to the JS event-loop's throughput.
 
-## [15.5.9] - 2026-05-28
-
-### Changed
-
-- Changed native addon extraction to skip re-extracting cached `.node` files when their size already matches embedded archive metadata
-- Changed standalone binaries to embed native addons as a compressed tarball and unpack them into the versioned native cache on first run instead of embedding each `.node` file uncompressed.
-
-### Fixed
-
-- Fixed CI native addon builds retaining ELF debug and symbol sections in release artifacts; stripped builds are now verified to reject `.debug_*`, `.zdebug_*`, `.symtab`, and `.strtab` sections.
-
-### Security
-
-- Hardened embedded addon archive extraction by rejecting unsafe entry names and non-file archive entries before writing binaries to disk
-
-## [15.5.4] - 2026-05-27
-
-### Added
-
-- Added `Hashline` class with methods to format headers, parse/apply hashline edits, split inputs, compute diffs, generate previews, and recover from stale hashes
-- Added `HashlineChunker` class to stream UTF-8 text into numbered hashline chunks incrementally
-- Added `HashlineCursorKind`, `HashlineEditKind`, and `HashlineTokenKind` exports for hashline cursor/edit/token discrimination
-- Added `unfoldUntilLines` and `unfoldLimitLines` options to `SummaryOptions` to control BFS unfold visibility with an optional hard cap
-
-Older entries are archived in [packages/natives/CHANGELOG.md@efb1e1729eda](https://github.com/can1357/oh-my-pi/blob/efb1e1729eda22ceb295032e3826de07b09545c2/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@f2525b3517ba](https://github.com/can1357/oh-my-pi/blob/f2525b3517ba84a4bbc58d16df137c32b4c7d4c7/packages/natives/CHANGELOG.md).

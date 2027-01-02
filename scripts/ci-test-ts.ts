@@ -102,6 +102,7 @@ const fastWorkspacePackages = [
 	"packages/snapcompact",
 	"packages/agent",
 	"packages/mnemopi",
+	"packages/browser-relay",
 ];
 
 // These suites cover the native package, TUI/browser-ish behavior, local servers,

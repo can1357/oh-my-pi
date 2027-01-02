@@ -21,6 +21,7 @@ test.each([
 	["qwen.qwen3-vl-235b-a22b", 262_144, 262_000, 8_000],
 	["qwen.qwen3-coder-next", 262_144, 262_000, 16_000],
 	["global.moonshotai.kimi-k3.1", 1_048_576, 1_048_576, 131_072],
+	["global.moonshotai.kimi-k3.2-flash", 1_048_576, 1_048_576, 131_072],
 	// Guards the patch from applying provider-wide: ids the KDL does not name pass through untouched.
 	["qwen.qwen3-coder-next-unlisted", 262_144, 262_000, 262_000],
 ])(

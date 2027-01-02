@@ -64,6 +64,7 @@ export {
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	BTW_INJECT_MESSAGE_TYPE,
+	type BtwInjectDetails,
 } from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -594,6 +595,12 @@ export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | 
 				return true;
 		}
 	});
+}
+
+/** Whether a retry replaced this failed attempt: kept for display, never sent to the model again.
+ *  A partial turn the session `continued` from is still part of the conversation. */
+export function isReplacedAttempt(message: Pick<AssistantMessage, "retryRecovery">): boolean {
+	return message.retryRecovery !== undefined && message.retryRecovery.status !== "continued";
 }
 
 /** Non-whitespace text. Tolerates malformed blocks: transcripts replayed off

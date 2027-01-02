@@ -6524,6 +6524,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// resource frame would otherwise report every server as empty.
 			advisorMcpResources: cursorMcpResources,
 			titleSystemPrompt: options.titleSystemPrompt,
+			printMode: options.printMode === true && !isSubagentSession,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
@@ -7169,6 +7170,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				// beginDispose() throws while a project move holds the session. Outside the `try`: a timeout
+				// releases nothing, so the session stays whole and dispose can run again.
+				if (session.isProjectMoving) await session.waitForProjectMove();
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -7275,7 +7279,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Broker-shared language servers (see lsp/mux/protocol.ts). The mode is
+		// Daemon-shared language servers (see lsp/mux/protocol.ts). The mode is
 		// process state read on every client cold start, so only a session that binds
 		// process state holds it, until disposed. A subagent or helper session (usually
 		// enableLsp=false) must not switch the parent's later cold starts to private

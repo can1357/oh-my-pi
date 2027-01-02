@@ -209,6 +209,9 @@ it("shows timed-out ask answers, matching option notes and an explicit empty ans
 	expect(html).toContain("<span>SQLite, Postgres, managed</span>");
 	expect(html).toContain("(no answer)");
 	expect(html).toContain("auto-selected after timeout");
+	expect(render("ask", { result: result({ answers, goalActive: true }) })).toContain(
+		"auto-selected while a goal is active",
+	);
 	expect(html).toContain("✎ Postgres, managed: Team standard");
 	expect(html.indexOf("Team standard")).toBeGreaterThan(html.lastIndexOf("Storage backend"));
 	expect(html).not.toContain("ignored malformed note");

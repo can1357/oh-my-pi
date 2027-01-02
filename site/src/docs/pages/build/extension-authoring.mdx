@@ -115,6 +115,8 @@ The name after the colon is the file name without its extension, or the folder n
 | `before_subagent_spawn` | Before a subagent starts. | `{ model }` to reroute it, `{ block: true, reason }` to refuse. |
 | `session_shutdown` | The session closes. | Nothing. Clean up here. |
 
+If a stop-time todo reminder starts another model loop, `session_stop` waits for a later stop that would end the run. Listen to `todo_reminder` to observe that reminder, not to cancel it.
+
 There are more events for retries, compaction, plan review, mode changes, MCP notifications, and user `!` commands. The `ExtensionEvent` type lists them all.
 
 ### Rewrite a tool result
