@@ -203,6 +203,19 @@ function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
 }
 
+/** The stop reason and how many blocks of each delivered class arrived, for the capped empty-stop error. */
+function describeDeliveredShape(message: AssistantMessage): string {
+	let text = 0;
+	let toolCalls = 0;
+	let reasoning = 0;
+	for (const block of message.content) {
+		if (block.type === "text") text++;
+		else if (block.type === "toolCall") toolCalls++;
+		else if (block.type === "thinking" || block.type === "redactedThinking") reasoning++;
+	}
+	return `stopReason=${message.stopReason}, delivered: text=${text} toolCalls=${toolCalls} reasoning=${reasoning}`;
+}
+
 /**
  * End of the conversation in `messages`, before trailing context-only messages:
  * eval runtime snapshots (appended at startup and on display-context rebuilds),
@@ -1505,6 +1518,7 @@ export class TurnRecovery {
 			const attempts = this.#emptyStopRetryCount - 1;
 			this.#emptyStopRetryCount = 0;
 			const outputTokens = assistantMessage.usage.output;
+			const deliveredShape = providerEmptyOutput ? "" : describeDeliveredShape(assistantMessage);
 			const outputTokensExcludingKnownReasoning = Math.max(
 				0,
 				outputTokens - (assistantMessage.usage.reasoningTokens ?? 0),
@@ -1519,10 +1533,9 @@ export class TurnRecovery {
 					reasoningTokens === undefined
 						? ""
 						: ` (${reasoningTokens} reasoning token${reasoningTokens === 1 ? "" : "s"})`;
-				finalError = `Assistant returned an empty stop after retry cap; provider reported ${outputTokens} output token${outputTokens === 1 ? "" : "s"}${reasoningDetail}, but no text or tool calls were delivered. Usage alone does not establish the cause`;
+				finalError = `Assistant returned an empty stop after retry cap; ${deliveredShape}; provider reported ${outputTokens} output token${outputTokens === 1 ? "" : "s"}${reasoningDetail}, but no text or tool calls were delivered. Usage alone does not establish the cause`;
 			} else {
-				finalError =
-					"Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames";
+				finalError = `Assistant returned empty stop after retry cap; ${deliveredShape}; try switching models or \`/shake images\` to remove archived frames`;
 			}
 			assistantMessage.errorMessage = finalError;
 			if (providerEmptyOutput) assistantMessage.errorId = AIError.create();
