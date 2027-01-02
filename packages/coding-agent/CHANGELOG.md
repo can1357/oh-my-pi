@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A hashline `edit` spanning several files reports every file whose header tag is missing, stale, unknown or issued for another file in one rejection instead of only the first, hands back the current tag of each file, and, when several files are refused, lists only the edited lines of a file whose lines the session already displayed ([#22020](https://github.com/can1357/oh-my-pi/issues/22020), [#22344](https://github.com/can1357/oh-my-pi/pull/22344) by [@thekitaev](https://github.com/thekitaev))
+
 ### Changed
 
 - Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))
