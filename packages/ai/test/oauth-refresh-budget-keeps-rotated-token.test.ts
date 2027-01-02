@@ -108,6 +108,11 @@ describe("OAuth refresh budget", () => {
 
 		let exchangeSignal: AbortSignal | undefined;
 		const failures: unknown[] = [];
+		// The budget counts from the call, and under load the row reads and lease write before the
+		// exchange can spend all of it: the caller then rightly gives up without exchanging. Hold
+		// the clock still until the exchange starts.
+		const frozenAt = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(frozenAt);
 		const refresh = auth.oauth.refreshStored(PROVIDER, {
 			credentialId,
 			credentialFromRow: row => row,
@@ -115,6 +120,7 @@ describe("OAuth refresh budget", () => {
 			refreshTimeoutMs: 50,
 			onRefreshFailure: error => failures.push(error),
 			refresh: async (credential, signal) => {
+				clock.mockRestore();
 				exchangeSignal = signal;
 				const grant = await fetch(TOKEN_URL, {
 					method: "POST",
@@ -158,6 +164,9 @@ describe("OAuth refresh budget", () => {
 
 	test("a peer waiting on a held lease gives up at its budget", async () => {
 		const [credentialId] = await seed(oauth("r0"));
+		// Held still as above: a first caller out of budget before its exchange would free the lease.
+		const frozenAt = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(frozenAt);
 		const hung = Promise.withResolvers<never>();
 		const first = auth.oauth.refreshStored(PROVIDER, {
 			credentialId,
@@ -167,6 +176,7 @@ describe("OAuth refresh budget", () => {
 			refresh: () => hung.promise,
 		});
 		await expect(first).rejects.toMatchObject(TIMED_OUT);
+		clock.mockRestore();
 
 		const started = Date.now();
 		const peer = budgetedRefresh(credentialId!, 50);

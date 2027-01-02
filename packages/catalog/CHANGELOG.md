@@ -5,6 +5,7 @@
 ### Fixed
 
 - Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token, unless you supply a credential (`apiKey`, an `Authorization` header, or `GOOGLE_CLOUD_API_KEY`), which is sent instead ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 
 ## [19.9.1] - 2026-12-30
 

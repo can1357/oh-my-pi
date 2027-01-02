@@ -2,7 +2,7 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
@@ -115,28 +115,37 @@ export function btwHistoryMessages(
 	const messages: Message[] = [];
 	for (const turn of turns) {
 		messages.push(btwPromptMessage(turn.question, turn.images, flags, turn.createdAt));
-		if (!turn.answer) continue;
-		// Saved BTW history contains visible text, not provider-native reasoning
-		// or replay signatures. These are context messages, not new billed turns.
-		messages.push({
-			role: "assistant",
-			content: [{ type: "text", text: turn.answer }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: turn.updatedAt,
-		});
+		if (turn.answer) messages.push(btwAnswerMessage(model, turn.answer, turn.updatedAt));
 	}
 	return messages;
+}
+
+/**
+ * A saved answer as a context message: its visible text, without provider-native reasoning or replay
+ * signatures. Its usage is zero because the session that asked already recorded the request.
+ */
+export function btwAnswerMessage(
+	model: Pick<Model, "api" | "provider" | "id">,
+	answer: string,
+	timestamp: number,
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: answer }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp,
+	};
 }
 
 /**
