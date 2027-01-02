@@ -38,6 +38,7 @@
 - `omp --cwd ""` and `omp --cwd=` now fail instead of starting a session in the launch directory ([#24538](https://github.com/can1357/oh-my-pi/issues/24538), [#25298](https://github.com/can1357/oh-my-pi/pull/25298) by [@hexwander](https://github.com/hexwander)).
 - `get_forge_items` now refreshes the repository selection when `origin` changes, for both GitHub and GitLab ([#25352](https://github.com/can1357/oh-my-pi/pull/25352) by [@eggpeat](https://github.com/eggpeat))
 - Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337), [#25362](https://github.com/can1357/oh-my-pi/pull/25362) by [@krishna-bairagi](https://github.com/krishna-bairagi)).
+- The exit and fatal-error banners, and the hint after `/fork`, no longer suggest an `omp --resume <id>` that cannot find a session opened by path from outside the sessions folder (such as a pi transcript); they print the shell-quoted file path instead (double-quoted on Windows) ([#9544](https://github.com/can1357/oh-my-pi/issues/9544), [#19969](https://github.com/can1357/oh-my-pi/pull/19969) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.9.2] - 2027-01-01
 
