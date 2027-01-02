@@ -63,18 +63,7 @@ export const GH_ISSUE_FIELDS = [
 	"updatedAt",
 	"url",
 ];
-export const GH_ISSUE_FIELDS_NO_COMMENTS = [
-	"author",
-	"body",
-	"createdAt",
-	"labels",
-	"number",
-	"state",
-	"stateReason",
-	"title",
-	"updatedAt",
-	"url",
-];
+export const GH_ISSUE_FIELDS_NO_COMMENTS = GH_ISSUE_FIELDS.filter(field => field !== "comments");
 
 export const GH_ISSUE_STATE_REASON_FIELD = "stateReason";
 
@@ -132,24 +121,7 @@ export const GH_PR_FIELDS = [
 	"updatedAt",
 	"url",
 ];
-export const GH_PR_FIELDS_NO_COMMENTS = [
-	"author",
-	"baseRefName",
-	"body",
-	"createdAt",
-	"files",
-	"headRefName",
-	"isDraft",
-	"labels",
-	"mergeStateStatus",
-	"number",
-	"reviews",
-	"reviewDecision",
-	"state",
-	"title",
-	"updatedAt",
-	"url",
-];
+export const GH_PR_FIELDS_NO_COMMENTS = GH_PR_FIELDS.filter(field => field !== "comments");
 
 export const REVIEW_COMMENTS_PAGE_SIZE = 100;
 
