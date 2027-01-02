@@ -24,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import {
 	CredentialCipher,
+	CredentialVaultLockedError,
 	credentialVaultAvailable,
 	loadCredentialCipher,
 	readCredentialMasterKey,
@@ -524,6 +525,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#encrypt: boolean;
 	/** Whether writes are to be sealed once a key is there; `#encrypt` is this with a key in hand. */
 	#encryption: CredentialEncryption;
+	/** Set while writes are to be sealed but the keyring withholds the key. */
+	#vaultLocked: CredentialVaultLockedError | undefined;
 	/** One warning per store and key for rows that do not open. */
 	#warnedUnopenable = false;
 	/** The wait for the vault retry in flight, shared by concurrent lookups. */
@@ -764,7 +767,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * prompting ({@link credentialVaultAvailable}; never on headless hosts).
 	 * Without sealing the vault is touched only to read sealed rows; `false`
 	 * rewrites those it opens in plaintext, so later opens never read the vault.
-	 * A host without a vault keeps writing plaintext.
+	 * A host without a vault keeps writing plaintext; while a keyring is locked,
+	 * writes that would have been sealed throw {@link CredentialVaultLockedError}.
 	 */
 	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
 		this.#encryption = options.encrypt ?? false;
@@ -777,7 +781,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					(await credentialVaultAvailable()));
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
-			this.#cipher = await loadCredentialCipher({ create: encrypt });
+			this.#vaultLocked = undefined;
+			try {
+				this.#cipher = await loadCredentialCipher({ create: encrypt });
+			} catch (error) {
+				if (!(error instanceof CredentialVaultLockedError)) throw error;
+				if (encrypt) this.#vaultLocked = error;
+			}
 		}
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
@@ -817,10 +827,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#cipher = cipher;
 			// Sealed rows exist, so "auto" keeps sealing, as `unlock` decides it.
 			this.#encrypt = this.#encryption !== false;
+			this.#vaultLocked = undefined;
 			this.#keyRecovered = true;
 			this.#warnedUnopenable = false;
 			if (this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		} catch (error) {
+			if (error instanceof CredentialVaultLockedError) return;
 			logger.warn("Retrying the OS credential vault failed", { error: String(error) });
 		}
 	}
@@ -1023,6 +1035,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	/** `data` as written: sealed when this store encrypts. */
 	#seal(data: string): { data: string; salt: string | null } {
+		if (this.#vaultLocked) throw this.#vaultLocked;
 		return this.#encrypt && this.#cipher ? this.#cipher.seal(data) : { data, salt: null };
 	}
 
@@ -1035,7 +1048,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#updateRow(id: number, serialized: SerializedCredentialRecord): void {
-		const { data, salt } = this.#seal(serialized.data);
+		// A login already in plaintext keeps its refreshed tokens: refusing them would end it.
+		const current = this.#vaultLocked && (this.#getCredentialStateStmt.get(id) as CredentialStateRow | null);
+		const { data, salt } =
+			current?.salt === null ? { data: serialized.data, salt: null } : this.#seal(serialized.data);
 		this.#updateStmt.run(serialized.credentialType, data, salt, serialized.identityKey, id);
 	}
 
