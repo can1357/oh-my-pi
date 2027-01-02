@@ -7,11 +7,24 @@ import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
 export { isExecutable };
+
+/** Wrapper put in front of every shell command; apply it with {@link applyShellPrefix}. */
+export interface ShellPrefix {
+	/** Shell text that starts the wrapper, such as `strace -f` or a script path. */
+	text: string;
+	/**
+	 * What the wrapper receives: `words` leaves the command as it is after the prefix
+	 * (`PI_SHELL_PREFIX`), `argument` passes the whole command line as one quoted
+	 * argument (`CLAUDE_CODE_SHELL_PREFIX`).
+	 */
+	passes: "words" | "argument";
+}
+
 export interface ShellConfig {
 	shell: string;
 	args: string[];
 	env: Record<string, string>;
-	prefix: string | undefined;
+	prefix: ShellPrefix | undefined;
 }
 
 /** Identifies the settings source users should edit when shell resolution fails. */
@@ -87,10 +100,20 @@ export function isPosixShell(shell: string): boolean {
 }
 
 /**
- * Get shell prefix for wrapping commands (profilers, strace, etc.).
+ * Get shell prefix for wrapping commands (profilers, strace, audit wrappers, etc.).
  */
-function getShellPrefix(): string | undefined {
-	return $env.PI_SHELL_PREFIX || $env.CLAUDE_CODE_SHELL_PREFIX;
+function getShellPrefix(): ShellPrefix | undefined {
+	if ($env.PI_SHELL_PREFIX) return { text: $env.PI_SHELL_PREFIX, passes: "words" };
+	if ($env.CLAUDE_CODE_SHELL_PREFIX) return { text: $env.CLAUDE_CODE_SHELL_PREFIX, passes: "argument" };
+	return undefined;
+}
+
+/** The command line that runs `command` through `prefix`, or `command` itself without one. */
+export function applyShellPrefix(prefix: ShellPrefix | undefined, command: string): string {
+	if (!prefix) return command;
+	if (prefix.passes === "words") return `${prefix.text} ${command}`;
+	// Backslashes go outside the quotes too: fish, unlike POSIX shells, unescapes `\\` inside them.
+	return `${prefix.text} '${command.replace(/['\\]/g, "'\\$&'")}'`;
 }
 
 /**
