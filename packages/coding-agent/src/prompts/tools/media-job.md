@@ -30,4 +30,4 @@ const { files: [out] } = await media.job.get(task, { outputPath: "tryon.png" });
 - **Schema healing (`heal: true`):** camelCase and typo keys, scalar/array coercions, unit conversions (`"30s"` ↔ `30000` ms, `"4K"` ↔ `"2160p"`, `"16x9"` → `"16:9"`), nearest-enum snapping, range clamping, partial nested object merging over defaults, and boolean `sync_mode` stripping happen automatically and are logged in `adjustments`. Set `heal: false` for strict raw submission.
 - **File fields:** pass local file paths (or `{ path }` / `Path`), or `https://` URLs. Local files are uploaded automatically; data URIs are rejected (1 MiB body limit).
 - **Pricing refusals:** if a model is refused as impossible to price in advance, nothing ran or was billed — pick another model.
-- **Long runs:** `run` and `get(..., { wait: true })` pause the cell timeout while waiting. Check `schema(model)` before running an unfamiliar model rather than guessing required inputs.
+- **Long runs:** `run` and `get(…, { wait: true })` pause the cell timeout while waiting. Check `schema(model)` before running an unfamiliar model rather than guessing required inputs.

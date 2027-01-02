@@ -429,17 +429,24 @@ impl RankTable {
 	}
 }
 
-fn read_token<'a>(p: &mut &'a [u8]) -> &'a [u8] {
-	let mut len = 0usize;
+/// Take one LEB128 varint off the front of `p`. Panics when `p` ends inside it.
+#[inline]
+pub(super) fn read_varint(p: &mut &[u8]) -> u32 {
+	let mut value = 0u32;
 	let mut shift = 0;
 	loop {
 		let &b = p.split_off_first().unwrap();
-		len |= ((b & 0x7f) as usize) << shift;
+		value |= u32::from(b & 0x7f) << shift;
 		if b < 0x80 {
-			break;
+			return value;
 		}
 		shift += 7;
 	}
+}
+
+/// Take one varint-length-prefixed token off the front of `p`.
+pub(super) fn read_token<'a>(p: &mut &'a [u8]) -> &'a [u8] {
+	let len = read_varint(p) as usize;
 	p.split_off(..len).unwrap()
 }
 

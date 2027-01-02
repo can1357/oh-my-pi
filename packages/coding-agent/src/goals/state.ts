@@ -10,6 +10,11 @@ export interface GoalModeState {
 	goal: Goal;
 }
 
+/** Whether a goal is being pursued now: not paused, out of budget, or finished. */
+export function isGoalActive(state: GoalModeState | undefined): boolean {
+	return state?.enabled === true && state.goal.status === "active";
+}
+
 export type GoalRuntimeEvent =
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState }
 	| { type: "goal_continuation_requested"; prompt: string };

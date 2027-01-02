@@ -316,7 +316,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	/**
 	 * Take ownership of a finished subagent. Caller has already set registry
-	 * status to "idle". Arms the TTL timer (idleTtlMs <= 0 adopts without one).
+	 * status to "idle", unless another run is open already. Arms the TTL timer
+	 * (idleTtlMs <= 0 adopts without one), for an open run once it ends.
 	 * When `expected` is given, the adoption is refused if the id no longer
 	 * resolves to that ref (or that ref's session).
 	 */
@@ -348,7 +349,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return;
 		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
-		this.#armTimer(id, adopted);
+		if (!this.#registry.isRunning(ref)) this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
 	}
 

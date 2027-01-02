@@ -233,10 +233,12 @@ import type {
 	SessionBeforeTreeResult,
 	SessionStopEventResult,
 	TodoBackendChange,
+	ToolCallEventResult,
 	ToolInfo,
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import type { SessionBranchReason } from "../extensibility/shared-events";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -269,7 +271,7 @@ import {
 } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
-import type { GoalModeState, GoalTokenUsage } from "../goals/state";
+import { type GoalModeState, type GoalTokenUsage, isGoalActive } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -570,6 +572,7 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
+	invalidateConvertToLlmArrayCache,
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
@@ -659,6 +662,9 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
+import type { BtwHistoryTurn } from "./btw-history-model";
+import { btwAnswerMessage } from "./btw-turn";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
@@ -3299,6 +3305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#evalToolSession?.tuiTranscript === true &&
 				this.#agentKind === "main" &&
 				this.#interactivePrompts &&
+				!isGoalActive(this.getGoalModeState()) &&
 				!this.#collabReplica &&
 				!this.activeVoiceCall &&
 				this.#extensionRunner?.hasUI() === true &&
@@ -4154,6 +4161,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => this.#restoreModeContext(context.messages)),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
@@ -7626,7 +7636,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
 			: ctx.args;
 		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name);
-		let callResult: Awaited<ReturnType<ExtensionRunner["emitToolCall"]>>;
+		let callResult: ToolCallEventResult | undefined;
 		try {
 			callResult = await runner.emitToolCall(
 				{
@@ -11176,6 +11186,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 	}
 
+	/**
+	 * Puts back the plan and Vibe rules a history rewrite dropped, before a model call reads `activeMessages` (the
+	 * running loop's context). They are never persisted, so history rebuilt from the session (compaction, shake,
+	 * prune, rewind) lacks them, and only an assembled prompt brings them along: a run that goes on after the
+	 * rewrite would continue without them (#24610).
+	 */
+	async #restoreModeContext(activeMessages: AgentMessage[]): Promise<void> {
+		const lacks = (customType: string): boolean =>
+			!activeMessages.some(message => message.role === "custom" && message.customType === customType);
+		const lacksPlan = this.#planModeState?.enabled === true && lacks(PLAN_MODE_CONTEXT_MESSAGE_TYPE);
+		const lacksVibe = this.#vibeModeState?.enabled === true && lacks(VIBE_MODE_CONTEXT_MESSAGE_TYPE);
+		if (!lacksPlan && !lacksVibe) return;
+		// Let the agent record the finished turn, so its history ends where this call's new input starts. The rules
+		// go in between, in both lists, as an assembled prompt orders them.
+		await Bun.sleep(0);
+		// Built after the wait: a mode that ended meanwhile builds nothing.
+		const missing = [
+			lacksPlan ? this.#buildPlanModeMessage() : null,
+			lacksVibe ? this.#buildVibeModeMessage() : null,
+		].filter(message => message !== null);
+		const recorded = this.agent.state.messages.at(-1);
+		const recordedIndex = recorded ? activeMessages.lastIndexOf(recorded) : -1;
+		activeMessages.splice(recordedIndex < 0 ? activeMessages.length : recordedIndex + 1, 0, ...missing);
+		invalidateConvertToLlmArrayCache(activeMessages);
+		for (const message of missing) this.agent.appendMessage(message);
+	}
+
 	#assertVibeSessionTransitionAllowed(action: string): void {
 		if (this.#vibeModeState?.enabled) {
 			throw new Error(`Cannot ${action} while vibe mode is active. Exit vibe mode first.`);
@@ -11329,7 +11366,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Inject the plan mode context message into the conversation history.
 	 */
 	async sendPlanModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
-		const message = await this.#buildPlanModeMessage();
+		const message = this.#buildPlanModeMessage();
 		if (!message) return;
 		await this.sendCustomMessage(
 			{
@@ -11460,7 +11497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scoutAllowedBySpawnPolicy && !cfgTaskDisabledAgents.get(this.settings).includes("scout");
 	}
 
-	async #buildPlanModeMessage(): Promise<CustomMessage | null> {
+	#buildPlanModeMessage(): CustomMessage | null {
 		const state = this.#planModeState;
 		if (!state?.enabled) return null;
 		const sessionPlanUrl = "local://PLAN.md";
@@ -12910,7 +12947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				messages.push(planReferenceMessage);
 			}
-			const planModeMessage = await this.#buildPlanModeMessage();
+			const planModeMessage = this.#buildPlanModeMessage();
 			if (planModeMessage) {
 				messages.push(planModeMessage);
 			}
@@ -14218,15 +14255,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
+	/**
+	 * Claims the session synchronously, then prepares the message's images and starts its turn: input
+	 * arriving during the preparation meets a busy session instead of overtaking the message. A user
+	 * interrupt meanwhile drops the message; any other abort requeues it, since a refused session switch
+	 * aborts too. The preparation runs outside {@link #promptAgentInitiatedMessage} because abort() does
+	 * not wait for it, and that method's cleanup must not reset the state of a turn started meanwhile.
+	 */
+	async #claimAgentInitiatedTurn(
+		message: CustomMessage,
+		options?: { acceptTerminalEmptyStop?: boolean },
+	): Promise<boolean> {
+		const inFlightEpoch = this.#beginInFlight();
+		if (typeof message.content === "string" || !message.content.some(part => part.type === "image")) {
+			return this.#promptAgentInitiatedMessage(message, inFlightEpoch, options);
+		}
+		const promptGeneration = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
+		const setupAbort = new AbortController();
+		this.#promptSetupAbortController = setupAbort;
+		let normalized: CustomMessage;
+		try {
+			normalized = await this.#normalizeAgentMessageImages(message);
+		} catch (error) {
+			this.#endInFlight(inFlightEpoch);
+			throw error;
+		} finally {
+			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
+		}
+		if (
+			this.#isDisposed ||
+			this.#promptGeneration !== promptGeneration ||
+			this.#sessionGeneration !== sessionGeneration
+		) {
+			if (!this.#isDisposed && !isInterruptReason(setupAbort.signal.reason)) {
+				this.#requeueInterruptedWake(normalized, sessionGeneration);
+			}
+			this.#endInFlight(inFlightEpoch);
+			return false;
+		}
+		return this.#promptAgentInitiatedMessage(normalized, inFlightEpoch, options);
+	}
+
+	/** Runs the turn of a message with prepared images and releases the caller's in-flight bracket.
+	 *  @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
 	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
+		inFlightEpoch: number,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
-		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
@@ -14546,6 +14626,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
+		const startsTurn = (): boolean => {
+			if (appMessage.excludeFromContext || this.isStreaming || this.#clientBridge?.deferAgentInitiatedTurns) {
+				return false;
+			}
+			if (options?.deliverAs !== "aside") return options?.triggerTurn === true;
+			// Plan mode stays user-driven, and so does a session whose run the user interrupted.
+			return (
+				this.#sessionGeneration === sessionGeneration &&
+				!this.#planModeState?.enabled &&
+				!this.#advisors.autoResumeSuppressed
+			);
+		};
+		const turnOptions = {
+			acceptTerminalEmptyStop:
+				options?.acceptTerminalEmptyStop === true &&
+				(options.deliverAs === "nextTurn" || options.deliverAs === "aside"),
+		};
+		// Claim before the image await below, or input arriving during it would take the session first.
+		if (startsTurn()) {
+			outcome.sessionClaimed = await this.#claimAgentInitiatedTurn(appMessage, turnOptions);
+			return outcome.sessionClaimed;
+		}
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
@@ -14562,6 +14664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				deliverAs: options?.deliverAs === "nextTurn" ? "nextTurn" : undefined,
 			};
 		}
+		if (options?.deliverAs === "aside" && (await this.#sessionGenerationChanged(sessionGeneration))) return false;
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -14571,7 +14674,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
-				if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 				// Non-interrupting: the agent loop's step-boundary poll (see the setAsideMessageProvider
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
@@ -14590,23 +14692,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 
-		if (options?.deliverAs === "nextTurn") {
-			if (options?.triggerTurn) {
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
-					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-					return false;
-				}
-				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-				});
-				return outcome.sessionClaimed;
-			}
-			this.#appendCustomMessage(normalizedAppMessage);
-			return false;
+		// The run this was headed for ended while its images were prepared.
+		if (startsTurn()) {
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(
+				normalizedAppMessage,
+				this.#beginInFlight(),
+				turnOptions,
+			);
+			return outcome.sessionClaimed;
 		}
 
 		if (options?.deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			if (this.#planModeState?.enabled) {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
@@ -14625,36 +14721,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				return false;
-			}
-			// The generation check suspends after the isStreaming check above, so a concurrent
-			// send (two asides in one tick) can start its turn in between. Re-check and queue
-			// behind that turn like the streaming branch, instead of losing the prompt race to
-			// AgentBusyError; no await sits between this check and #beginInFlight below.
-			if (this.isStreaming) {
-				outcome.sessionClaimed = this.agent.state.isStreaming;
-				this.#irc.queueAside([normalizedAppMessage]);
-				return false;
-			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-			});
-			return outcome.sessionClaimed;
 		}
 
-		if (options?.triggerTurn) {
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				return false;
-			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
-			return outcome.sessionClaimed;
+		// Only a client that defers agent-initiated turns keeps a turn-starting message from starting one here.
+		if (options?.deliverAs === "aside" || options?.triggerTurn) {
+			this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+			return false;
 		}
 
 		this.#appendCustomMessage(normalizedAppMessage);
-		if (normalizedAppMessage.display === true) {
+		if (normalizedAppMessage.display === true && options?.deliverAs !== "nextTurn") {
 			// Idle display append with no turn: notify session listeners so the interactive
 			// transcript paints it now instead of on the next rebuild. The entry is persisted
 			// above, before any listener sees these events, so a transcript replay racing this
@@ -19203,14 +19279,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * null), emitting `session_before_branch`/`session_branch` with `reason` for `entryId`.
 	 * `trigger` is recorded on the new session; `copyArtifacts` goes to
 	 * {@link SessionManager.createBranchedSession}; `requireIdleFor`
-	 * refuses with {@link SessionBusyError} naming that action unless the session is idle.
+	 * refuses with {@link SessionBusyError} naming that action unless the session is idle;
+	 * `tail` is appended after the cut, and always reaches the live context.
 	 * @returns false when a `session_before_branch` hook cancelled
 	 */
 	async #branchIntoNewSession(
-		reason: "branch" | "fork",
+		reason: SessionBranchReason,
 		entryId: string,
 		leafId: string | null,
-		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
+		options: {
+			trigger: SessionForkTrigger;
+			copyArtifacts?: boolean;
+			requireIdleFor?: string;
+			tail?: readonly Message[];
+		},
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
@@ -19285,7 +19367,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
-					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
+					const skipArtifacts = resumeSpillClaims && (await this.#branchSkippedArtifacts(options.trigger));
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -19309,6 +19391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
+			for (const message of options.tail ?? []) this.sessionManager.appendMessage(message);
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
@@ -19330,7 +19413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
-			if (!skipConversationRestore) {
+			if (!skipConversationRestore || options.tail) {
 				this.replaceMessagesFromSessionContext(sessionContext.messages);
 				this.#restartHeads();
 				this.#advisors.resetSessionState();
@@ -19350,137 +19433,88 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
+	/**
+	 * {@link fork} at `leafId`, where a /btw topic was asked, with the topic's answered turns as the new
+	 * session's tail. The session may have moved on since.
+	 */
 	async branchFromBtw(
-		question: string,
-		assistantMessage: AssistantMessage,
 		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
+		turns: readonly BtwHistoryTurn[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
-		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
-		);
+		const queued = this.#enterSessionTransition(() => this.branchFromBtw(leafId, turns));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		const previousSessionFile = this.sessionFile;
-		if (!this.sessionManager.getSessionFile()) {
-			throw new Error("Cannot branch /btw: session is not persisted");
-		}
+		const tail = await this.#btwBranchTail(leafId, turns);
+		const cut = this.#resolveCutLeaf(leafId);
+		const completed = await this.#branchIntoNewSession("btw", cut, cut, {
+			trigger: "btw",
+			copyArtifacts: true,
+			requireIdleFor: "branch /btw",
+			tail,
+		});
+		return { cancelled: !completed, sessionFile: this.sessionFile };
+	}
 
-		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
+	/** Writes what {@link branchFromBtw} moves onto as a session file of its own, leaving this session in place. */
+	async writeBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<{ file: string; id: string }> {
+		const tail = await this.#btwBranchTail(leafId, turns);
 		this.#assertIdleForSnapshot("branch /btw");
-
-		if (this.#extensionRunner?.hasHandlers("session_before_branch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_branch",
-				reason: "btw",
-				entryId: leafId,
-			})) as SessionBeforeBranchResult | undefined;
-
-			if (result?.cancel) {
-				return { cancelled: true, sessionFile: previousSessionFile };
-			}
-		}
-
-		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-			throw new Error("Cannot branch /btw: session changed since /btw started");
-		}
-
-		// The promoted question gets a prompt's image handling.
-		const promotedImages = await this.#normalizeImagesForModel(images);
-
-		await withTimeout(
-			this.#cancelPostPromptTasks(),
-			POST_PROMPT_DRAIN_TIMEOUT_MS,
-			"Timed out draining post-prompt tasks before /btw branch",
-		);
-		this.#assertIdleForSnapshot("branch /btw");
-
-		this.#pendingNextTurnMessages = [];
-		this.#pendingExcludedRows = [];
-		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#releaseQueuedTtsrReservations();
-		this.agent.replaceQueues([], []);
-		this.#queuedMessageDrainBlocked = false;
-		this.#usagePreflightReadyForNextModelCall = false;
-		await this.#bash.flushPending();
-		await this.sessionManager.flush();
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
-		let sessionTransitioned = false;
-		let advisorRecordersDetached = false;
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
-			advisorRecordersDetached = true;
-			await this.#advisors.drainAndDetachRecorders();
-			try {
-				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
-					throw new Error("Cannot branch /btw: session changed since /btw started");
-				}
-				// A prompt may have been admitted during the flush/drain awaits
-				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
-				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
-				this.#bash.markSessionTransition(bashTransition);
-				this.#advisors.clearCost();
-				sessionTransitioned = true;
-			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
-			}
-
-			this.#prunedTerminalFailure = undefined;
-			this.#clearSessionScopedToolState();
-
-			this.#rehydrateCheckpointRewindState();
-			this.sessionManager.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
-				attribution: "user",
-				timestamp: Date.now(),
-			});
-			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
-			this.#todo.syncFromBranch();
-			this.#scheduledPrompts.reload();
-			this.#syncBranchRegistries();
-			this.#freshProviderSessionId = undefined;
-			this.#adoptInheritedProviderPromptCacheKey();
-			this.#syncAgentSessionId();
-			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
-
-			const sessionContext = this.buildDisplaySessionContext();
-
-			if (this.#extensionRunner) {
-				await this.#extensionRunner.emit({
-					type: "session_branch",
-					reason: "btw",
-					previousSessionFile,
-				});
-			}
-
-			this.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#restartHeads();
-			this.#advisors.resetSessionState();
-			this.#closeCodexProviderSessionsForHistoryRewrite();
-			advisorRecordersDetached = false;
-			await this.#reconcileModeAfterTransition();
-
-			return { cancelled: false, sessionFile: this.sessionFile };
+			const branch = this.sessionManager.cloneCurrentSession();
+			const file = branch.createBranchedSession(this.#resolveCutLeaf(leafId), {
+				trigger: "btw",
+				copyArtifacts: true,
+				skipArtifacts: await this.#branchSkippedArtifacts("btw"),
+				subagentTree: this.getSubagentTreeSpend(),
+			})!;
+			for (const message of tail) branch.appendMessage(message);
+			await branch.waitForArtifactCopy();
+			await branch.close();
+			return { file, id: branch.getSessionId() };
 		} finally {
-			if (advisorRecordersDetached) {
-				if (sessionTransitioned) this.#advisors.resetSessionState();
-				else this.#advisors.reattachRecorderFeeds();
-			}
+			resumeSpillClaims();
 		}
+	}
+
+	/**
+	 * What a branch leaves behind of this session's artifacts: spills still being written and, for a /btw branch,
+	 * the side history, whose card would repeat the turns the new chat continues.
+	 */
+	async #branchSkippedArtifacts(trigger: SessionForkTrigger): Promise<ReadonlySet<string>> {
+		const spills = await this.#bash.settledOpenSpills();
+		const artifacts = this.sessionManager.getArtifactsDir();
+		return trigger === "btw" && artifacts ? new Set([...spills, path.join(artifacts, BTW_HISTORY_DIR)]) : spills;
+	}
+
+	/** A /btw topic's answered turns as the messages its branch ends with; throws when it cannot be branched. */
+	async #btwBranchTail(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<Message[]> {
+		if (!this.sessionManager.getSessionFile()) {
+			throw new Error("session is not persisted");
+		}
+		if (!this.sessionManager.getEntry(leafId)) {
+			throw new Error("this session lacks the message it was asked at");
+		}
+		const model = this.model;
+		if (!model) throw new Error("no model is selected");
+
+		const tail: Message[] = [];
+		for (const turn of turns) {
+			if (!turn.answer.trim()) continue;
+			// A promoted question gets a prompt's image handling.
+			const images = await this.#normalizeImagesForModel(turn.images && [...turn.images]);
+			const now = Date.now();
+			tail.push(
+				{
+					role: "user",
+					content: [{ type: "text", text: turn.question }, ...(images ?? [])],
+					attribution: "user",
+					timestamp: now,
+				},
+				btwAnswerMessage(model, turn.answer, now),
+			);
+		}
+		return tail;
 	}
 
 	// =========================================================================

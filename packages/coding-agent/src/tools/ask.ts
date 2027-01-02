@@ -49,6 +49,7 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "../extensibility/extensions";
+import { isGoalActive } from "../goals/state";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
@@ -614,6 +615,20 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			return {
 				content: [{ type: "text", text: prompt.render(askSplitRadioGroupsTemplate, { fieldsets: splitRadios }) }],
 				details: { answers: [] },
+			};
+		}
+
+		// A goal runs unattended: take the model's own preselected recommendation instead of blocking on the user.
+		if (isGoalActive(this.session.getGoalModeState?.())) {
+			const data = defaultFormData(form);
+			return {
+				content: [
+					{
+						type: "text",
+						text: prompt.render(askResultTemplate, { goalActive: true, json: JSON.stringify(data, null, 2) }),
+					},
+				],
+				details: { answers: formAnswers(form, data), goalActive: true },
 			};
 		}
 

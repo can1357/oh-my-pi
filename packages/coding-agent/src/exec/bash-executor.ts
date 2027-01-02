@@ -24,7 +24,13 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import {
+	applyShellPrefix,
+	isCmdShell,
+	isExecutable,
+	type ShellConfig,
+	type ShellPrefix,
+} from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -49,6 +55,7 @@ import {
 	type ShellJobAdmission,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
+import { sealDetail } from "../secrets/sealed-details";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
@@ -253,6 +260,8 @@ interface TraceFrame {
 	snapshot: ShellTrace;
 	/** Absolute journal index of history[0]; a single revision can produce multiple entries. */
 	historyStart: number;
+	/** Absolute journal index up to which history is sealed. */
+	sealedEnd: number;
 }
 
 function traceIndex(value: unknown): value is number {
@@ -261,7 +270,9 @@ function traceIndex(value: unknown): value is number {
 
 /**
  * Validate just the changed records of `json` (a {@link RunTrace.snapshotSince} relative to `previous`), then
- * assemble a complete frame without mutating earlier frames.
+ * assemble a complete frame without mutating earlier frames. Records carried over from `previous` are sealed, so
+ * secret redaction stops rescanning them. New ones are not: a burst can replace the whole journal between
+ * polls, and freezing records that no later frame keeps would only slow it down.
  */
 function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFrame | undefined {
 	const update: unknown = JSON.parse(json);
@@ -282,6 +293,7 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 			if (!traceIndex(index) || index > units.length) return;
 			units[index] = snapshot.units[i]!;
 		}
+		for (const [index, unit] of previous.snapshot.units.entries()) if (units[index] === unit) sealDetail(unit);
 		snapshot.units = units;
 	}
 
@@ -290,6 +302,9 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 		if (!previous || !history) return;
 		const start = historyStart - previous.historyStart;
 		if (start < 0 || start + historyKeep > history.length) return;
+		for (let i = Math.max(start, previous.sealedEnd - previous.historyStart); i < start + historyKeep; i++) {
+			sealDetail(history[i]!);
+		}
 		// The native journal can evict from the front and coalesce more output
 		// into the last entry. Only the interval between those edits survives.
 		if (historyKeep === history.length) {
@@ -300,7 +315,7 @@ function readTraceFrame(json: string, previous: TraceFrame | undefined): TraceFr
 			snapshot.history = retained;
 		}
 	}
-	return { snapshot, historyStart };
+	return { snapshot, historyStart, sealedEnd: historyStart + historyKeep };
 }
 
 /**
@@ -367,7 +382,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			// A rejected or dropped live update must not suppress the authoritative final snapshot.
 			if (version !== latest?.snapshot.seq) {
 				const snapshot: unknown = JSON.parse(trace.snapshot());
-				forward(version, isShellTrace(snapshot) ? { snapshot, historyStart: 0 } : undefined);
+				forward(version, isShellTrace(snapshot) ? { snapshot, historyStart: 0, sealedEnd: 0 } : undefined);
 			}
 			return latest?.snapshot;
 		},
@@ -393,7 +408,7 @@ export interface DirenvPreflightOptions {
 	direnvSetting: "auto" | "off";
 	/** Shell wrapper prefix (profiler/strace) to place *after* the unset prefix,
 	 *  matching `executeBash`'s ordering. */
-	commandPrefix?: string | undefined;
+	commandPrefix?: ShellPrefix | undefined;
 }
 
 /**
@@ -413,7 +428,7 @@ export async function applyDirenvPreflight(
 	cwd: string,
 	opts: DirenvPreflightOptions,
 ): Promise<{ command: string; env: Record<string, string> | undefined }> {
-	const withPrefix = (line: string): string => (opts.commandPrefix ? `${opts.commandPrefix} ${line}` : line);
+	const wrapped = applyShellPrefix(opts.commandPrefix, command);
 	// A positive caller deadline clamps the direnv load below its full budget so
 	// a cold `.envrc` can't outlast a short-timeout command; `0`/undefined means
 	// "no caller clamp" (a disabled command deadline is not a 0 ms load). Every
@@ -425,7 +440,7 @@ export async function applyDirenvPreflight(
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
 	if (!direnvDiff) {
-		return { command: withPrefix(command), env: opts.callerEnv };
+		return { command: wrapped, env: opts.callerEnv };
 	}
 	// The caller's explicit env still wins over direnv-provided values.
 	const mergedEnv = { ...direnvDiff.set, ...opts.callerEnv };
@@ -437,7 +452,7 @@ export async function applyDirenvPreflight(
 		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
-	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
+	return { command: `${unsetPrefix}${wrapped}`, env: mergedEnv };
 }
 
 const shellSessions = new Map<string, Shell>();
@@ -1383,7 +1398,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 function buildSessionKey(
 	shell: string,
-	prefix: string | undefined,
+	prefix: ShellPrefix | undefined,
 	snapshotPath: string | null,
 	env: Record<string, string>,
 	agentSessionKey?: string,
@@ -1393,7 +1408,12 @@ function buildSessionKey(
 	entries.sort(([a], [b]) => a.localeCompare(b));
 	const envSerialized = entries.map(([key, value]) => `${key}=${value}`).join("\n");
 	const minimizerSerialized = minimizer ? JSON.stringify(minimizer) : "";
-	return [agentSessionKey ?? "", shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
-		"\n",
-	);
+	return [
+		agentSessionKey ?? "",
+		shell,
+		prefix?.text ?? "",
+		snapshotPath ?? "",
+		envSerialized,
+		minimizerSerialized,
+	].join("\n");
 }

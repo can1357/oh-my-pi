@@ -25,6 +25,8 @@ export interface UsageRowProps extends RequestUsage {
 	readonly hour12?: Reactive<boolean | undefined>;
 	/** The step's caption (`display.stepSummaries`), set once the caption model answers. */
 	readonly summary?: Reactive<string | undefined>;
+	/** Node identity among siblings, for rows a parent lists. */
+	readonly nodeKey?: string;
 }
 
 /** One metric of the terminal strip: an optional icon (symbol key) and its value. */
@@ -130,6 +132,7 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 	};
 	return (
 		<row
+			key={props.nodeKey}
 			role="omp.usage.turn"
 			gap="none"
 			align="baseline"

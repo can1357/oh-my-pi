@@ -5,6 +5,7 @@ import { wrapTmuxPassthrough } from "@oh-my-pi/pi-tui/driver/mux/tmux";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions/types";
+import { isGoalActive } from "../goals/state";
 import { isSilentAbort, isUserInterruptAbort, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 
 const WARP_CLI_AGENT_PROTOCOL_VERSION = 1;
@@ -172,9 +173,11 @@ export function createWarpEventBridgeExtension(): ExtensionFactory {
 		let emitter: WarpEventEmitter | undefined;
 		let activePrompt: string | undefined;
 		let getCwd: (() => string) | undefined;
+		let goalActive = false;
 
 		const rebuildEmitter = (_event: unknown, ctx: ExtensionContext): void => {
 			activePrompt = undefined;
+			goalActive = false;
 			getCwd = () => ctx.sessionManager.getCwd();
 			emitter = createWarpEventEmitter({ sessionId: ctx.sessionManager.getSessionId(), getCwd });
 			emitter?.emit({ event: "session_start" });
@@ -213,8 +216,13 @@ export function createWarpEventBridgeExtension(): ExtensionFactory {
 			emitter?.emit({ event: "permission_replied" });
 		});
 
+		api.on("goal_updated", event => {
+			goalActive = isGoalActive(event.state);
+		});
+
 		api.on("tool_execution_start", event => {
-			if (event.toolName === "ask") {
+			// An active goal answers `ask` itself; nobody is being waited for.
+			if (event.toolName === "ask" && !goalActive) {
 				emitter?.emit({ event: "question_asked", summary: "Waiting for your answer" });
 			}
 		});

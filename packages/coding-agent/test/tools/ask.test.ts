@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
+import type { GoalStatus } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
@@ -182,6 +183,44 @@ describe("AskTool form dialog", () => {
 		});
 
 		expect(timeouts).toEqual([undefined, 30_000, undefined]);
+	});
+
+	it("submits the preselected values without asking while a goal is active, and asks again once it is not", async () => {
+		const formDialog = vi.fn(async () => ({ data: { store: "redis" } }));
+		const withGoal = (status: GoalStatus, enabled: boolean): Partial<ToolSession> => ({
+			getGoalModeState: () => ({
+				enabled,
+				mode: "active",
+				goal: {
+					id: "g",
+					objective: "ship it",
+					status,
+					tokensUsed: 0,
+					timeUsedSeconds: 0,
+					createdAt: 0,
+					updatedAt: 0,
+				},
+			}),
+		});
+
+		const auto = await ask({ formDialog }, DB_FORM, withGoal("active", true));
+		expect(formDialog).not.toHaveBeenCalled();
+		expect(text(auto)).toContain(JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2));
+		expect(text(auto)).not.toContain("User answers");
+		expect(auto.details?.goalActive).toBe(true);
+
+		// Nothing recommended: no made-up answer, and no wait.
+		const bare = await ask(
+			{ formDialog },
+			'<form><label><input type="radio" name="db" value="a" required> A</label><label><input type="radio" name="db" value="b"> B</label></form>',
+			withGoal("active", true),
+		);
+		expect(formDialog).not.toHaveBeenCalled();
+		expect(text(bare)).toContain("{}");
+
+		await ask({ formDialog }, DB_FORM, withGoal("paused", false));
+		await ask({ formDialog }, DB_FORM, withGoal("budget-limited", true));
+		expect(formDialog).toHaveBeenCalledTimes(2);
 	});
 
 	it("reports a timed-out submission as the form's current values", async () => {

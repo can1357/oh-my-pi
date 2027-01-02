@@ -9,7 +9,8 @@
 //! in its place: the parser leaves such an alias unexpanded, a simple command
 //! skips such a function, and `type`/`command -v` report the session command.
 //! Other names, and the same names in runs that do not install them, keep
-//! their functions and aliases.
+//! their functions and aliases. So does every name in a nested shell
+//! (`bash x.sh`, `sh -c …`), where the definitions are its script's own.
 //!
 //! - Every invocation is one [`SessionCommandHandler::call`] on the session's
 //!   runtime, awaited without blocking a thread; several may be in flight
