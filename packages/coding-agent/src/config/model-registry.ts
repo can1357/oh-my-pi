@@ -5859,6 +5859,20 @@ export class ModelRegistry {
 		);
 	}
 
+	static readonly #builtinEndpoint = ModelRegistry.prototype.getProviderBaseUrl;
+
+	/** SDK wrappers, overrides and extension model modifiers can install keys during discovery. */
+	static canSkipUnconfiguredUsageProviders(registry: ModelRegistry): boolean {
+		return (
+			#runtimeModelModifiers in registry &&
+			registry.#runtimeModelModifiers.size === 0 &&
+			Object.getPrototypeOf(registry) === ModelRegistry.prototype &&
+			!Object.hasOwn(registry, "getProviderBaseUrl") &&
+			Object.getOwnPropertyDescriptor(ModelRegistry.prototype, "getProviderBaseUrl")?.value ===
+				ModelRegistry.#builtinEndpoint
+		);
+	}
+
 	/**
 	 * Provider-level base URL: explicit runtime/config overrides first, then the
 	 * first chat model that defines one, then any model that does.

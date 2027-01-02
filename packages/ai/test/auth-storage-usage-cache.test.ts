@@ -1298,6 +1298,35 @@ describe("AuthStorage usage cache: runtime usage provider registration", () => {
 		});
 	}
 
+	it("skips endpoint discovery for an unconfigured adapter when opted in", async () => {
+		const { storage } = await setup(noResolver, []);
+		const resolver = vi.fn(() => "https://unused.example/v1");
+		const adapter = fakeProvider("unused-gateway", async () => null);
+		storage.usage.setProvider(adapter.id, adapter);
+		const reports = await storage.usage.reports({ baseUrlResolver: resolver, skipUnconfiguredProviders: true });
+		expect(reports).toEqual([]);
+		expect(resolver).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, "old-key"])(
+		"uses the gateway key installed during endpoint discovery (previous: %p)",
+		async previous => {
+			const { storage } = await setup(noResolver, []);
+			const fetchUsage = vi.fn<UsageProvider["fetchUsage"]>(async () => null);
+			storage.usage.setProvider("synthetic", fakeProvider("synthetic", fetchUsage), previous);
+			await storage.usage.reports({
+				provider: "synthetic",
+				baseUrlResolver(provider) {
+					storage.keys.setConfig(provider, "new-key");
+					return "https://new.example/v1";
+				},
+			});
+			expect(fetchUsage.mock.calls.map(([request]) => request)).toMatchObject([
+				{ baseUrl: "https://new.example/v1", credential: { apiKey: "new-key" } },
+			]);
+		},
+	);
+
 	it("keeps a gateway config key out of a fixed public adapter but supplies the registered gateway adapter", async () => {
 		const route = vi.fn(() => new Response("{}"));
 		const { storage } = await setup({ usageFetch: routedFetch(route), usageProviderResolver: undefined }, []);

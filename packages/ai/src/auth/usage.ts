@@ -873,7 +873,10 @@ export class UsageService implements UsageApi {
 			const provider = providerId as Provider;
 			const providerImpl = this.providerFor(provider);
 			if (!providerImpl) continue;
-			const baseUrl = options?.baseUrlResolver?.(provider);
+			// A general resolver may install the first gateway key or replace an existing one.
+			// Keep the endpoint paired with its key across async key resolution.
+			const precheck = !providerImpl.usesRequestKey && options?.skipUnconfiguredProviders;
+			let baseUrl = precheck ? undefined : options?.baseUrlResolver?.(provider);
 			if (providerImpl.usesRequestKey === true) {
 				// Probe with exactly the key inference would send, never every stored row.
 				let apiKey: string | undefined;
@@ -908,6 +911,16 @@ export class UsageService implements UsageApi {
 			const configKey = this.#deps.overrides.configKey(providerId);
 			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
+			// Only an environment fallback can supply a key in this case. Keep the
+			// normal stored-row reconciliation before reading that fallback.
+			const envOnly =
+				precheck &&
+				!runtimeKey &&
+				configKey === undefined &&
+				(oauthTokenEnv
+					? !entries.some(entry => entry.credential.type === "oauth")
+					: entries.length === 0 && !this.#runtimeUsageProviderOverrides.get(provider)?.apiKey);
+			if (precheck && !envOnly) baseUrl = options?.baseUrlResolver?.(provider);
 			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
@@ -939,6 +952,7 @@ export class UsageService implements UsageApi {
 					apiKey = extensionUsageKey ?? getEnvApiKey(providerId);
 				}
 				if (!apiKey) continue;
+				if (envOnly) baseUrl = options?.baseUrlResolver?.(provider);
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 				if (!this.supports(providerImpl, request)) continue;
 				requests.push(request);
@@ -962,6 +976,7 @@ export class UsageService implements UsageApi {
 				}
 				const oauthToken = $pickenv(...oauthTokenEnv);
 				if (!hasUsableStoredOAuthCredential && oauthToken) {
+					if (envOnly) baseUrl = options?.baseUrlResolver?.(provider);
 					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
 					if (this.supports(providerImpl, request)) requests.push(request);
 				}
