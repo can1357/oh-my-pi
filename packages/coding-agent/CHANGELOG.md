@@ -95,6 +95,7 @@
 
 ### Changed
 
+- When image URLs are enabled, the public Litterbox upload host now requires explicit opt-in in `images.urls.backends`; the default chain is provider files, Tailscale, and Cloudflare, and images stay inline when no remaining backend can publish them. Existing explicit Litterbox entries keep working and users still on the old default are asked once ([#24268](https://github.com/can1357/oh-my-pi/issues/24268), [#24272](https://github.com/can1357/oh-my-pi/pull/24272) by [@koeria](https://github.com/koeria)).
 - Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
 - Typing and rendering stay smoother while a bash command with a busy loop or a lot of output runs: its live view is prepared off the UI thread.
 

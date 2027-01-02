@@ -13,6 +13,7 @@
  * fails while an entry is missing or stale.
  */
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { cfgImagesUrlsBackends } from "../blob-broker/settings";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
@@ -97,6 +98,12 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
+	}),
+	changed(cfgImagesUrlsBackends, ["provider-files", "tailscale", "cloudflared", "litterbox"], {
+		about: "Where outgoing images are published when image URLs are enabled.",
+		before: "Litterbox, a public anonymous upload host, was part of the default backend chain.",
+		now: "Litterbox requires explicit opt-in; the default chain is provider files, Tailscale, and Cloudflare.",
+		why: "Images should only reach a public host on purpose; when no remaining backend works, images stay inline.",
 	}),
 ];
 
