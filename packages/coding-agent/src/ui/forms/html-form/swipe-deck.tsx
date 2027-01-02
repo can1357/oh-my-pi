@@ -238,7 +238,7 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 			/>
 			<ActionButton
 				id="no"
-				label="✕"
+				label={top?.noIcon ?? "✕"}
 				tone="error"
 				title={`${top?.no ?? "No"}  ${keyTitle("left")}`}
 				disabled={done}
@@ -246,7 +246,7 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 			<ActionButton id="note" label="✎" tone="accent" title={`Note  ${keyTitle("up")}`} disabled={done} />
 			<ActionButton
 				id="yes"
-				label="♥"
+				label={top?.yesIcon ?? "✓"}
 				tone="success"
 				title={`${top?.yes ?? "Yes"}  ${keyTitle("right")}`}
 				disabled={done}

@@ -24,6 +24,10 @@ The form is plain semantic HTML. Controls: `<input type="radio">` (one-of), `typ
 
 A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A card holds content only (pictures, diagrams, text, lists, code, tables; controls inside it are dropped); its first text block is its question, else its first picture's `alt`, else its name. `yes`/`no` attributes on `<booldeck>` relabel both sides of every card, on a `<card>` that card's. Several decks merge into one; text outside the deck shows above it.
 
+In Tern, the Yes and No buttons default to `✓` and `✕`. Set either symbol with `yes-icon` or `no-icon` on the deck. For a heart, use `yes-icon="♥"` or `yes-icon="&#9829;"`. The form parser recognizes a limited set of named HTML entities and leaves `&hearts;` undecoded.
+
+After trimming surrounding whitespace, an icon must contain a visible symbol and fit within four display cells and 32 UTF-16 code units. A missing, blank, oversized, or invalid icon falls back to that side's default. When decks merge or nest, each card uses its nearest deck's icons and labels. A card's own `yes` or `no` overrides that label on its stamp, in the button tooltip, and in the submitted answer text.
+
 ## Outputs
 
 - Single-shot result.
