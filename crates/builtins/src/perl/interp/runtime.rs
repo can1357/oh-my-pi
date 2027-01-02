@@ -688,9 +688,11 @@ impl<'h> Interp<'h> {
 	/// End the program the way a process vanishes (killed by a signal,
 	/// replaced by `exec`, cancelled by the shell); the caller's flow carries
 	/// the status. No END block, destructor or exit hook runs, and output
-	/// still buffered is lost before any later close or drop can flush it.
+	/// still buffered is lost before any later close or drop can flush it,
+	/// as is an unfinished `-i` edit.
 	pub fn vanish(&mut self) {
 		self.vanished = true;
+		self.argv.inplace = None;
 		for io in self.handles.iter().filter_map(std::rc::Weak::upgrade) {
 			if let Ok(mut handle) = io.try_borrow_mut() { handle.discard_output(); }
 		}

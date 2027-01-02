@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -15,7 +16,9 @@ import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state"
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { PROJECT_MOVE_EXIT_LIMIT_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { applyMoveControl } from "@oh-my-pi/pi-coding-agent/session/live-project-move";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 // Real SDK session (goal tool registered as in production), RPC dispatch and goal
@@ -39,6 +42,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // /goaltest-drop-key, /goaltest-restore-key: remove and restore the anthropic key, so prompts fail their preflight.
 // /goaltest-hook-turn: the next session_switch hook starts a turn with a triggerTurn message; that turn's model call
 // stalls until /goaltest-release-hook.
+// /goaltest-shutdown: an extension asks omp to exit; with "later", half a second after the command, outside any command.
+// /goaltest-move: a project move freezes the persisted session, and a second later moves its files to `moved/`; with
+// "stuck" it never goes on, and omp's 60 second limit for that lasts one second.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -139,6 +145,36 @@ const { session } = await createAgentSession({
 				description: "reload the session from disk",
 				handler: async (_args, ctx) => {
 					await ctx.reload();
+				},
+			});
+			pi.registerCommand("goaltest-move", {
+				description: "move the session files as a project move does",
+				handler: async args => {
+					// After this command: a move waits until no command runs.
+					setTimeout(async () => {
+						const token = "goaltest";
+						const [from, to] = [sessionManager.getSessionDir(), path.join(cwd, "moved")];
+						await applyMoveControl({ phase: "freeze", token, ids: [session.sessionId] });
+						if (args.trim() === "stuck") {
+							const { setTimeout } = globalThis;
+							const shortened = (run: () => void, ms?: number) =>
+								setTimeout(run, ms === PROJECT_MOVE_EXIT_LIMIT_MS ? 1_000 : ms);
+							globalThis.setTimeout = Object.assign(shortened, setTimeout) as typeof setTimeout;
+						}
+						session.emitNotice("info", "session frozen", "goaltest");
+						if (args.trim() === "stuck") return;
+						await Bun.sleep(1_000);
+						await fs.rename(from, to);
+						await applyMoveControl({ phase: "moved", token, paths: [{ from, to }] });
+						await applyMoveControl({ phase: "thaw", token });
+					}, 0);
+				},
+			});
+			pi.registerCommand("goaltest-shutdown", {
+				description: "ask omp to exit",
+				handler: async (args, ctx) => {
+					if (args.trim() === "later") setTimeout(() => ctx.shutdown(), 500);
+					else ctx.shutdown();
 				},
 			});
 			pi.registerCommand("goaltest-release", {
