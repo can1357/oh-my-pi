@@ -15,7 +15,7 @@ export interface Measured {
 	readonly kids: readonly Measured[];
 }
 
-/** Leaf images, media and charts: a fixed guess, since their height is the terminal's choice. */
+/** Leaf images, media and plotted charts: a fixed guess, since their height is the terminal's choice. */
 const GRAPHIC_ROWS = 8;
 /** Nesting deeper than this is not measured (runaway descriptions). */
 const MAX_DEPTH = 64;
@@ -27,7 +27,6 @@ export function estimateRows(root: Measured, cols: number, limit: number): numbe
 
 function measure(node: Measured, cols: number, cap: number, depth: number): number {
 	if (cap <= 0 || depth > MAX_DEPTH) return 0;
-	if (node.kind === "chart") return Math.min(cap, GRAPHIC_ROWS);
 	const p = node.props ?? {};
 	if (p.hidden) return 0;
 	const max = linesExtent(extentOf(p.max));
@@ -63,6 +62,12 @@ function textRows(text: unknown, wrap: boolean, cols: number, cap: number): numb
 		start = end + 1;
 	}
 	return Math.min(rows, cap);
+}
+
+/** A spark is one line and a heatmap a line per row of cells (a legend has one); other charts have a plot. */
+function chartRows(p: Readonly<Record<string, unknown>>): number {
+	if (p.kind === "spark") return 1;
+	return p.kind === "heatmap" ? Math.min(GRAPHIC_ROWS, lengthOf(p.cells)) : GRAPHIC_ROWS;
 }
 
 function kindRows(
@@ -128,6 +133,8 @@ function kindRows(
 		}
 		case "item":
 			return (hasText(p.detail as TspText | undefined) ? 2 : 1) + sum(node.kids, cols, cap, depth);
+		case "chart":
+			return Math.min(cap, chartRows(p));
 		case "image":
 		case "media":
 		case "web":

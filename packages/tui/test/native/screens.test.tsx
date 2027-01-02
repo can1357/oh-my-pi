@@ -332,4 +332,43 @@ describe("narrow panes", () => {
 		rows.set(20);
 		expect(sheetSize(await mount(template, { cols: 120 }))).toBe("lg");
 	});
+
+	it("floats a filled sheet again once the pane is wide, and fills it when narrow again", async () => {
+		const h = await mount(
+			() => ({
+				layer: (
+					<overlay key="sheet" anchor="center" size="lg" modal>
+						{tall(20)}
+					</overlay>
+				),
+			}),
+			{ cols: 80 },
+		);
+		const resize = (cols: number) => {
+			h.tern.event({ ev: "resize", cols });
+			h.settle();
+			return sheetSize(h);
+		};
+		expect(sheetSize(h)).toBe("full");
+		expect(resize(100)).toBe("lg");
+		expect(resize(99)).toBe("full");
+	});
+
+	it("counts sparks and heatmap legends as one line, and a calendar heatmap as its rows", async () => {
+		const sheet = (calendar: boolean) => () => ({
+			layer: (
+				<overlay key="sheet" anchor="center" size="lg" modal>
+					{tall(8)}
+					<row key="figure">
+						<text text="$12" />
+						<chart kind="spark" series={[{ value: 1 }, { value: 2 }]} />
+					</row>
+					<chart key="legend" kind="heatmap" cells={[[0, 0.5, 1]]} />
+					{calendar && <chart key="calendar" kind="heatmap" cells={Array.from({ length: 7 }, () => [0, 1])} />}
+				</overlay>
+			),
+		});
+		expect(sheetSize(await mount(sheet(false), { cols: 80 }))).toBe("lg");
+		expect(sheetSize(await mount(sheet(true), { cols: 80 }))).toBe("full");
+	});
 });

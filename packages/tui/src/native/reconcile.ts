@@ -374,7 +374,7 @@ export class Reconciler {
 	#sentFocus: string | null = null;
 	/** `main` shows another document from its next pass on ({@link Reconciler.renew}). */
 	#renewing = false;
-	/** Centered sheets that fill a narrow pane: once tall, they stay full while they live. */
+	/** Centered sheets that fill a narrow pane: once tall, they stay full whenever the pane is narrow. */
 	readonly #filling = new WeakSet<UiNode>();
 	#frame = 0;
 	#disposeRegions: (() => void) | undefined;
@@ -677,11 +677,11 @@ export class Reconciler {
 	 * lines is mostly empty. The terminal lays the content out, so the rows are estimated from what
 	 * was just described: a centered sheet whose content reaches {@link SHEET_FILL_FRACTION} of the
 	 * viewport fills the pane from the next frame on, and keeps filling while it stays open, so a
-	 * filter or a reload never makes it jump between sizes.
+	 * filter or a reload never makes it jump between sizes. Widening the pane floats it again.
 	 */
 	#measureSheets(): void {
+		if (!this.#narrow()) return;
 		const cols = this.#env.cols();
-		if (cols >= NARROW_SHEET_COLS) return;
 		const limit = Math.max(1, Math.ceil(this.#env.rows() * SHEET_FILL_FRACTION));
 		for (const rec of this.#layer.kids) {
 			const node = rec.node;
@@ -693,6 +693,11 @@ export class Reconciler {
 			rec.rawProps = undefined;
 			this.#markDirty(rec);
 		}
+	}
+
+	/** Whether the pane is too narrow for a tall sheet to float. */
+	#narrow(): boolean {
+		return this.#env.cols() < NARROW_SHEET_COLS;
 	}
 
 	#markDirty(rec: Rec): void {
@@ -943,7 +948,8 @@ export class Reconciler {
 				return this.#anchorProps(rec, raw, ref);
 			}
 			this.#anchors.delete(rec);
-			if (rec.kind === "overlay" && this.#filling.has(node) && raw.size !== "full") return { ...raw, size: "full" };
+			if (rec.kind === "overlay" && raw.size !== "full" && this.#filling.has(node) && this.#narrow())
+				return { ...raw, size: "full" };
 		}
 		if (rec.kind === "list" && typeof raw.selected === "string") {
 			const selected = raw.selected;
@@ -1319,8 +1325,10 @@ export class Reconciler {
 					equals: (a, b) => a.length === b.length && a.every((row, i) => row === b[i]),
 				});
 			}
+			const narrow = rec.kind === "overlay" ? computed(() => this.#narrow()) : undefined;
 			let first = true;
 			let links: readonly string[] | undefined;
+			let wasNarrow: boolean | undefined;
 			effect(() => {
 				node.props();
 				node.children();
@@ -1334,6 +1342,12 @@ export class Reconciler {
 				if (routed !== links) {
 					if (!first) rec.rawProps = undefined;
 					links = routed;
+				}
+				// A sheet filling a narrow pane floats once the pane is wide (`#sentProps`), its props unchanged.
+				const isNarrow = narrow?.();
+				if (isNarrow !== wasNarrow) {
+					if (!first) rec.rawProps = undefined;
+					wasNarrow = isNarrow;
 				}
 				if (first) first = false;
 				else this.#markDirty(rec);
