@@ -703,6 +703,11 @@ pub fn edit_broke_parse_warning(error_line: u32) -> String {
 	)
 }
 
+/// The parser gave up on the applied result, so nothing checked its syntax.
+pub const SYNTAX_NOT_CHECKED: &str = "Tree-sitter could not finish parsing this file after the \
+                                      edit, so its syntax was not checked. Re-read the edited \
+                                      region to confirm it is correct.";
+
 /// Internal invariant: `applyEdits` received an unresolved block edit;
 /// `resolveBlockEdits` must run first.
 pub const UNRESOLVED_BLOCK_INTERNAL: &str =

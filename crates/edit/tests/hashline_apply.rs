@@ -12,6 +12,21 @@ use omp_edit::{
 	store::{EditStore, file_hash},
 };
 
+/// tree-sitter never finishes this result; the parse limit ends it after 10 s.
+#[test]
+fn unfinished_parse_warns_that_syntax_was_not_checked() {
+	let endless = "e|class type /*/*:?[}ys0,>.#!]";
+	let result = apply_edits("const a = 1;", &replacement(1, 1, &[endless], 1), ApplyOptions {
+		clipboard:      None,
+		path:           Some("endless.ts"),
+		on_empty_paste: EmptyPaste::Throw,
+	})
+	.unwrap();
+	assert_eq!(result.text, endless);
+	assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+	assert!(result.warnings[0].contains("syntax was not checked"), "{:?}", result.warnings);
+}
+
 fn insert_after(line: u32, text: &str, op_line: u32) -> Edit {
 	Edit::Insert {
 		cursor:      Cursor::AfterAnchor(Anchor { line }),

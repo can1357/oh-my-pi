@@ -965,7 +965,9 @@ export class TtsrManager {
 				limit: 1,
 			});
 			// Edit payloads are fragments, so syntax errors are normal; anything else means the rule did not run.
-			const problems = result.parseErrors?.filter(problem => !problem.startsWith("parse error"));
+			const problems = result.parseErrors?.filter(
+				problem => problem !== "parse error (syntax tree contains error nodes)",
+			);
 			if (problems?.length) {
 				logger.warn("TTSR ast match incomplete", { patterns, lang, problems });
 			}

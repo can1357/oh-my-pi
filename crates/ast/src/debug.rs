@@ -1,8 +1,9 @@
-//! `ast-grep --debug-query` dumps of a query's syntax tree.
+//! `ast-grep --debug-query` dumps of a query's syntax tree. Each returns why
+//! when the query has no tree.
 
 use std::fmt::Write as _;
 
-use ast_grep_core::{Language, tree_sitter::LanguageExt};
+use ast_grep_core::Language;
 use tree_sitter::{Node, TreeCursor};
 
 use crate::SupportLang;
@@ -10,17 +11,18 @@ use crate::SupportLang;
 /// `source`'s tree-sitter tree, one node per line as `field: kind
 /// (row,col)-(row,col)`: named nodes only (`--debug-query=ast`) or every node
 /// (`cst`).
-pub fn dump_tree(source: &str, lang: SupportLang, named_only: bool) -> String {
-	let root = lang.ast_grep(source);
+pub fn dump_tree(source: &str, lang: SupportLang, named_only: bool) -> Result<String, String> {
+	let root = lang.try_ast_grep(source)?;
 	let node = root.root().get_inner_node();
 	let mut out = String::new();
 	dump_cursor(&mut node.walk(), named_only, 0, &mut out);
-	out
+	Ok(out)
 }
 
 /// `source`'s tree as an S-expression (`--debug-query=sexp`).
-pub fn dump_sexp(source: &str, lang: SupportLang) -> String {
-	lang.ast_grep(source).root().get_inner_node().to_sexp()
+pub fn dump_sexp(source: &str, lang: SupportLang) -> Result<String, String> {
+	let root = lang.try_ast_grep(source)?;
+	Ok(root.root().get_inner_node().to_sexp())
 }
 
 fn dump_cursor(cursor: &mut TreeCursor<'_>, named_only: bool, depth: usize, out: &mut String) {
@@ -56,9 +58,9 @@ fn dump_cursor(cursor: &mut TreeCursor<'_>, named_only: bool, depth: usize, out:
 /// That is its tree below the wrappers that have a single child: metavariables
 /// as `MetaVar $NAME`, named leaves as `kind text`, other named nodes as
 /// `kind`, and anonymous tokens as their text.
-pub fn dump_pattern(pattern: &str, lang: SupportLang) -> String {
+pub fn dump_pattern(pattern: &str, lang: SupportLang) -> Result<String, String> {
 	let processed = lang.pre_process_pattern(pattern);
-	let root = lang.ast_grep(&*processed);
+	let root = lang.try_ast_grep(&processed)?;
 	let mut node = root.root().get_inner_node();
 	while node.child_count() == 1
 		&& let Some(child) = node.child(0)
@@ -68,7 +70,7 @@ pub fn dump_pattern(pattern: &str, lang: SupportLang) -> String {
 	let source = processed.as_bytes();
 	let mut out = String::new();
 	dump_pattern_node(node, source, lang, 0, &mut out);
-	out
+	Ok(out)
 }
 
 fn dump_pattern_node(
@@ -119,7 +121,7 @@ mod tests {
 
 	#[test]
 	fn ast_dump_lists_named_nodes_with_fields_and_positions() {
-		let dumped = dump_tree("var a = 123", SupportLang::TypeScript, true);
+		let dumped = dump_tree("var a = 123", SupportLang::TypeScript, true).unwrap();
 		assert_eq!(
 			dumped.trim(),
 			"program (0,0)-(0,11)\n  variable_declaration (0,0)-(0,11)\n    variable_declarator \
@@ -129,7 +131,7 @@ mod tests {
 
 	#[test]
 	fn pattern_dump_marks_metavariables() {
-		let dumped = dump_pattern("console.log($MSG)", SupportLang::JavaScript);
+		let dumped = dump_pattern("console.log($MSG)", SupportLang::JavaScript).unwrap();
 		assert_eq!(
 			dumped.trim(),
 			"call_expression\n  member_expression\n    identifier console\n    .\n    \

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a hang that used more and more memory until the machine ran out when syntax-checking some broken source, most often TypeScript and TSX: each parse now stops after 10 seconds, and searches skip that source with a warning ([#25356](https://github.com/can1357/oh-my-pi/pull/25356) by [@jaredlyon](https://github.com/jaredlyon)).
+- Fixed a hang that used more and more memory until the machine ran out when syntax-checking some broken source, most often TypeScript and TSX: each parse now stops after 10 seconds, searches skip that source with a warning, and edits say their syntax was not checked ([#25356](https://github.com/can1357/oh-my-pi/pull/25356) by [@jaredlyon](https://github.com/jaredlyon)).
 
 ## [19.9.2] - 2027-01-01
 

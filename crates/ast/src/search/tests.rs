@@ -225,7 +225,11 @@ async fn endless_parse_skips_the_file_with_a_warning() {
 	let rules = rules(&[("foo($A)", "bar($A)")]);
 	let spec = rewrite_spec(&rules, None, Mode::Write);
 	let strict = Rewrite { fail_on_parse_error: true, ..spec.clone() };
-	assert!(rewrite_tree(&tree, &strict, None).await.is_err());
+	let error = rewrite_tree(&tree, &strict, None)
+		.await
+		.expect_err("strict mode refuses");
+	assert!(error.to_string().contains(&warning), "{error}");
+	assert_eq!(fs::read_to_string(tree.root.join("b.tsx")).unwrap(), "foo(1);\n");
 	let edited = rewrite_tree(&tree, &spec, None)
 		.await
 		.expect("bad file is skipped");

@@ -514,6 +514,25 @@ fn parse_from(language: &Language, code: &str, base: Option<Base>) -> Result<Opt
 	grammar::parse(language, code, None)
 }
 
+/// What [`parse_status`] made of a source.
+pub enum Parsed {
+	/// Its tree, which may contain syntax errors.
+	Tree(Tree),
+	/// The parser hit its time limit or its grammar crashed.
+	Unfinished,
+	/// `lang`'s wasm grammar is not installed.
+	NoGrammar,
+}
+
+/// [`parse_status`] for callers that treat every source without a tree alike:
+/// `Ok(None)`, as for an unsupported language.
+pub fn parse_cached(code: &str, lang: SupportLang, path: Option<&str>) -> Result<Option<Tree>> {
+	Ok(match parse_status(code, lang, path)? {
+		Parsed::Tree(tree) => Some(tree),
+		Parsed::Unfinished | Parsed::NoGrammar => None,
+	})
+}
+
 /// Parse `code` as `lang`, reusing a cached [`Tree`] when the exact same bytes
 /// were last parsed as the same language and have not been evicted.
 ///
@@ -522,15 +541,13 @@ fn parse_from(language: &Language, code: &str, base: Option<Base>) -> Result<Opt
 /// previous one and reuse a recent tree for an incremental reparse.
 ///
 /// Semantics match a bare `Parser::new()` / `set_language` / `parse` sequence
-/// exactly: `Err` when the grammar fails to load, `Ok(None)` when `parse`
-/// yields nothing or `lang`'s wasm grammar is not installed (callers treat it
-/// like an unsupported language), `Ok(Some(tree))` otherwise. Trees carrying
-/// syntax errors are
+/// exactly, except that `parse` is time-limited: `Err` when the grammar fails
+/// to load, else a [`Parsed`]. Trees carrying syntax errors are
 /// cached like any other — `has_error()` is a property of the tree, so callers
 /// that reject on it reach the identical verdict from a cached tree, and
 /// repeated "does this parse" probes over the same broken file get the speedup
 /// too.
-pub fn parse_cached(code: &str, lang: SupportLang, path: Option<&str>) -> Result<Option<Tree>> {
+pub fn parse_status(code: &str, lang: SupportLang, path: Option<&str>) -> Result<Parsed> {
 	let key = key_for(code, lang);
 	// Scope the guard to this block so the lock is released before the parse.
 	// The ticket orders this lookup against the path's later versions.
@@ -539,22 +556,22 @@ pub fn parse_cached(code: &str, lang: SupportLang, path: Option<&str>) -> Result
 		(cache.get(&key, code, path), cache.clock)
 	};
 	let base = match lookup {
-		Lookup::Hit(tree) => return Ok(Some(tree)),
+		Lookup::Hit(tree) => return Ok(Parsed::Tree(tree)),
 		Lookup::Miss(base) => base,
 	};
 	let language = match lang.grammar().load() {
 		Ok(language) => language,
-		Err(GrammarError::NotInstalled { .. }) => return Ok(None),
+		Err(GrammarError::NotInstalled { .. }) => return Ok(Parsed::NoGrammar),
 		Err(err) => return Err(err.into()),
 	};
 	let Some(tree) = parse_from(&language, code, base)
 		.map_err(|err| anyhow!("Failed to load tree-sitter language: {err}"))?
 	else {
-		return Ok(None);
+		return Ok(Parsed::Unfinished);
 	};
 	let cost = tree_cost(code, &tree, lang);
 	lock().insert(key, code, &tree, path, cost, ticket);
-	Ok(Some(tree))
+	Ok(Parsed::Tree(tree))
 }
 
 /// Occupancy and counters, for diagnostics.

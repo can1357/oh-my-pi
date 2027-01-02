@@ -2,7 +2,6 @@
 //! types, functions, variables) and each item's direct members, read off the
 //! tree-sitter tree by node kind.
 
-use ast_grep_core::tree_sitter::LanguageExt;
 use serde::Serialize;
 use tree_sitter::Node;
 
@@ -146,9 +145,10 @@ pub struct Member {
 	pub is_public: bool,
 }
 
-/// The top-level items of `source`, each with its direct members.
-pub fn outline(source: &str, lang: SupportLang) -> Vec<Item> {
-	let root = lang.ast_grep(source);
+/// The top-level items of `source`, each with its direct members; why not when
+/// `source` has no tree.
+pub fn outline(source: &str, lang: SupportLang) -> Result<Vec<Item>, String> {
+	let root = lang.try_ast_grep(source)?;
 	let root = root.root().get_inner_node();
 	let bytes = source.as_bytes();
 	let mut items = Vec::new();
@@ -156,7 +156,7 @@ pub fn outline(source: &str, lang: SupportLang) -> Vec<Item> {
 	for node in root.named_children(&mut cursor) {
 		collect_items(node, bytes, lang, &mut items);
 	}
-	items
+	Ok(items)
 }
 
 /// Items `node` (a direct child of the file, or of a wrapper like
@@ -510,7 +510,7 @@ mod tests {
 		let source = "import { a } from \"./a\";\nexport class Parser {\n  parse(input: string) { \
 		              return 1; }\n  private recover() {}\n}\nfunction helper() {}\nconst LIMIT = \
 		              3;\n";
-		let items = outline(source, SupportLang::TypeScript);
+		let items = outline(source, SupportLang::TypeScript).unwrap();
 		assert_eq!(names(&items), [
 			(SymbolType::Module, "\"./a\"", false),
 			(SymbolType::Class, "Parser", true),
@@ -531,7 +531,7 @@ mod tests {
 	fn rust_items_use_pub_for_exports() {
 		let source = "use std::fmt;\npub struct Point { pub x: i32, y: i32 }\nfn private() {}\nimpl \
 		              Point {\n    pub fn new() -> Self { todo!() }\n}\n";
-		let items = outline(source, SupportLang::Rust);
+		let items = outline(source, SupportLang::Rust).unwrap();
 		assert_eq!(names(&items), [
 			(SymbolType::Module, "std::fmt", false),
 			(SymbolType::Struct, "Point", true),

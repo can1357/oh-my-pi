@@ -9,7 +9,7 @@ use std::{
 };
 
 use ast_grep_config::{LabelStyle, RuleCollection, RuleConfig, Severity};
-use ast_grep_core::tree_sitter::LanguageExt;
+use ast_grep_core::{AstGrep, tree_sitter::StrDoc};
 use clap::Args;
 use omp_ast::SupportLang;
 use regex::Regex;
@@ -105,10 +105,9 @@ struct LabelSnapshot {
 }
 
 impl TestSnapshot {
-	/// The snapshot of `rule` on `case`; `Ok(None)` when it reports nothing,
-	/// `Err` when its fix cannot be applied.
-	fn generate(rule: &RuleConfig<SupportLang>, case: &str) -> Result<Option<Self>, ()> {
-		let mut ast = rule.language.ast_grep(case);
+	/// The snapshot of `rule` on `case`, parsed as `ast`; `Ok(None)` when it
+	/// reports nothing, `Err` when its fix cannot be applied.
+	fn generate(rule: &RuleConfig<SupportLang>, case: &str, mut ast: AstGrep<StrDoc<SupportLang>>) -> Result<Option<Self>, ()> {
 		let Some(matched) = ast.root().find(&rule.matcher) else {
 			return Ok(None);
 		};
@@ -151,30 +150,36 @@ enum CaseStatus<'a> {
 	Noisy(&'a str),
 	/// The rule's fix could not be applied.
 	Error,
+	/// The code has no tree to match.
+	NotParsed { source: &'a str, reason: String },
 }
 
 impl<'a> CaseStatus<'a> {
 	/// Checks that `rule` reports nothing in valid `case`.
 	fn verify_valid(rule: &RuleConfig<SupportLang>, case: &'a str) -> Self {
-		if rule.language.ast_grep(case).root().find(&rule.matcher).is_some() {
-			Self::Noisy(case)
-		} else {
-			Self::Validated
+		match rule.language.try_ast_grep(case) {
+			Ok(ast) if ast.root().find(&rule.matcher).is_some() => Self::Noisy(case),
+			Ok(_) => Self::Validated,
+			Err(reason) => Self::NotParsed { source: case, reason },
 		}
 	}
 
 	/// Checks that `rule` reports something in invalid `case`.
 	fn verify_invalid(rule: &RuleConfig<SupportLang>, case: &'a str) -> Self {
-		if rule.language.ast_grep(case).root().find(&rule.matcher).is_some() {
-			Self::Reported
-		} else {
-			Self::Missing(case)
+		match rule.language.try_ast_grep(case) {
+			Ok(ast) if ast.root().find(&rule.matcher).is_some() => Self::Reported,
+			Ok(_) => Self::Missing(case),
+			Err(reason) => Self::NotParsed { source: case, reason },
 		}
 	}
 
 	/// Checks that `rule` reports invalid `case` as its `expected` snapshot says.
 	fn verify_snapshot(rule: &RuleConfig<SupportLang>, case: &'a str, expected: Option<&TestSnapshot>) -> Self {
-		let actual = match TestSnapshot::generate(rule, case) {
+		let ast = match rule.language.try_ast_grep(case) {
+			Ok(ast) => ast,
+			Err(reason) => return Self::NotParsed { source: case, reason },
+		};
+		let actual = match TestSnapshot::generate(rule, case, ast) {
 			Ok(Some(snapshot)) => snapshot,
 			Ok(None) => return Self::Missing(case),
 			Err(()) => return Self::Error,
@@ -207,7 +212,7 @@ impl<'a> CaseStatus<'a> {
 			Self::Updated { .. } => 'U',
 			Self::Missing(_) => 'M',
 			Self::Noisy(_) => 'N',
-			Self::Error => 'E',
+			Self::Error | Self::NotParsed { .. } => 'E',
 		}
 	}
 }
@@ -382,6 +387,11 @@ fn write_detail(out: &mut Vec<u8>, id: &str, status: &CaseStatus<'_>) -> Result<
 		},
 		CaseStatus::Error => {
 			let _ = writeln!(out, "[Error] Fail to apply fix to {id}");
+		},
+		CaseStatus::NotParsed { source, reason } => {
+			let _ = writeln!(out, "[Error] Code for {id} {reason}\n");
+			indented(out, source);
+			out.push(b'\n');
 		},
 	}
 	Ok(())

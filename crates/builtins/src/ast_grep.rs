@@ -17,7 +17,6 @@ use ast_grep_config::{
 	DeserializeEnv, Fixer, GlobalRules, LabelStyle, RuleCollection, RuleConfig, RuleCore,
 	SerializableRule, Severity, from_yaml_string,
 };
-use ast_grep_core::tree_sitter::LanguageExt;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use omp_ast::{
@@ -1181,7 +1180,7 @@ impl Run {
 			let source = read_stdin(host).await?;
 			self.compile_kind(host, &mut matchers, kind, lang)?;
 			let (matcher, fixer) = &matchers[&lang];
-			let found = match_rule(&source, lang, matcher, fixer.as_ref(), captures);
+			let found = match_rule(&source, lang, matcher, fixer.as_ref(), captures).map_err(|reason| stdin_not_parsed(host, &reason))?;
 			if found.spans.is_empty() {
 				return Ok(false);
 			}
@@ -1210,7 +1209,13 @@ impl Run {
 			};
 			self.compile_kind(host, &mut matchers, kind, file_lang)?;
 			let (matcher, fixer) = &matchers[&file_lang];
-			let found = match_rule(&source, file_lang, matcher, fixer.as_ref(), captures);
+			let found = match match_rule(&source, file_lang, matcher, fixer.as_ref(), captures) {
+				Ok(found) => found,
+				Err(reason) => {
+					let _ = writeln!(host.stderr, "Warning: {}: {reason}", candidate.display);
+					continue;
+				},
+			};
 			if found.spans.is_empty() {
 				continue;
 			}
@@ -1272,14 +1277,17 @@ impl Run {
 		if !grammar_installed(lang) {
 			return;
 		}
-		let text = match format {
-			DebugFormat::Pattern if self.pattern.is_some() => format!("Debug Pattern:\n{}", debug::dump_pattern(query, lang)),
+		let (title, dump) = match format {
+			DebugFormat::Pattern if self.pattern.is_some() => ("Pattern", debug::dump_pattern(query, lang)),
 			DebugFormat::Pattern => return,
-			DebugFormat::Ast => format!("Debug AST:\n{}", debug::dump_tree(query, lang, true)),
-			DebugFormat::Cst => format!("Debug CST:\n{}", debug::dump_tree(query, lang, false)),
-			DebugFormat::Sexp => format!("Debug Sexp:\n{}", debug::dump_sexp(query, lang)),
+			DebugFormat::Ast => ("AST", debug::dump_tree(query, lang, true)),
+			DebugFormat::Cst => ("CST", debug::dump_tree(query, lang, false)),
+			DebugFormat::Sexp => ("Sexp", debug::dump_sexp(query, lang)),
 		};
-		let _ = writeln!(host.stderr, "{text}");
+		let _ = match dump {
+			Ok(dump) => writeln!(host.stderr, "Debug {title}:\n{dump}"),
+			Err(reason) => writeln!(host.stderr, "ERROR: query {reason}"),
+		};
 	}
 
 	async fn execute(&self, host: &mut Host, config: Option<&str>) -> Result<bool, i32> {
@@ -1379,6 +1387,12 @@ async fn read_stdin(host: &mut Host) -> Result<String, i32> {
 	})
 }
 
+/// Reports why the code on stdin has no tree; returns the exit status.
+fn stdin_not_parsed(host: &mut Host, reason: &str) -> i32 {
+	let _ = writeln!(host.stderr, "ERROR: {STDIN_PATH}: {reason}");
+	1
+}
+
 /// Whether `lang`'s grammar is available to parse with (linked in, or its
 /// on-demand WebAssembly grammar installed).
 fn grammar_installed(lang: SupportLang) -> bool {
@@ -1420,9 +1434,9 @@ impl RuleMatches {
 	}
 }
 
-/// Every match of `matcher` in `source`, outermost first, with `fixer`'s rewrites.
-fn match_rule(source: &str, lang: SupportLang, matcher: &RuleCore, fixer: Option<&Fixer>, captures: bool) -> RuleMatches {
-	let ast = lang.ast_grep(source);
+/// Every match of `matcher` in `source`, outermost first, with `fixer`'s rewrites; why not when `source` has no tree.
+fn match_rule(source: &str, lang: SupportLang, matcher: &RuleCore, fixer: Option<&Fixer>, captures: bool) -> Result<RuleMatches, String> {
+	let ast = lang.try_ast_grep(source)?;
 	let mut found = RuleMatches { spans: Vec::new(), captures: Vec::new(), changes: fixer.map(|_| Vec::new()) };
 	for matched in ast.root().find_all(matcher) {
 		let span = Span::of(matched.get_node());
@@ -1440,7 +1454,7 @@ fn match_rule(source: &str, lang: SupportLang, matcher: &RuleCore, fixer: Option
 		}
 		found.spans.push(span);
 	}
-	found
+	Ok(found)
 }
 
 /// ast-grep's scan `--report-style` values.
@@ -1814,9 +1828,9 @@ impl Scan {
 		Ok((project.rules, project.root))
 	}
 
-	/// The findings of `rules` in one source.
-	fn findings<'r>(source: &str, lang: SupportLang, rules: &[&'r RuleConfig<SupportLang>]) -> Vec<Finding<'r>> {
-		let ast = lang.ast_grep(source);
+	/// The findings of `rules` in one source; why not when it has no tree.
+	fn findings<'r>(source: &str, lang: SupportLang, rules: &[&'r RuleConfig<SupportLang>]) -> Result<Vec<Finding<'r>>, String> {
+		let ast = lang.try_ast_grep(source)?;
 		let mut findings = Vec::new();
 		for &rule in rules {
 			let fixer = rule.get_fixer().ok().and_then(|fixers| fixers.into_iter().next());
@@ -1846,7 +1860,7 @@ impl Scan {
 				});
 			}
 		}
-		findings
+		Ok(findings)
 	}
 
 	/// Renders one file's findings in the selected output.
@@ -2007,7 +2021,7 @@ impl Scan {
 			};
 			let source = read_stdin(host).await?;
 			let selected: Vec<&RuleConfig<SupportLang>> = rules.iter().collect();
-			let findings = Self::findings(&source, lang, &selected);
+			let findings = Self::findings(&source, lang, &selected).map_err(|reason| stdin_not_parsed(host, &reason))?;
 			return self.report(host, vec![(STDIN_PATH.to_owned(), PathBuf::new(), source, lang, findings)]).await;
 		}
 		let collection = RuleCollection::try_new(rules).map_err(|error| {
@@ -2049,7 +2063,13 @@ impl Scan {
 			let Ok(source) = vfs.read_to_string(&candidate.path).await else {
 				continue;
 			};
-			let mut findings = Self::findings(&source, lang, &rules);
+			let mut findings = match Self::findings(&source, lang, &rules) {
+				Ok(findings) => findings,
+				Err(reason) => {
+					let _ = writeln!(host.stderr, "Warning: {}: {reason}", candidate.display);
+					continue;
+				},
+			};
 			if findings.is_empty() {
 				continue;
 			}
@@ -2266,9 +2286,9 @@ fn signature_or_name(entry: &outline::Entry) -> &str {
 }
 
 impl Outline {
-	/// The outline of one source, filtered by `--items`, `--type` and `--match`.
-	fn items(&self, source: &str, lang: SupportLang, items: OutlineItems, view: OutlineView, types: Option<&[SymbolType]>, matcher: Option<&regex::Regex>) -> Vec<outline::Item> {
-		let mut found = outline::outline(source, lang);
+	/// The outline of one source, filtered by `--items`, `--type` and `--match`; why not when it has no tree.
+	fn items(&self, source: &str, lang: SupportLang, items: OutlineItems, view: OutlineView, types: Option<&[SymbolType]>, matcher: Option<&regex::Regex>) -> Result<Vec<outline::Item>, String> {
+		let mut found = outline::outline(source, lang)?;
 		found.retain(|item| match items {
 			OutlineItems::Structure => !item.is_import,
 			OutlineItems::Exports => item.is_exported,
@@ -2288,7 +2308,7 @@ impl Outline {
 				item.members.retain(|member| member.is_public);
 			}
 		}
-		found
+		Ok(found)
 	}
 
 	fn print_text(out: &mut Vec<u8>, path: &str, items: &[outline::Item], view: OutlineView, first: bool) {
@@ -2385,7 +2405,10 @@ impl Outline {
 		if let (true, Some(lang)) = (self.input.stdin, self.lang) {
 			let source = read_stdin(host).await?;
 			if grammar_installed(lang) {
-				files.push((STDIN_PATH.to_owned(), lang, self.items(&source, lang, items, view, types.as_deref(), matcher.as_ref())));
+				let found = self
+					.items(&source, lang, items, view, types.as_deref(), matcher.as_ref())
+					.map_err(|reason| stdin_not_parsed(host, &reason))?;
+				files.push((STDIN_PATH.to_owned(), lang, found));
 			}
 		} else {
 			for candidate in self.input.candidates(host, self.lang).await? {
@@ -2398,7 +2421,13 @@ impl Outline {
 				let Ok(source) = vfs.read_to_string(&candidate.path).await else {
 					continue;
 				};
-				let found = self.items(&source, lang, items, view, types.as_deref(), matcher.as_ref());
+				let found = match self.items(&source, lang, items, view, types.as_deref(), matcher.as_ref()) {
+					Ok(found) => found,
+					Err(reason) => {
+						let _ = writeln!(host.stderr, "Warning: {}: {reason}", candidate.display);
+						continue;
+					},
+				};
 				if found.is_empty() && has_directory {
 					continue;
 				}
@@ -2520,6 +2549,37 @@ mod tests {
 	async fn run(tree: &tempfile::TempDir, args: &[&str]) -> (i32, String, String) {
 		let (code, capture) = run_async_util::<AstGrep>(args, "", tree.path()).await;
 		(code, capture.out(), capture.err())
+	}
+
+	/// Runs `args` on `a.tsx`, which tree-sitter never finishes parsing (the
+	/// limit ends it after 10 s), and the valid `b.tsx`.
+	async fn run_with_endless_file(args: &[&str]) -> (tempfile::TempDir, i32, String) {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("a.tsx"), "<S{[>y:0s\",\n").unwrap();
+		std::fs::write(tree.path().join("b.tsx"), "function f() { foo(1); }\n").unwrap();
+		let (code, out, err) = run(&tree, args).await;
+		assert!(err.starts_with(&format!("Warning: a.tsx: {NOT_PARSED}\n")), "{err}");
+		(tree, code, out)
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn kind_rewrite_continues_past_an_endless_parse() {
+		let (tree, code, _) = run_with_endless_file(&["run", "--kind", "call_expression", "-r", "bar()", "-U", "a.tsx", "b.tsx"]).await;
+		assert_eq!(code, 0);
+		assert_eq!(std::fs::read_to_string(tree.path().join("b.tsx")).unwrap(), "function f() { bar(); }\n");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn scan_continues_past_an_endless_parse() {
+		let rule = NO_FOO.replace("Rust", "Tsx").replace("severity: error", "severity: warning");
+		let (_tree, code, out) = run_with_endless_file(&["scan", "--inline-rules", &rule, "--report-style", "short", "a.tsx", "b.tsx"]).await;
+		assert_eq!((code, out.as_str()), (0, "b.tsx:1:16: warning[no-foo]: Avoid foo\n"));
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn outline_continues_past_an_endless_parse() {
+		let (_tree, code, out) = run_with_endless_file(&["outline", "a.tsx", "b.tsx"]).await;
+		assert_eq!((code, out.as_str()), (0, "b.tsx\n1: function f()\n"));
 	}
 
 	/// Failure mode: `ast-grep run -p X /` walked the whole disk for hours.

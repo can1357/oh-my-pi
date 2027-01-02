@@ -640,7 +640,7 @@ impl LanguageGrammar for SupportLang {
 impl SupportLang {
 	/// [`LanguageExt::ast_grep`], returning why `source` has no tree instead of
 	/// panicking.
-	pub(crate) fn try_ast_grep(self, source: &str) -> Result<AstGrep<StrDoc<Self>>, String> {
+	pub fn try_ast_grep(self, source: &str) -> Result<AstGrep<StrDoc<Self>>, String> {
 		parse_doc(source, self).map(AstGrep::doc)
 	}
 }
