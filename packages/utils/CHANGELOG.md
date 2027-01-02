@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed hangs and out-of-memory errors when terminal output contains oversized scroll counts or unterminated CSI escape sequences ([#24683](https://github.com/can1357/oh-my-pi/pull/24683) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
 ### Breaking Changes
 
 - `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
