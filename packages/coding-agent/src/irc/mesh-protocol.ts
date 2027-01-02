@@ -57,14 +57,14 @@ export interface MeshPeer extends MeshState {
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
-	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean }
+	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean; wakeRelay?: boolean }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Room → instance. */
 export type MeshDown =
 	| { t: "roster"; peers: MeshPeer[] }
 	| { t: "peer"; peer: MeshPeer }
-	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
+	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean; wakeRelay?: boolean }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */

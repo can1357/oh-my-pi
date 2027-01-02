@@ -133,6 +133,7 @@ class RoomUnit implements ModuleUnit {
 					to,
 					body: message.body,
 					...(message.progress ? { progress: true } : {}),
+					...(message.wakeRelay ? { wakeRelay: true } : {}),
 				});
 				return;
 			}
