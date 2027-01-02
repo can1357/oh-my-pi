@@ -2380,10 +2380,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#probeProgramStatus();
 	}
 
-	/** Ask whether the terminal keeps OSC 7501 program-status records; multiplexer panes are not asked (they leak replies). */
+	/** Ask the terminal whether it keeps OSC 7501 program-status records. */
 	#probeProgramStatus(): void {
 		const driver = this.shell.host?.driver;
-		if (!driver || insideMultiplexer(Bun.env)) return;
+		if (!driver) return;
+		const { multiplexer } = driver.identity;
+		// Multiplexers that answer OSC 7501 in the pane itself cannot leak the reply to a
+		// neighbour pane, and the ones that also drop working/blocked records on a shell
+		// prompt mark (Zellij, cmux) need the answer: without it omp keeps its OSC 133
+		// marks, whose redraws clear the record mid-run. tmux, screen and wmux answer
+		// nothing and would forward the query to the outer terminal, so they stay skipped.
+		if (multiplexer !== null && multiplexer !== "orca" && multiplexer !== "zellij" && multiplexer !== "cmux") return;
 		const stop = this.interceptInput(event => {
 			if (event.type !== "osc" || !event.raw.startsWith("\x1b]7501;")) return false;
 			stop();
