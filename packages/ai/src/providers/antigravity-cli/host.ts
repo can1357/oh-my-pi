@@ -391,65 +391,78 @@ export class AgyHost implements ProviderSessionState {
 				plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			if (!this.#process || processMoves || credentialChanged) {
+			let replay: ContentBlock[] | undefined;
+			for (;;) {
+				const pending = this.#pending;
 				// A credential-only restart can load the same native conversation once its prompt settles.
-				const pending = this.#pending;
-				if (pending) {
-					this.#detach(pending);
-					if (pending.drain) await this.#setup(pending.drain);
+				if (pending && (!this.#process || processMoves || credentialChanged)) this.#detach(pending);
+				if (pending && !(await this.#drainPending(pending, step))) {
+					plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 				}
-				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-			}
-			let loadId: string | undefined;
-			if (plan.kind === "resume") {
-				const conversation = this.#conversation;
-				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
-				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				try {
-					const from = locate(plan.conversationId);
-					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
-					const { checkpoint, digest } = plan;
-					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-					plan = { kind: "fresh", replay: [...context.messages] };
-				}
-			}
-			if (loadId) {
-				try {
-					await this.#setup(this.#loadConversation(this.#claim(loadId), system, systemKey, cwd));
-				} catch (error) {
-					if (step.controller.signal.aborted) throw error;
-					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
-					this.#stopProcess();
+				if (!this.#process || processMoves || credentialChanged) {
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-					plan = { kind: "fresh", replay: [...context.messages] };
 				}
+				let loadId: string | undefined;
+				if (plan.kind === "resume") {
+					const conversation = this.#conversation;
+					if (!conversation) throw new Error("Antigravity CLI conversation was lost");
+					if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
+				} else if (plan.kind === "restore") {
+					try {
+						const from = locate(plan.conversationId);
+						if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+						const { checkpoint, digest } = plan;
+						loadId = this.#own(
+							forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }),
+						);
+					} catch {
+						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+						plan = { kind: "fresh", replay: [...context.messages] };
+					}
+				}
+				if (loadId) {
+					try {
+						await this.#setup(this.#loadConversation(this.#claim(loadId), system, systemKey, cwd));
+					} catch (error) {
+						if (step.controller.signal.aborted) throw error;
+						// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
+						this.#stopProcess();
+						await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+						plan = { kind: "fresh", replay: [...context.messages] };
+					}
+				}
+				replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+				if (plan.kind === "fresh") {
+					await this.#setup(this.#unloadConversation());
+					const created = await this.#setup(
+						this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
+					);
+					conversationStorePath(this.#geminiDir, created.sessionId);
+					this.#own(created.sessionId);
+					this.#conversation = {
+						id: created.sessionId,
+						systemKey,
+						loaded: true,
+						agyModels: modelValues(created.configOptions),
+						defaultEffort: thoughtLevel(created.configOptions),
+					};
+					this.#contextTokens = 0;
+					this.#unreportedUsage = undefined;
+				}
+				await this.#setup(this.#configure(model, options.reasoning));
+				step.controller.signal.throwIfAborted();
+				// The hold limit stays armed until delivery, so configuration can outlive it. Settle a drain
+				// that started there before choosing late vs. live delivery; a failed drain stopped the
+				// process, so rebuild from the supplied transcript on a fresh one instead.
+				const draining = this.#pending;
+				if (draining?.drain && !(await this.#drainPending(draining, step))) {
+					plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
+					continue;
+				}
+				break;
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
-			if (plan.kind === "fresh") {
-				await this.#setup(this.#unloadConversation());
-				const created = await this.#setup(
-					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
-				);
-				conversationStorePath(this.#geminiDir, created.sessionId);
-				this.#own(created.sessionId);
-				this.#conversation = {
-					id: created.sessionId,
-					systemKey,
-					loaded: true,
-					agyModels: modelValues(created.configOptions),
-					defaultEffort: thoughtLevel(created.configOptions),
-				};
-				this.#contextTokens = 0;
-				this.#unreportedUsage = undefined;
-			}
-			await this.#setup(this.#configure(model, options.reasoning));
-			step.controller.signal.throwIfAborted();
+			const pending = this.#pending;
 			if (plan.kind === "resume") {
-				const pending = this.#pending;
-				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
@@ -554,6 +567,23 @@ export class AgyHost implements ProviderSessionState {
 	#requireProcess(): AgyProcess {
 		if (!this.#process) throw new Error("Antigravity CLI process is unavailable");
 		return this.#process;
+	}
+
+	/**
+	 * Settle a parked call's cancellation drain before its conversation continues in this step.
+	 * False when agy never confirmed the cancellation: it was killed, so the caller replans from
+	 * the supplied transcript instead of resuming the live conversation.
+	 */
+	async #drainPending(pending: PendingCall, step: ActiveStep): Promise<boolean> {
+		if (!pending.drain) return true;
+		try {
+			await this.#setup(pending.drain);
+			return true;
+		} catch (error) {
+			if (step.controller.signal.aborted) throw error;
+			this.#stopProcess();
+			return false;
+		}
 	}
 
 	#cancelIdleStop(): void {
@@ -900,7 +930,11 @@ export class AgyHost implements ProviderSessionState {
 				),
 			);
 		});
-		void pending.drain.catch(error => this.#fail(error));
+		// A failed drain means agy never confirmed the cancellation: kill it so the conversation
+		// reseeds, without failing a step that is waiting on this drain in order to do so.
+		void pending.drain.catch(() => {
+			if (this.#pending === pending) this.#stopProcess();
+		});
 	}
 
 	/** cancel() writes a notification; only the outstanding prompt's cancelled response acknowledges it. */

@@ -1323,6 +1323,369 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 	});
 });
 
+describe("AgyHost failed cancellation drains", () => {
+	const holdLimitMs = 1_000;
+	const cancelTimeoutMs = 60;
+
+	function runStep(
+		harness: Harness,
+		host: AgyHost,
+		messages: readonly Message[],
+		options: { credentialVersion?: string; reasoning?: string; signal?: AbortSignal } = {},
+	): Promise<StepWriter> {
+		const writer = harness.writer();
+		return host
+			.step(
+				harness.model,
+				{ messages: [...messages], tools: [READ_TOOL] } as Context,
+				{
+					geminiDir: harness.geminiDir,
+					...options,
+				},
+				writer,
+			)
+			.then(() => writer);
+	}
+
+	function promptText(blocks: readonly ContentBlock[] | undefined): string {
+		return (blocks ?? []).flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+	}
+
+	function unresponsiveHost(harness: Harness, prompts: ContentBlock[][], onCancel: () => void): AgyHost {
+		return new AgyHost({
+			holdLimitMs,
+			cancelTimeoutMs,
+			startupTimeoutMs: 500,
+			announcementTimeoutMs: 30,
+			schedule: harness.schedule,
+			startTransport: options => {
+				// The first agy never answers its prompt, not even once cancelled.
+				const unresponsive = harness.transports.length === 0;
+				const sessionId = crypto.randomUUID();
+				const connection: AgyConnection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params): Promise<PromptResponse> => {
+						prompts.push(params.prompt);
+						if (unresponsive) {
+							options.onUpdate({
+								sessionId: params.sessionId,
+								update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+							});
+							void options.onCall("read", { path: "a" }, params.sessionId);
+							return Promise.withResolvers<never>().promise;
+						}
+						harness.emitText(options, params.sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => {
+						onCancel();
+					},
+				};
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+	}
+
+	it("kills agy when it never confirms a cancellation and replays the supplied transcript instead of failing the waiting step", async () => {
+		// A changed conversation abandons the parked turn; the tool result resumes it in the same process.
+		for (const supplied of ["another conversation", "actual file body"] as const) {
+			const harness = new Harness();
+			const prompts: ContentBlock[][] = [];
+			const host = unresponsiveHost(harness, prompts, () => {});
+			try {
+				const messages: Message[] = [user("read a")];
+				const parked = await runStep(harness, host, messages);
+				// omp's tool outlives the hold limit, so the host cancels agy's prompt; agy stays silent.
+				harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!.callback();
+				const resumed = runStep(
+					harness,
+					host,
+					supplied === "actual file body"
+						? [...messages, parked.output, readResult(parked.output, supplied)]
+						: [user(supplied)],
+				);
+				await Bun.sleep(0);
+				harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled)!.callback();
+
+				const finished = await resumed;
+				expect(finished.output.stopReason).toBe("stop");
+				expect(harness.transports.map(transport => transport.closed)).toEqual([true, false]);
+				const replayed = promptText(prompts.at(-1));
+				expect(replayed).toContain(supplied);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	/**
+	 * A same-model continuation where #configure calls setSessionConfigOption again: step 1's
+	 * model RPC returns a roster that newly advertises the bare model id alongside the effort id.
+	 */
+	function rosterShiftHost(
+		harness: Harness,
+		controls: {
+			configStarted: PromiseWithResolvers<void>;
+			releaseConfig: PromiseWithResolvers<void>;
+			cancelAck: PromiseWithResolvers<PromptResponse>;
+			prompts: ContentBlock[][];
+			mcpOutputs: McpToolOutput[];
+			onCancel: () => void;
+		},
+	): AgyHost {
+		const modelOptions = (values: string[]): SessionConfigOption[] => [
+			{
+				id: "model",
+				name: "Model",
+				type: "select",
+				currentValue: values[0]!,
+				options: values.map(value => ({ value, name: value })),
+			},
+			{
+				id: "thought_level",
+				name: "Reasoning",
+				type: "select",
+				currentValue: "high",
+				options: [{ value: "high", name: "High" }],
+			},
+		];
+		const initialOptions = modelOptions([`${harness.model.id}-high`]);
+		const shiftedOptions = modelOptions([harness.model.id, `${harness.model.id}-high`]);
+
+		return new AgyHost({
+			holdLimitMs,
+			cancelTimeoutMs,
+			startupTimeoutMs: 500,
+			announcementTimeoutMs: 30,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const processIndex = harness.transports.length;
+				let promptCount = 0;
+				let configCalls = 0;
+				const connection: AgyConnection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: initialOptions };
+					},
+					loadSession: async () => ({ configOptions: initialOptions }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => {
+						configCalls++;
+						if (processIndex === 0 && configCalls === 2) {
+							controls.configStarted.resolve();
+							await controls.releaseConfig.promise;
+						}
+						return { configOptions: shiftedOptions };
+					},
+					prompt: async (params): Promise<PromptResponse> => {
+						promptCount++;
+						controls.prompts.push(params.prompt);
+						if (processIndex === 0 && promptCount === 1) {
+							options.onUpdate({
+								sessionId: params.sessionId,
+								update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+							});
+							void options.onCall("read", { path: "a" }, params.sessionId).then(output => {
+								controls.mcpOutputs.push(output);
+							});
+							return controls.cancelAck.promise;
+						}
+						harness.emitText(options, params.sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => {
+						controls.onCancel();
+					},
+				};
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+	}
+
+	it("finishes a tool continuation whose cancellation is confirmed after the hold limit expires during configuration", async () => {
+		const harness = new Harness();
+		const configStarted = Promise.withResolvers<void>();
+		const releaseConfig = Promise.withResolvers<void>();
+		const cancelAck = Promise.withResolvers<PromptResponse>();
+		const prompts: ContentBlock[][] = [];
+		const mcpOutputs: McpToolOutput[] = [];
+		let cancelCalls = 0;
+		const host = rosterShiftHost(harness, {
+			configStarted,
+			releaseConfig,
+			cancelAck,
+			prompts,
+			mcpOutputs,
+			onCancel: () => {
+				cancelCalls++;
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await runStep(harness, host, messages, { reasoning: "high" });
+			const resumed = runStep(
+				harness,
+				host,
+				[...messages, parked.output, readResult(parked.output, "actual file body")],
+				{ reasoning: "high" },
+			);
+			void resumed.catch(() => undefined);
+			await configStarted.promise;
+
+			// The hold limit passes while the config RPC is in flight; configuration finishes, then agy acks.
+			harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!.callback();
+			expect(cancelCalls).toBe(1);
+			releaseConfig.resolve();
+			await Bun.sleep(0);
+			cancelAck.resolve({ stopReason: "cancelled" });
+
+			const finished = await resumed;
+			expect(finished.output.stopReason).toBe("stop");
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false]);
+			expect(harness.sessions).toHaveLength(1);
+			// The parked call was detached, so agy gets the late result in a prompt, not the MCP reply.
+			expect(mcpOutputs[0]?.isError).toBe(true);
+			expect(promptText(prompts[1])).toContain("actual file body");
+		} finally {
+			releaseConfig.resolve();
+			cancelAck.resolve({ stopReason: "cancelled" });
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restarts and replays when cancellation never confirms after the hold limit expires during configuration", async () => {
+		const harness = new Harness();
+		const configStarted = Promise.withResolvers<void>();
+		const releaseConfig = Promise.withResolvers<void>();
+		const cancelAck = Promise.withResolvers<PromptResponse>();
+		const prompts: ContentBlock[][] = [];
+		const mcpOutputs: McpToolOutput[] = [];
+		let cancelCalls = 0;
+		const host = rosterShiftHost(harness, {
+			configStarted,
+			releaseConfig,
+			cancelAck,
+			prompts,
+			mcpOutputs,
+			onCancel: () => {
+				cancelCalls++;
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await runStep(harness, host, messages, { reasoning: "high" });
+			const resumed = runStep(
+				harness,
+				host,
+				[...messages, parked.output, readResult(parked.output, "actual file body")],
+				{ reasoning: "high" },
+			);
+			void resumed.catch(() => undefined);
+			await configStarted.promise;
+
+			harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!.callback();
+			expect(cancelCalls).toBe(1);
+			releaseConfig.resolve();
+			await Bun.sleep(0);
+			// agy still has not answered the cancelled prompt once its cancel timeout expires.
+			harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled)!.callback();
+
+			const finished = await resumed;
+			expect(finished.output.stopReason).toBe("stop");
+			expect(harness.transports.map(transport => transport.closed)).toEqual([true, false]);
+			const replayed = promptText(prompts.at(-1));
+			expect(replayed).toContain("read a");
+			expect(replayed).toContain("actual file body");
+		} finally {
+			releaseConfig.resolve();
+			cancelAck.resolve({ stopReason: "cancelled" });
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("detaches on a credential version change without firing the hold timer and replays after a failed drain", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const cancelNotified = Promise.withResolvers<void>();
+		const host = unresponsiveHost(harness, prompts, () => cancelNotified.resolve());
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await runStep(harness, host, messages, { credentialVersion: "v1" });
+			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!;
+			const resumed = runStep(
+				harness,
+				host,
+				[...messages, parked.output, readResult(parked.output, "actual file body")],
+				{ credentialVersion: "v2" },
+			);
+			void resumed.catch(() => undefined);
+			await cancelNotified.promise;
+
+			// Credential rotation cancelled agy's prompt immediately, cancelling the pending hold timer.
+			expect(hold.cancelled).toBe(true);
+			harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled)!.callback();
+
+			const finished = await resumed;
+			expect(finished.output.stopReason).toBe("stop");
+			expect(harness.transports.map(transport => transport.closed)).toEqual([true, false]);
+			const replayed = promptText(prompts.at(-1));
+			expect(replayed).toContain("read a");
+			expect(replayed).toContain("actual file body");
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("reports Request was aborted without spawning a replacement when the user aborts during the drain", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const cancelNotified = Promise.withResolvers<void>();
+		const host = unresponsiveHost(harness, prompts, () => cancelNotified.resolve());
+		const abortController = new AbortController();
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await runStep(harness, host, messages);
+			harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!.callback();
+			const resumed = runStep(
+				harness,
+				host,
+				[...messages, parked.output, readResult(parked.output, "actual file body")],
+				{ signal: abortController.signal },
+			);
+			void resumed.catch(() => undefined);
+			await cancelNotified.promise;
+			await Bun.sleep(0);
+
+			abortController.abort();
+			await expect(resumed).rejects.toThrow("Request was aborted");
+			expect(harness.transports).toHaveLength(1);
+			expect(harness.transports[0]!.closed).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("AgyHost on-disk conversations", () => {
 	/** An agy-shaped store, as agy creates one for a new conversation. */
 	function createStore(geminiDir: string, id: string): void {
