@@ -56,7 +56,13 @@ async function withPictureCard(
 		answer: 'Before\n\n<img src="shot.png" alt="shot">\n\nAfter',
 	});
 	const renderEmbeds = signal(true);
-	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
+	const host: BtwNoteHost = {
+		menu: () => [],
+		injectState: () => undefined,
+		canSteer: () => false,
+		canBranch: () => false,
+		run: () => {},
+	};
 	const { nodes, dispose } = createRoot(dispose => ({
 		dispose,
 		nodes: resolveChildren(() => (
@@ -160,7 +166,13 @@ test("streaming a follow-up keeps both turns' pictures", () => {
 		images: [picture(2)],
 		followUps: [{ ...NOTE_RUNNING, images: [picture(3)] }],
 	});
-	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
+	const host: BtwNoteHost = {
+		menu: () => [],
+		injectState: () => undefined,
+		canSteer: () => false,
+		canBranch: () => false,
+		run: () => {},
+	};
 	createRoot(dispose => {
 		try {
 			const nodes = resolveChildren(() => (
