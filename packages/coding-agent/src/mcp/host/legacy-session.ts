@@ -7,16 +7,42 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "../errors";
-import { MCP_CLIENT_INFO, MCP_LEGACY_PROTOCOL_VERSION } from "../protocol";
+import { MCP_ASK_CAPABILITIES, MCP_CLIENT_INFO, MCP_LEGACY_PROTOCOL_VERSION } from "../protocol";
 import type { MCPInitializeParams, MCPInitializeResult, MCPTransport } from "../types";
 import { HttpUpstream } from "./http-upstream";
 
-/** What the host declares in `initialize`: roots are the only server request it answers. */
+/** What the host declares in `initialize` when it has no session to put a form to. */
 export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
 	protocolVersion: MCP_LEGACY_PROTOCOL_VERSION,
 	capabilities: { roots: { listChanged: false } },
 	clientInfo: MCP_CLIENT_INFO,
 };
+
+/**
+ * The `initialize` params of one handshake-era session: roots, plus form
+ * elicitation when the host can put a server's question to a session. A server
+ * takes them as leave to call `elicitation/create` for the life of the session
+ * it opens here, so they are decided per session, not per client.
+ */
+export function legacyInitializeParams(options: LegacySessionOptions): Record<string, unknown> {
+	return {
+		...MCP_LEGACY_INITIALIZE_PARAMS,
+		capabilities: options.elicit
+			? { ...MCP_LEGACY_INITIALIZE_PARAMS.capabilities, ...MCP_ASK_CAPABILITIES["elicitation/create"] }
+			: MCP_LEGACY_INITIALIZE_PARAMS.capabilities,
+	} satisfies MCPInitializeParams;
+}
+
+/** What one handshake-era session is opened with. */
+export interface LegacySessionOptions {
+	/** Aborting cancels the handshake and rejects with the abort reason. */
+	signal?: AbortSignal;
+	/**
+	 * Declares form elicitation in the handshake, which is what lets the server
+	 * ask the user anything during the session; see {@link legacyInitializeParams}.
+	 */
+	elicit?: boolean;
+}
 
 /**
  * Open the `initialize` session on a connected `transport` and return the
@@ -29,9 +55,13 @@ export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
  *
  * @throws MCPTransportError when a step fails or the server's answer is not an `initialize` result; the abort reason when `signal` aborts. The transport is left open either way; the caller closes it.
  */
-export async function openLegacySession(transport: MCPTransport, signal?: AbortSignal): Promise<MCPInitializeResult> {
+export async function openLegacySession(
+	transport: MCPTransport,
+	options: LegacySessionOptions = {},
+): Promise<MCPInitializeResult> {
+	const { signal } = options;
 	const session = parseInitializeResult(
-		await transport.request<unknown>("initialize", { ...MCP_LEGACY_INITIALIZE_PARAMS }, { signal }),
+		await transport.request<unknown>("initialize", legacyInitializeParams(options), { signal }),
 	);
 	signal?.throwIfAborted();
 

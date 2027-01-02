@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
+
+### Changed
+
+- Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
+- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
+- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
+- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
+- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
+- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
+- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+
+### Fixed
+
+- MCP servers that speak a 2025 handshake can ask you a question mid-call again: the handshake now declares form elicitation, and the server's `elicitation/create` opens the same form the 2026 path uses ([#21958](https://github.com/can1357/oh-my-pi/issues/21958)).
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
@@ -820,6 +837,7 @@
 
 ### Fixed
 
+- Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 - Spotlight no longer sends dummy ranking requests to check access or warm up. If Stencil Cloud rejects a ranking request because your omp pass is missing, you’re out of credit, or your plan is past due, Spotlight shows the reason once and pauses requests for a few hours.
 - Fixed unintended edits when a model quotes an edit payload from a file, webpage, or message. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that emit tool calls as text and is disabled when `tools.textToolCalls` is off.
 

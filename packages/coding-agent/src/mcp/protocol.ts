@@ -33,6 +33,7 @@ export const MCPMeta = {
 
 /** JSON-RPC error codes the client branches on. */
 export const MCPErrorCode = {
+	InternalError: -32603,
 	MethodNotFound: -32601,
 	InvalidParams: -32602,
 	HeaderMismatch: -32020,
@@ -203,6 +204,32 @@ export type MCPElicitValue = string | number | boolean | string[];
 export type MCPElicitResult =
 	| { action: "accept"; content: Record<string, MCPElicitValue> }
 	| { action: "decline" | "cancel" };
+
+/** A server's `elicitation/create` as the form can put it, or why it cannot be shown. */
+export type MCPElicitAsk = { request: MCPElicitRequest } | { problem: string };
+
+/**
+ * Decode the params of an `elicitation/create` into a form-mode request, or
+ * name what makes it unusable: URL mode, a field shape the form cannot draw, a
+ * required field the form never shows, or a choice list with a repeated entry.
+ * Every path that shows a server's form reads its request through here.
+ */
+export function readElicitAsk(params: unknown): MCPElicitAsk {
+	const request = MCPElicitRequest(params);
+	if (request instanceof type.errors) return { problem: request.summary };
+	const { properties, required } = request.requestedSchema;
+	// A required field the form never shows could never be answered.
+	const missing = required?.find(name => !Object.hasOwn(properties, name));
+	if (missing !== undefined) return { problem: `it requires "${missing}", a field it does not define` };
+	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
+	for (const name of Object.keys(properties)) {
+		const field = properties[name];
+		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
+			return { problem: `its field "${name}" repeats a choice` };
+		}
+	}
+	return { request };
+}
 
 /** Opt-in notification filter of `subscriptions/listen`. */
 export interface MCPSubscriptionFilter {

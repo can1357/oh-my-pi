@@ -9,7 +9,7 @@
  * era-blind.
  */
 import type { ChildSpawn, ManagedChild, ManagedChildState } from "../../daemon/module";
-import type { MCPDiscoverResult, MCPSubscriptionFilter } from "../protocol";
+import type { MCPDiscoverResult, MCPElicitRequest, MCPElicitResult, MCPSubscriptionFilter } from "../protocol";
 import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
 
 /** A filesystem root a session exposes to servers. */
@@ -28,6 +28,13 @@ export interface McpPeerDeps {
 	spawn(spec: ChildSpawn): ManagedChild;
 	/** Roots answered to a handshake-era upstream's `roots/list`, read at call time. */
 	roots(): McpRoot[];
+	/**
+	 * Whether a session attached to this host can put a form to its user, read
+	 * at the `initialize` handshake: a handshake-era server takes the declared
+	 * capability as leave to ask for the life of the session it opens. Without
+	 * it the session declares roots only and the server's ask is refused.
+	 */
+	canElicit?(): boolean;
 }
 
 /** Options of {@link McpPeer.request}. */
@@ -36,6 +43,15 @@ export interface McpPeerRequestOptions {
 	signal?: AbortSignal;
 	/** Receives the `params` of each `notifications/progress` for this request, minus the token. */
 	onProgress?: (progress: Record<string, unknown>) => void;
+	/**
+	 * Puts a handshake-era upstream's `elicitation/create` to the user of this
+	 * request, for the asks that arrive while it is upstream: the server has no
+	 * way to name the call it is answering, so a request is the only owner an
+	 * ask can be attributed to. Undefined when this call's user cannot be
+	 * asked, and the peer declines an ask it cannot attribute to exactly one
+	 * such request.
+	 */
+	elicit?: (request: MCPElicitRequest) => Promise<MCPElicitResult>;
 }
 
 /** An open `subscriptions/listen` stream on a peer. */
