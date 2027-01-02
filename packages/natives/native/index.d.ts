@@ -1125,7 +1125,8 @@ export declare class Shell {
    * Every live external this shell session holds, whether a run is in
    * flight or not: background jobs (`cmd &`, `nohup cmd &`) earlier runs
    * left running included. Each is unreaped while held, so its pid names
-   * it. Empty once the session is gone.
+   * it. Empty once the session is gone. Synchronous: waits for a program
+   * being started, never for a running command.
    */
   heldProcesses(): Array<HeldProcess>
   /**
@@ -1158,8 +1159,8 @@ export declare class Shell {
    * `run`, in spawn order: foreground commands, pipeline stages, and `&`
    * jobs started by that run. Builtins run in-process and never appear.
    * Empty when no run is executing; children that outlive their run are no
-   * longer reported once it returns. Synchronous and never waits on the
-   * running command.
+   * longer reported once it returns. Synchronous: waits for a program being
+   * started, never for the running command.
    */
   pids(): Array<number>
 }
@@ -3988,6 +3989,22 @@ export interface LineRange {
   startLine: number
   /** 1-indexed inclusive last visible line. */
   endLine: number
+}
+
+/**
+ * The keyring's state for the item stored under `service` and `account`;
+ * always `unavailable` off Linux.
+ */
+export declare function linuxKeyringState(service: string, account: string): Promise<LinuxKeyringState>
+
+/** What the Linux keyring can do for an item right now. */
+export declare enum LinuxKeyringState {
+  /** The item can be read, or is missing and can be created. */
+  Ready = 'ready',
+  /** The item or the default keyring is locked, or the service did not answer. */
+  Locked = 'locked',
+  /** No session bus, Secret Service or default keyring. */
+  Unavailable = 'unavailable',
 }
 
 /**
