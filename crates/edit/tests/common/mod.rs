@@ -120,6 +120,7 @@ impl Workspace {
 			fuzzy_threshold: 0.95,
 			enforce_seen_lines: false,
 			max_columns: 512,
+			max_raw_line_bytes: 51200,
 			raw_input: false,
 		};
 		Self { dir, store: EditStore::new(), config }

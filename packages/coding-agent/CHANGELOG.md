@@ -96,6 +96,10 @@
 
 ### Fixed
 
+- Fixed edits on a very long line looping on "read it with `:raw`": the refusal now states the line's size and the limit, and no longer asks for a read that cannot show it ([#23569](https://github.com/can1357/oh-my-pi/issues/23569)) ([#23985](https://github.com/can1357/oh-my-pi/pull/23985) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
+### Fixed
+
 - Prompt-cache warming now weighs refreshes and compaction at the price of the speed you were actually served, and keeps the billed Fast mode cost when a refresh is cancelled ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Subagents start faster when an extension only registers a stream handler for a provider: the model catalog is no longer rebuilt for each one ([#24398](https://github.com/can1357/oh-my-pi/pull/24398) by [@iliaal](https://github.com/iliaal)).
 - Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).

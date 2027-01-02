@@ -20,6 +20,7 @@ import type { Settings } from "../config/settings";
 import { type OutputRows, recordOutputRows } from "../edit/store";
 
 import {
+	DEFAULT_MAX_BYTES,
 	type OutputSinkOptions,
 	type OutputSummary,
 	type TruncationResult,
@@ -538,6 +539,14 @@ const INLINE_CAP_SLACK_BYTES = 2 * 1024;
  */
 export function resolveArtifactSpillThreshold(s: Settings | undefined): number {
 	return getSpillConfig(s).threshold;
+}
+
+/**
+ * Longest line, in bytes, that a `:raw` read of one line shows in full. `read`
+ * byte-caps past it, and `edit` stops asking for such a read.
+ */
+export function resolveRawLineByteBudget(s: Settings | undefined): number {
+	return Math.min(DEFAULT_MAX_BYTES, resolveArtifactSpillThreshold(s));
 }
 
 /**
