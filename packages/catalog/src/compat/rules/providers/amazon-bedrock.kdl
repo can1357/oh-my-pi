@@ -1,6 +1,8 @@
 // Provider-wire compat for "amazon-bedrock"; regenerated from the frozen census using deployment contract selectors.
 
-provider "amazon-bedrock" {
+// priority=1: Converse's block ordering holds for every model, so the host's
+// `stream-revision` wins the equal-rank tie with a class that sets its own (Kimi).
+provider "amazon-bedrock" priority=1 {
 	default-model "us.anthropic.claude-opus-5-5"
 	image-count-budget 90
 
@@ -147,6 +149,22 @@ provider "amazon-bedrock" {
 		// rejects the request ("The task request was rejected by the target").
 		// Moonshot documents a 131072 default output budget for the K3 series:
 		// https://platform.kimi.ai/docs/api/chat
+		limits-patch {
+			max-tokens 131072
+		}
+	}
+	// residue: the `*k3.2-flash` taxonomy override classes these rows as Kimi
+	// `k3`, whose low/high/max ladder is shorter than Bedrock's and whose wire
+	// shape on this API would be the Anthropic budget block. The model card
+	// documents low/medium/high/xhigh/max and reasoning that cannot be disabled:
+	// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3-2-flash.html
+	// Moonshot fixes `temperature` and `top_p` for the whole K3 series and
+	// rejects other values: https://platform.kimi.ai/docs/api/models-overview
+	models "*.moonshotai.kimi-k3.2-flash" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		supports-sampling-params #false
+		// Same window-sized maxTokens as the K3.1 rows above.
 		limits-patch {
 			max-tokens 131072
 		}
