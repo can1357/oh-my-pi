@@ -16,12 +16,14 @@
 //! the answer: the engine itself never walks.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	fs::FileType,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::SystemTime,
 };
+
+use stencil_diff::{diff_line_tokens, line_tokens};
 
 use crate::{
 	engine::{FileOp, Location, Resolved},
@@ -60,8 +62,140 @@ impl FileRead {
 		}
 		let mut out = String::with_capacity(self.bom.len() + after_lf.len());
 		out.push_str(self.bom);
-		out.push_str(&restore_line_endings(after_lf, self.ending));
+		let body = strip_bom(&self.raw).1;
+		let crlf = body.matches("\r\n").count();
+		if crlf == 0 || crlf == body.matches('\n').count() {
+			// No CRLF, or every line ends in CRLF: one ending for the whole file.
+			out.push_str(&restore_line_endings(after_lf, self.ending));
+		} else {
+			restore_untouched_line_endings(body, &self.text, after_lf, &mut out);
+		}
 		Ok(out)
+	}
+}
+
+/// Writes `after_lf` into `out` in the line endings `before_raw` had, one line
+/// at a time. `before_lf` is `before_raw` with CRLF normalized to LF. A line
+/// the edit left in place keeps its own ending. An added or replaced line takes
+/// the file's first ending, as upstream writes every line. A line with no
+/// newline is written with none.
+///
+/// A copy of a line is ambiguous when the edit removed or added an identical
+/// line next to it and the copies disagree on their endings: nothing says
+/// which copy survived. Every copy of such a token in the edited window gets
+/// the file's first ending. Lines whose copies agree keep their endings.
+/// The window is the changed region plus the runs of changed tokens around
+/// it, so the work stays linear in the edit size.
+fn restore_untouched_line_endings(
+	before_raw: &str,
+	before_lf: &str,
+	after_lf: &str,
+	out: &mut String,
+) {
+	let endings: Vec<&str> = before_raw
+		.split_inclusive('\n')
+		.map(line_ending_of)
+		.collect();
+	let old = line_tokens(before_lf);
+	let new = line_tokens(after_lf);
+	// Lines outside the edited region are untouched by construction and keep
+	// their own endings. Diffing only the region between them stops a duplicate
+	// of an untouched line from being matched in place of it.
+	let prefix = old
+		.iter()
+		.zip(&new)
+		.take_while(|(old_line, new_line)| old_line == new_line)
+		.count();
+	let suffix = old[prefix..]
+		.iter()
+		.rev()
+		.zip(new[prefix..].iter().rev())
+		.take_while(|(old_line, new_line)| old_line == new_line)
+		.count();
+	let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+	let file_ending = first_ending(&endings);
+	// Added and replaced lines take the file's first ending. Untouched lines
+	// keep their own below.
+	let mut kept = vec![file_ending; new.len()];
+	kept[..prefix].copy_from_slice(&endings[..prefix]);
+	let (mut old_at, mut new_at) = (prefix, prefix);
+	for run in diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end]) {
+		let count = run.count as usize;
+		if run.removed {
+			old_at += count;
+		} else if run.added {
+			new_at += count;
+		} else {
+			kept[new_at..new_at + count].copy_from_slice(&endings[old_at..old_at + count]);
+			old_at += count;
+			new_at += count;
+		}
+	}
+	kept[new_end..new_end + suffix].copy_from_slice(&endings[old_end..old_end + suffix]);
+
+	// Tokens the edit touched, and the runs of them that border the edit. Their
+	// copies in the old window are the only candidates for a surviving copy.
+	let changed: HashSet<&str> = old[prefix..old_end]
+		.iter()
+		.chain(new[prefix..new_end].iter())
+		.copied()
+		.collect();
+	let back = old[..prefix]
+		.iter()
+		.rev()
+		.take_while(|token| changed.contains(*token))
+		.count();
+	let forward = old[old_end..]
+		.iter()
+		.take_while(|token| changed.contains(*token))
+		.count();
+	let window = prefix - back..old_end + forward;
+	let mut seen: HashMap<&str, &str> = HashMap::new();
+	let mut mixed: HashSet<&str> = HashSet::new();
+	for index in window {
+		let (token, ending) = (old[index], endings[index]);
+		let first = *seen.entry(token).or_insert(ending);
+		if first != ending {
+			mixed.insert(token);
+		}
+	}
+	for index in prefix - back..new_end + forward {
+		if mixed.contains(new[index]) {
+			kept[index] = file_ending;
+		}
+	}
+	for (index, &line) in new.iter().enumerate() {
+		push_line(out, line, kept[index]);
+	}
+}
+
+fn line_ending_of(line: &str) -> &'static str {
+	if line.ends_with("\r\n") {
+		"\r\n"
+	} else if line.ends_with('\n') {
+		"\n"
+	} else {
+		""
+	}
+}
+
+/// The file's first line ending. Upstream writes this one for every line; LF
+/// when no line has one.
+fn first_ending<'a>(endings: &[&'a str]) -> &'a str {
+	endings
+		.iter()
+		.copied()
+		.find(|ending| !ending.is_empty())
+		.unwrap_or("\n")
+}
+
+fn push_line(out: &mut String, line: &str, ending: &str) {
+	match line.strip_suffix('\n') {
+		Some(body) => {
+			out.push_str(body);
+			out.push_str(ending);
+		},
+		None => out.push_str(line),
 	}
 }
 
@@ -431,5 +565,156 @@ mod tests {
 		files.forget_answers();
 		files.resolve("src/a.ts", true).unwrap();
 		assert_eq!(files.take_recovery_misses(), ["src/a.ts"]);
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_keeps_each_untouched_line_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"first\r\nsecond\nthird\r\nfourth\n",
+			"first\nsecond\nthird\nfourth\n",
+			"first\nsecond\nREPLACED\nfourth\n",
+			&mut out,
+		);
+		assert_eq!(out, "first\r\nsecond\nREPLACED\r\nfourth\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_handles_a_long_mixed_file() {
+		let before_raw: String = (0..40)
+			.map(|i| format!("line {i}{}", if i % 2 == 0 { "\r\n" } else { "\n" }))
+			.collect();
+		let before_lf = before_raw.replace("\r\n", "\n");
+		let after_lf = before_lf.replace("line 21\n", "CHANGED\n");
+		let mut out = String::new();
+		restore_untouched_line_endings(&before_raw, &before_lf, &after_lf, &mut out);
+		// The replaced line takes the file's first ending; every other line keeps
+		// its own.
+		let expected: String = (0..40)
+			.map(|i| {
+				let (body, crlf) = if i == 21 {
+					("CHANGED".to_owned(), true)
+				} else {
+					(format!("line {i}"), i % 2 == 0)
+				};
+				format!("{body}{}", if crlf { "\r\n" } else { "\n" })
+			})
+			.collect();
+		assert_eq!(out, expected);
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_falls_back_when_a_duplicate_could_survive() {
+		// Replacing the first "old" leaves one "old"; which copy it is cannot be
+		// told, so it gets the file's first ending.
+		let mut out = String::new();
+		restore_untouched_line_endings("old\nold\r\n", "old\nold\n", "new\nold\n", &mut out);
+		assert_eq!(out, "new\nold\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_deleting_the_first_of_two_blanks_takes_first_ending() {
+		// Reviewer input: the deleted blank is the CRLF one, so the surviving
+		// blank's ending is ambiguous and gets the file's first ending.
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"header\r\n\n\r\nbody\r\n",
+			"header\n\n\nbody\n",
+			"header\n\nbody\n",
+			&mut out,
+		);
+		assert_eq!(out, "header\r\n\r\nbody\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_deleting_the_second_of_two_blanks_takes_first_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"header\r\n\r\n\nbody\r\n",
+			"header\n\n\nbody\n",
+			"header\n\nbody\n",
+			&mut out,
+		);
+		assert_eq!(out, "header\r\n\r\nbody\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_inserting_a_duplicate_line_takes_first_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings("y\r\ny\nz\n", "y\ny\nz\n", "y\ny\ny\nz\n", &mut out);
+		assert_eq!(out, "y\r\ny\r\ny\r\nz\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_inserting_a_duplicate_keeps_the_matched_ending() {
+		// Only one "y" existed, so the surviving copy is unambiguous and keeps
+		// its LF; the inserted copy takes the file's first ending, CRLF.
+		let mut out = String::new();
+		restore_untouched_line_endings("x\r\ny\nz\r\n", "x\ny\nz\n", "x\ny\ny\nz\n", &mut out);
+		assert_eq!(out, "x\r\ny\ny\r\nz\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_added_line_takes_the_first_ending_not_a_neighbours() {
+		// `echo done` is replaced by `pwd` + `echo done`. The shebang's LF is the
+		// file's first ending, so `pwd` gets LF; the comment keeps its CRLF.
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"#!/bin/sh\n# copied comment\r\necho done\n",
+			"#!/bin/sh\n# copied comment\necho done\n",
+			"#!/bin/sh\n# copied comment\npwd\necho done\n",
+			&mut out,
+		);
+		assert_eq!(out, "#!/bin/sh\n# copied comment\r\npwd\necho done\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_keeps_uniform_crlf_over_small_grammar() {
+		fn all_files<'a>(lines: &[&'a str], max_lines: usize) -> Vec<Vec<&'a str>> {
+			let mut all = vec![Vec::new()];
+			let mut layer = vec![Vec::new()];
+			for _ in 0..max_lines {
+				let mut next = Vec::new();
+				for file in &layer {
+					for line in lines {
+						let mut grown = file.clone();
+						grown.push(*line);
+						next.push(grown);
+					}
+				}
+				all.extend(next.iter().cloned());
+				layer = next;
+			}
+			all
+		}
+		let befores = all_files(&["a", "b"], 4)
+			.into_iter()
+			.filter(|lines| !lines.is_empty())
+			.flat_map(|lines| {
+				let full: String = lines.iter().map(|line| format!("{line}\r\n")).collect();
+				let bare = full.strip_suffix("\r\n").unwrap_or(&full).to_owned();
+				[full, bare]
+			})
+			.filter(|raw| raw.contains("\r\n"))
+			.collect::<Vec<String>>();
+		for before_raw in &befores {
+			let before_lf = before_raw.replace("\r\n", "\n");
+			let afters = all_files(&["a", "b", "c"], 4)
+				.into_iter()
+				.flat_map(|lines| {
+					let full: String = lines.iter().map(|line| format!("{line}\n")).collect();
+					let bare = full.strip_suffix('\n').unwrap_or(&full).to_owned();
+					[full, bare]
+				})
+				.collect::<Vec<String>>();
+			for after_lf in &afters {
+				let mut out = String::new();
+				restore_untouched_line_endings(&before_raw, &before_lf, &after_lf, &mut out);
+				assert!(
+					!out.replace("\r\n", "").contains('\n'),
+					"counterexample before={before_raw:?} after={after_lf:?} out={out:?}"
+				);
+			}
+		}
 	}
 }
