@@ -754,7 +754,7 @@ describe("wrapLeakedThinkingStream", () => {
 			);
 		const early = await project(true);
 		const late = await project(false);
-		expect(late.result.content).toEqual(early.result.content);
+		expect(late.result.content).toEqual(early.result.content.map(timed));
 		expect(textSignatures(late.result)).toEqual(["sig", "thinking", "sig"]);
 	});
 

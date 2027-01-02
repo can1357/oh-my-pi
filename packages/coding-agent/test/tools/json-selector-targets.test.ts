@@ -105,6 +105,48 @@ describe("JSON selector target admission", () => {
 				);
 			}
 		});
+
+		it("queries a single-stream gzip JSON file and applies trailing line selectors", async () => {
+			const gzPath = path.join(dir, "example.json.gz");
+			await Bun.write(gzPath, Bun.gzipSync(Buffer.from(JSON.stringify({ ok: true, items: [1, 2, 3] }))));
+			expect(textOf(await tool.execute("gzip-query", { path: `${gzPath}?q=.ok` }))).toBe("true");
+			expect(textOf(await tool.execute("gzip-member-query", { path: `${gzPath}:example.json?q=.ok` }))).toBe("true");
+			expect(textOf(await tool.execute("gzip-query-line", { path: `${gzPath}?q=.items[]:raw:2` }))).toBe("2\n");
+			expect(
+				textOf(await tool.execute("gzip-compact-query-line", { path: `${gzPath}?q=.items[]&compact=true:raw:2` })),
+			).toBe("2\n");
+		});
+
+		it("rejects JSON queries on gzip-compressed tar archives even with one member", async () => {
+			const oneTarGz = path.join(dir, "one.gz");
+			await writeArchive(oneTarGz, "tar.gz", [["unrelated.json", '{"ok":true}']]);
+			const twoTarGz = path.join(dir, "two.gz");
+			await writeArchive(twoTarGz, "tar.gz", [
+				["a.json", '{"ok":true}'],
+				["b.json", '{"ok":false}'],
+			]);
+			for (const tarGzPath of [oneTarGz, twoTarGz]) {
+				await expect(tool.execute("tar-gz-query", { path: `${tarGzPath}?q=.ok` })).rejects.toThrow(
+					"JSON selectors require a text archive member, not a directory.",
+				);
+			}
+		});
+
+		it("does not treat non-selector .gz? suffixes as archives on read", async () => {
+			const gzPath = path.join(dir, "report.gz");
+			await Bun.write(gzPath, Bun.gzipSync(Buffer.from('{"ok":true}')));
+			await expect(tool.execute("gz-download-param", { path: `${gzPath}?download=1` })).rejects.toThrow(
+				/ENOENT|not found/i,
+			);
+		});
+	});
+
+	it("preserves JSON queries on plain-text files whose extension overlaps an archive format", async () => {
+		for (const ext of ["a", "lib", "gz", "z"]) {
+			const file = path.join(dir, `config.json.${ext}`);
+			await Bun.write(file, '{"ok":true}');
+			expect(textOf(await tool.execute(`json-dot-${ext}`, { path: `${file}?q=.ok` }))).toBe("true");
+		}
 	});
 
 	it("queries a located skill file while preserving its internal source identity", async () => {

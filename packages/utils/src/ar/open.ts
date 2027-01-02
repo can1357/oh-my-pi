@@ -7,7 +7,12 @@ import { ArchiveError } from "./error";
 import { type ArchiveLimits, assertInMemorySize, DEFAULT_ARCHIVE_LIMITS } from "./limits";
 import { normalizeArchiveLookupPath } from "./paths";
 import { ArchiveReader } from "./reader";
-import { ARCHIVE_EXTENSION_ALTERNATION, archiveFormatFromPath, formatReaderFor } from "./registry";
+import {
+	ARCHIVE_EXTENSION_ALTERNATION,
+	archiveFormatFromPath,
+	formatReaderFor,
+	isSingleStreamMember,
+} from "./registry";
 import { type ByteSource, fileByteSource, memoryByteSource } from "./source";
 import type {
 	ArchiveDirectoryEntry,
@@ -61,7 +66,9 @@ export async function openArchive(input: ArchiveSource, options: OpenArchiveOpti
 	const limits = { ...DEFAULT_ARCHIVE_LIMITS, ...options.limits };
 	const readOptions: FormatReadOptions = { limits, archivePath };
 	const entries = await formatReaderFor(format)(source, readOptions);
-	return new ArchiveReader(format, entries, limits);
+	const onlyEntry = entries.length === 1 ? entries[0] : undefined;
+	const singleStreamMemberPath = onlyEntry && isSingleStreamMember(onlyEntry) ? onlyEntry.path : undefined;
+	return new ArchiveReader(format, entries, limits, singleStreamMemberPath);
 }
 
 /**

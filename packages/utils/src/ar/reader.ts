@@ -26,11 +26,19 @@ export function throwUnreadableArchiveLink(targetPath: string, memberPath: strin
 export class ArchiveReader {
 	readonly format: ArchiveFormat;
 	readonly limits: ArchiveLimits;
+	/** Sole stem-named member when a compressed stream did not hold a tar archive. */
+	readonly singleStreamMemberPath?: string;
 	#entries = new Map<string, ArchiveIndexEntry>();
 
-	constructor(format: ArchiveFormat, entries: ArchiveIndexEntry[], limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS) {
+	constructor(
+		format: ArchiveFormat,
+		entries: ArchiveIndexEntry[],
+		limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+		singleStreamMemberPath?: string,
+	) {
 		this.format = format;
 		this.limits = limits;
+		this.singleStreamMemberPath = singleStreamMemberPath;
 		for (const entry of entries) {
 			upsertArchiveEntry(this.#entries, entry);
 		}

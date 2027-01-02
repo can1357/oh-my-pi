@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported `isCompressedArchiveFormat`, `isSingleStreamMember`, `SINGLE_STREAM_EXTENSION_ALTERNATION`, and `ArchiveReader.singleStreamMemberPath` from `@oh-my-pi/pi-utils/ar` ([#24360](https://github.com/can1357/oh-my-pi/pull/24360) by [@eggpeat](https://github.com/eggpeat))
+
 ### Breaking Changes
 
 - `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
