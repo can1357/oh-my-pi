@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	hostMatchesUrl,
 	isVertexExpressOpenAIUrl,
+	isVertexPublisherResponsesUrl,
 	isVertexRawPredictUrl,
 	modelMatchesHost,
 	resolveVertexEndpointHost,
@@ -35,6 +36,23 @@ test.each<[string, string, HostFamily, boolean]>([
 	expect(modelMatchesHost({ provider, baseUrl }, host)).toBe(expected);
 });
 
+test.each<[string, boolean]>([
+	// Scheme and hostname are case-insensitive; the path is not (#19009).
+	["HTTPS://AIPLATFORM.GOOGLEAPIS.COM/v1/projects/p/locations/global/publishers/meta/v1", true],
+	["HtTpS://AIPLATFORM.EU.REP.GOOGLEAPIS.COM/v1/projects/p/locations/eu/publishers/openai/v1", true],
+	["https://US-CENTRAL1-AIPLATFORM.GOOGLEAPIS.COM/v1/projects/p/locations/us-central1/publishers/meta/v1", true],
+	["https://aiplatform.googleapis.com/V1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://aiplatform.googleapis.com/v1/projects/p/locations/global/Publishers/meta/v1", false],
+	["HTTPS://PROXY.EXAMPLE.COM/v1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://aiplatform.googleapis.com.evil.com/v1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://user@aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/meta/v1", false],
+	// Templated hosts keep matching, raw and percent-encoded.
+	["https://{location}-aiplatform.googleapis.com/v1/projects/p/locations/{location}/publishers/meta/v1", true],
+	["https://%7Blocation%7D-aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/meta/v1", true],
+])("isVertexPublisherResponsesUrl(%s) is %p", (url, expected) => {
+	expect(isVertexPublisherResponsesUrl(url)).toBe(expected);
+});
+
 test("Vertex URL shape predicates and endpoint hosts", () => {
 	const vertex = "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us";
 	expect(isVertexExpressOpenAIUrl(`${vertex}/endpoints/openapi`)).toBe(true);
@@ -47,4 +65,8 @@ test("Vertex URL shape predicates and endpoint hosts", () => {
 		"aiplatform.us.rep.googleapis.com",
 		"europe-west4-aiplatform.googleapis.com",
 	]);
+	// A location is expanded into the URL authority: only letters, digits and `-` may reach it.
+	for (const location of ["a.evil.test#", "a.evil.test/x", "us@evil.test", "us\\evil"]) {
+		expect(() => resolveVertexEndpointHost(location)).toThrow("Invalid Vertex AI location");
+	}
 });

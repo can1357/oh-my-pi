@@ -165,6 +165,9 @@ function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boole
 
 // --- Endpoint-shape predicates (URL path/verb shapes, not vendor hosts) ---
 
+// A location is expanded into the request host, so only DNS-label characters may reach it.
+const VERTEX_LOCATION = /^[a-z0-9-]+$/i;
+
 /**
  * Hostname for a Vertex AI GenerateContent / rawPredict / OpenAI-compat
  * request for the given location.
@@ -178,6 +181,9 @@ function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boole
  * that 404.
  */
 export function resolveVertexEndpointHost(location: string): string {
+	if (!VERTEX_LOCATION.test(location)) {
+		throw new Error(`Invalid Vertex AI location ${JSON.stringify(location)}: use letters, digits and '-' only`);
+	}
 	if (location === "global") return "aiplatform.googleapis.com";
 	if (location === "eu" || location === "us") return `aiplatform.${location}.rep.googleapis.com`;
 	return `${location}-aiplatform.googleapis.com`;
@@ -218,6 +224,32 @@ export function isVertexExpressOpenAIUrl(baseUrl: string): boolean {
 /** Vertex AI partner-model raw-predict endpoints (`:streamRawPredict` / `:rawPredict`), e.g. Anthropic or Mistral. */
 export function isVertexRawPredictUrl(baseUrl: string): boolean {
 	return baseUrl.includes(":streamRawPredict") || baseUrl.includes(":rawPredict");
+}
+
+// Vertex AI partner-publisher Responses base: an HTTPS Vertex AI host (global, EU/US REP, or a
+// regional `{location}-aiplatform` host, raw or templated), the `/v1/projects/…/locations/…` path, then
+// exactly `/publishers/meta/v1` or `/publishers/openai/v1`. Any other host is not a Vertex destination.
+const VERTEX_PUBLISHER_RESPONSES_URL =
+	/^https:\/\/(?:(?:[a-z0-9-]+|\{location\}|%7Blocation%7D)-aiplatform\.googleapis\.com|aiplatform(?:\.(?:eu|us)\.rep)?\.googleapis\.com)\/v1\/projects\/[^/?#]+\/locations\/[^/?#]+\/publishers\/(?:meta|openai)\/v1\/?$/;
+
+// URI schemes and DNS hostnames are case-insensitive; the path is not. Lowercase (ASCII) only the
+// scheme+host prefix before the strict match above, so `HTTPS://AIPLATFORM.GOOGLEAPIS.COM/…` still
+// matches while an uppercase path stays rejected and proxy/userinfo/suffix tricks gain nothing.
+const VERTEX_SCHEME_HOST_PREFIX = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i;
+const ASCII_UPPERCASE = /[A-Z]/g;
+
+/** Vertex AI partner-publisher Responses endpoints (`/publishers/meta/v1`, `/publishers/openai/v1`) speaking the OpenAI Responses wire. */
+export function isVertexPublisherResponsesUrl(baseUrl: string): boolean {
+	const prefix = VERTEX_SCHEME_HOST_PREFIX.exec(baseUrl)?.[0];
+	if (!prefix) return VERTEX_PUBLISHER_RESPONSES_URL.test(baseUrl);
+	// `%7B…%7D` template escapes stay as written: the strict pattern spells them uppercase.
+	const loweredHost = prefix
+		.replace(ASCII_UPPERCASE, char => char.toLowerCase())
+		.replaceAll("%7b", "%7B")
+		.replaceAll("%7d", "%7D");
+	return loweredHost === prefix
+		? VERTEX_PUBLISHER_RESPONSES_URL.test(baseUrl)
+		: VERTEX_PUBLISHER_RESPONSES_URL.test(loweredHost + baseUrl.slice(prefix.length));
 }
 
 /**
