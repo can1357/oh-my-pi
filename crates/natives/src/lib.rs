@@ -77,6 +77,7 @@ pub mod hpatch;
 #[cfg(not(target_family = "wasm"))]
 pub mod ipc;
 pub mod js;
+pub mod keyring_state;
 pub mod keys;
 pub mod line_match;
 #[cfg(not(target_family = "wasm"))]
