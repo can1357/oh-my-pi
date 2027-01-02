@@ -8,8 +8,9 @@ use stencil_clipboard::PictureAs;
 
 use crate::{js, task};
 
-// The macOS pasteboard's type cache can crash if two threads access it at once.
-// Serialize all four native operations, including the synchronous write.
+// The macOS pasteboard's type cache can crash if two threads access it at once,
+// and a paste reads text, image and files in parallel. `stencil-clipboard`
+// serializes its operations only on Windows, so macOS is serialized here.
 #[cfg(target_os = "macos")]
 static CLIPBOARD_ACCESS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
