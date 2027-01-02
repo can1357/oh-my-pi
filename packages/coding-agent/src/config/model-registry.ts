@@ -3577,21 +3577,22 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * `discovery` without the cache hits of built-in providers that have no
-	 * credential. Nothing can call their models, and building thousands of rows
-	 * for them is most of the work of a warm launch, so until something composes
-	 * the full catalog they stay in the model cache: their slice is pending
-	 * again, and the first reader loads it through {@link #getCachedStandardModels}.
-	 * Rows a provider just returned land as usual.
+	 * `discovery` without the cached or bundled rows of built-in providers that
+	 * have no credential. Nothing can call their models, and building thousands
+	 * of rows for them is most of the work of a launch, so until something
+	 * composes the full catalog they stay unbuilt: their slice is pending again,
+	 * and the first reader loads it through {@link #getCachedStandardModels} and
+	 * the bundled catalog. Rows a provider just returned land as usual.
 	 */
-	#withoutUnavailableCacheHits(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
+	#withoutUnavailableRows(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
 		if (this.#hasFullSnapshot || this.#owner) return discovery;
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const landed = new Set(this.#runtimeDiscoveredModels.map(model => model.provider));
 		const deferred = new Set<string>();
 		for (const provider of new Set(discovery.models.map(model => model.provider))) {
+			const source = this.#providerDiscoveryStates.get(provider)?.source;
 			if (
-				this.#providerDiscoveryStates.get(provider)?.source !== "cache" ||
+				(source !== "cache" && source !== "bundled") ||
 				// Fetched by this pass; a lazy cache read since then may have rewritten the state.
 				discovery.replaceRuntimeProviders.has(provider) ||
 				!STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP.has(provider) ||
@@ -3627,7 +3628,7 @@ export class ModelRegistry {
 		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
-		const builtInDiscovery = this.#withoutUnavailableCacheHits(allBuiltInDiscovery);
+		const builtInDiscovery = this.#withoutUnavailableRows(allBuiltInDiscovery);
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;

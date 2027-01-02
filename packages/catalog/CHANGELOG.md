@@ -5,6 +5,7 @@
 ### Fixed
 
 - LiteLLM discovery now lists speech, transcription, embedding, image, and rerank models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
 
 ## [19.9.1] - 2026-12-30
 
