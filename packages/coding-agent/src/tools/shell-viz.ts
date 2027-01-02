@@ -55,45 +55,64 @@ const PERSISTED_HISTORY_BYTES = 256 * 1024;
 /** A trace whose script and units alone serialize past this is not persisted; a restored card then shows the plain command. */
 const PERSISTED_TRACE_BYTES = 1024 * 1024;
 
+function serializedBytes(value: unknown): number {
+	return Buffer.byteLength(JSON.stringify(value));
+}
+
+/** The run's units without the values they expanded (argv, assignments, redirect targets). */
+function strippedUnits(trace: ShellTrace): ShellTraceUnit[] {
+	return trace.units.map(unit =>
+		unit.nodes.some(nodeHasValues) ? { ...unit, nodes: unit.nodes.map(nodeWithoutValues) } : unit,
+	);
+}
+
+/**
+ * Newest-first replay-history budget shared by the persisted and live-wire paths: keeps the newest
+ * records that fit `budget` bytes, drops the value-bearing fields, and reports `evicted` when older
+ * records did not fit.
+ */
+function boundedHistory(
+	trace: ShellTrace,
+	budget: number,
+	countSeparators = false,
+): { history?: ShellTraceHistoryEvent[]; evicted: boolean } {
+	if (!trace.history) return { evicted: false };
+	const kept: ShellTraceHistoryEvent[] = [];
+	let evicted = false;
+	for (let index = trace.history.length - 1; index >= 0; index--) {
+		const entry = historyEventWithoutValues(trace.history[index]!);
+		if (!entry) continue;
+		budget -= serializedBytes(entry) + (countSeparators && kept.length ? 1 : 0);
+		if (budget < 0) {
+			evicted = true;
+			break;
+		}
+		kept.push(entry);
+	}
+	kept.reverse();
+	return { history: kept, evicted };
+}
+
 /**
  * The snapshot a final bash result carries (session file, result event): the run's structure, states and timing,
  * without the values it expanded (argv, assignments, redirect targets, loop variables), which a command that
  * never printed them
  * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
- * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not routed
- * through here: they carry the full trace so live views can draw values while the run is going. Undefined when
+ * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not
+ * routed through here: they are bounded by {@link liveWireShellTrace} instead. Undefined when
  * the structure alone is too large to persist, or when the run executed script text read at run time.
  */
 export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 	// A unit with a `runner` holds script text read at run time (`eval "$x"`, `. file`): its source and syntax
 	// archive carry expanded values that cannot be told apart from structure, so such a trace is not persisted.
 	if (trace.units.some(unit => unit.runner !== undefined)) return undefined;
+	const units = strippedUnits(trace);
 	let bytes = Buffer.byteLength(trace.script);
-	const units: ShellTraceUnit[] = [];
-	for (const unit of trace.units) {
-		const kept = unit.nodes.some(nodeHasValues) ? { ...unit, nodes: unit.nodes.map(nodeWithoutValues) } : unit;
-		bytes += Buffer.byteLength(JSON.stringify(kept));
+	for (const kept of units) {
+		bytes += serializedBytes(kept);
 		if (bytes > PERSISTED_TRACE_BYTES) return undefined;
-		units.push(kept);
 	}
-	let history: ShellTraceHistoryEvent[] | undefined;
-	let evicted = false;
-	if (trace.history) {
-		history = [];
-		let budget = PERSISTED_HISTORY_BYTES;
-		for (let index = trace.history.length - 1; index >= 0; index--) {
-			const entry = historyEventWithoutValues(trace.history[index]!);
-			if (!entry) continue;
-			budget -= Buffer.byteLength(JSON.stringify(entry));
-			if (budget < 0) {
-				evicted = true;
-				break;
-			}
-			history.push(entry);
-		}
-		history.reverse();
-	}
-	// The spread keeps the live-run binding (`kVisualization`); serialization never sees it.
+	const { history, evicted } = boundedHistory(trace, PERSISTED_HISTORY_BYTES);
 	return {
 		...trace,
 		units,
@@ -132,6 +151,82 @@ function historyEventWithoutValues(event: ShellTraceHistoryEvent): ShellTraceHis
 			return { ...event, name: "", value: "" };
 		default:
 			return event;
+	}
+}
+
+/** Serialized bytes above which a live progress frame stops carrying the trace's expanded values. */
+const LIVE_TRACE_WIRE_BYTES = 256 * 1024;
+/** Live frames refresh their trace at most this often for large traces; idle polls between updates carry no trace. */
+const LIVE_TRACE_WIRE_INTERVAL_MS = 500;
+
+/** Per-run state carried across polls so the wire check is not paid on every frame. */
+export interface LiveWireTraceState {
+	/** Once the snapshot has serialized over the cap it stays over (history only grows until the engine trims it); skip re-measuring. */
+	overBudget?: boolean;
+	large?: boolean;
+}
+
+/**
+ * The snapshot a live progress frame carries on the wire. A trace that still fits goes verbatim so
+ * live views can draw values while the run is going. One that has grown past
+ * {@link LIVE_TRACE_WIRE_BYTES} is bounded: units are stripped of expanded values and the replay
+ * history keeps only the newest records that fit the remaining budget (`historyTruncated: true`),
+ * so every frame — not just its values — stays under the cap. Undefined when even the stripped
+ * structure alone is too large: the frame then omits `trace` entirely; local consumers keep the
+ * full snapshot, and the final result still goes through {@link persistedShellTrace}.
+ *
+ * `state` is per-run: once a snapshot measured over the cap, later polls skip the whole-trace
+ * measure (history only grows until the engine trims it) and go straight to bounding.
+ */
+export function liveWireShellTrace(trace: ShellTrace, state?: LiveWireTraceState): ShellTrace | undefined {
+	if (!state?.overBudget) {
+		const bytes = serializedBytes(trace);
+		// Coalesce medium traces too: a busy loop can emit a changed 200 KB snapshot every poll.
+		if (state) {
+			state.large = bytes >= LIVE_TRACE_WIRE_BYTES / 4;
+			state.overBudget = bytes > LIVE_TRACE_WIRE_BYTES;
+		}
+		if (bytes <= LIVE_TRACE_WIRE_BYTES) return trace;
+	}
+	// Reserve the entire envelope, including diagnostics, separators and the truncation marker.
+	const result = { ...trace, units: strippedUnits(trace) };
+	if (trace.history) {
+		const budget = LIVE_TRACE_WIRE_BYTES - serializedBytes({ ...result, history: [], historyTruncated: true });
+		const { history, evicted } = boundedHistory(trace, budget, true);
+		result.history = history;
+		if (evicted) result.historyTruncated = true;
+	}
+	return serializedBytes(result) <= LIVE_TRACE_WIRE_BYTES ? result : undefined;
+}
+
+/** Coalesce revisions before measuring them. Only a frame that is due pays for shaping. */
+export class ShellTraceWireEmitter {
+	#state: LiveWireTraceState = {};
+	#seq = -1;
+	#pending: ShellTrace | undefined;
+	#nextAt = Number.NEGATIVE_INFINITY;
+
+	update(trace: ShellTrace): void {
+		if (trace.seq === this.#seq) return;
+		this.#seq = trace.seq;
+		this.#pending = trace;
+	}
+
+	/** Never let a pending live snapshot leak into a terminal frame without a persisted trace. */
+	clear(): void {
+		this.#pending = undefined;
+	}
+
+	attach(final?: ShellTrace): ShellTrace | undefined {
+		if (final) {
+			this.clear();
+			return liveWireShellTrace(final);
+		}
+		if (!this.#pending || performance.now() < this.#nextAt) return undefined;
+		const wire = liveWireShellTrace(this.#pending, this.#state);
+		this.#pending = undefined;
+		if (this.#state.large) this.#nextAt = performance.now() + LIVE_TRACE_WIRE_INTERVAL_MS;
+		return wire;
 	}
 }
 

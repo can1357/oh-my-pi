@@ -9,7 +9,7 @@ import {
 	formatTimeoutNotice,
 	WALL_TIME_NOTICE_MIN_MS,
 } from "./details/bash";
-import { persistedShellTrace } from "./shell-viz";
+import { persistedShellTrace, ShellTraceWireEmitter } from "./shell-viz";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1705,17 +1705,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const notices = [...(options.notices ?? [])];
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
-		// The run's live trace; cleared once the result carries the final bounded snapshot.
+		// The run's live trace; the full snapshot stays here for local consumers (`proc://`, job listings)
+		// and is cleared once the result carries the final bounded snapshot. The wire frame takes the
+		// bounded form from the emitter instead, so the RPC frame — not the local view — is capped.
 		let liveTrace: ShellTrace | undefined;
-		// Every card update carries the run's latest trace and tool command dispatches; the settled one too,
-		// as only the call's result needs them all.
+		const wireTrace = new ShellTraceWireEmitter();
+		// Include the bounded trace when due, and the tool command dispatches on every frame.
 		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
-			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
+			const { trace, ...rest } = details;
+			const frameTrace = wireTrace.attach(trace);
 			const dispatches = toolCommandRecorder.list();
 			return {
-				...withTrace,
+				...rest,
+				...(frameTrace ? { trace: frameTrace } : {}),
 				...cardToolCommands(dispatches),
-				...(withTrace.access === undefined ? access.access(dispatches) : {}),
+				...(rest.access === undefined ? access.access(dispatches) : {}),
 			};
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
@@ -1847,8 +1851,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
 							? trace => {
-									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
-										trace) as ShellTrace;
+									const shaped = (toolSecrets?.transformResult({ content: [], details: trace }, "bash")
+										.details ?? trace) as ShellTrace;
+									liveTrace = shaped;
+									wireTrace.update(shaped);
 									void report(latestText, {
 										output: latestText,
 										async: { state: "running", jobId, type: "bash" },
@@ -1866,6 +1872,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						toolCommandFrames.stop();
 						pids = NO_PIDS;
 						liveTrace = undefined;
+						wireTrace.clear();
 						journal.end();
 						outputTap.close();
 						if (notifyTap !== outputTap) notifyTap.close();
@@ -2369,14 +2376,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
-		let trace: ShellTrace | undefined;
+		// The foreground card's wire trace: bounded and change-gated like the background job's frames.
+		const wireTrace = new ShellTraceWireEmitter();
 		const emitFrame = onUpdate
 			? () => {
 					const dispatches = toolCommandRecorder.list();
-					onUpdate({
+					const frameTrace = wireTrace.attach();
+					return onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
-							...(trace ? { trace } : {}),
+							...(frameTrace ? { trace: frameTrace } : {}),
 							...cardToolCommands(dispatches),
 							...access.access(dispatches),
 						},
@@ -2455,7 +2464,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onTrace:
 						emitFrame && cfgDisplayShellVisualization.get(this.session.settings)
 							? next => {
-									trace = next;
+									wireTrace.update(next);
 									emitFrame();
 								}
 							: undefined,
