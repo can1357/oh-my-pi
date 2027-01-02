@@ -33,6 +33,7 @@ import {
 	cfgCompactionDropUseless,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
@@ -281,6 +282,35 @@ describe("AgentSession shake", () => {
 
 			expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
 			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+		});
+
+		it.each([
+			["/shake", () => session.shake("elide")],
+			["/compact shake", () => session.compact(undefined, { mode: "shake" })],
+		])("%s drops a paste in the newest message that a large tool result follows", async (_command, run) => {
+			// `/compact shake` only trims down to this target.
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 20_000);
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage(userText(`Find the error:\n${paste}`, Date.now() - 3));
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "call_big", name: "bash", arguments: { command: "ls" } }], {
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_big",
+				toolName: "bash",
+				content: [{ type: "text", text: "listed file\n".repeat(5_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+
+			await run();
+			const text = JSON.stringify(branchUsers().at(-1)?.content);
+			expect(text).toContain("Find the error:");
+			// A shake down to a target may leave a short preview of the block.
+			expect(text.split("pasted log line").length).toBeLessThan(20);
 		});
 
 		it("does not commit an asynchronous shake to a different branch", async () => {
@@ -1153,9 +1183,10 @@ describe("AgentSession shake", () => {
 			async ({ extra, turnUsage, thresholdTokens }) => {
 				useShake({ tokens: thresholdTokens });
 				if (thresholdTokens === undefined) {
-					// A real shake over a useless result.
+					// A real shake over a useless result the model already saw.
 					seedToolResult("X ".repeat(20000));
 					branchToolResults()[0]!.useless = true;
+					sessionManager.appendMessage(assistant([{ type: "text", text: "No useful output." }]));
 				} else {
 					shakeResult(20_000);
 				}
@@ -1236,6 +1267,82 @@ describe("AgentSession shake", () => {
 			const methods = shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight);
 			expect(methods.filter(method => method !== undefined)).toEqual([true, false]);
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
+		});
+
+		it("keeps the unread parallel batch in the next request when Spotlight falls back to soft compaction", async () => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shake = session.shake.bind(session);
+			vi.spyOn(session, "shake").mockImplementation((mode, options) =>
+				shake(mode, {
+					...options,
+					spotlightClient: {
+						rank: async ({ items }) => ({
+							scores: { state: items.map(() => 0.1) },
+							inputTokens: 0,
+							costUsd: 0,
+							ms: 0,
+							requestId: "test",
+						}),
+					},
+				}),
+			);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			seedToolResult("earlier output\n".repeat(1_000));
+			sessionManager.appendMessage(assistant([{ type: "text", text: "Earlier output reviewed." }]));
+			syncAgent();
+
+			// The second result alone exceeds Spotlight's 4K protected tail, but both fit after the summary.
+			const outputs = { first: "first batch output\n".repeat(250), second: "second batch output\n".repeat(1_000) };
+			session.agent.setTools([
+				{
+					name: "inspect",
+					label: "Inspect",
+					description: "Inspect one source.",
+					parameters: type({ source: "'first' | 'second'" }),
+					async execute(_id, { source }) {
+						return { content: [{ type: "text", text: source === "first" ? outputs.first : outputs.second }] };
+					},
+				},
+			]);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "batch-first", name: "inspect", arguments: { source: "first" } },
+							{ type: "toolCall", id: "batch-second", name: "inspect", arguments: { source: "second" } },
+						],
+						stopReason: "toolUse",
+						usage: { input: 12_000 },
+					},
+					{ content: ["Both sources reviewed."] },
+				],
+			});
+			const received: ToolResultMessage[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				received.push(context.messages.filter(message => message.role === "toolResult"));
+				return mock.stream(model, context, options);
+			};
+
+			await session.prompt("Inspect both sources.");
+			await session.waitForIdle();
+
+			const batch = received[1]?.filter(result => result.toolCallId.startsWith("batch-"));
+			expect(batch?.map(result => result.toolCallId)).toEqual(["batch-first", "batch-second"]);
+			expect(batch?.[0]?.content).toEqual([{ type: "text", text: outputs.first }]);
+			expect(batch?.[1]?.content).toEqual([{ type: "text", text: outputs.second }]);
+			expect(findEvent("auto_compaction_start", "spotlight")).toMatchObject({ reason: "threshold" });
+			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "threshold" });
 		});
 
 		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {

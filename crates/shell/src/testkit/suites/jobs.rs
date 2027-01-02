@@ -188,6 +188,23 @@ fn reported_and_waited_jobs_leave_the_table() {
 	);
 }
 
+/// `$_` is the last word of the simple command that ended last.
+#[test]
+fn underscore_is_the_previous_commands_last_word() {
+	for (script, expected) in [
+		("true a 'b c'; echo \"$_\"; echo \"$_\"", "b c\nb c\n"),
+		("f() { echo \"in:$#\"; return 3; }; f x; echo $_", "in:1\nx\n"),
+		("v=dir; true \"$v\" >/dev/null; echo $_", "dir\n"),
+		("true a; x=1; echo \"[$_]\"", "[]\n"),
+		("true a; ( true b ); [[ c ]]; ((1)); echo $_", "a\n"),
+		("for _ in 1 2; do echo $_; done", "1\n2\n"),
+		("readonly _=kept; true a; echo $_", "kept\n"),
+	] {
+		let (out, err, status) = run(script);
+		assert_eq!((out.as_str(), err.as_str(), status), (expected, "", 0), "{script}");
+	}
+}
+
 /// bash ignores the `!` of a background job, except that `set -e` spares it.
 #[test]
 fn a_negated_job_keeps_its_status() {
