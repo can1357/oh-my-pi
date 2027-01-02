@@ -671,35 +671,51 @@ impl<'s> Parser<'s> {
 		self.bump();
 		let text_lo = self.off();
 		let mut text = Vec::new();
-		loop {
+		let mut text_offs = Vec::new();
+		let text_hi = loop {
 			let Some(c) = self.peek() else {
 				return Err(unmatched_error(self.eof_span(), line, "`"));
 			};
 			match c {
 				b'`' => {
+					let hi = self.off();
 					self.bump();
-					break;
+					break hi;
 				},
 				b'\\' => {
+					let slash = self.off();
 					self.bump();
 					match self.peek() {
 						Some(b'\n') => self.bump(),
 						Some(d) => {
+							text_offs.push(slash);
 							text.push(b'\\');
+							text_offs.push(self.off());
 							text.push(d);
 							self.bump();
 						},
-						None => text.push(b'\\'),
+						None => {
+							text_offs.push(slash);
+							text.push(b'\\');
+						},
 					}
 				},
 				_ => {
+					let start = text.len();
+					let off = self.off();
 					self.take_char_into(c, &mut text);
+					let after = self.off();
+					for delta in 0..(text.len() - start) {
+						text_offs.push((off + delta as u32).min(after));
+					}
 				},
 			}
-		}
+		};
 		let mut code = Vec::with_capacity(text.len());
+		let mut code_offs = Vec::with_capacity(text.len() + 1);
 		let mut i = 0;
 		while i < text.len() {
+			code_offs.push(text_offs[i]);
 			if text[i] == b'\\'
 				&& i + 1 < text.len()
 				&& (matches!(text[i + 1], b'$' | b'`' | b'\\') || (dq && text[i + 1] == b'"'))
@@ -711,8 +727,22 @@ impl<'s> Parser<'s> {
 				i += 1;
 			}
 		}
-		let body = super::sub_parse_list(&mut self.t, &code, self.feat, text_lo, self.depth)
+		code_offs.push(text_hi);
+		// Fast path: when no line continuations or unescaped backslashes changed
+		// offsets, `code` maps 1:1 onto `text_lo..text_hi`.
+		let unshifted = text_hi >= text_lo
+			&& code.len() == (text_hi - text_lo) as usize
+			&& code_offs
+				.iter()
+				.enumerate()
+				.all(|(idx, &off)| off == text_lo + idx as u32);
+		let nodes_before = self.t.nodes.len();
+		let base = if unshifted { text_lo } else { 0 };
+		let body = super::sub_parse_list(&mut self.t, &code, self.feat, base, self.depth)
 			.ok_or_else(|| self.too_deep())?;
+		if !unshifted {
+			self.t.remap_spans_from(nodes_before, &code_offs);
+		}
 		Ok(self.t.comsub(ComsubKind::Backtick, body, &text))
 	}
 

@@ -22,6 +22,8 @@ mod options {
 
 	pub const ARG_FILE: &str = "arg-file";
 	pub const DELIMITER: &str = "delimiter";
+	pub const EOF: &str = "eof";
+	pub const EOF_E: &str = "eof-E";
 	pub const EXIT: &str = "exit";
 	pub const MAX_ARGS: &str = "max-args";
 	pub const MAX_CHARS: &str = "max-chars";
@@ -30,6 +32,7 @@ mod options {
 	pub const INTERACTIVE: &str = "interactive";
 	pub const NO_RUN_IF_EMPTY: &str = "no-run-if-empty";
 	pub const NULL: &str = "null";
+	pub const PROCESS_SLOT_VAR: &str = "process-slot-var";
 	pub const REPLACE: &str = "replace";
 	pub const REPLACE_I: &str = "replace-I";
 	pub const VERBOSE: &str = "verbose";
@@ -38,7 +41,8 @@ mod options {
 struct Options {
 	arg_file:                Option<String>,
 	delimiter:               Option<u8>,
-	interactive:            bool,
+	eof:                     Option<String>,
+	interactive:             bool,
 	exit_if_pass_char_limit: bool,
 	max_args:                Option<usize>,
 	max_chars:               Option<usize>,
@@ -46,6 +50,7 @@ struct Options {
 	max_procs:               usize,
 	no_run_if_empty:         bool,
 	null:                    bool,
+	process_slot_var:        Option<String>,
 	replace:                 Option<String>,
 	verbose:                 bool,
 }
@@ -88,7 +93,9 @@ trait CommandSizeLimiter {
 	) -> Result<Argument, ExhaustedCommandSpace>;
 	fn dyn_clone(&self) -> Box<dyn CommandSizeLimiter>;
 	/// Whether no further argument can fit.
-	fn full(&self) -> bool { false }
+	fn full(&self) -> bool {
+		false
+	}
 }
 
 /// A pointer to the next limiter. A limiter should *always* call the cursor's
@@ -124,6 +131,7 @@ impl LimiterCollection {
 		let cursor = LimiterCursor { limiters: &mut self.limiters[..] };
 		cursor.try_next(arg)
 	}
+
 	/// Whether any limiter has filled this command line.
 	fn full(&self) -> bool {
 		self.limiters.iter().any(|limiter| limiter.full())
@@ -144,8 +152,8 @@ impl Clone for LimiterCollection {
 
 #[derive(Clone)]
 struct MaxCharsCommandSizeLimiter {
-	current_size: usize,
-	max_chars:    usize,
+	current_size:     usize,
+	max_chars:        usize,
 	per_arg_overhead: usize,
 }
 
@@ -284,8 +292,13 @@ impl CommandResult {
 #[derive(Debug)]
 enum CommandExecutionError {
 	/// The command exited 255, which stops xargs (GNU: status 124).
-	UrgentlyFailed { name: OsString },
-	Killed { name: OsString, signal: i32 },
+	UrgentlyFailed {
+		name: OsString,
+	},
+	Killed {
+		name:   OsString,
+		signal: i32,
+	},
 	CannotRun(io::Error),
 	/// Nothing runs under this command name (GNU: status 127).
 	NotFound(OsString),
@@ -294,7 +307,9 @@ enum CommandExecutionError {
 impl Display for CommandExecutionError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
-			Self::UrgentlyFailed { name } => write!(f, "{}: exited with status 255; aborting", name.to_string_lossy()),
+			Self::UrgentlyFailed { name } => {
+				write!(f, "{}: exited with status 255; aborting", name.to_string_lossy())
+			},
 			Self::Killed { name, signal } => {
 				write!(f, "{}: terminated by signal {signal}", name.to_string_lossy())
 			},
@@ -313,7 +328,9 @@ fn command_outcome(
 ) -> Result<CommandResult, CommandExecutionError> {
 	match status {
 		Ok(CommandStatus::Exited(0)) => Ok(CommandResult::Success),
-		Ok(CommandStatus::Exited(255)) => Err(CommandExecutionError::UrgentlyFailed { name: name.to_owned() }),
+		Ok(CommandStatus::Exited(255)) => {
+			Err(CommandExecutionError::UrgentlyFailed { name: name.to_owned() })
+		},
 		Ok(CommandStatus::Exited(_)) => Ok(CommandResult::Failure),
 		Ok(CommandStatus::Signaled(signal)) => {
 			Err(CommandExecutionError::Killed { name: name.to_owned(), signal })
@@ -333,16 +350,25 @@ fn cannot_run(error: io::Error, name: &OsStr) -> CommandExecutionError {
 
 /// Commands launched and not yet reaped, at most `limit` at once (`-P`).
 struct Jobs {
-	limit:   usize,
-	running: Vec<RunningCommand>,
-	result:  CommandResult,
+	limit:            usize,
+	running:          Vec<RunningCommand>,
+	slots:            Vec<usize>,
+	process_slot_var: Option<String>,
+	result:           CommandResult,
 	/// The command name every command line runs (`argv[0]`), for diagnostics.
-	command: OsString,
+	command:          OsString,
 }
 
 impl Jobs {
-	fn new(limit: usize) -> Self {
-		Self { limit, running: Vec::new(), result: CommandResult::Success, command: OsString::new() }
+	fn new(limit: usize, process_slot_var: Option<String>) -> Self {
+		Self {
+			limit,
+			running: Vec::new(),
+			slots: Vec::new(),
+			process_slot_var,
+			result: CommandResult::Success,
+			command: OsString::new(),
+		}
 	}
 
 	/// Starts `argv`, then waits until fewer than `limit` commands run, so
@@ -350,16 +376,23 @@ impl Jobs {
 	fn spawn(&mut self, host: &mut Host, argv: Vec<OsString>) -> Result<(), CommandExecutionError> {
 		// A child may have finished while there was still a free slot (in
 		// particular with -P 0). Observe fatal outcomes before launching more.
-		while let Some(status) = RunningCommand::try_wait_any(&mut self.running) {
+		while let Some((index, status)) = RunningCommand::try_wait_any_indexed(&mut self.running) {
+			let _ = self.slots.swap_remove(index);
 			self.result.combine(command_outcome(status, &self.command)?);
 		}
 		if let Some(name) = argv.first() {
 			self.command.clone_from(name);
 		}
+		let slot = (0..).find(|slot| !self.slots.contains(slot)).unwrap_or(0);
+		let mut shell_cmd = ShellCommand::new(argv);
+		if let Some(var) = &self.process_slot_var {
+			shell_cmd = shell_cmd.env(var.clone(), slot.to_string());
+		}
 		let command = host
-			.spawn_command(ShellCommand::new(argv))
+			.spawn_command(shell_cmd)
 			.map_err(|error| cannot_run(error, &self.command))?;
 		self.running.push(command);
+		self.slots.push(slot);
 		while self.running.len() >= self.limit {
 			self.reap()?;
 		}
@@ -368,7 +401,8 @@ impl Jobs {
 
 	/// Waits for one running command and folds its status into the result.
 	fn reap(&mut self) -> Result<(), CommandExecutionError> {
-		if let Some(status) = RunningCommand::wait_any(&mut self.running) {
+		if let Some((index, status)) = RunningCommand::wait_any_indexed(&mut self.running) {
+			let _ = self.slots.swap_remove(index);
 			self.result.combine(command_outcome(status, &self.command)?);
 		}
 		Ok(())
@@ -444,8 +478,8 @@ impl CommandBuilder<'_> {
 
 		let final_args: Vec<OsString> = if let Some(replace_str) = &self.options.replace {
 			// Replace all occurrences in initial args with the extra arg,
-			// Thanks to `MaxArgsCommandSizeLimiter`, we only process a single extra arg
-			// here.
+			// Thanks to `MaxArgsCommandSizeLimiter`, we only process a single
+			// extra arg here.
 			let replacement = self.extra_args[0].to_string_lossy();
 			initial_args
 				.iter()
@@ -487,7 +521,9 @@ impl CommandBuilder<'_> {
 			let _ = writeln!(host.stderr, "{line}");
 		}
 
-		let argv = std::iter::once(entry_point.to_owned()).chain(final_args).collect();
+		let argv = std::iter::once(entry_point.to_owned())
+			.chain(final_args)
+			.collect();
 		jobs.spawn(host, argv)
 	}
 }
@@ -557,7 +593,8 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 						return Err(io::Error::new(
 							io::ErrorKind::InvalidInput,
 							format!(
-								"unmatched {} quote; by default quotes are special to xargs unless you use the -0 option",
+								"unmatched {} quote; by default quotes are special to xargs unless you \
+								 use the -0 option",
 								if *q == b'\'' { "single" } else { "double" }
 							),
 						));
@@ -707,22 +744,34 @@ impl From<io::Error> for XargsError {
 }
 
 struct InputProcessOptions {
+	eof:                     Option<OsString>,
 	exit_if_pass_char_limit: bool,
 	max_args:                Option<usize>,
 	max_lines:               Option<usize>,
 	max_procs:               usize,
 	no_run_if_empty:         bool,
+	process_slot_var:        Option<String>,
 }
 
 impl InputProcessOptions {
 	fn new(
+		eof: Option<OsString>,
 		exit_if_pass_char_limit: bool,
 		max_args: Option<usize>,
 		max_lines: Option<usize>,
 		max_procs: usize,
 		no_run_if_empty: bool,
+		process_slot_var: Option<String>,
 	) -> Self {
-		Self { exit_if_pass_char_limit, max_args, max_lines, max_procs, no_run_if_empty }
+		Self {
+			eof,
+			exit_if_pass_char_limit,
+			max_args,
+			max_lines,
+			max_procs,
+			no_run_if_empty,
+			process_slot_var,
+		}
 	}
 }
 
@@ -734,7 +783,7 @@ fn process_input(
 	args: Box<dyn ArgumentReader>,
 	options: &InputProcessOptions,
 ) -> Result<CommandResult, XargsError> {
-	let mut jobs = Jobs::new(options.max_procs);
+	let mut jobs = Jobs::new(options.max_procs, options.process_slot_var.clone());
 	let launched = launch_commands(host, builder_options, args, options, &mut jobs);
 	let finished = jobs.finish();
 	launched?;
@@ -764,6 +813,13 @@ fn launch_commands(
 				return Err(error.into());
 			},
 		};
+		if options
+			.eof
+			.as_deref()
+			.is_some_and(|eof| arg.arg.as_os_str() == eof)
+		{
+			break;
+		}
 		// Stop launching new children once the host has cancelled the command.
 		if host.is_cancelled() {
 			return Ok(());
@@ -798,7 +854,9 @@ fn launch_commands(
 		return Ok(());
 	}
 
-	if have_pending_command || (!saw_input && !options.no_run_if_empty && builder_options.replace.is_none()) {
+	if have_pending_command
+		|| (!saw_input && !options.no_run_if_empty && builder_options.replace.is_none())
+	{
 		current_builder.execute(host, jobs)?;
 	}
 
@@ -846,13 +904,14 @@ fn normalize_options<'a>(
 	let (max_args, max_lines, replace) =
 		match (options.max_args, options.max_lines, &options.replace) {
 			// These 3 options are mutually exclusive.
-			// But `max_args=1` and `replace` do not actually conflict, so no warning.
+			// But `max_args=1` and `replace` do not actually conflict, so no
+			// warning.
 			(None | Some(1), None, Some(_)) => {
-				// If `replace`, all matches in initial args should be replaced with extra args
-				// read from stdin. It is possible to have multiple matches and multiple
-				// extra args, and the Cartesian product is desired. To be specific, we
-				// process extra args one by one, and replace all matches with the same extra
-				// arg in each time.
+				// If `replace`, all matches in initial args should be replaced with
+				// extra args read from stdin. It is possible to have multiple
+				// matches and multiple extra args, and the Cartesian product is
+				// desired. To be specific, we process extra args one by one, and
+				// replace all matches with the same extra arg in each time.
 				(Some(1), None, &options.replace)
 			},
 			(Some(_), None, None) | (None, Some(_), None) | (None, None, None) => {
@@ -896,8 +955,8 @@ fn normalize_options<'a>(
 		},
 		(Some(delimiter), false) => Some(delimiter),
 		(None, true) => Some(b'\0'),
-		// If `replace` and no delimiter specified, each line of stdin turns into a line of stdout,
-		// so the input should be split at newlines only.
+		// If `replace` and no delimiter specified, each line of stdin turns into
+		// a line of stdout, so the input should be split at newlines only.
 		(None, false) => replace.as_ref().map(|_| b'\n'),
 	};
 
@@ -908,6 +967,8 @@ fn app() -> clap::Command {
 	clap::Command::new("xargs")
 		.version("0.8.0")
 		.about("Run commands using arguments derived from standard input")
+		// GNU `xargs` takes a long option by any unambiguous prefix (`--max-ar 1`).
+		.infer_long_args(true)
 		.arg(
 			Arg::new(options::COMMAND)
 				.help("The command to run")
@@ -1023,15 +1084,117 @@ fn app() -> clap::Command {
 				.overrides_with(options::REPLACE)
 				.value_parser(clap::value_parser!(String)),
 		)
+		.arg(
+			Arg::new(options::EOF)
+				.long(options::EOF)
+				.short('e')
+				.num_args(0..=1)
+				.require_equals(true)
+				.overrides_with(options::EOF_E)
+				.value_parser(clap::value_parser!(String))
+				.value_name("EOF-STR")
+				.help(
+					"Equivalent to -E EOF-STR if specified; otherwise, there is no end-of-file string",
+				),
+		)
+		.arg(
+			Arg::new(options::EOF_E)
+				.short('E')
+				.num_args(1)
+				.value_name("EOF-STR")
+				.help("Set logical EOF string (ignored if -0 or -d is specified)")
+				.overrides_with(options::EOF)
+				.value_parser(clap::value_parser!(String)),
+		)
+		.arg(
+			Arg::new(options::PROCESS_SLOT_VAR)
+				.long(options::PROCESS_SLOT_VAR)
+				.num_args(1)
+				.value_name("NAME")
+				.help("Set environment variable NAME in child processes to the process slot index")
+				.value_parser(clap::value_parser!(String)),
+		)
+}
+
+/// Where the command `xargs` runs starts in `words` (`words[0]` is `xargs`),
+/// once its options and their values are past; `None` when none follows and
+/// `xargs` runs `echo`.
+///
+/// The options read as [`app`] declares them, which the builtin parses with:
+/// a long one by its name or any unambiguous prefix (`--max-ar 1`), its value
+/// attached (`--max-args=1`) or the next word; a short one in a cluster, its
+/// value the rest of the cluster or the next word (`-n1`, `-n 1`). `-i`,
+/// `--replace`, `-e`, and `--eof` take only an attached value, and an option
+/// the model lacks none. The shell's launcher walk shares this reading, so an
+/// option's value is not mistaken for the command.
+pub fn xargs_command<W: AsRef<[u8]>>(words: &[W]) -> Option<usize> {
+	let app = app();
+	let separate_value = |arg: &Arg| arg.get_action().takes_values() && !arg.is_require_equals_set();
+	// Mirrors clap's `infer_long_args`: an exact name wins, else a unique
+	// prefix.
+	let long_option = |name: &[u8]| {
+		let name = std::str::from_utf8(name).ok()?;
+		let exact = app.get_arguments().find(|arg| arg.get_long() == Some(name));
+		exact.or_else(|| {
+			let mut prefixed = app
+				.get_arguments()
+				.filter(|arg| arg.get_long().is_some_and(|long| long.starts_with(name)));
+			let first = prefixed.next();
+			if prefixed.next().is_none() {
+				first
+			} else {
+				None
+			}
+		})
+	};
+	let mut index = 1;
+	while let Some(word) = words.get(index) {
+		let bytes = word.as_ref();
+		if bytes == b"--" {
+			index += 1;
+			break;
+		}
+		if bytes.len() < 2 || bytes[0] != b'-' {
+			break;
+		}
+		index += 1;
+		if let Some(name) = bytes.strip_prefix(b"--") {
+			if !name.contains(&b'=') && long_option(name).is_some_and(separate_value) {
+				index += 1;
+			}
+			continue;
+		}
+		for (at, &flag) in bytes.iter().enumerate().skip(1) {
+			let Some(arg) = app
+				.get_arguments()
+				.find(|arg| arg.get_short() == Some(char::from(flag)))
+			else {
+				continue;
+			};
+			if arg.get_action().takes_values() {
+				// The rest of the cluster is the value, else the next word is.
+				if at + 1 == bytes.len() && separate_value(arg) {
+					index += 1;
+				}
+				break;
+			}
+		}
+	}
+	(index < words.len()).then_some(index)
 }
 
 fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, XargsError> {
-
 	let options = Options {
 		arg_file:                matches
 			.get_one::<String>(options::ARG_FILE)
 			.map(std::borrow::ToOwned::to_owned),
 		delimiter:               matches.get_one::<u8>(options::DELIMITER).copied(),
+		eof:                     [options::EOF_E, options::EOF].iter().find_map(|&option| {
+			matches
+				.get_one::<String>(option)
+				.filter(|s| !s.is_empty())
+				.cloned()
+		}),
 		interactive:             matches.get_flag(options::INTERACTIVE),
 		exit_if_pass_char_limit: matches.get_flag(options::EXIT),
 		max_args:                matches.get_one::<usize>(options::MAX_ARGS).copied(),
@@ -1044,6 +1207,9 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 		},
 		no_run_if_empty:         matches.get_flag(options::NO_RUN_IF_EMPTY),
 		null:                    matches.get_flag(options::NULL),
+		process_slot_var:        matches
+			.get_one::<String>(options::PROCESS_SLOT_VAR)
+			.cloned(),
 		replace:                 [options::REPLACE_I, options::REPLACE]
 			.iter()
 			.find_map(|&option| {
@@ -1055,6 +1221,12 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 			}),
 		verbose:                 matches.get_flag(options::VERBOSE),
 	};
+
+	if let Some(var) = &options.process_slot_var
+		&& var.contains('=')
+	{
+		return Err("option --process-slot-var may not be set to a value which includes '='".into());
+	}
 
 	let (max_args, max_lines, replace, delimiter) = normalize_options(host, &options, matches);
 
@@ -1081,8 +1253,8 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	}
 	limiters.add(MaxCharsCommandSizeLimiter::new_system(&env));
 
-	let mut builder_options =
-		CommandBuilderOptions::new(action, limiters, replace.clone()).map_err(|_| {
+	let mut builder_options = CommandBuilderOptions::new(action, limiters, replace.clone())
+		.map_err(|_| {
 			"Base command and environment are too large to fit into one command execution"
 		})?;
 
@@ -1091,12 +1263,16 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 
 	let args: Box<dyn ArgumentReader> = match (&options.arg_file, delimiter) {
 		(Some(path), Some(delimiter)) => {
-			let file = host.fs().open(host.resolve(path))
+			let file = host
+				.fs()
+				.open(host.resolve(path))
 				.map_err(|e| format!("Failed to open {path}: {e}"))?;
 			Box::new(ByteDelimitedArgumentReader::new(file, delimiter))
 		},
 		(Some(path), None) => {
-			let file = host.fs().open(host.resolve(path))
+			let file = host
+				.fs()
+				.open(host.resolve(path))
 				.map_err(|e| format!("Failed to open {path}: {e}"))?;
 			Box::new(WhitespaceDelimitedArgumentReader::new(file))
 		},
@@ -1104,16 +1280,21 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 		(None, None) => Box::new(WhitespaceDelimitedArgumentReader::stdin()),
 	};
 
+	let eof = (!options.null && options.delimiter.is_none())
+		.then(|| options.eof.as_deref().map(OsString::from))
+		.flatten();
 	let result = process_input(
 		host,
 		&builder_options,
 		args,
 		&InputProcessOptions::new(
+			eof,
 			options.exit_if_pass_char_limit,
 			max_args,
 			max_lines,
 			options.max_procs,
 			options.no_run_if_empty,
+			options.process_slot_var.clone(),
 		),
 	)?;
 	Ok(result)
@@ -1481,7 +1662,9 @@ mod tests {
 		stdin: &str,
 		env: &[(&str, &str)],
 	) -> (i32, String, String) {
-		let argv: Vec<&str> = std::iter::once("xargs").chain(argv.iter().copied()).collect();
+		let argv: Vec<&str> = std::iter::once("xargs")
+			.chain(argv.iter().copied())
+			.collect();
 		crate::host::run_extra(&argv, stdin, cwd, env).await
 	}
 
@@ -1493,8 +1676,10 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn full_batches_start_before_input_ends() {
-		use std::os::unix::ffi::OsStrExt;
-		use std::time::{Duration, Instant};
+		use std::{
+			os::unix::ffi::OsStrExt,
+			time::{Duration, Instant},
+		};
 
 		for mode in ["-n", "-L", "-I", "-s"] {
 			let dir = tempfile::TempDir::new().unwrap();
@@ -1505,7 +1690,10 @@ mod tests {
 			let writer_fifo = fifo.clone();
 			let writer_marker = marker.clone();
 			let writer = std::thread::spawn(move || {
-				let mut fifo = std::fs::OpenOptions::new().write(true).open(writer_fifo).unwrap();
+				let mut fifo = std::fs::OpenOptions::new()
+					.write(true)
+					.open(writer_fifo)
+					.unwrap();
 				fifo.write_all(b"a\n").unwrap();
 				let deadline = Instant::now() + Duration::from_secs(3);
 				while !writer_marker.exists() && Instant::now() < deadline {
@@ -1519,12 +1707,19 @@ mod tests {
 				+ exec_line::string_size(OsStr::new("-c"))
 				+ exec_line::string_size(OsStr::new(script))
 				+ exec_line::string_size(OsStr::new("_"))
-				+ exec_line::string_size(OsStr::new("a"))).to_string();
-			let value = match mode { "-I" => "{}", "-s" => &size, _ => "1" };
+				+ exec_line::string_size(OsStr::new("a")))
+			.to_string();
+			let value = match mode {
+				"-I" => "{}",
+				"-s" => &size,
+				_ => "1",
+			};
 			let result = tokio::time::timeout(
 				Duration::from_secs(5),
 				xargs_in(dir.path(), &["-a", fifo, mode, value, "sh", "-c", script, "_"], ""),
-			).await.expect("xargs hung");
+			)
+			.await
+			.expect("xargs hung");
 			assert!(writer.join().unwrap(), "{mode} waited for EOF");
 			assert_eq!(result.0, 0, "{mode}: {}", result.2);
 		}
@@ -1537,7 +1732,13 @@ mod tests {
 			let (code, out, err) = run_simple(&["echo"], input).await;
 			assert_eq!(code, 1);
 			assert_eq!(out, "a\n");
-			assert_eq!(err, format!("xargs: unmatched {quote} quote; by default quotes are special to xargs unless you use the -0 option\n"));
+			assert_eq!(
+				err,
+				format!(
+					"xargs: unmatched {quote} quote; by default quotes are special to xargs unless you \
+					 use the -0 option\n"
+				)
+			);
 		}
 	}
 
@@ -1589,8 +1790,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn replace_places_item_mid_command() {
-		let (code, out, _) =
-			run_simple(&["-I", "{}", "echo", "hello", "{}", "!"], "world\n").await;
+		let (code, out, _) = run_simple(&["-I", "{}", "echo", "hello", "{}", "!"], "world\n").await;
 		assert_eq!(code, 0);
 		assert_eq!(out, "hello world !\n");
 	}
@@ -1687,6 +1887,13 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn long_options_take_unambiguous_prefixes() {
+		let (code, out, err) = run_simple(&["--max-ar", "1", "echo", "a"], "b c\n").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a b\na c\n");
+	}
+
+	#[tokio::test]
 	async fn verbose_echoes_command_line_to_stderr() {
 		let (code, out, err) = run_simple(&["-t", "echo", "a"], "b\n").await;
 		assert_eq!(code, 0);
@@ -1705,13 +1912,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn children_see_host_environment() {
-		let (code, out, _) = xargs_with_env(
-			&std::env::temp_dir(),
-			&["sh", "-c", "echo \"$XVAR\"", "_"],
-			"x\n",
-			&[("XVAR", "hello")],
-		)
-		.await;
+		let (code, out, _) =
+			xargs_with_env(&std::env::temp_dir(), &["sh", "-c", "echo \"$XVAR\"", "_"], "x\n", &[(
+				"XVAR", "hello",
+			)])
+			.await;
 		assert_eq!(code, 0);
 		assert_eq!(out, "hello\n");
 	}
@@ -1729,10 +1934,53 @@ mod tests {
 	async fn interactive_confirmation_reads_stdin_and_prompts_stderr() {
 		let dir = tempfile::TempDir::new().expect("tempdir");
 		std::fs::write(dir.path().join("items.txt"), "a\n").expect("write items");
-		let (code, out, err) =
-			xargs_in(dir.path(), &["-a", "items.txt", "-p", "echo"], "y\n").await;
+		let (code, out, err) = xargs_in(dir.path(), &["-a", "items.txt", "-p", "echo"], "y\n").await;
 		assert_eq!(code, 0);
 		assert_eq!(out, "a\n");
 		assert_eq!(err, "echo a ?...");
+	}
+
+	#[tokio::test]
+	async fn eof_option_stops_reading_unless_null_or_delimiter_is_set() {
+		let (code, out, err) = run_simple(&["-E", "STOP", "echo"], "a b\nSTOP\nc\n").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a b\n");
+
+		let (code, out, err) = run_simple(&["--eof=STOP", "echo"], "a\nSTOP\nb\n").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a\n");
+
+		let (code, out, err) = run_simple(&["-E", "STOP", "-e", "echo"], "a\nSTOP\nb\n").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a STOP b\n");
+
+		let (code, out, err) = run_simple(&["-0", "-E", "STOP", "echo"], "a\0STOP\0b\0").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a STOP b\n");
+	}
+
+	#[tokio::test]
+	async fn process_slot_var_exports_slot_index_and_rejects_equals() {
+		let (code, out, err) = run_simple(
+			&["-n", "1", "--process-slot-var", "SLOT", "sh", "-c", "echo \"$SLOT:$1\"", "_"],
+			"a\nb\n",
+		)
+		.await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "0:a\n0:b\n");
+
+		let (code, _, err) = run_simple(&["--process-slot-var=BAD=NAME", "echo"], "a\n").await;
+		assert_eq!(code, 1);
+		assert!(err.contains("process-slot-var"), "stderr: {err:?}");
+	}
+
+	#[test]
+	fn xargs_command_skips_gnu_value_options() {
+		assert_eq!(xargs_command(&["xargs", "-E", "STOP", "omp", "read"]), Some(3));
+		assert_eq!(xargs_command(&["xargs", "-e", "omp", "read"]), Some(2));
+		assert_eq!(xargs_command(&["xargs", "--eof=STOP", "omp", "read"]), Some(2));
+		assert_eq!(xargs_command(&["xargs", "--process-slot-var", "SLOT", "omp", "read"]), Some(3));
+		assert_eq!(xargs_command(&["xargs", "--process-sl", "SLOT", "omp", "read"]), Some(3));
+		assert_eq!(xargs_command(&["xargs", "--process-slot-var=SLOT", "omp", "read"]), Some(2));
 	}
 }

@@ -258,6 +258,7 @@ export const runShellMain = (...args) => callWasmExport("runShellMain", args);
 export const search = (...args) => callWasmExport("search", args);
 export const setHangulCompatJamoWidthOverride = (...args) => callWasmExport("setHangulCompatJamoWidthOverride", args);
 export const shellBuiltins = (...args) => callWasmExport("shellBuiltins", args);
+export const shellOmpWords = (...args) => callWasmExport("shellOmpWords", args);
 export const shellReservedCommandNames = (...args) => callWasmExport("shellReservedCommandNames", args);
 export const sliceWithWidth = (...args) => callWasmExport("sliceWithWidth", args);
 export const spawnBreakaway = (...args) => callWasmExport("spawnBreakaway", args);

@@ -98,6 +98,7 @@ describe.skipIf(isWindows)("grep path handling", () => {
 
 	it("returns matches from unrelated trees without rooting the scan at /", async () => {
 		const dirA = await fs.mkdtemp(path.join("/tmp", "pi-search-multi-A-"));
+		await fs.mkdir("/var/tmp", { recursive: true });
 		const dirB = await fs.mkdtemp(path.join("/var/tmp", "pi-search-multi-B-"));
 		try {
 			await Bun.write(path.join(dirA, "alpha.txt"), "shared-needle alpha\n");

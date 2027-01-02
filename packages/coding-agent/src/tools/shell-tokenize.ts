@@ -36,13 +36,23 @@ export type ShellToken =
 	| { kind: "word"; raw: string; value: string; literal: boolean }
 	| { kind: "separator"; raw: string };
 
+/** Options for {@link lexShellCommand}. */
+export type LexShellCommandOptions = {
+	/**
+	 * Delete bash line continuations (a backslash followed by a newline) from each word's `value`,
+	 * including inside double quotes. A single-quoted continuation stays literal. `raw` is unchanged.
+	 */
+	joinContinuations?: boolean;
+};
+
 /**
  * Lex a command into words and separators with their source text, so callers can rewrite words
  * and reassemble the command. Word boundaries match {@link tokenizeShellSegments}: `value` is the
  * quote/escape-removed word, `raw` its verbatim spelling; separators are runs of spaces, tabs, and
  * the operator characters `\n ; & | ( )`.
  */
-export function lexShellCommand(command: string): ShellToken[] {
+export function lexShellCommand(command: string, options?: LexShellCommandOptions): ShellToken[] {
+	const joinContinuations = options?.joinContinuations === true;
 	const tokens: ShellToken[] = [];
 	let value = "";
 	let literal = true;
@@ -75,6 +85,10 @@ export function lexShellCommand(command: string): ShellToken[] {
 		if (inDouble) {
 			if (ch === "\\" && i + 1 < command.length) {
 				const next = command[i + 1];
+				if (joinContinuations && next === "\n") {
+					i++;
+					continue;
+				}
 				if (next === '"' || next === "\\" || next === "$" || next === "`") {
 					value += next;
 					i++;
@@ -109,8 +123,12 @@ export function lexShellCommand(command: string): ShellToken[] {
 		} else if (ch === '"') {
 			inDouble = true;
 		} else if (ch === "\\" && i + 1 < command.length) {
-			value += command[i + 1];
-			i++;
+			if (joinContinuations && command[i + 1] === "\n") {
+				i++;
+			} else {
+				value += command[i + 1];
+				i++;
+			}
 		} else {
 			if (ch === "$" || ch === "`" || ch === "<" || ch === ">") literal = false;
 			value += ch;

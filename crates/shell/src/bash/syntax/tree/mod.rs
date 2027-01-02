@@ -113,6 +113,14 @@ impl Node {
 		Self { lo: span.lo, hi: span.hi, ..Self::new(kind) }
 	}
 
+	/// Whether `lo..hi` is a source byte span in the parsed input.
+	pub const fn has_span(&self) -> bool {
+		matches!(
+			self.kind,
+			K::Assign | K::Command | K::Arith | K::For | K::AndOr | K::Pipeline | K::Redir | K::Word
+		)
+	}
+
 	/// Whether `lo..hi` is a range of the tree's text rather than a source
 	/// span: [`Tree::text`] and [`Tree::text_part`] nodes and a variable's
 	/// name hold bytes.
@@ -429,6 +437,20 @@ impl Tree {
 	/// Move the start of node `i`'s span to `lo`.
 	pub fn set_start<S>(&mut self, i: Id<S>, lo: u32) {
 		self.nodes[i.0 as usize].lo = lo;
+	}
+
+	/// Remap every source span in `nodes[from..]` through `map`, where `map[i]`
+	/// is the source byte offset corresponding to sub-parse offset `i`.
+	pub(crate) fn remap_spans_from(&mut self, from: usize, map: &[u32]) {
+		let Some(&end) = map.last() else {
+			return;
+		};
+		for node in &mut self.nodes[from..] {
+			if node.has_span() {
+				node.lo = map.get(node.lo as usize).copied().unwrap_or(end);
+				node.hi = map.get(node.hi as usize).copied().unwrap_or(end);
+			}
+		}
 	}
 
 	/// Start collecting children of shape `S` on the scratch stack.
