@@ -219,6 +219,7 @@ export const isoResolve = (...args) => callWasmExport("isoResolve", args);
 export const isoStart = (...args) => callWasmExport("isoStart", args);
 export const isoStop = (...args) => callWasmExport("isoStop", args);
 export const killProcessFamily = (...args) => callWasmExport("killProcessFamily", args);
+export const linuxKeyringState = (...args) => callWasmExport("linuxKeyringState", args);
 export const listAudioDevices = (...args) => callWasmExport("listAudioDevices", args);
 export const listProcessesWithEnvPrefix = (...args) => callWasmExport("listProcessesWithEnvPrefix", args);
 export const listWorkspace = (...args) => callWasmExport("listWorkspace", args);
@@ -375,6 +376,11 @@ export const KeyEventType = {
 	Press: 1,
 	Repeat: 2,
 	Release: 3,
+};
+export const LinuxKeyringState = {
+	Ready: "ready",
+	Locked: "locked",
+	Unavailable: "unavailable",
 };
 export const MacOSAppearance = {
 	Dark: "dark",

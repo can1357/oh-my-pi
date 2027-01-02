@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
+
 ### Added
 
 - OpenRouter models declare the audio and video input OpenRouter reports for them ([#24321](https://github.com/can1357/oh-my-pi/pull/24321) by [@qt715](https://github.com/qt715))
