@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Grep now keeps searching surviving files when a ranged path in a multi-path search is missing, and reports the skipped path ([#25041](https://github.com/can1357/oh-my-pi/pull/25041) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
