@@ -11,13 +11,14 @@ import {
 	LspResponseError,
 	sendRequest,
 	supportsDocumentDiagnostics,
+	type SyncedDocument,
 	waitForProjectLoaded,
 } from "./client";
 import { getLinterClient } from "./clients";
 import { hasRootMarkerAncestor } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
-import { isProjectAwareLspServer } from "./servers";
+import { isProjectAwareLspServer, syncFileContent } from "./servers";
 import type {
 	Diagnostic,
 	Location,
@@ -725,7 +726,7 @@ export type FormatContentResult = {
 };
 
 /**
- * Format content using LSP or custom linter client.
+ * Format content using a custom linter or a language server synced to this snapshot.
  *
  * @param absolutePath - Absolute path (for URI)
  * @param content - Content to format
@@ -745,7 +746,6 @@ export async function formatContent(
 		return { content, failed: false, unsupported: true };
 	}
 
-	const uri = fileToUri(absolutePath);
 	let hadFailure = false;
 
 	// Prefer dedicated formatter/linter servers (`isLinter`) over type-checkers
@@ -759,7 +759,8 @@ export async function formatContent(
 	const ordered =
 		servers.length > 1 ? [...servers].sort((a, b) => (a[1].isLinter ? 0 : 1) - (b[1].isLinter ? 0 : 1)) : servers;
 
-	for (const [serverName, serverConfig] of ordered) {
+	let syncs: PromiseSettledResult<SyncedDocument | undefined>[] | undefined;
+	for (const [index, [serverName, serverConfig]] of ordered.entries()) {
 		try {
 			throwIfAborted(signal);
 			// Use custom linter client if configured
@@ -769,18 +770,20 @@ export async function formatContent(
 				return { content: formattedContent, failed: false, unsupported: false };
 			}
 
-			// Default: use LSP. Initialization failures are formatter failures;
-			// a successfully initialized server without formatting support is unsupported.
-			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
-			throwIfAborted(signal);
-
-			const caps = client.serverCapabilities;
-			if (!caps?.documentFormattingProvider) {
-				// Server exists but doesn't support formatting; not a failure
+			// Request on the same client that received the text, not a second lookup
+			// that can select a replacement client with no matching document.
+			syncs ??= await syncFileContent(absolutePath, content, cwd, ordered, signal);
+			const synced = syncs[index];
+			if (synced?.status !== "fulfilled" || !synced.value) {
+				hadFailure = true;
 				continue;
 			}
-
-			// Request formatting (content already synced)
+			const { client, uri, document, version } = synced.value;
+			if (!client.serverCapabilities?.documentFormattingProvider) continue;
+			if (client.openFiles.get(uri) !== document || document.version !== version) {
+				hadFailure = true;
+				continue;
+			}
 			const edits = (await sendRequest(
 				client,
 				"textDocument/formatting",
@@ -791,6 +794,12 @@ export async function formatContent(
 				signal,
 			)) as TextEdit[] | null;
 
+			// Formatting replies carry no version. Discard a reply if an open,
+			// close, or change superseded the snapshot while it was in flight.
+			if (client.openFiles.get(uri) !== document || document.version !== version) {
+				hadFailure = true;
+				continue;
+			}
 			if (!edits || edits.length === 0) {
 				return { content, failed: false, unsupported: false };
 			}

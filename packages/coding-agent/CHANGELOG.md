@@ -5,10 +5,76 @@
 ### Added
 
 - With `composer.predictionAlternatives` enabled, press `Down` in the empty composer to compare follow-ups before inserting one. With mouse support, you can also click the count.
+### Fixed
+
+- `lsp` code actions include a linter's fixes (Ruff, ESLint, Biome) when the file also has a language server ([#25360](https://github.com/can1357/oh-my-pi/pull/25360) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
+- In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
+- Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+### Added
+
+- In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
+
+### Fixed
+
+- Branching a `/btw` answer works again, with `b` in the `/btw` history instead of under the answer, where it also caught the first letter of a new message. It now also works after the main chat has moved on, includes follow-ups, and works for saved topics. While the agent works, the branch waits for the turn to end.
+- `edit` and `write` preserve the requested text if the language server cannot sync it for formatting or the formatter's document changes before it replies ([#25346](https://github.com/can1357/oh-my-pi/issues/25346)).
+- A background compaction no longer tells the model that parallel tool calls returned nothing when their results were still being saved ([#25276](https://github.com/can1357/oh-my-pi/pull/25276) by [@alphastorm](https://github.com/alphastorm)).
+- Wrappers written for Claude Code now work with `CLAUDE_CODE_SHELL_PREFIX`: they get the whole command line as one argument in `$1`, instead of only the first command split into words. `PI_SHELL_PREFIX` works as before ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
+- Zsh completions for `--model` and `--models` now keep model ID suffixes such as `:free` ([#24049](https://github.com/can1357/oh-my-pi/pull/24049) by [@wufei-png](https://github.com/wufei-png)).
+- Refresh in `/usage` now requests fresh reports even when automatic polling is enabled ([#25334](https://github.com/can1357/oh-my-pi/pull/25334) by [@Eurekaimer](https://github.com/Eurekaimer)).
+- From WSL, the browser tool now finds your Windows Chrome in sessions started by a service, such as Tern's, instead of reporting that no omp browser relay was found ([#25305](https://github.com/can1357/oh-my-pi/pull/25305) by [@camjac251](https://github.com/camjac251)).
+- Fixed RPC listeners missing events when an earlier listener unsubscribed, which could cause concurrent `waitForIdle()` and `collectEvents()` calls to time out ([#24047](https://github.com/can1357/oh-my-pi/pull/24047) by [@wufei-png](https://github.com/wufei-png)).
+- Python `eval` cells no longer rewrite `%` or `!` operators on continuation lines as magic or shell commands; command forms inside brackets or after a backslash continuation (such as `cwd = %pwd` inside a call) now raise `SyntaxError`, so assign them to a variable first (for example, `cwd = %pwd` before the call) ([#25290](https://github.com/can1357/oh-my-pi/pull/25290) by [@eggpeat](https://github.com/eggpeat))
+- Plain-text eval `completion()` requests now honor tiny models configured for `@tiny`, `@memory`, and `@judge` instead of skipping them or reporting that the role is unavailable ([#25327](https://github.com/can1357/oh-my-pi/pull/25327) by [@Brown-Sage](https://github.com/Brown-Sage)).
+- `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact ([#24317](https://github.com/can1357/oh-my-pi/pull/24317) by [@jorgoose](https://github.com/jorgoose)).
+- URL previews and their line and character counts no longer drop the text before a `---` separator ([#24316](https://github.com/can1357/oh-my-pi/pull/24316) by [@jorgoose](https://github.com/jorgoose)).
+- A script run with `bash x.sh` or `sh x.sh` keeps its own functions, such as `debug()`, when one has the name of a tool command, instead of running the tool ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
+
+## [19.9.2] - 2027-01-01
+
+### Added
+
+- RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can show when an advisor is reviewing: each advisor in `get_state` has a `reviewing` flag, and an `advisor_reviewing_changed` event reports each change ([#25242](https://github.com/can1357/oh-my-pi/pull/25242) by [@pasquale95](https://github.com/pasquale95)).
+- RPC hosts can switch sleep prevention until omp exits, without changing the config: `set_sleep_prevention` changes the mode, and `get_state` reports it as `sleepPrevention` ([#25325](https://github.com/can1357/oh-my-pi/pull/25325) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can list the session's `local://` files (`get_local_files`) and get the path of one to open it (`resolve_local_file`), as `/local` does in the terminal. ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95))
+- RPC clients can read session history in pages with `before` and `limit` on `get_entries`, so sessions larger than 64 MiB can be opened ([#25233](https://github.com/can1357/oh-my-pi/pull/25233) by [@pasquale95](https://github.com/pasquale95)).
+- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- `/plan-review` now works in RPC mode: RPC clients can open the approval of the latest plan again. ([#25253](https://github.com/can1357/oh-my-pi/pull/25253) by [@pasquale95](https://github.com/pasquale95))
+- `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent. ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
+- Extensions can use `approvalId` on `tool_call_final` to match a tool call to its approval request ([#25181](https://github.com/can1357/oh-my-pi/pull/25181) by [@geibos](https://github.com/geibos)).
 
 ### Changed
 
+- `/tan` and `/plan-review` are now built-in commands in RPC mode and take precedence over your own commands with those names; ACP and RPC hosts that cannot run them use your own command, or answer that they are not available instead of sending them to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
+- With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
+- Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
+- The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
+
+### Fixed
+
+- Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#25207](https://github.com/can1357/oh-my-pi/pull/25207) by [@eggpeat](https://github.com/eggpeat))
+- Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models, and failed or cancelled ones are released right away ([#25208](https://github.com/can1357/oh-my-pi/pull/25208) by [@Xytronix](https://github.com/Xytronix))
+- Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
+- Disabling the retry delay ceiling no longer lets a configured model fallback take precedence over a same-provider account that is about to unblock ([#25175](https://github.com/can1357/oh-my-pi/pull/25175) by [@eggpeat](https://github.com/eggpeat))
+- Automatic Spotlight compaction and shake no longer replace tool results or messages the model has not read yet; if more room is needed, the next compaction method runs ([#25273](https://github.com/can1357/oh-my-pi/issues/25273)).
+- A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))
+- `local://`, `skill://`, `memory://` and `vault://` paths can name files and folders that start with two dots, such as `local://..notes.md` ([#25251](https://github.com/can1357/oh-my-pi/pull/25251) by [@pasquale95](https://github.com/pasquale95)).
+- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in, and GitLab searches cover the whole GitLab host ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
+- Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- In a focused subagent view, sending a message or file path that starts with `/` (such as `/src/widget.c:12-34`) now reaches the subagent instead of being blocked as a main-session-only command; registered slash commands and `!`/`$` commands stay gated to the main session ([#25259](https://github.com/can1357/oh-my-pi/pull/25259) by [@eggpeat](https://github.com/eggpeat)).
+- In RPC mode, omp no longer finishes the running turn before it exits when a `/reload` is waiting for that turn ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
+- In ACP, your own `/loop`, `/goal` and `/guided-goal` commands now run instead of being blocked by built-in commands that ACP does not support ([#25247](https://github.com/can1357/oh-my-pi/pull/25247)).
+- `/tan` is now refused in plan mode, where the background agent could have edited the working tree, and no longer starts after the session was cleared or switched while the agent was being named ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95)).
+- Ctrl+C in a terminal command (`pty`) no longer ends the command when a program that had just started handles the interrupt itself.
+- A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
+- omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
+- Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
 ## [19.9.1] - 2026-12-30
 

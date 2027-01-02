@@ -1245,6 +1245,22 @@ class RpcClientTests(unittest.TestCase):
                 {"type": "extension_ui_response", "id": "ui-form", "cancelled": True},
             )
 
+    def test_get_entries_takes_since_by_position_and_pages_by_keyword(self) -> None:
+        client = RpcClient()
+        reply = {"entries": [], "leafId": None, "hasMore": True}
+        with mock.patch.object(client, "_command", return_value=reply) as command:
+            # Regression: the paging options once made `since` keyword-only.
+            client.get_entries("cursor")
+            page = client.get_entries("cursor", before="older", limit=2)
+        self.assertEqual(
+            [call.args for call in command.call_args_list],
+            [
+                ("get_entries", {"since": "cursor"}),
+                ("get_entries", {"since": "cursor", "before": "older", "limit": 2}),
+            ],
+        )
+        self.assertIs(page.has_more, True)
+
     def test_null_command_data_is_distinct_from_an_empty_result(self) -> None:
         with self.make_client() as client:
             self.assertIsNone(client.handoff(custom_instructions="decline"))

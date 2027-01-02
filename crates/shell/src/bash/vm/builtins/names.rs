@@ -23,6 +23,7 @@ use crate::bash::{
 		expand::DEFAULT_IFS,
 		glob::{self, GlobOpts},
 		locale,
+		nested::host_preempts,
 		probe::{self, absolute},
 		proc::{AssignValue, Probe, ProbeResult, Vproc},
 		quote, state,
@@ -100,7 +101,7 @@ pub fn alias_table(
 		.into_iter()
 		.filter_map(|(k, r)| match (k, r) {
 			(KeyBuf::Alias(n), Record::Alias(v))
-				if !cx.host.preempts_functions(BStr::new(n.as_slice())) =>
+				if !host_preempts(cx, vp, BStr::new(n.as_slice())) =>
 			{
 				Some((n, v))
 			},
@@ -136,7 +137,7 @@ fn zsh_alias_table(
 		for (key, rec) in state::scan(&k.root, cx.store, vp, Table::Alias)? {
 			if let (KeyBuf::Alias(n), Record::Alias(v)) = (key, rec)
 				&& !off.contains(&n)
-				&& !cx.host.preempts_functions(BStr::new(n.as_slice()))
+				&& !host_preempts(cx, vp, BStr::new(n.as_slice()))
 			{
 				table.regular.insert(n, v);
 			}
@@ -373,7 +374,7 @@ fn kinds(
 	let mut self_shell = false;
 	if !path_only {
 		// A host command that comes before functions and aliases hides both.
-		let preempted = !name.contains(&b'/') && ctx.cx.host.preempts_functions(BStr::new(name));
+		let preempted = !name.contains(&b'/') && host_preempts(ctx.cx, ctx.vp, BStr::new(name));
 		// Aliases count only while alias expansion is on.
 		if !preempted
 			&& ctx.option(OptId::ExpandAliases)?
