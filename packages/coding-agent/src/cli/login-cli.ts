@@ -47,7 +47,12 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 			throw new Error(`Unknown OAuth provider '${providerId}'. Run \`${APP_NAME} login\` to pick one.`);
 		}
 
-		const identity = await runTerminalOAuthLogin(rl, authStorage, info.id, { openBrowser: true });
+		// A browser on another machine ends on a loopback address this host never sees;
+		// race the loopback callback against the paste fallback for every provider.
+		const identity = await runTerminalOAuthLogin(rl, authStorage, info.id, {
+			openBrowser: true,
+			pasteRedirect: true,
+		});
 		if (!identity) {
 			process.stdout.write(chalk.yellow(`No credentials were stored for ${info.name}.\n`));
 			return;
