@@ -94,6 +94,10 @@ export function toPiNativeModelSpec(model: Model<Api>): PiNativeModelSpec {
 	const spec = pickPiNativeSpec(toModelSpec(model));
 	spec.sideTurnCache = assignedSideTurnCache(model);
 	spec.handoffSession = assignedHandoffSession(model);
+	// The lane's routes stay on the gateway; clients only need to know `/fast` works.
+	if (model.priorityLane && !spec.serviceTiers?.includes("priority")) {
+		spec.serviceTiers = [...(spec.serviceTiers ?? []), "priority"];
+	}
 	return spec;
 }
 

@@ -1,33 +1,36 @@
 /**
- * Stencil Cloud (omp pass) usage: `GET /v1/usage` answers the plan and its two opaque window gauges
- * (`rolling5h`, `weekly7d`) with an `ETag`, so a repeat poll revalidates with `If-None-Match` and a
- * `304` keeps the previous report. Inference responses carry the same gauges passively as
- * `Stencil-Limit-{5h,7d}-{Used,Reset}` (used fraction, reset in unix seconds).
+ * Stencil Cloud (omp pass) usage: `GET /v1/usage` answers the plan and its opaque window gauges
+ * (`rolling5h`, `weekly7d`, and `media30d` on plans with a separate media budget) with an `ETag`, so a
+ * repeat poll revalidates with `If-None-Match` and a `304` keeps the previous report. Inference
+ * responses carry the two shared gauges passively as `Stencil-Limit-{5h,7d}-{Used,Reset}` (used
+ * fraction, reset in unix seconds).
  */
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER } from "@oh-my-pi/pi-wire";
 import { ProviderHttpError } from "../error";
-import type {
-	UsageCredential,
-	UsageFetchContext,
-	UsageFetchParams,
-	UsageLimit,
-	UsageProvider,
-	UsageReport,
-	UsageResetCredit,
-	UsageResetCredits,
-	UsageStatus,
+import {
+	MEDIA_USAGE_TIER,
+	type UsageCredential,
+	type UsageFetchContext,
+	type UsageFetchParams,
+	type UsageLimit,
+	type UsageProvider,
+	type UsageReport,
+	type UsageResetCredit,
+	type UsageResetCredits,
+	type UsageStatus,
 } from "../usage";
 import { isRecord } from "../utils";
-import { HOUR_MS, parsePositiveTimestamp, throwOnUsageAuthFailure, usageStatus, WEEK_MS } from "./shared";
+import { DAY_MS, HOUR_MS, parsePositiveTimestamp, throwOnUsageAuthFailure, usageStatus, WEEK_MS } from "./shared";
 
 /** Cloud's `pollAfter` (seconds) when a body omits it: the gauges are cached server-side for as long. */
 const DEFAULT_POLL_AFTER_MS = 15_000;
 
 const WINDOWS = {
-	"5h": { label: "5 Hour", durationMs: 5 * HOUR_MS, body: "rolling5h" },
-	"7d": { label: "Weekly", durationMs: WEEK_MS, body: "weekly7d" },
+	"5h": { label: "5 Hour", durationMs: 5 * HOUR_MS, body: "rolling5h", media: false },
+	"7d": { label: "Weekly", durationMs: WEEK_MS, body: "weekly7d", media: false },
+	"30d": { label: "30 Day", durationMs: 30 * DAY_MS, body: "media30d", media: true },
 } as const;
 
 type WindowId = keyof typeof WINDOWS;
@@ -42,8 +45,12 @@ function windowLimit(
 	const used = Math.max(0, usedFraction);
 	return {
 		id: `${STENCIL_PROVIDER}:${id}`,
-		label: "omp pass",
-		scope: { provider: STENCIL_PROVIDER, windowId: id, shared: true },
+		label: config.media ? "omp pass media" : "omp pass",
+		scope: {
+			provider: STENCIL_PROVIDER,
+			windowId: id,
+			...(config.media ? { tier: MEDIA_USAGE_TIER } : { shared: true }),
+		},
 		window: {
 			id,
 			label: config.label,

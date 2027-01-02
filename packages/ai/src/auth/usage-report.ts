@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction, retainSampleTime } from "../usage";
+import { MEDIA_USAGE_TIER, RETRY_AFTER_WINDOW_ID, resolveUsedFraction, retainSampleTime } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -336,6 +336,8 @@ export function reserveUsageLimits(
 		);
 	}
 	return report.limits.filter(limit => {
+		// Reserve health decides where chat turns go; a media budget says nothing about them.
+		if (limit.scope.tier === MEDIA_USAGE_TIER) return false;
 		const modelId = limit.scope.modelId;
 		return modelId === undefined || rankingContext.modelId === undefined || modelId === rankingContext.modelId;
 	});

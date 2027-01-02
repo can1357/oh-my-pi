@@ -1,4 +1,4 @@
-import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
@@ -42,7 +42,7 @@ import {
 	pushStateInPage,
 	reloadInPage,
 } from "../navigation";
-import { DEFAULT_STYLE_PROPERTIES } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, textMatches, waitTextLabel, waitTextPattern } from "../queries";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -322,7 +322,8 @@ const findElement = spec => {
 		const wanted = spec.value;
 		const scan = root => {
 			for (const el of Array.from(root.querySelectorAll("*"))) {
-				if (el._ariaRef && el._ariaRef.ref === wanted) return el;
+				const issued = el[Symbol.for("omp.ariaRef")];
+				if (issued && issued.ref === wanted && issued.document === document) return el;
 				if (el.shadowRoot) {
 					const found = scan(el.shadowRoot);
 					if (found) return found;
@@ -891,8 +892,11 @@ export class CmuxTab implements InProcessRunTab {
 	async #ref(id: string): Promise<CmuxElementHandle> {
 		const refId = /^e\d+$/.test(id.trim()) ? id.trim() : id.trim().replace(/^(?:aria-ref=|aria-ref\/|ariaref\/)/, "");
 		const selector = `aria-ref=${refId}`;
-		const timeoutMs = this.#runContext?.timeoutMs ?? 30_000;
-		await this.#waitForSelector(selector, timeoutMs);
+		if (!(await this.elementExists(selector))) {
+			throw new ToolError(
+				`Unknown ARIA ref ${JSON.stringify(refId)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
+			);
+		}
 		return new CmuxElementHandle(this, selector);
 	}
 
@@ -1263,7 +1267,8 @@ export class CmuxTab implements InProcessRunTab {
 		let records = (await this.#responseRecordsAfter(0))
 			.map(cmuxRequestRecord)
 			.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
+		// `slice(-0)` would keep every record.
+		if (limit !== undefined) records = limit === 0 ? [] : records.slice(-limit);
 		if (options.clear) await this.clearRequests();
 		return records;
 	}
@@ -1511,21 +1516,26 @@ export class CmuxTab implements InProcessRunTab {
 		);
 	}
 
-	async waitForText(text: string, opts: { timeout?: number; selector?: string; exact?: boolean } = {}): Promise<void> {
+	async waitForText(
+		text: string | RegExp,
+		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
+	): Promise<void> {
 		const timeoutMs = opts.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
+		const timedOut = new ToolError(`${waitTextLabel(text)} timed out after ${timeoutMs}ms`);
+		const { source, flags, inShadow } = waitTextPattern(text, opts.exact);
 		while (Date.now() <= deadline) {
-			const content = opts.selector
-				? await this.text(opts.selector)
-				: await this.#evalScript<string>("document.body?.innerText || ''");
-			if (content !== null) {
-				const candidate = content.trim();
-				if (opts.exact ? candidate === text : candidate.includes(text)) return;
-			}
+			const check = opts.selector
+				? this.queryElement<boolean>(opts.selector, textMatches.toString(), [source, flags, inShadow])
+				: this.#evalScript<boolean>(
+						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)}, ${inShadow})`,
+					);
+			// A busy page can answer past the deadline; a check begun near it still gets one poll interval.
+			if (await withTimeout(check, Math.max(100, deadline - Date.now()), timedOut, signal)) return;
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
-		throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${timeoutMs}ms`);
+		throw timedOut;
 	}
 
 	async waitForNavigation(opts?: { waitUntil?: WaitUntil; timeout?: number }): Promise<null> {

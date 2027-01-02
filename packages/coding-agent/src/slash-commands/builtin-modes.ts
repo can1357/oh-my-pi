@@ -4,6 +4,7 @@ import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -37,9 +38,11 @@ import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "t
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import { describePreferredModel } from "../session/retry-fallback-reason";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
+import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
@@ -88,7 +91,7 @@ type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
@@ -120,7 +123,10 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
-	await runtime.output(model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.");
+	if (!model) return runtime.output("No model is currently selected.");
+	const preferred = runtime.session.preferredModel;
+	const standIn = preferred ? `\n${describePreferredModel(preferred, Date.now())}.` : "";
+	await runtime.output(`Current model: ${model.provider}/${model.id}${standIn}`);
 }
 
 /** Apply a model change, report it, and notify the host; failures are reported as `<failure>: <error>`. */
@@ -359,7 +365,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
 		acpInputHint: "[on|off|prompt]",
-		hostFeature: "plan",
+		hostFeature: "setPlanMode",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -407,6 +413,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Re-open the plan review for the latest plan (plan mode only)",
 		getTuiAutocompleteDescription: runtime =>
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
+		hostFeature: "reviewPlan",
+		handle: async (_command, runtime) => {
+			const { reviewPlan } = runtime;
+			if (!reviewPlan) return usage("Plan review is not available in this mode.", runtime);
+			const run = async () => {
+				try {
+					await reviewPlan();
+				} catch (error) {
+					await runtime.output(errorMessage(error));
+				}
+			};
+			// The review waits for the user; the host's input queue must not.
+			if (runtime.runCommandInBackground) runtime.runCommandInBackground(run);
+			else await run();
+		},
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
 	{
@@ -453,7 +474,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
-		hostFeature: "goal",
+		hostFeature: "runGoalCommand",
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -482,7 +503,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
-		hostFeature: "goal",
+		hostFeature: "startGuidedGoal",
 		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
@@ -504,7 +525,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
-		hostFeature: "loop",
+		hostFeature: "runLoopCommand",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
@@ -663,10 +684,38 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 	},
 	{
+		name: "text-tools",
+		inline: true,
+		icon: "compass",
+		description: "Dangerously allow the current model to call tools by writing them as text (saved per model)",
+		acpDescription: "Allow tool calls written as text (dangerous)",
+		acpInputHint: "[on|off|reset|status]",
+		subcommands: subcommands({
+			on: inlineChoice("Dangerous: run calls this model writes as text, injected ones included"),
+			off: inlineChoice("Refuse them without notices"),
+			reset: inlineChoice("Forget what is saved for this model"),
+			status: inlineChoice("Show whether they run"),
+		}),
+		allowArgs: true,
+		...replyHandlers("Usage: /text-tools [on|off|reset|status]", async (args, session) => {
+			const arg = args.trim().toLowerCase();
+			const model = session.model;
+			if (!model) return { error: "No model selected." };
+			const consent = session.textToolCallConsent;
+			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
+			if (arg === "on" || arg === "off" || arg === "reset") {
+				consent.set(model, arg === "reset" ? undefined : arg === "on");
+				// An in-band dialect carries the tools in the prompt.
+				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
+			} else if (arg && arg !== "status") return undefined;
+			return { result: consent.status(model) };
+		}),
+	},
+	{
 		name: "extended-context",
 		inline: true,
 		icon: "expand",
-		description: "Toggle extended context windows",
+		description: "Toggle extended context windows for this session",
 		acpDescription: "Toggle extended context",
 		acpInputHint: "[on|off|status]",
 		subcommands: subcommands({
@@ -683,8 +732,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (arg === "status") return `Extended context is ${current ? "on" : "off"}.`;
 			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
 			if (enabled === undefined) return undefined;
-			cfgExtendedContext.set(settings, enabled);
-			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
+			// Session-scoped override: a persisted write would resize every running instance's window.
+			cfgExtendedContext.override(settings, enabled);
+			return `Extended context ${enabled ? "enabled" : "disabled"} for this session.`;
 		}),
 	},
 	{
@@ -901,6 +951,38 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				}
 			}
 			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
+		},
+	},
+	{
+		name: "dose",
+		icon: "gauge",
+		description: "Dose the model's neurons for this session, by preset or like L43N1087+0.2",
+		inlineHint: "[preset[*scale] | L<layer>N<neuron>±<dose> ... | off]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const { model } = session;
+			const args = command.args.trim();
+			if (args.toLowerCase() === "off") {
+				await session.setDoses(undefined);
+				await runtime.output("Neuron doses off.");
+				return;
+			}
+			if (!model?.supportsDoses) {
+				return usage(`${model?.name ?? "The current model"} does not take neuron doses.`, runtime);
+			}
+			const presets = dosePresets(model);
+			if (args) {
+				const parsed = parseDoses(args, presets);
+				if ("error" in parsed) return usage(parsed.error, runtime);
+				await session.setDoses({ modelId: model.id, neurons: parsed.neurons });
+			}
+			const { doses } = session;
+			await runtime.output(
+				doses?.modelId === model.id
+					? `Dosing ${formatDoses(doses.neurons)}. /dose off stops.`
+					: `No neurons dosed. Presets: ${Object.keys(presets).join(", ")}.`,
+			);
 		},
 	},
 	{

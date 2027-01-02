@@ -737,9 +737,9 @@ export async function fetchFailedJobLogs(
 	return Promise.all(
 		failedJobs.map(async entry => {
 			const args = ["api", ...ghApiHostArgs(ref), `/repos/${ref.slug}/actions/jobs/${entry.job.id}/logs`];
-			let result = await github.run(cwd, [...args, "--allow-escape-sequences"], signal);
+			let result = await github.run(cwd, [...args, "--allow-escape-sequences"], signal, { readOnly: true });
 			if (result.exitCode !== 0 && /^unknown flag: --allow-escape-sequences(?:\r?\n|$)/.test(result.stderr)) {
-				result = await github.run(cwd, args, signal);
+				result = await github.run(cwd, args, signal, { readOnly: true });
 			}
 			const fullLog = result.exitCode === 0 ? normalizeBlock(result.stdout) : undefined;
 			const logTail = fullLog ? tailLogLines(fullLog, tail) : undefined;

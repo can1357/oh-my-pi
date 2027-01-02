@@ -33,6 +33,7 @@ import {
 	cfgCompactionDropUseless,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
@@ -283,6 +284,35 @@ describe("AgentSession shake", () => {
 			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
 		});
 
+		it.each([
+			["/shake", () => session.shake("elide")],
+			["/compact shake", () => session.compact(undefined, { mode: "shake" })],
+		])("%s drops a paste in the newest message that a large tool result follows", async (_command, run) => {
+			// `/compact shake` only trims down to this target.
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 20_000);
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage(userText(`Find the error:\n${paste}`, Date.now() - 3));
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "call_big", name: "bash", arguments: { command: "ls" } }], {
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_big",
+				toolName: "bash",
+				content: [{ type: "text", text: "listed file\n".repeat(5_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+
+			await run();
+			const text = JSON.stringify(branchUsers().at(-1)?.content);
+			expect(text).toContain("Find the error:");
+			// A shake down to a target may leave a short preview of the block.
+			expect(text.split("pasted log line").length).toBeLessThan(20);
+		});
+
 		it("does not commit an asynchronous shake to a different branch", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
@@ -486,6 +516,36 @@ describe("AgentSession shake", () => {
 				branchAssistants(persisted).map(message => message.content.map(block => block.type)),
 			);
 			expect(persisted).toEqual([["text"], ["thinking", "text"]]);
+		});
+
+		it("drops a signed empty thinking block only from turns whose text it rewrites", async () => {
+			const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+			const signedEmpty = (id: string) => ({
+				type: "thinking" as const,
+				thinking: "",
+				thinkingSignature: `sig-${id}`,
+			});
+			sessionManager.appendMessage(userText("plan it", Date.now() - 4));
+			sessionManager.appendMessage(
+				assistant([signedEmpty("rewritten"), { type: "text", text: `Plan:\n${fence}` }], {
+					timestamp: Date.now() - 3,
+				}),
+			);
+			sessionManager.appendMessage(
+				assistant([signedEmpty("untouched"), { type: "text", text: "short reply" }], { timestamp: Date.now() - 2 }),
+			);
+			appendRecentProtectedTail();
+
+			expect(await session.shake("elide")).toMatchObject({ blocksDropped: 1, thinkingBlocksDropped: 1 });
+
+			const expected: AssistantMessage["content"][] = [
+				[{ type: "text", text: expect.stringContaining("[shaken ~") }],
+				[signedEmpty("untouched"), { type: "text", text: "short reply" }],
+			];
+			expect(branchAssistants().map(message => message.content)).toEqual(expected);
+			expect(await withPersisted(persisted => branchAssistants(persisted).map(message => message.content))).toEqual(
+				expected,
+			);
 		});
 
 		it("keeps thinking the Responses request replays from native history", async () => {
@@ -981,7 +1041,8 @@ describe("AgentSession shake", () => {
 			const projected = branchAssistants()[0]!;
 			expect(projected.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(rebuilt.content[0]?.type).toBe("thinking");
-			expect(result.tokensFreed).toBeGreaterThan(0);
+			// Cold Responses rebuilds already drop plaintext thinking on the wire (#23771), so stripping it frees 0 wire tokens.
+			expect(result.tokensFreed).toBe(0);
 			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(projected, PRUNE));
 		});
 
@@ -1122,9 +1183,10 @@ describe("AgentSession shake", () => {
 			async ({ extra, turnUsage, thresholdTokens }) => {
 				useShake({ tokens: thresholdTokens });
 				if (thresholdTokens === undefined) {
-					// A real shake over a useless result.
+					// A real shake over a useless result the model already saw.
 					seedToolResult("X ".repeat(20000));
 					branchToolResults()[0]!.useless = true;
+					sessionManager.appendMessage(assistant([{ type: "text", text: "No useful output." }]));
 				} else {
 					shakeResult(20_000);
 				}
@@ -1174,8 +1236,8 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			// Shake fires once; a one-shot fallback replaces the loop.
-			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			// The method fires once; a one-shot fallback replaces the loop. The dead-end rescue sets no `useSpotlight`.
+			expect(shakeSpy.mock.calls.filter(([, options]) => options?.useSpotlight !== undefined)).toHaveLength(1);
 			const shakeEnd = findEvent("auto_compaction_end", "shake");
 			expect(shakeEnd?.type === "auto_compaction_end" && shakeEnd.errorMessage).toMatch(
 				/trying the next preferred compaction method/i,
@@ -1201,9 +1263,86 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			expect(shakeSpy).toHaveBeenCalledTimes(2);
-			expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual([true, false]);
+			// The dead-end rescue after a fallback sets no `useSpotlight`.
+			const methods = shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight);
+			expect(methods.filter(method => method !== undefined)).toEqual([true, false]);
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
+		});
+
+		it("keeps the unread parallel batch in the next request when Spotlight falls back to soft compaction", async () => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shake = session.shake.bind(session);
+			vi.spyOn(session, "shake").mockImplementation((mode, options) =>
+				shake(mode, {
+					...options,
+					spotlightClient: {
+						rank: async ({ items }) => ({
+							scores: { state: items.map(() => 0.1) },
+							inputTokens: 0,
+							costUsd: 0,
+							ms: 0,
+							requestId: "test",
+						}),
+					},
+				}),
+			);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			seedToolResult("earlier output\n".repeat(1_000));
+			sessionManager.appendMessage(assistant([{ type: "text", text: "Earlier output reviewed." }]));
+			syncAgent();
+
+			// The second result alone exceeds Spotlight's 4K protected tail, but both fit after the summary.
+			const outputs = { first: "first batch output\n".repeat(250), second: "second batch output\n".repeat(1_000) };
+			session.agent.setTools([
+				{
+					name: "inspect",
+					label: "Inspect",
+					description: "Inspect one source.",
+					parameters: type({ source: "'first' | 'second'" }),
+					async execute(_id, { source }) {
+						return { content: [{ type: "text", text: source === "first" ? outputs.first : outputs.second }] };
+					},
+				},
+			]);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "batch-first", name: "inspect", arguments: { source: "first" } },
+							{ type: "toolCall", id: "batch-second", name: "inspect", arguments: { source: "second" } },
+						],
+						stopReason: "toolUse",
+						usage: { input: 12_000 },
+					},
+					{ content: ["Both sources reviewed."] },
+				],
+			});
+			const received: ToolResultMessage[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				received.push(context.messages.filter(message => message.role === "toolResult"));
+				return mock.stream(model, context, options);
+			};
+
+			await session.prompt("Inspect both sources.");
+			await session.waitForIdle();
+
+			const batch = received[1]?.filter(result => result.toolCallId.startsWith("batch-"));
+			expect(batch?.map(result => result.toolCallId)).toEqual(["batch-first", "batch-second"]);
+			expect(batch?.[0]?.content).toEqual([{ type: "text", text: outputs.first }]);
+			expect(batch?.[1]?.content).toEqual([{ type: "text", text: outputs.second }]);
+			expect(findEvent("auto_compaction_start", "spotlight")).toMatchObject({ reason: "threshold" });
+			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "threshold" });
 		});
 
 		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {

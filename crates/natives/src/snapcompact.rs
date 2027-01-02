@@ -10,22 +10,38 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, hash_map::Entry},
-	fs::File,
-	io::{Read, Seek, SeekFrom},
 	iter::Peekable,
-	path::Path,
 	str::Chars,
 	sync::{LazyLock, OnceLock},
 };
+#[cfg(not(target_family = "wasm"))]
+use std::{
+	fs::File,
+	io::{Read, Seek, SeekFrom},
+	path::Path,
+};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(not(target_family = "wasm"))]
+use fontdb::Source;
+use fontdb::{Database, FaceInfo, ID, Stretch, Style, Weight};
 use fontdue::{Font, FontSettings, Metrics};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use resvg::usvg::fontdb::{FaceInfo, ID, Source, Stretch, Style, Weight};
+use stencil_encoding::base64::{Engine as _, STANDARD};
 use ttf_parser::{Face, PlatformId, Tag, cmap};
 
-use crate::{svg::system_font_db, task};
+use crate::task;
+
+static SYSTEM_FONTS: LazyLock<Database> = LazyLock::new(|| {
+	#[cfg(not(target_family = "wasm"))]
+	{
+		let mut db = Database::new();
+		db.load_system_fonts();
+		db
+	}
+	#[cfg(target_family = "wasm")]
+	Database::new()
+});
 
 /// Upper bound on the frame edge: a hard stop against absurd allocations
 /// (`size * size` pixel buffer), far above the 2576px production frame.
@@ -64,9 +80,21 @@ const FULL_BLOCK: u32 = 0x2588;
 /// `data/README.md`). Decompressed only when no installed face covers a
 /// transcript.
 static BUNDLED_FONT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
-	zstd::decode_all(&include_bytes!("../data/dejavu-sans-mono.ttf.zst")[..])
-		.expect("snapcompact: bundled font decode failed")
-		.into_boxed_slice()
+	let compressed = &include_bytes!("../data/dejavu-sans-mono.ttf.zst")[..];
+	#[cfg(not(target_family = "wasm"))]
+	let decoded = zstd::decode_all(compressed).expect("snapcompact: bundled font decode failed");
+	#[cfg(target_family = "wasm")]
+	let decoded = {
+		use std::io::Read as _;
+		let mut decoder = ruzstd::decoding::StreamingDecoder::new(compressed)
+			.expect("snapcompact: bundled font decode failed");
+		let mut decoded = Vec::new();
+		decoder
+			.read_to_end(&mut decoded)
+			.expect("snapcompact: bundled font decode failed");
+		decoded
+	};
+	decoded.into_boxed_slice()
 });
 
 struct LoadedFace {
@@ -112,9 +140,7 @@ impl FaceSource {
 
 	fn load(&self) -> Option<LoadedFace> {
 		match *self {
-			Self::Installed(id) => system_font_db()
-				.with_face_data(id, LoadedFace::parse)
-				.flatten(),
+			Self::Installed(id) => SYSTEM_FONTS.with_face_data(id, LoadedFace::parse).flatten(),
 			Self::Bundled => LoadedFace::parse(&BUNDLED_FONT, 0),
 		}
 	}
@@ -167,15 +193,19 @@ impl CandidateFace {
 /// faces, and reading the whole file once per face multiplies startup I/O by
 /// the face count.
 fn read_cmap(id: ID) -> Option<Box<[u8]>> {
-	let db = system_font_db();
+	let db = &*SYSTEM_FONTS;
 	let (source, index) = db.face_source(id)?;
+	#[cfg(not(target_family = "wasm"))]
 	if let Source::File(path) = &source {
 		return read_file_cmap(path, index);
 	}
+	#[cfg(target_family = "wasm")]
+	let _ = (source, index);
 	db.with_face_data(id, cmap_table)?
 }
 
 /// Read the `cmap` table of face `index` in an sfnt file or collection.
+#[cfg(not(target_family = "wasm"))]
 fn read_file_cmap(path: &Path, index: u32) -> Option<Box<[u8]>> {
 	let mut file = File::open(path).ok()?;
 	let file_len = file.metadata().ok()?.len();
@@ -228,7 +258,7 @@ struct CandidateFaces {
 }
 
 static CANDIDATE_FACES: LazyLock<CandidateFaces> = LazyLock::new(|| {
-	let mut installed: Vec<_> = system_font_db()
+	let mut installed: Vec<_> = SYSTEM_FONTS
 		.faces()
 		.filter(|face| !is_last_resort(face))
 		.collect();
@@ -1006,12 +1036,11 @@ mod tests {
 		}
 	}
 
-	fn render(text: &str, options: SnapcompactRenderOptions) -> image::RgbImage {
+	fn render(text: &str, options: SnapcompactRenderOptions) -> stencil_image::Bitmap {
 		let encoded = render_snapcompact_png_sync(text.into(), options).expect("render frame");
 		let png = STANDARD.decode(&*encoded).expect("base64 PNG");
-		image::load_from_memory(&png)
+		stencil_image::decode(stencil_image::Format::Png, &png, stencil_image::Limits::NONE)
 			.expect("decode PNG")
-			.into_rgb8()
 	}
 
 	#[test]
@@ -1068,7 +1097,7 @@ mod tests {
 	fn file_cmap_read_matches_the_parsed_face_table() {
 		// Collections place each face's directory at its own offset; a misread
 		// one would silently drop or misjudge every face after the first.
-		let db = system_font_db();
+		let db = &*SYSTEM_FONTS;
 		for face in db.faces() {
 			let Some((Source::File(path), index)) = db.face_source(face.id) else {
 				continue;
@@ -1101,13 +1130,14 @@ mod tests {
 			line_repeat: Some(2),
 			..options(128, id)
 		});
-		assert_eq!(png.dimensions(), (128, 64));
-		assert_eq!(png.get_pixel(7, 15).0, PALETTE[INK_BLACK as usize]);
-		assert_eq!(png.get_pixel(7, 31).0, PALETTE[INK_BLACK as usize]);
-		assert_eq!(png.get_pixel(24, 31).0, PALETTE[BG_REPEAT as usize]);
-		assert_eq!(png.get_pixel(24, 32).0, PALETTE[0]);
-		assert!((0..16).any(|y| (8..16).any(|x| png.get_pixel(x, y).0 != PALETTE[0])));
-		assert!((0..16).any(|y| (16..24).any(|x| png.get_pixel(x, y).0 != PALETTE[0])));
+		assert_eq!((png.width, png.height), (128, 64));
+		let rgb = |x, y| png.pixel(x, y).rgb().0;
+		assert_eq!(rgb(7, 15), PALETTE[INK_BLACK as usize]);
+		assert_eq!(rgb(7, 31), PALETTE[INK_BLACK as usize]);
+		assert_eq!(rgb(24, 31), PALETTE[BG_REPEAT as usize]);
+		assert_eq!(rgb(24, 32), PALETTE[0]);
+		assert!((0..16).any(|y| (8..16).any(|x| rgb(x, y) != PALETTE[0])));
+		assert!((0..16).any(|y| (16..24).any(|x| rgb(x, y) != PALETTE[0])));
 	}
 
 	#[test]
@@ -1134,10 +1164,13 @@ mod tests {
 			wide_cells: true,
 		};
 		let encoded = render_png_with_face(text, &params, &loaded.font, subtable).expect("render");
-		let png = image::load_from_memory(&STANDARD.decode(&*encoded).expect("base64 PNG"))
-			.expect("decode PNG")
-			.into_rgb8();
-		assert!((0..16).any(|y| (8..16).any(|x| png.get_pixel(x, y).0 != PALETTE[0])));
+		let png = stencil_image::decode(
+			stencil_image::Format::Png,
+			&STANDARD.decode(&*encoded).expect("base64 PNG"),
+			stencil_image::Limits::NONE,
+		)
+		.expect("decode PNG");
+		assert!((0..16).any(|y| (8..16).any(|x| png.pixel(x, y).rgb().0 != PALETTE[0])));
 	}
 
 	#[test]
@@ -1145,7 +1178,7 @@ mod tests {
 		let id = resolve_font("A").expect("the bundled face covers ASCII");
 		let text = "A".repeat(16 * 5);
 		let png = render(&text, options(128, id));
-		assert_eq!(png.dimensions(), (128, 80));
+		assert_eq!((png.width, png.height), (128, 80));
 		let err = render_snapcompact_png_sync("A".into(), SnapcompactRenderOptions {
 			columns: Some(3),
 			..options(128, id)

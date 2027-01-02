@@ -18,7 +18,7 @@
  *
  * A plain `Map<sessionId, …>` in a long-lived server process is a leak: nothing
  * ever reclaims an entry, and the entries own timers and sockets. This store is
- * an LRU with a hard entry ceiling that calls `close()` on everything it drops
+ * an LRU with a memory budget that calls `close()` on everything it drops
  * and on everything it still holds at shutdown — but it only ever drops an
  * entry no request is holding, because `close()` on a live entry tears down
  * state an in-flight stream is still streaming through.
@@ -29,13 +29,37 @@ import { resetAccountScopedProviderSessionState } from "../provider-session-stat
 import type { Api, Context, Message, Model, ProviderSessionState } from "../types";
 
 /**
- * Retained logical sessions. Each entry is a handful of small provider records
- * plus, for Codex, a WebSocket session — cheap to keep, but not free, so the
- * ceiling is what turns "one entry per session id forever" into a bounded cost.
- * Eviction is least-recently-used, so the ceiling only ever drops sessions that
- * have been quiet longer than the 256 most recent ones.
+ * Default memory budget for retained sessions, in megabytes. Small hosts need a
+ * lower one. Past it, or past {@link MAX_SESSIONS}, the least recently used
+ * session is dropped; its next turn is sent to the provider in full.
  */
-export const AUTH_GATEWAY_MAX_SESSION_STATES = 256;
+export const AUTH_GATEWAY_SESSION_MEMORY_MB = 1024;
+
+/** Retained sessions at most: each can hold an upstream socket open, however little memory it needs. */
+const MAX_SESSIONS = 256;
+
+/**
+ * Process memory a retained session costs, measured on Codex WebSocket sessions
+ * (2 KB to 1 MB conversations): the connection and records, plus the last
+ * request, which a chained provider keeps as its baseline, with its buffers.
+ * Providers that keep no request are charged the same, so the budget is a ceiling.
+ */
+const SESSION_BASE_BYTES = 128 * 1024;
+const BYTES_PER_TEXT_BYTE = 2.5;
+
+/** UTF-8 size of every string in a request parsed from JSON, at any nesting depth. */
+function textBytes(root: unknown): number {
+	let bytes = 0;
+	const pending = [root];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (typeof value === "string") bytes += Buffer.byteLength(value);
+		else if (value !== null && typeof value === "object") {
+			for (const child of Object.values(value)) pending.push(child);
+		}
+	}
+	return bytes;
+}
 
 /** Why an entry's provider records were closed. Logged on teardown failure. */
 type SessionDisposeReason = "evict" | "shutdown";
@@ -102,6 +126,8 @@ interface RetainedSession {
 	account: string;
 	/** Requests currently holding this entry. Eviction never takes one of these. */
 	leases: number;
+	/** Estimated memory cost as of the most recent request. */
+	bytes: number;
 }
 
 /**
@@ -249,11 +275,11 @@ function hashMessage(message: Message, seed: bigint): bigint {
 export class AuthGatewaySessionStateStore {
 	/** Least recently acquired first — insertion order is the LRU order. */
 	readonly #sessions = new Map<string, RetainedSession>();
-	readonly #max: number;
+	#bytes = 0;
 
-	constructor(max: number = AUTH_GATEWAY_MAX_SESSION_STATES) {
-		if (!Number.isInteger(max) || max < 1) throw new TypeError("max must be a positive integer");
-		this.#max = max;
+	/** `maxBytes` bounds the estimated memory of the retained sessions. */
+	constructor(readonly maxBytes: number = AUTH_GATEWAY_SESSION_MEMORY_MB * 1024 * 1024) {
+		if (!(maxBytes > 0)) throw new TypeError("maxBytes must be positive");
 	}
 
 	/** Retained logical sessions. */
@@ -284,7 +310,13 @@ export class AuthGatewaySessionStateStore {
 	 * evicted.
 	 */
 	acquire(request: AuthGatewaySessionStateRequest): AuthGatewaySessionStateLease {
+		// Charged at most the whole budget, so one oversized conversation is still kept while it is the latest.
+		const estimate = SESSION_BASE_BYTES + textBytes(request.context) * BYTES_PER_TEXT_BYTE;
+		const bytes = Math.min(estimate, this.maxBytes);
 		const session = this.#claim(sessionKeys(request), request.account);
+		this.#bytes += bytes - session.bytes;
+		session.bytes = bytes;
+		this.#evict();
 		let released = false;
 		return {
 			states: session.states,
@@ -308,14 +340,20 @@ export class AuthGatewaySessionStateStore {
 		// The only place a leased entry is torn down: the listener is already
 		// down, every in-flight stream is being cancelled with it, and the
 		// process cannot settle while a Codex WebSocket or Duo workflow is open.
-		for (const session of this.#sessions.values()) closeSessionState(session.states, session.key, "shutdown");
-		this.#sessions.clear();
+		for (const session of this.#sessions.values()) this.#drop(session, "shutdown");
+	}
+
+	/** Forget `session` and close what its providers retained. */
+	#drop(session: RetainedSession, reason: SessionDisposeReason): void {
+		this.#sessions.delete(session.key);
+		this.#bytes -= session.bytes;
+		closeSessionState(session.states, session.key, reason);
 	}
 
 	/**
 	 * Resolve `keys` to an entry — reusing the nearest ancestor when a keyless
 	 * conversation has grown — mark it most recently used, and hand the caller
-	 * the claim. The claim is taken before the ceiling is enforced: a brand-new
+	 * the claim. The claim is taken before the budget is enforced: a brand-new
 	 * entry belongs to the request that just created it, and is not a candidate
 	 * for making room for itself.
 	 */
@@ -338,31 +376,27 @@ export class AuthGatewaySessionStateStore {
 			}
 			return session;
 		}
-		const created: RetainedSession = { key, states: new Map(), account, leases: 1 };
+		const created: RetainedSession = { key, states: new Map(), account, leases: 1, bytes: 0 };
 		this.#sessions.set(key, created);
-		this.#evict();
 		return created;
 	}
 
 	/**
-	 * Enforce the ceiling against entries no request is holding.
+	 * Enforce the memory budget and session limit against entries no request is holding.
 	 *
 	 * A long-running stream is exactly the entry LRU order would pick — it was
 	 * acquired when the stream opened and not touched since — so blind eviction
 	 * would `close()` the sockets and flags that stream is still using. Live
-	 * entries are skipped instead, and the store sits above its bound until
+	 * entries are skipped instead, and the store sits above its budget until
 	 * their requests release; the excess is therefore capped by the number of
 	 * concurrent requests, each of which holds a client connection.
 	 */
 	#evict(): void {
-		if (this.#sessions.size <= this.#max) return;
 		// Deleting during Map iteration is well-defined: the current and later
 		// keys stay consistent, so this walks least-recently-acquired first.
 		for (const session of this.#sessions.values()) {
-			if (this.#sessions.size <= this.#max) return;
-			if (session.leases > 0) continue;
-			this.#sessions.delete(session.key);
-			closeSessionState(session.states, session.key, "evict");
+			if (this.#bytes <= this.maxBytes && this.#sessions.size <= MAX_SESSIONS) return;
+			if (session.leases === 0) this.#drop(session, "evict");
 		}
 	}
 }

@@ -6,12 +6,13 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { ChangedFile, ChangesTerm } from "../../tools/changes";
 import { fileLink } from "./file-common";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { pathText } from "./search";
-import { toolCommandRows } from "./tool-command";
+import { toolCommandBlock } from "./tool-command";
 
 /** Rows of files a folded block lists before `… N more files`. */
 const FOLDED_ROWS = 8;
@@ -81,10 +82,8 @@ function paintChanges(node: UiNode, cx: PaintContext): Block {
 	);
 	if (counts) head += ` ${counts}`;
 	const rows = wrap(head, width);
-	if (isExpanded(props)) {
-		for (const child of node.children()) rows.push("", ...toolCommandRows(child, cx, width, true));
-		return { rows };
-	}
+	if (isExpanded(props))
+		return stack([{ rows }, ...node.children().map(child => toolCommandBlock(child, cx, width, true))], 1);
 	const pad = " ".repeat(HANG);
 	const inner = Math.max(1, width - HANG);
 	const cells = term.files.map(file => cell(cx, file));

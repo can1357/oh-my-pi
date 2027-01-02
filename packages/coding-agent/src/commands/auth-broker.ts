@@ -47,11 +47,19 @@ export default class AuthBroker extends Command {
 			description: "Capture env-var API keys for providers not yet on broker (migrate)",
 		}),
 		"include-oauth": Flags.boolean({
-			description: "Also upload OAuth from local SQLite during migrate (default skips them)",
+			description: "Also move OAuth logins from local SQLite to the broker during migrate (default skips them)",
 		}),
 		"dry-run": Flags.boolean({ description: "Print actions without executing (import / login --via / migrate)" }),
 		"trust-proxy-headers": Flags.boolean({
 			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
+		}),
+		extension: Flags.string({
+			char: "e",
+			description: "Load an extension file (serve/login/list/migrate; repeatable; not with --via)",
+			multiple: true,
+		}),
+		"no-extensions": Flags.boolean({
+			description: "Disable extension discovery (serve/login/list/migrate); explicit -e paths still load",
 		}),
 	};
 
@@ -59,6 +67,7 @@ export default class AuthBroker extends Command {
 		"# Boot the broker against the local SQLite store\n  omp auth-broker serve",
 		"# Boot on a non-default port\n  omp auth-broker serve --bind=127.0.0.1:9000",
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-broker serve --trust-proxy-headers",
+		"# Serve without loading installed or project extensions\n  omp auth-broker serve --no-extensions",
 		"# Print the bearer token\n  omp auth-broker token",
 		"# Rotate the bearer token\n  omp auth-broker token --regenerate",
 		"# List supported OAuth providers\n  omp auth-broker list",
@@ -97,6 +106,8 @@ export default class AuthBroker extends Command {
 				includeOauth: flags["include-oauth"],
 				dryRun: flags["dry-run"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
+				extensions: flags.extension,
+				noExtensions: flags["no-extensions"],
 			},
 		};
 		initTheme();

@@ -1,5 +1,33 @@
 import { describe, expect, it } from "bun:test";
-import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { normalizeAnthropicToolSchema, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import type { Tool } from "@oh-my-pi/pi-ai/types";
+import { inspectPayload, modelFixture, userContext } from "./helpers/uai9";
+
+// One refused name fails the whole request, so Claude gets the other tools; hosts with other rules get them all.
+it.each([
+	["claude-sonnet-4-5", ["nested", "longest"]],
+	["glm-5.3", ["odata", "variant", "nested", "longest", "too_long"]],
+])("sends %s only the tools whose top-level parameter names it accepts", async (id, sent) => {
+	const text = { type: "string" };
+	const tool = (name: string, parameters: Record<string, unknown>): Tool => ({
+		name,
+		description: name,
+		parameters: { type: "object", ...parameters },
+	});
+	const tools = [
+		tool("odata", { properties: { $filter: text } }),
+		tool("variant", { anyOf: [{ type: "object", properties: { $top: text } }] }),
+		tool("nested", { properties: { where: { type: "object", properties: { $and: text } } } }),
+		tool("longest", { properties: { ["x".repeat(64)]: text } }),
+		tool("too_long", { properties: { ["x".repeat(65)]: text } }),
+	];
+	const model = modelFixture({ id, api: "anthropic-messages", provider: "proxy", baseUrl: "https://proxy.test" });
+	const { payload } = await inspectPayload<MessageCreateParams>(observer =>
+		streamAnthropic(model, { ...userContext("hi"), tools }, { ...observer, apiKey: "key" }),
+	);
+	expect(payload.tools?.map(sentTool => "name" in sentTool && sentTool.name)).toEqual(sent);
+});
 
 describe("normalizeAnthropicToolSchema — SDK whitelist", () => {
 	it("demotes unsupported property constraints while preserving supported keywords", () => {

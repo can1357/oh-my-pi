@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { createRoot, effect, runWithOwner } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, runWithOwner, type UiNode } from "@oh-my-pi/pi-tui";
 import { generateGitCommit } from "../commit/conventional/service";
 import type { ModelUsageLedger } from "../session/model-usage-journal";
 import { type FullscreenShell, presentFullscreen, withStandaloneShell } from "../ui/apps/fullscreen";
@@ -44,6 +44,9 @@ export function presentGitApp(shell: FullscreenShell, host: GitTuiHost): Promise
 	return presentFullscreen(shell, screen => {
 		const app = new GitAppModel(host, { columns: screen.columns });
 		let help: OverlayHandle | undefined;
+		// The sidebar holds the keyboard focus: it lasts as long as the app and contains the text fields, so
+		// Tern focuses the one being edited. The fields themselves are rebuilt on every edit.
+		let keys: UiNode | null = null;
 		const openHelp = (): OverlayHandle =>
 			shell.overlays.show(
 				() => (
@@ -72,8 +75,8 @@ export function presentGitApp(shell: FullscreenShell, host: GitTuiHost): Promise
 			return dispose;
 		});
 		return {
-			view: () => <GitApp app={app} media={() => shell.native()} />,
-			focus: root => findNode(root, node => node.key() === "main") ?? root,
+			view: () => <GitApp app={app} media={() => shell.native()} onFocus={() => shell.focus(keys)} />,
+			focus: root => (keys = findNode(root, node => node.key() === "side") ?? root),
 			done: app.run(),
 			mouse: "drag",
 			dispose: () => {

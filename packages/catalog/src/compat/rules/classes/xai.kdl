@@ -3,9 +3,9 @@
 class "xai" {
 	// Grok's reasoning-effort dial is lineage, not a host contract: api.x.ai
 	// answers 400 to an effort field on every reasoning Grok except grok-3-mini,
-	// 4.3 through 4.7 and the multi-agent SKUs, which serve low/medium/high
-	// (4.6, 4.7 and multi-agent add xhigh). Every host relaying Grok, a custom
-	// gateway included, inherits it.
+	// 4.3 through 4.7, 5 and the multi-agent SKUs, which serve low/medium/high
+	// (4.6, 4.7 and multi-agent add xhigh, 5 adds max instead). Every host
+	// relaying Grok, a custom gateway included, inherits it.
 	family "grok" {
 		reasoning-effort-map {
 			minimal "low"
@@ -18,6 +18,15 @@ class "xai" {
 		revision ">=4.3 <4.20" {
 			omit-reasoning-effort #false
 			supports-reasoning-effort #true
+		}
+		// Grok 5 serves max natively and has no xhigh.
+		revision ">=5" {
+			omit-reasoning-effort #false
+			supports-reasoning-effort #true
+			reasoning-effort-map {
+				minimal "low"
+				xhigh "high"
+			}
 		}
 		// `grok-latest` follows the current flagship, which takes the dial.
 		// Globs lead with `*` to match vendor-prefixed ids (`x-ai/grok-3-mini`).
@@ -91,6 +100,16 @@ class "xai" {
 		family "grok" {
 			models "grok-4.6*" "grok-4.7*" "grok-4.20-multi-agent*" {
 				thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+			}
+		}
+	}
+	// Stencil Cloud relays Grok 5 to api.x.ai under a vendor-prefixed id. xAI's
+	// model list carries no reasoning flag, and the row is not bundled.
+	on "xai" "xai-oauth" "stencil" {
+		family "grok" {
+			models "*grok-5*" {
+				thinking-upgrade-neutral #true
+				thinking-efforts "minimal" "low" "medium" "high" "max"
 			}
 		}
 	}

@@ -22,11 +22,11 @@ test("disposing a call retires the nodes its presenter built", () => {
 test("tool args and result previews mask provider tokens before formatting or truncation", async () => {
 	const obfuscator = new SecretObfuscator([], "K".repeat(43));
 	const named = obfuscator.registerNamedSecret("service-key", "not-a-display-value");
-	const args = { input: named, fallback: "$$C2FFEE$$", nested: { another: "$$D4CB00$$" } };
+	const args = { input: named, fallback: "$$C2FFEE7KQ4M2$$", nested: { another: "$$D4CB007KQ4M2$$" } };
 	const call = new ToolCall({ id: "redacted", name: "unregistered-tool", args, obfuscator: () => obfuscator });
 	call.setArgsComplete();
 	call.setExpanded(true);
-	call.updateResult({ content: [{ type: "text", text: "Rejected $$B4DCEE$$" }] }, false);
+	call.updateResult({ content: [{ type: "text", text: "Rejected $$B4DCEE7KQ4M2$$" }] }, false);
 	const ui = await nativeShell();
 	await using _ = ui;
 	ui.shell.transcript.append(() => jsx(ToolBlock, { call }));
