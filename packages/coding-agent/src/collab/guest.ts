@@ -30,6 +30,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
+import { trailingToolCallIds } from "../session/session-context";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
@@ -685,14 +686,21 @@ export class CollabGuestLink {
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
 				if (frame.entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
-				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
+				} else if (
+					frame.entry.type === "compaction" ||
+					frame.entry.type === "branch_summary" ||
+					frame.entry.type === "custom_message"
+				) {
 					// Compaction/branch entries rewrite the host's model context: the
-					// pre-boundary transcript collapses behind a summary. Appending
-					// the entry alone leaves the replica holding the stale full
-					// history, so rebuild the message array from the ingested entries
-					// exactly as the host does after appendCompaction/branchWithSummary
-					// (session-maintenance.ts, agent-session.ts).
-					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					// pre-boundary transcript collapses behind a summary. Custom messages
+					// have their own context rules. Rebuild from the ingested entries exactly
+					// as the host does (session-maintenance.ts, agent-session.ts). A custom
+					// message can land mid-tool, so keep the trailing turn's unpaired calls.
+					const inFlightToolCallIds =
+						frame.entry.type === "custom_message" ? trailingToolCallIds(this.#ctx.session.messages) : undefined;
+					this.#ctx.session.agent.replaceMessages(
+						this.#ctx.session.buildDisplaySessionContext(undefined, inFlightToolCallIds).messages,
+					);
 				}
 				break;
 			}
