@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { isWsl, windowsPathToWslMount } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
+import { runHostProbe } from "../utils/host-probe";
 import { readFile } from "../capability/fs";
 import { type Prompt, promptCapability } from "../capability/prompt";
 import { type Rule, ruleCapability } from "../capability/rule";
@@ -21,6 +22,7 @@ import {
 	calculateDepth,
 	createSourceMeta,
 	loadFilesFromDir,
+	getProjectWalkDirs,
 	mergeLoadResults,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -35,41 +37,6 @@ interface UserPathCandidateOptions {
 	env?: NodeJS.ProcessEnv;
 	windowsUserProfile?: () => string | undefined;
 	wslPath?: (windowsPath: string) => string | undefined;
-}
-
-/**
- * Hard cap for best-effort host-discovery probes.
- *
- * WSL→Windows interop can wedge indefinitely (issue #8402): a synchronous
- * spawn with no timeout blocks the whole startup thread before the TUI paints
- * or any log file is created. The probe result only ever augments discovery
- * with an extra host-home candidate, so a few hundred milliseconds is a
- * generous ceiling — past it we treat the host as unavailable.
- */
-const HOST_PROBE_TIMEOUT_MS = 500;
-
-/**
- * Run a best-effort discovery probe and return its trimmed stdout, or
- * `undefined` when the command fails, produces no output, or exceeds the
- * timeout. On timeout the child is killed with SIGKILL so a wedged interop pipe
- * cannot hang startup; the killed/non-zero exit is then reported as
- * "unavailable" and discovery falls back to the Linux `$HOME`/`~/.omp`
- * candidates.
- */
-export function runHostProbe(cmd: string[], timeoutMs = HOST_PROBE_TIMEOUT_MS): string | undefined {
-	try {
-		const result = Bun.spawnSync(cmd, {
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: timeoutMs,
-			killSignal: "SIGKILL",
-		});
-		if (result.exitCode !== 0) return undefined;
-		const resolved = result.stdout.toString().trim();
-		return resolved.length > 0 ? resolved : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 function resolveWithWslPath(windowsPath: string): string | undefined {
@@ -129,30 +96,14 @@ export function getUserPathCandidates(ctx: LoadContext, ...segments: string[]): 
 }
 
 /**
- * Project-level paths: walk up from cwd to repoRoot, returning `.agent/<segments>`
- * and `.agents/<segments>` at each ancestor.
- *
- * The user home directory is skipped: `~/.agent[s]/` is by definition
- * user-level config and is already enumerated by {@link getUserPathCandidates}.
- * Without this guard, any cwd under `$HOME` (with no closer git repoRoot) would
- * walk up to home and yield duplicate project+user entries for the same
- * directory — see https://github.com/can1357/oh-my-pi/issues/1116.
+ * Project-level paths: `.agent/<segments>` and `.agents/<segments>` at each
+ * directory of {@link getProjectWalkDirs}. Home is skipped: `~/.agent[s]/` is
+ * user-level config, enumerated by {@link getUserPathCandidates}.
  */
 export function getProjectPathCandidates(ctx: LoadContext, ...segments: string[]): string[] {
-	const paths: string[] = [];
-	let current = ctx.cwd;
-	while (true) {
-		if (current !== ctx.home) {
-			for (const baseDir of AGENT_DIR_CANDIDATES) {
-				paths.push(path.join(current, baseDir, ...segments));
-			}
-		}
-		if (current === (ctx.repoRoot ?? ctx.home)) break;
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
-	return paths;
+	return getProjectWalkDirs(ctx).flatMap(dir =>
+		AGENT_DIR_CANDIDATES.map(baseDir => path.join(dir, baseDir, ...segments)),
+	);
 }
 
 // Skills

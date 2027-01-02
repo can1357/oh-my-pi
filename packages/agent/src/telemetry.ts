@@ -1215,8 +1215,10 @@ export async function finishChatSpan(
 	applyChatResponseAttributes(span, message, options.modelId);
 	applyUsageAttributes(span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
-	// A Stencil request opts into a maximum speed; a downgrade or missing echo must not be costed as that speed.
-	const usageTier = message.provider === "stencil" ? message.serviceTier : options.serviceTier;
+	// Stencil and direct Anthropic attest the served speed on the response; a downgrade or missing echo
+	// must not be costed or reported under the requested tier.
+	const usageTier =
+		message.provider === "stencil" || message.provider === "anthropic" ? message.serviceTier : options.serviceTier;
 	const cost = applyCostEstimate(telemetry, span, message, usageTier, options.stepNumber, options.modelId);
 	if (telemetry) {
 		await emitChatUsage(telemetry, span, {
@@ -1951,7 +1953,11 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				const message = await complete(model, ctx, {
+					...options,
+					oneOff: options.oneOff ?? true,
+					onResponse: captureOnResponse,
+				});
 				onAttempt?.(message);
 				return message;
 			};
@@ -2075,7 +2081,9 @@ export function finishExecuteToolSpan(
 		errorType = status === "error" && error ? errorName || "Error" : STATUS_ERROR_TYPE[status];
 		span.setAttribute(GenAIAttr.ErrorType, errorType);
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
-		const msg = errorMessage ?? options.errorMessage ?? errorType;
+		// The fallback message can be the tool's entire first result block, not an exception.
+		const msg =
+			errorMessage ?? (telemetry?.contentCapture === "full" ? options.errorMessage : undefined) ?? errorType;
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);

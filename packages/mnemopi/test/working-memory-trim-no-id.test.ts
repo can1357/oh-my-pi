@@ -4,7 +4,7 @@ import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { remember } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
-import { beamState, closing } from "./helpers/Umnemopi2";
+import { beamState, owned as closing } from "./helpers/Umnemopi1";
 
 const SESSION = "session-a";
 // A row as SQLite's `.recover` rebuilds one: a page of an fts5 index read back as a working_memory
@@ -46,7 +46,7 @@ describe("working-memory trim with recovered NULL ids", () => {
 	it.each([false, true])("keeps only newest rows when the recovered row is recent: %s", recent => {
 		using db = closing(openDatabase(":memory:"));
 		initBeam(db);
-		const state = beamState(db, SESSION, { workingMemoryLimit: 2 });
+		const state = beamState(SESSION, db, { workingMemoryLimit: 2 });
 		for (const [index, id] of ["wm-1", "wm-2", "wm-3"].entries()) addMemory(state, id, hoursAgo(3 - index));
 		// NULL in the keep set used to make id NOT IN (...) false for every row.
 		addRecoveredRow(state, RECOVERED_ROWID, recent ? hoursAgo(0.5) : null);
@@ -59,7 +59,7 @@ describe("working-memory trim with recovered NULL ids", () => {
 		rowid => {
 			using db = closing(openDatabase(":memory:"));
 			initBeam(db);
-			const state = beamState(db, SESSION);
+			const state = beamState(SESSION, db);
 			addMemory(state, "wm-old", hoursAgo(72));
 			addRecoveredRow(state, rowid, hoursAgo(72));
 			addRecoveredRow(state, RECOVERED_ROWID + 1, hoursAgo(1));

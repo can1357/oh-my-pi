@@ -42,7 +42,7 @@ describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () =>
 		using tempDir = TempDir.createSync("omp-legacy-pi-loaders-");
 		const modules = ["alpha", "beta"].map(key => {
 			const file = tempDir.join(`${key}.ts`);
-			return { key, file, entry: { key, binding: `bundled_${key}`, importSpecifier: url.pathToFileURL(file).href } };
+			return { key, file, entry: { key, importSpecifier: url.pathToFileURL(file).href } };
 		});
 		for (const { key, file } of modules) await Bun.write(file, `Reflect.set(globalThis, "__${key}Loads", 1);\n`);
 		const counts =
@@ -66,6 +66,14 @@ describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () =>
 	});
 
 	it.each([
+		{
+			name: "distinct flat and nested media exports with the same words",
+			keys: ["@oh-my-pi/pi-coding-agent/tools/media-image", "@oh-my-pi/pi-coding-agent/tools/media/image"],
+			source: `const backend = ${loader("@oh-my-pi/pi-coding-agent/tools/media-image")};
+const actions = ${loader("@oh-my-pi/pi-coding-agent/tools/media/image")};
+export const observed = [typeof backend.generateImageMedia, typeof actions.runMediaImageAction];`,
+			expected: ["function", "function"],
+		},
 		{
 			// External image-link extensions.
 			name: "utility root-wildcard subpaths",
@@ -146,6 +154,9 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		"@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl",
 		"@oh-my-pi/pi-coding-agent/web/search/providers/duckduckgo",
 		"@oh-my-pi/pi-coding-agent/registry/agent-registry",
+		// RPC/SDK hosts call `renderGuidedGoalInterview` from extensions (#16073, #22268).
+		"@oh-my-pi/pi-coding-agent/goals",
+		"@oh-my-pi/pi-coding-agent/goals/guided-interview",
 		// `*` matches across `/`; a real extension (`quota-hud.ts`) broke on this nested key.
 		"@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account",
 	])("bundles %s behind its virtual specifier", key => {

@@ -7,12 +7,14 @@ import { clinePassUsageProvider } from "./cline-pass";
 import { commandCodeRankingStrategy, commandCodeUsageProvider } from "./commandcode";
 import { cursorRankingStrategy, cursorUsageProvider } from "./cursor";
 import { devinRankingStrategy, devinUsageProvider } from "./devin";
+import { fireworksNexusRankingStrategy, fireworksNexusUsageProvider } from "./fireworks-nexus";
 import { githubCopilotUsageProvider } from "./github-copilot";
 import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "./google-ai-ultra";
 import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from "./kimi";
 import { kiroRankingStrategy, kiroUsageProvider } from "./kiro";
 import { museCodeUsageProvider } from "./muse-code";
 import { minimaxCodeUsageProvider } from "./minimax-code";
+import { neuralwattUsageProvider } from "./neuralwatt";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
@@ -34,6 +36,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	kimiGlobalUsageProvider,
 	minimaxCodeUsageProvider,
 	museCodeUsageProvider,
+	neuralwattUsageProvider,
 	ollamaUsageProvider,
 	ollamaCloudUsageProvider,
 	claudeUsageProvider,
@@ -48,6 +51,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	veniceUsageProvider,
 	xaiOauthUsageProvider,
 	devinUsageProvider,
+	fireworksNexusUsageProvider,
 	charmHyperUsageProvider,
 	commandCodeUsageProvider,
 	kiroUsageProvider,
@@ -77,6 +81,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["commandcode", commandCodeRankingStrategy],
 	["kiro", kiroRankingStrategy],
 	["devin", devinRankingStrategy],
+	["fireworks-nexus", fireworksNexusRankingStrategy],
 ]);
 
 /** Built-in ranking strategy for `provider`. */

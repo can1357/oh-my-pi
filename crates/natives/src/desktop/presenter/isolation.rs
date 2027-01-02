@@ -13,7 +13,7 @@ fn failed(e: impl std::fmt::Display) -> DesktopError {
 }
 
 #[cfg(unix)]
-fn open() -> io::Result<File> {
+pub(super) fn open() -> io::Result<File> {
 	use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 	// SAFETY: geteuid takes no arguments and has no failure case.
 	let uid = unsafe { libc::geteuid() };

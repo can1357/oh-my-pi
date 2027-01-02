@@ -27,6 +27,7 @@ import type {
 	LimitsApi,
 	ListResetCreditsOptions,
 	OAuthAccountIdentity,
+	OAuthAdoption,
 	OAuthApi,
 	OAuthCredential,
 	OAuthLoginController,
@@ -42,6 +43,7 @@ import type {
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
 	UsageApi,
+	UsageHeaderIngestOptions,
 	UsageProvider,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
@@ -199,6 +201,7 @@ class RemoteCredentials
 			list: "callSync",
 			has: "callSync",
 			hasOAuth: "callSync",
+			isSealed: "callSync",
 			hasSubscription: "callSync",
 			getOAuth: "callSync",
 			set: "call",
@@ -328,6 +331,10 @@ class RemoteOAuth
 		if (!this.#availability.of(provider).oauth) return undefined;
 		return this.#remote.callSync("oauth.identity", provider, sessionId);
 	}
+	/** Refused: only an auth broker takes logins over, and it runs on the main thread. */
+	async adopt(provider: string): Promise<OAuthAdoption> {
+		throw new Error(`oauth.adopt(${provider}) must run on the main thread, not a subagent worker`);
+	}
 	/**
 	 * Refused: the refresher calls `credentialFromRow`, `canRefresh`, and the other
 	 * hooks synchronously on the thread that owns the store, and a worker's
@@ -433,22 +440,14 @@ export class RemoteUsage
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
 		});
 	}
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean {
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
 		// Once per response; without a stored OAuth credential main ingests nothing.
 		if (!this.#availability.of(provider).oauth) return false;
 		return this.#remote.callSync("usage.ingestHeaders", provider, headers, options);
 	}
 
 	/** Record response limits before later calls on this link, without blocking on the write. */
-	recordHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options: { sessionId?: string; baseUrl?: string; responseStatus: number },
-	): void {
+	recordHeaders(provider: Provider, headers: Record<string, string>, options: UsageHeaderIngestOptions): void {
 		if (this.#availability.of(provider).oauth) this.#remote.notify("usage.ingestHeaders", provider, headers, options);
 	}
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {

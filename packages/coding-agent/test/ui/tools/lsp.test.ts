@@ -5,9 +5,7 @@ import { CORPUS_NOW, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../../../src/ui/styles/tools/lsp";
 import { type LspArgs, lspPresenter } from "../../../src/ui/tools/lsp";
 import { toolText } from "../../helpers/tool-text";
-import { toolNode, toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("lsp", "lsp", lspPresenter);
+import { toolNode } from "./screens";
 
 function paintCall(args: LspArgs): readonly string[] {
 	const env = corpusEnvironment("dark");

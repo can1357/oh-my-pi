@@ -56,12 +56,36 @@ describe("sampling params are gated by model, on every provider", () => {
 		expect(inference.maxTokens).toBe(16);
 	});
 
+	test("Bedrock Kimi K3.2 Flash omits temperature and topP", async () => {
+		// Built from a spec: discovery serves this row, the bundled catalog does not.
+		const model = buildModel({
+			...bundled<"bedrock-converse-stream">("amazon-bedrock", "global.moonshotai.kimi-k3"),
+			id: "global.moonshotai.kimi-k3.2-flash",
+			compat: undefined,
+			thinking: undefined,
+		});
+		const inference = bedrockInference(await simplePayload(model));
+		expect(inference).not.toHaveProperty("temperature");
+		expect(inference).not.toHaveProperty("topP");
+	});
+
 	test("Bedrock Claude Sonnet 4.5 still sends temperature and topP", async () => {
 		const inference = bedrockInference(
 			await simplePayload(bundled("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")),
 		);
 		expect(inference.temperature).toBe(0);
 		expect(inference.topP).toBe(0.9);
+	});
+
+	test("Copilot mai-code-2-flash side requests omit sampling but keep reasoning effort", async () => {
+		const payload = await captureSimple(bundled("github-copilot", "mai-code-2-flash"), context, {
+			...sampling,
+			disableReasoning: true,
+			maxTokens: 1024,
+		}).then(wire);
+		expect(payload).toMatchObject({ reasoning: { effort: "low" }, max_output_tokens: 1024 });
+		expect(payload).not.toHaveProperty("temperature");
+		expect(payload).not.toHaveProperty("top_p");
 	});
 
 	test("OpenRouter Claude Opus 5.5 omits all sampling overrides", async () => {

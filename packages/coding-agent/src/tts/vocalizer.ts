@@ -451,6 +451,7 @@ export class Vocalizer {
 				? createCloudSpeechStream({
 						chain,
 						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
+						sessionId: source.getSessionId?.(),
 						localVoice: voice,
 						localSpeed: speed,
 						onPermanentFailure: model =>

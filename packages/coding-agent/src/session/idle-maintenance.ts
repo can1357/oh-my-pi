@@ -9,6 +9,7 @@
  * a late reply can never be announced.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { combine } from "../config/registry";
 import { cfgRecap } from "../modes/settings";
@@ -206,6 +207,7 @@ export class IdleMaintenance {
 		if (!this.#pending?.recap || this.#recapRun) return;
 		const recap = cfgRecap.get(this.#session.settings);
 		if (!recap.enabled) return;
+		if (!this.#session.model || !canCacheTurnEndSideTurn(this.#session.model)) return;
 		const seconds = Math.max(RECAP_MIN_SECONDS, Math.min(RECAP_MAX_SECONDS, recap.idleSeconds));
 		this.#recapTimer = setTimeout(() => this.#onRecapDue(), seconds * 1000);
 		this.#recapTimer.unref?.();
@@ -281,7 +283,7 @@ export class IdleMaintenance {
 		const run = new AbortController();
 		this.#recapRun = run;
 		try {
-			if (!session.model || !priorMessageWasGenerated(session.messages)) {
+			if (!session.model || !canCacheTurnEndSideTurn(session.model) || !priorMessageWasGenerated(session.messages)) {
 				this.#complete(pending, "recap");
 				return;
 			}

@@ -45,6 +45,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 		webSocketPublicToPrivate: new Map(),
 		metadataSessions: new Map(),
 		effortControls: new Map(),
+		livePrefixes: new Map(),
 		releaseSession: sessionId => {
 			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
 			if (!normalizedSessionId) return;
@@ -55,6 +56,9 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 				for (const [publicKey, privateKey] of state.webSocketPublicToPrivate) {
 					if (privateKey === key) state.webSocketPublicToPrivate.delete(publicKey);
 				}
+			}
+			for (const [key, entry] of state.livePrefixes) {
+				if (entry.sessionId === normalizedSessionId) state.livePrefixes.delete(key);
 			}
 			state.metadataSessions.delete(normalizedSessionId);
 			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
@@ -67,6 +71,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 			state.webSocketPublicToPrivate.clear();
 			state.metadataSessions.clear();
 			state.effortControls.clear();
+			state.livePrefixes.clear();
 		},
 	};
 	return state;
@@ -108,10 +113,7 @@ export function getCodexProviderSessionState(
 
 /** Forget append baselines after a history rewrite without closing the live connection. */
 export function resetCodexWebSocketAppendState(state: CodexWebSocketSessionState): void {
-	state.canAppend = false;
-	state.lastRequest = undefined;
-	state.lastResponseId = undefined;
-	state.lastResponseItems = undefined;
+	state.baseline = undefined;
 }
 
 /** Current Codex transport selection and connection status for host diagnostics. */
@@ -193,7 +195,7 @@ export function getOpenAICodexTransportDetails(
 		websocketDisabled: state?.disableWebsocket ?? false,
 		websocketConnected: state?.connection?.isOpen() ?? false,
 		fallbackCount: state?.fallbackCount ?? 0,
-		canAppend: state?.canAppend ?? false,
+		canAppend: state?.baseline !== undefined,
 		prewarmed: state?.prewarmed ?? false,
 		hasSessionState: state !== undefined,
 		hasTurnState,

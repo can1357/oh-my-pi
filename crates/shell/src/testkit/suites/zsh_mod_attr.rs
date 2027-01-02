@@ -2,21 +2,7 @@
 //! and failures (`/bin/zsh -f -c` 5.9), and the refusal of a host without
 //! extended attributes (`operation not supported`, zsh's `ENOTSUP` text).
 
-use crate::{
-	bash::{ModeId, Script, ShellInit},
-	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init},
-};
-
-fn zsh(src: &str) -> (String, String, i32) {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
-	let mut rig = Rig::new(FakeHost::new().with_fs(MemFs::new()), init);
-	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
-	)
-}
+use super::zsh_mem as zsh;
 
 #[test]
 fn zsh_mod_attr_checks_arguments() {

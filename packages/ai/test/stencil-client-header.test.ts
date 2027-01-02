@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { complete, completeSimple } from "@oh-my-pi/pi-ai";
+import { complete, completeSimple, generateImage } from "@oh-my-pi/pi-ai";
 import { fastModeBeta } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -140,6 +140,37 @@ describe("Stencil Cloud per-turn speed", () => {
 });
 
 describe("Stencil Cloud client identity", () => {
+	it("sends both headers on stencil image generations and edits, and neither to another image provider", async () => {
+		const sent = async (provider: string) => {
+			const seen: (string | null)[][] = [];
+			const target = model("openai-images", provider, `https://${provider}.example.test/v1`);
+			for (const inputImages of [undefined, [{ data: "aW1hZ2U=", mimeType: "image/png" }]]) {
+				await generateImage(
+					target,
+					{ prompt: "paint", inputImages },
+					{
+						apiKey: "key",
+						sessionId: "session-1",
+						fetch: async (_input, init) => {
+							const headers = new Headers(init?.headers);
+							seen.push([headers.get("x-stencil-client"), headers.get("x-session-id")]);
+							return Response.json({ data: [{ b64_json: "aW1hZ2U=" }] });
+						},
+					},
+				);
+			}
+			return seen;
+		};
+		expect(await sent("stencil")).toEqual([
+			[CLIENT_IDENTITY, "session-1"],
+			[CLIENT_IDENTITY, "session-1"],
+		]);
+		expect(await sent("deepinfra")).toEqual([
+			[null, null],
+			[null, null],
+		]);
+	});
+
 	for (const [api, thirdParty, thirdPartyUrl] of ROUTER_APIS) {
 		it(`sends X-Stencil-Client and X-Session-ID to the stencil provider over ${api}`, async () => {
 			for (const headers of await sentHeaders(model(api, "stencil", "https://cloud.example.test/v1"))) {

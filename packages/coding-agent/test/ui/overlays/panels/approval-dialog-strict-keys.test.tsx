@@ -11,7 +11,7 @@ import {
 	ApprovalDialog,
 	type ApprovalDialogOptions,
 } from "../../../../src/ui/overlays/panels/approval-dialog";
-import { keyFromRaw } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const ENTER = "\r";
 const DOWN = "\x1b[B";

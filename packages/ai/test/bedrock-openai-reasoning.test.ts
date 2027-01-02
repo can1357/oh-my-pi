@@ -91,4 +91,26 @@ describe("Bedrock OpenAI-schema reasoning", () => {
 			}
 		},
 	);
+
+	// The `*k3.2-flash` taxonomy override classes these ids as Kimi, unlike the K3 and
+	// K3.1 profiles, so class and host rules both apply: they once tied on
+	// `stream-revision` and the model failed to build (#25383).
+	test.each(["global.moonshotai.kimi-k3.2-flash", "us.moonshotai.kimi-k3.2-flash"])(
+		"builds %s and sends every documented effort unmapped",
+		async id => {
+			const model = bedrockModel(id, undefined);
+			expect(model.thinking?.efforts).toEqual([...OPENAI_LADDER]);
+			for (const effort of OPENAI_LADDER) {
+				const payload = await payloadFor(model, effort);
+				expect(payload.additionalModelRequestFields).toEqual({ reasoning: { effort } });
+			}
+		},
+	);
+
+	test.each(["global.moonshotai.kimi-k3.1-pro", "us.moonshotai.kimi-k3.1-pro-highspeed"])(
+		"builds %s although the Kimi class and Bedrock both set stream-revision",
+		id => {
+			expect(bedrockModel(id, undefined).compat.streamRevision).toBe("possible");
+		},
+	);
 });

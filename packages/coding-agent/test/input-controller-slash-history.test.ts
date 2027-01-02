@@ -121,7 +121,7 @@ describe("inline builtin actions", () => {
 		let levels = ["low", "high"];
 		const setThinkingLevel = vi.fn();
 		const t = makeCtx(false, [], {
-			model: { reasoning: true },
+			model: { reasoning: true, thinking: { efforts: ["low", "high"] } },
 			getAvailableEffortSelectors: () => levels,
 			configuredThinkingLevel: () => undefined,
 			setThinkingLevel,

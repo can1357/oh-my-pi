@@ -6,8 +6,9 @@
  * state. Clients attach a tunnel and speak NDJSON {@link HostRequest}s (`disasm/protocol.ts`);
  * worker calls from every client are serialized in the worker's queue. The last released
  * reference closes the database (saving when any owner asked to); the core's idle policy and
- * `maxOpen` cap close unreferenced ones. Workers survive daemon re-execs and crashes and are
- * re-adopted in {@link disasmModule.restore}.
+ * `maxOpen` cap close unreferenced ones. A database still opening (initial auto-analysis) is
+ * stopped once its last tunnel closes: no client waits for it. Workers survive daemon re-execs
+ * and crashes and are re-adopted in {@link disasmModule.restore}.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -100,6 +101,8 @@ class DisasmUnit implements ModuleUnit {
 	#saveOnRelease = false;
 	#closing: Promise<void> | undefined;
 	#stopping: Promise<void> | undefined;
+	/** The worker exited or its open failed; the unit is winding down on its own. */
+	#finished = false;
 
 	constructor(
 		context: ModuleContext,
@@ -212,6 +215,7 @@ class DisasmUnit implements ModuleUnit {
 	 * worker exited, after `worker.exited` already fired, and must not see its own tunnel close as `gone`.
 	 */
 	async #finish(exitCode: number | undefined, reason: string): Promise<void> {
+		this.#finished = true;
 		await Promise.all(this.#inflight);
 		for (const session of this.#tunnels) session.tunnel.close();
 		this.#tunnels.clear();
@@ -288,6 +292,10 @@ class DisasmUnit implements ModuleUnit {
 		// The daemon is going away with this unit snapshotted: leave the worker as it is.
 		if (disposing) return;
 		for (const controller of session.calls.values()) controller.abort();
+		if (this.#abandonedWhileOpening()) {
+			void this.stop("abandoned while opening");
+			return;
+		}
 		if (session.leases.size === 0) return;
 		for (const lease of session.leases) this.#references.delete(lease);
 		session.leases.clear();
@@ -368,6 +376,16 @@ class DisasmUnit implements ModuleUnit {
 				return { closed: true };
 			}
 		}
+	}
+
+	/**
+	 * Nobody waits for a database this unit started opening: kill the analysis instead of letting it run
+	 * for hours. A re-adopted worker may hold edits from before a daemon restart, so it finishes its open.
+	 */
+	#abandonedWhileOpening(): boolean {
+		if (this.#tunnels.size > 0 || this.#stopping || this.#closing || this.#finished) return false;
+		const worker = this.#worker;
+		return !worker || (!worker.opened && !worker.adopted);
 	}
 
 	/** The zero-reference transition starts closing synchronously, before another retain can enter. */

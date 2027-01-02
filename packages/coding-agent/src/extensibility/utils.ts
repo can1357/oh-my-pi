@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { activeTerminalDriver, activeTerminalStdinListeners } from "@oh-my-pi/pi-tui/driver/session";
 import type { ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { configBaseDir, postmortem } from "@oh-my-pi/pi-utils";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { expandPath } from "../tools/path-utils";
@@ -13,7 +13,7 @@ import { extensionTheme } from "../ui/extensions/render-output";
  * Resolve a file path:
  * - Absolute paths used as-is
  * - Paths starting with ~ expanded to home directory
- * - Relative paths resolved from cwd
+ * - Relative paths resolved from cwd, never from an untrusted project
  */
 export function resolvePath(filePath: string, cwd: string): string {
 	const expanded = expandPath(filePath);
@@ -25,7 +25,7 @@ export function resolvePath(filePath: string, cwd: string): string {
 	if (path.isAbsolute(expanded)) {
 		return expanded;
 	}
-	return path.resolve(cwd, expanded);
+	return path.resolve(configBaseDir(cwd), expanded);
 }
 
 /**

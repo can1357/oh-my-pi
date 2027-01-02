@@ -9,7 +9,10 @@ interface BridgeRequest {
 	args: { path?: string } & Record<string, unknown>;
 }
 
-/** Runs `code` against a loopback tool bridge whose calls `respond` answers; returns output and bridge requests. */
+/**
+ * Runs `code` against a loopback tool bridge whose calls `respond` answers; returns output and bridge requests.
+ * An error `respond` throws fails that bridge call.
+ */
 async function withBridge(
 	code: string,
 	respond: (request: BridgeRequest) => unknown,
@@ -22,7 +25,11 @@ async function withBridge(
 		fetch: async request => {
 			const body = (await request.json()) as BridgeRequest;
 			requests.push(body);
-			return Response.json({ ok: true, value: respond(body) });
+			try {
+				return Response.json({ ok: true, value: respond(body) });
+			} catch (error) {
+				return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+			}
 		},
 	});
 	try {
@@ -104,11 +111,41 @@ describe("python prelude", () => {
 		});
 	});
 
+	describe("write() on Pythons whose Path.write_text has no newline parameter", () => {
+		// Python 3.9's signature, so any interpreter runs these cases.
+		const python39WriteText = [
+			"def write_text(self, data, encoding=None, errors=None):",
+			"    with self.open('w', encoding=encoding, errors=errors) as file:",
+			"        return file.write(data)",
+			"Path.write_text = write_text",
+		];
+		const content = "a\r\nb\né";
+		const writeCell = (target: string) =>
+			[...python39WriteText, `write(${JSON.stringify(target)}, ${JSON.stringify(content)})`].join("\n");
+
+		it("writes the text unchanged without a tool bridge", async () => {
+			using dir = TempDir.createSync("@prelude-write-");
+			const target = dir.join("nested", "out.txt");
+			await runPrelude(writeCell(target), {});
+			expect(await Bun.file(target).text()).toBe(content);
+		});
+
+		it("writes the text unchanged after the cell was interrupted", async () => {
+			using dir = TempDir.createSync("@prelude-write-");
+			const target = dir.join("nested", "out.txt");
+			const { requests } = await withBridge(writeCell(target), () => {
+				throw new Error('bridge call "__write__" aborted: eval cell was interrupted');
+			});
+			expect(requests.map(request => request.name)).toEqual(["__write__"]);
+			expect(await Bun.file(target).text()).toBe(content);
+		});
+	});
+
 	it("raises when a delegated write reports a failed delivery", async () => {
 		const failed = "Failed: Lemmas is not running.";
 		const { output } = await withBridge(
 			["try:", '    write("agent://Lemmas", "resume")', "except RuntimeError as exc:", "    print(exc)"].join("\n"),
-			() => ({ text: failed, details: {}, hasError: true }),
+			() => ({ text: failed, details: {}, isError: true }),
 		);
 		expect(output).toBe(`write() to agent://Lemmas failed: ${failed}\n`);
 	});
@@ -168,6 +205,112 @@ describe("python prelude", () => {
 			},
 		);
 		expect(output).toBe("TimeoutError completion handle completion-1 is still running\n");
+	});
+
+	it("caches settled sibling results and failures before raising TimeoutError for a running handle", async () => {
+		let nextAgent = 0;
+		let waitCalls = 0;
+		const { output } = await withBridge(
+			[
+				'slow = agent("slow")',
+				'fast = agent("fast")',
+				'failed = agent("failed")',
+				'cancelled = agent("cancelled")',
+				"try:",
+				"    wait([slow, fast, failed, cancelled], timeout=0.05)",
+				"except TimeoutError as error:",
+				"    print('timed_out', type(error).__name__)",
+				"cached = wait([fast, failed, cancelled], raise_errors=False)",
+				"print('cached', cached[0], type(cached[1]).__name__, str(cached[1]), type(cached[2]).__name__, str(cached[2]))",
+				"try:",
+				"    failed.wait()",
+				"except Exception as error:",
+				"    print('single', type(error).__name__, str(error))",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: `agent-${++nextAgent}`, agent: "task" };
+				if (request.name === "__wait__") {
+					waitCalls++;
+					return {
+						items: [
+							{ kind: "agent", id: "agent-1", status: "running" },
+							{ kind: "agent", id: "agent-2", status: "completed", text: "fast-done" },
+							{ kind: "agent", id: "agent-3", status: "failed", error: "boom" },
+							{ kind: "agent", id: "agent-4", status: "cancelled", error: "stopped" },
+						],
+					};
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe(
+			"timed_out TimeoutError\ncached fast-done RuntimeError boom RuntimeError stopped\nsingle RuntimeError boom\n",
+		);
+		expect(waitCalls).toBe(1);
+	});
+
+	it("does not cache synthetic unresolved handle errors", async () => {
+		let waitCalls = 0;
+		const { output } = await withBridge(
+			[
+				'handle = agent("flaky")',
+				"first = wait([handle], raise_errors=False)",
+				"second = wait([handle])",
+				"print(str(first[0]), second)",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: "a-1", agent: "task" };
+				if (request.name === "__wait__") {
+					waitCalls++;
+					return waitCalls === 1
+						? {
+								items: [
+									{
+										kind: "agent",
+										id: "a-1",
+										status: "failed",
+										error: "unknown agent handle a-1",
+										unresolved: true,
+									},
+								],
+							}
+						: { items: [{ kind: "agent", id: "a-1", status: "completed", text: "recovered" }] };
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("unknown agent handle a-1 ['recovered']\n");
+		expect(waitCalls).toBe(2);
+	});
+
+	it("forwards raiseErrors: false and keeps per-handle failure snapshots alongside sibling results", async () => {
+		const { output, requests } = await withBridge(
+			[
+				'ok = agent("ok")',
+				'values = wait(["missing", ok], raise_errors=False)',
+				"print(type(values[0]).__name__, str(values[0]), values[1])",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: "ok-1", agent: "task" };
+				if (request.name === "__wait__") {
+					return {
+						items: [
+							{ kind: "agent", id: "missing", status: "failed", error: "unknown agent handle missing" },
+							{ kind: "agent", id: "ok-1", status: "completed", text: "ok" },
+						],
+					};
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("RuntimeError unknown agent handle missing ok\n");
+		expect(requests.at(-1)?.args).toEqual({
+			items: [
+				{ kind: "agent", id: "missing" },
+				{ kind: "agent", id: "ok-1" },
+			],
+			raiseErrors: false,
+		});
 	});
 
 	it("appends line selectors to delegated URI paths", async () => {

@@ -6,10 +6,7 @@ import "../../../src/ui/styles/tools/index";
 import "../../../src/ui/tools/index";
 import { findPresenter } from "../../../src/ui/tools/find";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { toolScreenSuite } from "./presenter-corpus";
 import { plainToolRows } from "./screens";
-
-toolScreenSuite("find", "find", findPresenter);
 
 test("find previews keep rendering the query while keywords are malformed", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));

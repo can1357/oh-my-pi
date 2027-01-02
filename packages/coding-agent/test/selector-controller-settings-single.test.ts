@@ -86,6 +86,7 @@ const pickerSession = {
 		getAvailable: () => [],
 		getAll: () => [],
 		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
 	},
 };
 
@@ -286,9 +287,11 @@ describe("single-instance menus", () => {
 	it("refreshes rejected-account hints with the dashboard's reports, in overview and details", async () => {
 		const dashboards = spyOn(usageDashboardModule, "UsageDashboard").mockImplementation(() => jsx("col", {}));
 		const reports = [{ provider: "opencode-go", fetchedAt: Date.now(), limits: [] }];
+		const calls: string[] = [];
 		let rejected = true;
 		const session = usageSession(
 			async () => {
+				calls.push("fetch");
 				rejected = false;
 				return reports;
 			},
@@ -296,6 +299,10 @@ describe("single-instance menus", () => {
 			{
 				providerFor: () => ({}),
 				authRejection: (_provider: string, id: number) => (rejected && id === 9 ? 401 : undefined),
+				invalidate: async () => {
+					await Promise.resolve();
+					calls.push("invalidate");
+				},
 			},
 		);
 		const { ctx } = shellContext({ session });
@@ -304,6 +311,7 @@ describe("single-instance menus", () => {
 		expect(model.cards[0]?.unavailableAccounts[0]).toContain("usage auth rejected (401)");
 		expect(model.detailLines(160).join("\n")).toContain("usage auth rejected (401)");
 		await model.refresh();
+		expect(calls).toEqual(["invalidate", "fetch"]);
 		expect(model.cards[0]?.unavailableAccounts).toEqual([]);
 		expect(model.detailLines(160).join("\n")).not.toContain("usage auth rejected");
 		model.close();
