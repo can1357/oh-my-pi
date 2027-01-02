@@ -71,6 +71,20 @@ describe("xAI OAuth usage", () => {
 			expected: [{ type: "oauth", accessToken: "env-bearer" }],
 		},
 		{ label: "shared API key is not a SuperGrok bearer", env: undefined, credentials: [], expected: [] },
+		{
+			label: "stored OAuth is used without an environment bearer",
+			env: undefined,
+			credentials: [stored],
+			expected: [
+				{ type: "oauth", accessToken: "stored-bearer", refreshToken: "stored-refresh", expiresAt: stored.expires },
+			],
+		},
+		{
+			label: "stored paid API key is ignored without an environment bearer",
+			env: undefined,
+			credentials: [{ type: "api_key", key: "stored-key" }],
+			expected: [],
+		},
 	] satisfies {
 		label: string;
 		env: string | undefined;
@@ -78,14 +92,42 @@ describe("xAI OAuth usage", () => {
 		expected: UsageFetchParams["credential"][];
 	}[])("uses the correct SuperGrok bearer when $label", async ({ env, credentials, expected }) => {
 		const seen: UsageFetchParams["credential"][] = [];
+		const discovered: string[] = [];
 		await withEnv({ XAI_OAUTH_TOKEN: env, XAI_API_KEY: env ? undefined : "paid-api-key" }, async () => {
 			const auth = await open(credentials, async ({ credential }) => {
 				seen.push(credential);
 				return report();
 			});
-			await auth.usage.reports();
+			await auth.usage.reports({
+				baseUrlResolver(provider) {
+					discovered.push(provider);
+					return "https://api.example/v1";
+				},
+				skipUnconfiguredProviders: true,
+			});
 		});
 		expect(seen).toEqual(expected);
+		expect(discovered).toEqual(expected.length ? [PROVIDER] : []);
+	});
+
+	it("probes an OAuth env bearer installed after reports() starts when a stored API key row exists", async () => {
+		const seen: UsageFetchParams[] = [];
+		await withEnv({ XAI_OAUTH_TOKEN: undefined, XAI_API_KEY: undefined }, async () => {
+			const auth = await open([{ type: "api_key", key: "stored-key" }], async params => {
+				seen.push(params);
+				return report();
+			});
+			const pending = auth.usage.reports({
+				baseUrlResolver: () => "https://api.example/v1",
+				skipUnconfiguredProviders: true,
+			});
+			// Stored rows yield at pruneDuplicates before the OAuth env is read.
+			Bun.env.XAI_OAUTH_TOKEN = "late-bearer";
+			await pending;
+		});
+		expect(seen).toMatchObject([
+			{ baseUrl: "https://api.example/v1", credential: { type: "oauth", accessToken: "late-bearer" } },
+		]);
 	});
 
 	it("ranks accounts by weekly drain rate rather than tied usage fraction", async () => {

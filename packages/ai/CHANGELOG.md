@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Local quota refreshes that opt in skip endpoint lookups for providers with no candidate credentials ([#23965](https://github.com/can1357/oh-my-pi/pull/23965) by [@DragonFSKY](https://github.com/DragonFSKY)).
+
 ### Fixed
 
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).
