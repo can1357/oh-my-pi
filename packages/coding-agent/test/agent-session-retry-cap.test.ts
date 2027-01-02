@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentOptions, type AgentTool, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ApiKey,
 	AssistantMessage,
@@ -1946,31 +1946,58 @@ describe("AgentSession retry delay cap", () => {
 			isError: false,
 			timestamp: Date.now(),
 		};
-		let resumedWith: unknown;
+		let resumedResults: ToolResultMessage[] = [];
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		const sessionManager = SessionManager.create(tempDir.path(), sessionDir);
 		const { session, requested, events } = await run({
 			model,
 			settings: { "retry.baseDelayMs": 5, "retry.maxRetries": 1 },
 			agent: cursor ? { cursorOnToolResult: message => message } : {},
+			session: { sessionManager },
 			replies: ({ n, context, options }) => {
 				if (n === 1) {
 					const before = cursor ? () => options?.cursorOnToolResult?.(toolResult) : undefined;
 					return scriptedStream(model, [toolCall], { stopReason, errorMessage: error, errorId }, { before });
 				}
-				resumedWith = context.messages.find(
-					message => message.role === "toolResult" && message.toolCallId === toolCall.id,
+				resumedResults = context.messages.filter(
+					(message): message is ToolResultMessage =>
+						message.role === "toolResult" && message.toolCallId === toolCall.id,
 				);
 				return { content: ["Recovered after interrupted tool call"] };
 			},
 		});
 
 		expect(requested).toHaveLength(2);
-		expect(resumedWith).toMatchObject(cursor ? { content: toolResult.content } : { details: { executed: false } });
+		expect(resumedResults).toHaveLength(1);
+		expect(resumedResults[0]).toMatchObject(
+			cursor ? { content: toolResult.content } : { details: { executed: false } },
+		);
+		if (cursor) expect(isSyntheticToolResultMessage(resumedResults[0])).toBe(false);
 		const results = session.messages.filter(
 			message => message.role === "toolResult" && message.toolCallId === toolCall.id,
 		);
-		// An unmarked MCP result only has to be present; exec-resolved and synthetic results appear exactly once.
-		if (cursor && !(kCursorExecResolved in cursor)) expect(results.length).toBeGreaterThan(0);
-		else expect(results).toHaveLength(1);
+		expect(results).toHaveLength(1);
+		if (cursor) expect(isSyntheticToolResultMessage(results[0])).toBe(false);
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const reopenedResults = reopened
+				.buildSessionContext()
+				.messages.filter(
+					(message): message is ToolResultMessage =>
+						message.role === "toolResult" && message.toolCallId === toolCall.id,
+				);
+			if (cursor) {
+				expect(reopenedResults).toHaveLength(1);
+				expect(reopenedResults[0]).toMatchObject({ content: toolResult.content });
+				expect(isSyntheticToolResultMessage(reopenedResults[0])).toBe(false);
+			} else {
+				expect(reopenedResults).toHaveLength(0);
+			}
+		} finally {
+			await reopened.close();
+		}
 		expect(events("auto_retry_start")).toHaveLength(1);
 		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true, attempt: 1 }));
 		expect(lastAssistant(session).content).toContainEqual({

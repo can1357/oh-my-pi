@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	customMessageEntryMessage,
 	isUserRequestEntry,
@@ -604,6 +604,9 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	// An omitted assistant must take its paired results with it, or replayers
+	// see tool results with no preceding tool call.
+	const omittedToolCallIds = new Set<string>();
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -667,14 +670,26 @@ export function buildBranchContext(
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (
-				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(isReplacedAttempt(entry.message) ||
-					isEmptyErrorTurn(entry.message) ||
-					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
-			) {
-				return;
+			if (!options?.transcript) {
+				if (entry.message.role === "toolResult" && omittedToolCallIds.has(entry.message.toolCallId)) {
+					return;
+				}
+				if (entry.message.role === "assistant") {
+					if (
+						isReplacedAttempt(entry.message) ||
+						isEmptyErrorTurn(entry.message) ||
+						(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true)
+					) {
+						for (const block of entry.message.content) {
+							if (block.type === "toolCall") omittedToolCallIds.add(block.id);
+						}
+						return;
+					}
+					// A later kept call may reuse an omitted call's ID. Its results must not be hidden.
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") omittedToolCallIds.delete(block.id);
+					}
+				}
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
@@ -1081,19 +1096,39 @@ export function buildBranchContext(
 			if (message.retryRecovery?.status === "continued") continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
-			// A failed turn that emitted tool calls persists paired synthetic
-			// tool_result placeholders after it. Dropping only the assistant would
-			// strand those results with no preceding tool_use — a shape providers
-			// reject — so remove the paired results alongside the turn.
-			const droppedToolCallIds = new Set<string>();
+			// A failed turn that emitted tool calls persists paired tool_result
+			// messages after it. A real (non-synthetic) result means the call
+			// already ran, so keep the turn and its results on replay regardless
+			// of how a retry saga ended — without hiding the turn's error in the
+			// transcript. Otherwise drop the turn and its paired synthetic
+			// placeholders together, stopping at the next assistant so a later
+			// reused call ID keeps its own results.
+			const toolCallIds = new Set<string>();
 			for (const block of message.content) {
-				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+				if (block.type === "toolCall") toolCallIds.add(block.id);
 			}
+			let segmentEnd = i + 1;
+			let hasCompletedResult = false;
+			if (toolCallIds.size > 0) {
+				while (segmentEnd < messages.length && messages[segmentEnd]?.role !== "assistant") {
+					const candidate = messages[segmentEnd];
+					if (
+						candidate?.role === "toolResult" &&
+						toolCallIds.has(candidate.toolCallId) &&
+						!isSyntheticToolResultMessage(candidate)
+					) {
+						hasCompletedResult = true;
+						break;
+					}
+					segmentEnd++;
+				}
+			}
+			if (hasCompletedResult) continue;
 			messages.splice(i, 1);
-			if (droppedToolCallIds.size > 0) {
-				for (let j = messages.length - 1; j >= i; j--) {
+			if (toolCallIds.size > 0) {
+				for (let j = segmentEnd - 2; j >= i; j--) {
 					const candidate = messages[j];
-					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
+					if (candidate?.role === "toolResult" && toolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);
 					}
 				}

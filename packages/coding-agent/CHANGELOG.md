@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Model context and the SnapCompact history archive now keep completed tool work after an interrupted retry while dropping only the failed attempt's paired results ([#25243](https://github.com/can1357/oh-my-pi/pull/25243) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
