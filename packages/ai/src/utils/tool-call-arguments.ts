@@ -1,4 +1,4 @@
-import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
+import { classifyJsonPrefix, parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { ToolCall } from "../types";
 
 /** Final arguments must not reuse the streaming parser's auto-closed preview. */
@@ -32,6 +32,7 @@ export function replayableToolCallArguments(raw: string, executed: ToolCall["arg
 /** Longest raw argument text kept in the parse-error diagnostic. */
 export const INVALID_ARGUMENTS_RAW_LIMIT = 512;
 const TRUNCATED_SUFFIX = /… \[truncated \d+ chars\]$/;
+const truncatedArgumentDiagnostics = new WeakMap<object, boolean>();
 
 /** Bound raw argument text for a diagnostic. Text this function already bounded is returned unchanged. */
 export function boundRawToolArguments(raw: string): string {
@@ -40,10 +41,32 @@ export function boundRawToolArguments(raw: string): string {
 	return `${raw.slice(0, INVALID_ARGUMENTS_RAW_LIMIT)}… [truncated ${raw.length - INVALID_ARGUMENTS_RAW_LIMIT} chars]`;
 }
 
+/** Copy the truncated-argument marker onto a cloned or shallow-copied arguments object. */
+export function copyTruncatedToolCallArguments(target: unknown, source: unknown): void {
+	if (target === null || typeof target !== "object" || source === null || typeof source !== "object") return;
+	const classified = truncatedArgumentDiagnostics.get(source);
+	if (classified !== undefined) {
+		truncatedArgumentDiagnostics.set(target, classified);
+	}
+}
+
+/** True when a parse-error diagnostic came from incomplete (prefix-state) JSON rather than malformed syntax. */
+export function isTruncatedToolCallArguments(args: ToolCall["arguments"]): boolean {
+	if (args === null || typeof args !== "object") return false;
+	const classified = truncatedArgumentDiagnostics.get(args);
+	if (classified !== undefined) return classified;
+	const rawJson = String(args.__rawJson ?? "");
+	if (rawJson.trim().length === 0) return false;
+	if (TRUNCATED_SUFFIX.test(rawJson)) return false;
+	return classifyJsonPrefix(rawJson) === "prefix";
+}
+
 /** Preserve a bounded diagnostic, never any partially recovered executable keys. */
 export function invalidToolCallArguments(raw: string, error: unknown): ToolCall["arguments"] {
-	return {
+	const diagnostic: ToolCall["arguments"] = {
 		__parseError: error instanceof Error ? error.message : String(error),
 		__rawJson: boundRawToolArguments(raw),
 	};
+	truncatedArgumentDiagnostics.set(diagnostic, raw.trim().length > 0 && classifyJsonPrefix(raw) === "prefix");
+	return diagnostic;
 }

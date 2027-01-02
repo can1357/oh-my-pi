@@ -96,6 +96,11 @@
 - `omp usage clients` now excludes requests outside the selected time window, even for continuously active clients ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz)).
 - The auth gateway now preserves the provider’s `Retry-After` header on HTTP 429 responses to non-streaming chat requests ([#24366](https://github.com/can1357/oh-my-pi/pull/24366) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Fixed
+
+- Invalid tool-call JSON validation errors now include a truncation hint when the raw payload was cut off mid-JSON, including payloads longer than the 512-character diagnostic preview.
+- Invalid tool-call JSON validation errors now include retry guidance when the argument payload ended before completion.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
