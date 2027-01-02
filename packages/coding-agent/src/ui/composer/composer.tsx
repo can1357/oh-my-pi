@@ -1217,7 +1217,7 @@ export class Composer {
 	}
 
 	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
-	#hasPendingLoad(): boolean {
+	hasPendingAttachments(): boolean {
 		return (
 			this.#reservations > 0 ||
 			this.#document
@@ -1231,7 +1231,7 @@ export class Composer {
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
+		if (!this.hasPendingAttachments()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1262,7 +1262,7 @@ export class Composer {
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		if (!this.#hasPendingLoad()) return false;
+		if (!this.hasPendingAttachments()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1836,9 +1836,9 @@ export class Composer {
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
 	 * submission the app received recalls as that draft, chips and attachments included.
 	 */
-	addToHistory(text: string, richText?: RichText): void {
+	addToHistory(text: string, richText?: RichText, options?: { programmatic?: boolean }): void {
 		const trimmed = text.trim();
-		const submitted = this.#submitted;
+		const submitted = options?.programmatic ? undefined : this.#submitted;
 		if (submitted && submitted.sent.trim() === trimmed) {
 			this.#submitted = undefined;
 			const safe = richTextToPlainCopy(submitted.entry.state!.document.toRichText()).trim();
@@ -2860,6 +2860,16 @@ export class Composer {
 		this.#onEdit({ from, to, text: "", cursor: from, len: text.length });
 	}
 
+	isSubmitDisabled(): boolean {
+		return this.#disableSubmit();
+	}
+
+	#applyingSubmitTransform = false;
+
+	get isApplyingSubmitTransform(): boolean {
+		return this.#applyingSubmitTransform;
+	}
+
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) return;
@@ -2874,9 +2884,14 @@ export class Composer {
 		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
 		let text = richTextToLlmText(richText);
 		if (this.#submitTransform) {
-			const next = this.#submitTransform(text);
-			if (next === undefined) return;
-			text = next;
+			this.#applyingSubmitTransform = true;
+			try {
+				const next = this.#submitTransform(text);
+				if (next === undefined) return;
+				text = next;
+			} finally {
+				this.#applyingSubmitTransform = false;
+			}
 		}
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.

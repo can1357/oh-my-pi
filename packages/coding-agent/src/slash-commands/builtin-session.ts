@@ -113,7 +113,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 	if (refuseImages(command, runtime)) return;
 	// Submitting already took the draft out of the editor; newer typing stays after it.
 	const keepDraft = (message: string): void => {
-		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);
+		if (!runtime.programmatic) restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);
 		ctx.showWarning(message);
 	};
 	if (!parsed.text) {
@@ -632,7 +632,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.composer.setText("");
+			clearSubmittedText(runtime);
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) {
 				ctx.showStatus(parsed.error);

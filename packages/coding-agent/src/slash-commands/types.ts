@@ -139,6 +139,10 @@ export interface TuiSlashCommandRuntime {
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
+	/** An extension supplied text outside the editor: never clear or restore a draft for it. */
+	programmatic?: true;
+	/** Called when a matching builtin is about to execute. */
+	onDispatch?: () => void;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
 }

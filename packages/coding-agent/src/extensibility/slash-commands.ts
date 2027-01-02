@@ -139,9 +139,16 @@ export function renderFileSlashCommand(command: FileSlashCommand, argsString: st
  * Expand a slash command if it matches a file-based command.
  * Returns the expanded content or the original text if not a slash command.
  */
-export function expandSlashCommand(text: string, fileCommands: readonly FileSlashCommand[]): string {
+export function expandSlashCommand(
+	text: string,
+	fileCommands: readonly FileSlashCommand[],
+	onExpand?: () => void,
+): string {
 	const invocation = parseFileSlashInvocation(text);
 	if (!invocation) return text;
 	const command = fileCommands.find(cmd => cmd.name === invocation.name);
-	return command ? renderFileSlashCommand(command, invocation.args) : text;
+	if (!command) return text;
+	const expanded = renderFileSlashCommand(command, invocation.args);
+	onExpand?.();
+	return expanded;
 }

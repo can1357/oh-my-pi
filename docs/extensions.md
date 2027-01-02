@@ -781,7 +781,7 @@ prompt-template expansion, and queue insertion:
 
 | Submission                                                                  | `source`        |
 | --------------------------------------------------------------------------- | --------------- |
-| Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
+| Main-session Enter, Ctrl+Enter, or `ctx.ui.composer.submit(text)`             | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
 
 Handlers run in extension/registration order. Returned `text` and `images`
@@ -1183,8 +1183,8 @@ Current no-op methods in this controller:
 - `setHeader`
 
 `ctx.ui.composer` holds the [composer hooks](#composer-hooks): key handlers,
-decorations, a submit transform and the shape. They replace the removed
-`setEditorComponent`/`getEditorComponent`.
+decorations, a submit transform, programmatic submission, and the shape. They
+replace the removed `setEditorComponent`/`getEditorComponent`.
 `setWidget` shows a widget above or below the editor (`placement: "aboveEditor" |
 "belowEditor"`): string arrays show up to 10 content lines plus a truncation notice;
 a factory `(ui, theme) => …` returns pi-tui nodes or a rows object. Pass `undefined`
@@ -1557,6 +1557,23 @@ pi.on("session_start", (_event, ctx) => {
 ```
 
 `addKeyHandler` and `addDecorator` return their removal. There is one submit transform: setting it replaces the previous one, `undefined` removes it.
+
+### Submit text from an extension
+
+Use `ctx.ui.composer.submit(text)` to run a slash command or send text through the interactive Enter path. Unlike `pi.sendUserMessage`, it resolves slash commands, skills, and prompt templates. Unknown slash commands are sent as plain text, just as on Enter. Multi-line text is one submission, not a series of commands. Accepted inputs participate in composer history; commands excluded from keyboard history are still excluded.
+
+```ts
+const result = (await ctx.ui.composer?.submit("/model my-provider/my-model")) ??
+	({ status: "refused", reason: "not-interactive" } as const);
+```
+
+- `accepted` includes a `kind`: `builtin`, `extension`, `custom`, `skill`, `template` (including file commands), `message`, or `input-hook` if a hook consumed it. A command is accepted when its handler takes it; a prompt is accepted when its turn starts, or when a `/btw` side turn takes it. This is not a command-success or turn-completion signal. For example, `/reload` is acknowledged before it replaces the calling extension. If a prompt is dropped while its turn is being set up (by a cost cap, for example), the chat shows a notice that the extension's message was not sent, and the editor is left alone.
+- `queued` means the input was placed in a queue. Plain input during a turn uses the same steering setting as Enter; a steer enters the running turn's queue. Queuing is not a guarantee of later delivery.
+- `refused` includes a `reason`: `draft-present` (including pending attachments), `dialog-open` (including pickers), `not-interactive` (UI unavailable), `empty`, `recursive`, `unsupported-input`, or `not-admitted` (the line did not reach a handler, queue, or turn; also when the session, its branch, or the focused agent changed while an `input` hook held the line). There is no `composer` in RPC, print, or other headless contexts; optional chaining in the example handles that explicitly. A refused submission does not replace the editor, and typing after a submission starts is not part of that submission.
+
+Trusted extensions have the same command authority here as a terminal user, including `/new`, `/resume`, and `/exit`, subject to their usual checks. This is like the existing ability to start or switch sessions through the extension context. Do not pipe untrusted remote text into this method; use `pi.sendUserMessage` when you only intend to send a message.
+
+Direct `!`/`!!` shell and `$ `/`$$ ` Python lines are refused rather than run implicitly; `$HOME` is ordinary text. The text-only API also refuses input addressed to another agent, input in a focused subagent composer, plain text in a focused side conversation, and bare command words that require a second Enter. Use an explicit slash to invoke the latter. `setSubmitTransform` applies to the keyboard draft only, not extension submissions. The regular extension `input` event still runs; calling `submit()` from within that event, a submit transform, an extension command dispatched by the composer, or the `session_start` of an extension that is still being loaded in the background is refused as `recursive`. Call it later, from a timer or a socket handler for example.
 
 The composer's Vim state, the same inputs the built-in `vim` status-line segment draws from, is readable too:
 

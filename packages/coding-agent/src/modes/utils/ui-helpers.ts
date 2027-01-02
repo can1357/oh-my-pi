@@ -1611,7 +1611,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; programmatic?: boolean },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1619,10 +1619,11 @@ export class UiHelpers {
 			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
+			programmatic: options?.programmatic,
 			...(richText === undefined ? {} : { richText }),
 		});
-		this.ctx.composer.addToHistory(text, richText);
-		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
+		this.ctx.composer.addToHistory(text, richText, { programmatic: options?.programmatic });
+		if (!options?.preserveDraft && !options?.programmatic) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
@@ -1648,6 +1649,7 @@ export class UiHelpers {
 			ctx: this.ctx,
 			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
 			draftDetached: true,
+			programmatic: message.programmatic ? true : undefined,
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
@@ -1661,6 +1663,7 @@ export class UiHelpers {
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
 				onPromptQueued: onQueued,
+				restoreOnDrop: message.programmatic ? false : undefined,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1678,7 +1681,11 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				restoreOnDrop: message.programmatic ? false : undefined,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
@@ -1890,6 +1897,7 @@ export class UiHelpers {
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						restoreOnDrop: first.programmatic ? false : undefined,
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

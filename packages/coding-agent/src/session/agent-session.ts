@@ -889,7 +889,7 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
  */
 export const MCP_DISCOVERY_TURN_WAIT_MS = 1500;
 /** Marks work running inside the deferred extension load so it never waits on itself. */
-const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
+const deferredExtensionLoadScope = new AsyncLocalStorage<{ active: boolean }>();
 /**
  * One session transition in its session's tree of transitions. Transitions it starts itself queue
  * on its `childTail`; it hands its parent's queue on once it and every one in `nested` settled.
@@ -10566,6 +10566,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#deferredExtensionLoader !== undefined || this.#deferredExtensionLoad !== undefined;
 	}
 
+	/** Whether the caller runs inside a deferred extension load still under way, e.g. a `session_start` handler. */
+	get inDeferredExtensionLoad(): boolean {
+		return deferredExtensionLoadScope.getStore()?.active === true;
+	}
+
 	/**
 	 * Start binding the startup-deferred extensions (once) and resolve when they
 	 * are live; never rejects. Resolves at once when none are pending, and inside
@@ -10577,8 +10582,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const load = this.#deferredExtensionLoader;
 		if (load) {
 			this.#deferredExtensionLoader = undefined;
+			const scope = { active: true };
 			const pending = deferredExtensionLoadScope
-				.run(true, load)
+				.run(scope, load)
 				.then(
 					() => this.#notifyCommandMetadataChanged(),
 					(error: unknown) => {
@@ -10588,6 +10594,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 				)
 				.finally(() => {
+					scope.active = false;
 					if (this.#deferredExtensionLoad === pending) this.#deferredExtensionLoad = undefined;
 				});
 			this.#deferredExtensionLoad = pending;
@@ -12093,7 +12100,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
+				const route = options?.onInputRoute;
+				const command = await this.#tryExecuteExtensionCommand(
+					text,
+					route
+						? () => {
+								route("extension");
+								options.onPromptAdmitted?.();
+							}
+						: options?.onPromptAdmitted,
+				);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -12103,7 +12119,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
-				const customResult = await this.#tryExecuteCustomCommand(text);
+				const customResult = await this.#tryExecuteCustomCommand(text, route);
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
@@ -12122,8 +12138,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.synthetic ? undefined : options?.richText,
 			value => {
 				if (!expandPromptTemplates) return value;
-				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
-				return expandPromptTemplate(command, [...this.#promptTemplates]);
+				const route = options?.onInputRoute;
+				const onExpand = route && (() => route("template"));
+				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands, onExpand) : value;
+				return expandPromptTemplate(command, this.#promptTemplates, onExpand);
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
@@ -13381,7 +13399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, onRoute?: PromptOptions["onInputRoute"]): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -13394,6 +13412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#customCommands.find(c => c.command.name === commandName) ??
 			this.#mcpPromptCommands.find(c => c.command.name === commandName);
 		if (!loaded) return null;
+		onRoute?.("custom");
 
 		// Get command context from extension runner (includes session control methods)
 		const baseCtx = this.#createCommandContext();
@@ -13935,7 +13954,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "restoreOnDrop"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -13946,6 +13965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
 			...(reason !== undefined && { reason }),
+			...(options?.restoreOnDrop === false && { restore: false }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
 	}

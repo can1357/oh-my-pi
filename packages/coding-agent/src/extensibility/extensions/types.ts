@@ -363,6 +363,22 @@ export interface ExtensionComposerVimState {
 	selectedLines: number;
 }
 
+/** Which path accepted an extension's composer submission. */
+export type ComposerSubmitResult =
+	| { status: "accepted"; kind: "builtin" | "extension" | "custom" | "skill" | "template" | "message" | "input-hook" }
+	| { status: "queued" }
+	| {
+			status: "refused";
+			reason:
+				| "not-interactive"
+				| "dialog-open"
+				| "draft-present"
+				| "recursive"
+				| "empty"
+				| "unsupported-input"
+				| "not-admitted";
+	  };
+
 /**
  * Hooks on the built-in composer (the prompt editor). They replace the old custom editor
  * components: extensions shape, decorate and intercept the one composer instead of replacing it.
@@ -372,8 +388,14 @@ export interface ExtensionComposerHooks {
 	addKeyHandler(handler: ExtensionComposerKeyHandler): () => void;
 	/** Style ranges of the draft (re-run on every edit); returns its removal. */
 	addDecorator(decorator: ComposerDecorator): () => void;
-	/** Rewrite what a submission sends, or cancel it (return `undefined`; the draft stays); `undefined` removes it. */
+	/** Rewrite a keyboard submission, or cancel it (return `undefined`; the draft stays); `undefined` removes it. */
 	setSubmitTransform(transform: SubmitTransform | undefined): void;
+	/**
+	 * Submit text through the interactive Enter path without editing the user's draft or
+	 * applying submit transforms. Resolves at admission, not when a command or turn finishes.
+	 * A non-interactive context has no `composer`.
+	 */
+	submit(text: string): Promise<ComposerSubmitResult>;
 	/**
 	 * Draw the composer with the shape registered as `id` (`registerComposerShape` or a built-in);
 	 * `undefined` restores the user's configured shape.

@@ -596,6 +596,10 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/** Leave an undelivered prompt out of the editor when it did not originate there. */
+	restoreOnDrop?: false;
+	/** Observe the command route before a local handler runs, or when a prompt template expands. */
+	onInputRoute?: (kind: "extension" | "custom" | "template") => void;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */
@@ -680,6 +684,8 @@ export interface DroppedPrompt {
 	audios?: AudioContent[];
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
+	/** `false` when the text did not come from the editor ({@link PromptOptions.restoreOnDrop}): hosts say it was not sent, and leave the editor alone. */
+	restore?: false;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: PromptFollowUp[];
 }

@@ -307,6 +307,7 @@ export class ExtensionUiController {
 				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
 				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
 				setSubmitTransform: transform => this.ctx.composer.setSubmitTransform(transform),
+				submit: text => this.ctx.submitComposerText(text),
 				setShape: (id, paddingX) => {
 					if (id === undefined) this.ctx.syncComposerShape();
 					else this.ctx.composer.setShape(id, paddingX);

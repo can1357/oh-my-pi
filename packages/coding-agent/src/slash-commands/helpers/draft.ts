@@ -6,7 +6,8 @@ import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
 /** Clear only text still owned by this submission, never a newer detached draft. */
 export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
-	if (!runtime.inline && !runtime.draftDetached) runtime.ctx.composer.clearDraft({ recall: false });
+	if (!runtime.inline && !runtime.draftDetached && !runtime.programmatic)
+		runtime.ctx.composer.clearDraft({ recall: false });
 }
 
 /**
@@ -34,12 +35,14 @@ export function restoreDetachedDraft(
 export function refuseImages(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): boolean {
 	const images = runtime.input?.images;
 	if (!images?.length) return false;
-	restoreDetachedDraft(
-		runtime.ctx.composer,
-		runtime.input?.richText ?? command.text,
-		images,
-		runtime.input?.imageLinks,
-	);
+	if (!runtime.programmatic) {
+		restoreDetachedDraft(
+			runtime.ctx.composer,
+			runtime.input?.richText ?? command.text,
+			images,
+			runtime.input?.imageLinks,
+		);
+	}
 	runtime.ctx.showWarning(`/${command.name} takes text only; remove the images to run it`);
 	return true;
 }
@@ -55,6 +58,10 @@ export async function runWithDetachedDraft(
 	run: () => Promise<boolean>,
 	options?: { restoreText?: boolean },
 ): Promise<void> {
+	if (runtime.programmatic) {
+		await run();
+		return;
+	}
 	const { composer } = runtime.ctx;
 	if (!runtime.draftDetached) composer.clearDraft();
 	try {
