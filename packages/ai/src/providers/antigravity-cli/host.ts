@@ -49,9 +49,12 @@ import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOut
 import {
 	inputBlocks,
 	type Ledger,
+	type LedgerCheckpoint,
+	type LedgerFork,
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
+	ledgerForkReplay,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
@@ -356,6 +359,14 @@ export class AgyHost implements ProviderSessionState {
 			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
 			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
 			let plan = planTurn(context.messages, this.#ledger, recordedLedger, hasConversation);
+			// A side request that arrived mid-tool-loop may not be resumable, but a
+			// checkpoint recorded when the saved ledger parked bounds the fork to that
+			// prefix so only the trailing messages need to be replayed.
+			let fork: (LedgerFork & { id: string }) | undefined;
+			if (reattached && this.#conversation) {
+				const candidate = ledgerForkReplay(context.messages, this.#ledger);
+				if (candidate) fork = { id: this.#conversation.id, ...candidate };
+			}
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
@@ -401,19 +412,26 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
-			if (plan.kind === "resume") {
-				const conversation = this.#conversation;
-				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
-				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
+			if (fork) {
 				try {
-					const from = locate(plan.conversationId);
-					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
-					const { checkpoint, digest } = plan;
-					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
+					loadId = this.#forkCheckpoint(fork.id, fork.checkpoint, fork.digest, locate);
 				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-					plan = { kind: "fresh", replay: [...context.messages] };
+					logger.debug("Antigravity CLI parked checkpoint unavailable; falling back to turn plan");
+					fork = undefined;
+				}
+			}
+			if (!fork) {
+				if (plan.kind === "resume") {
+					const conversation = this.#conversation;
+					if (!conversation) throw new Error("Antigravity CLI conversation was lost");
+					if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
+				} else if (plan.kind === "restore") {
+					try {
+						loadId = this.#forkCheckpoint(plan.conversationId, plan.checkpoint, plan.digest, locate);
+					} catch {
+						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+						plan = { kind: "fresh", replay: [...context.messages] };
+					}
 				}
 			}
 			if (loadId) {
@@ -425,10 +443,15 @@ export class AgyHost implements ProviderSessionState {
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
+					fork = undefined;
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
-			if (plan.kind === "fresh") {
+			const replay = fork
+				? replayPrompt(fork.replay)
+				: plan.kind === "resume"
+					? undefined
+					: replayPrompt(plan.replay);
+			if (plan.kind === "fresh" && !fork) {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
 					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
@@ -472,7 +495,7 @@ export class AgyHost implements ProviderSessionState {
 						this.#releasePending()?.settle(delivery.mcp);
 						// agy awaits every sibling call of one response, so the next one becomes this step's tool call.
 						const sibling = this.#queued.shift();
-						if (sibling) this.#park(sibling, step);
+						if (sibling) this.#park(sibling, step, false);
 					}
 				}
 			} else {
@@ -738,17 +761,34 @@ export class AgyHost implements ProviderSessionState {
 		return this.#own(forkConversation(from, id, this.#geminiDir));
 	}
 
+	#forkCheckpoint(
+		id: string,
+		checkpoint: AntigravityCliCheckpoint,
+		digest: string,
+		locate: (id: string) => string | undefined,
+	): string {
+		const from = locate(id);
+		if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+		return this.#own(forkConversation(from, id, this.#geminiDir, { checkpoint, digest }));
+	}
+
 	#own(id: string): string {
 		this.#ownedConversations.set(id, this.#geminiDir);
 		return id;
 	}
 
 	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
-	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
+	#commitLedger(
+		conversationId: string,
+		transcript: readonly Message[],
+		pendingToolCallId?: string,
+		bound?: LedgerCheckpoint,
+	): void {
 		const ownerId = this.#session?.ownerId;
 		const ledger: Ledger = {
 			entries: ledgerEntries(transcript),
 			pendingToolCallId,
+			...(bound ? { bound } : {}),
 			...(ownerId !== undefined ? { ownerSessionId: ownerId } : {}),
 		};
 		this.#ledger = ledger;
@@ -1022,7 +1062,7 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/** Publish `pending` as the step's tool call and hold its MCP request until omp returns the result. */
-	#park(pending: PendingCall, step: ActiveStep): void {
+	#park(pending: PendingCall, step: ActiveStep, recordCheckpoint = true): void {
 		const conversationId = this.#conversation?.id;
 		if (!conversationId) throw new Error("Antigravity CLI conversation is unavailable");
 		this.#pending = pending;
@@ -1031,8 +1071,17 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.usage(this.#contextTokens, this.#takeUnreportedUsage(conversationId, step.writer.output.model));
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
+		let bound: LedgerCheckpoint | undefined;
+		if (recordCheckpoint) {
+			try {
+				const checkpoint = readConversationCheckpoint(this.#geminiDir, conversationId, digest);
+				bound = { checkpoint, digest };
+			} catch {
+				logger.debug("Antigravity CLI has no durable park checkpoint; live continuation remains available");
+			}
+		}
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#commitLedger(conversationId, transcript, pending.call.id);
+		this.#commitLedger(conversationId, transcript, pending.call.id, bound);
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.
 		if (pending.expired) this.#detach(pending);

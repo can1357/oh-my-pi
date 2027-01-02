@@ -103,7 +103,7 @@ export function isConversationAtCheckpoint(
 	}
 }
 
-/** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
+/** Read and record a nonempty conversation checkpoint bound to this exact transcript digest. */
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
@@ -218,6 +218,7 @@ export function appendLedger(geminiDir: string, id: string, ledger: Ledger, at: 
 		at,
 		entries: ledger.entries.slice(at),
 		pending: ledger.pendingToolCallId,
+		...(ledger.bound ? { checkpoint: ledger.bound.checkpoint, digest: ledger.bound.digest } : {}),
 		...(ledger.ownerSessionId ? { sessionId: ledger.ownerSessionId } : {}),
 	};
 	// Leading newline: a record never joins a torn one left by an interrupted append.
@@ -251,11 +252,20 @@ export function readLedger(geminiDir: string, id: string): Ledger | undefined {
 		if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > entries.length) break;
 		entries.length = at;
 		for (const entry of record.entries as LedgerEntry[]) entries.push(entry);
+		const pendingToolCallId = typeof record.pending === "string" ? record.pending : undefined;
+		const bound =
+			pendingToolCallId !== undefined &&
+			typeof record.digest === "string" &&
+			DIGEST.test(record.digest) &&
+			isCheckpoint(record.checkpoint)
+				? { checkpoint: record.checkpoint, digest: record.digest }
+				: undefined;
 		if (typeof record.sessionId === "string" && record.sessionId.length > 0) ownerSessionId = record.sessionId;
 		else if (at === 0) ownerSessionId = undefined;
 		ledger = {
 			entries,
-			pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined,
+			pendingToolCallId,
+			...(bound ? { bound } : {}),
 			...(ownerSessionId !== undefined ? { ownerSessionId } : {}),
 		};
 	}
@@ -285,8 +295,17 @@ function vacuumInto(store: string, id: string, target: string): void {
 	}
 }
 
+function isCheckpoint(value: unknown): value is AntigravityCliCheckpoint {
+	return (
+		isRecord(value) &&
+		[value.steps, value.generations, value.executions].every(
+			count => typeof count === "number" && Number.isSafeInteger(count) && count > 0,
+		)
+	);
+}
+
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
-	if (![value.steps, value.generations, value.executions].every(count => Number.isSafeInteger(count) && count > 0)) {
+	if (!isCheckpoint(value)) {
 		throw new Error("Antigravity CLI checkpoint must contain completed conversation rows");
 	}
 }
