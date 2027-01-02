@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
+import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -1786,6 +1786,8 @@ export class SelectorController {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
+			audios: composer.pendingAudios.slice(),
+			audioLinks: composer.pendingAudioLinks.slice(),
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
@@ -1817,8 +1819,9 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
-					else composer.setDraft(target.text, target.images);
+					if (target.richText)
+						composer.setRichText(target.richText, target.images ?? [], target.imageLinks, target);
+					else composer.setDraft(target.text, target.images, target);
 					if (turn === "retry") this.ctx.composer.submit();
 				}
 				done();
@@ -1929,19 +1932,34 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
+				const restoredAudios = result.editorAudios ?? [];
 				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0 || draft.audios.length > 0)
+						? draft
+						: undefined;
 				if (later && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
 						later.richText.length > 0
-							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
+							? [
+									restoredRich,
+									"\n",
+									shiftAudioAtoms(
+										shiftImageAtoms(later.richText, restoredImages.length),
+										restoredAudios.length,
+									),
+								]
 							: restoredRich,
 						[...restoredImages, ...later.images],
 						[...restoredImages.map(() => undefined), ...later.links],
+						{
+							audios: [...restoredAudios, ...later.audios],
+							audioLinks: [...restoredAudios.map(() => undefined), ...later.audioLinks],
+						},
 					);
-				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else composer.setDraft(result.editorText ?? "", result.editorImages);
+				} else if (restoredRich)
+					composer.setRichText(restoredRich, restoredImages, undefined, { audios: restoredAudios });
+				else composer.setDraft(result.editorText ?? "", result.editorImages, { audios: restoredAudios });
 				if (turn === "retry") composer.submit();
 			}
 			done();

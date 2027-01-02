@@ -12,16 +12,17 @@ describe("fleet rows", () => {
 	const fixture = useInteractiveMode({ streaming: true });
 
 	it("are saved where they showed while a run is live, kept out of context", async () => {
-		const prompt = vi.fn(async () => {});
+		const prompt = vi.fn(async (..._args: unknown[]) => {});
 		const live = { activeToolExecutionUpdates: () => [], prompt } as unknown as AgentSessionHandle;
 		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(live);
-		await fixture.mode.sendToAgent("UxDialogs", "tighten the radius");
+		const audios = [{ type: "audio" as const, data: "c3BlZWNo", mimeType: "audio/flac" }];
+		await fixture.mode.sendToAgent("UxDialogs", "tighten the radius", undefined, undefined, audios);
 		const rows = fixture.session.sessionManager
 			.getEntries()
 			.filter(entry => entry.type === "custom_message" && entry.customType === FLEET_SENT_MESSAGE_TYPE);
 		expect(rows).toMatchObject([
 			{ display: true, excludeFromContext: true, details: { ref: "UxDialogs", text: "tighten the radius" } },
 		]);
-		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(prompt.mock.calls).toEqual([["tighten the radius", { streamingBehavior: "steer", audios }]]);
 	});
 });

@@ -1,4 +1,4 @@
-import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, refuseAttachments, restoreDetachedDraft } from "./helpers/draft";
 import { markdownView, reportTextView } from "../modes/controllers/command-views";
 import {
 	emptyPerfReportText,
@@ -110,7 +110,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 		ctx.showStatus(scheduleCancelReply(parsed.target, scheduler));
 		return;
 	}
-	if (refuseImages(command, runtime)) return;
+	if (refuseAttachments(command, runtime)) return;
 	// Submitting already took the draft out of the editor; newer typing stays after it.
 	const keepDraft = (message: string): void => {
 		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);

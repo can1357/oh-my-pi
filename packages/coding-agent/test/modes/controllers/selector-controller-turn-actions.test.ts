@@ -56,6 +56,8 @@ function harness(draft = "") {
 			richText: () => [editor.text],
 			pendingImages: [],
 			pendingImageLinks: [],
+			pendingAudios: [],
+			pendingAudioLinks: [],
 			setRichText: (rich: unknown[]) => {
 				editor.text = rich
 					.flat(Infinity)

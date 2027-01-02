@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Recordings attached to a prompt are no longer lost when you restore it from the queue, rewind to it, or get it back after a failed send, and messages queued during compaction keep theirs ([#24330](https://github.com/can1357/oh-my-pi/pull/24330) by [@qt715](https://github.com/qt715))
 - Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
 - `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.

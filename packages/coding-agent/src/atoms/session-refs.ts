@@ -38,12 +38,13 @@ function readMessageImages(content: string | readonly UserContentBlock[]): Image
 	);
 }
 
-function readMessageAudios(content: string | readonly UserContentBlock[]): AudioContent[] {
+/** Well-formed audio blocks in order. */
+export function readMessageAudios(content: string | ReadonlyArray<{ readonly type: string }>): AudioContent[] {
 	if (typeof content === "string") return [];
-	return content.filter(
-		(block): block is AudioContent =>
-			block.type === "audio" && typeof block.data === "string" && typeof block.mimeType === "string",
-	);
+	return content.filter((block): block is AudioContent => {
+		const audio = block as Partial<AudioContent>;
+		return audio.type === "audio" && typeof audio.data === "string" && typeof audio.mimeType === "string";
+	});
 }
 
 function readMessageText(content: string | readonly UserContentBlock[]): string {

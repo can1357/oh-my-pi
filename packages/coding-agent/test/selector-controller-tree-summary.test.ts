@@ -86,6 +86,8 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			richText: () => [],
 			pendingImages: [],
 			pendingImageLinks: [],
+			pendingAudios: [],
+			pendingAudioLinks: [],
 			setDraft: vi.fn(),
 			addKeyHandler: vi.fn(() => () => {}),
 		},
