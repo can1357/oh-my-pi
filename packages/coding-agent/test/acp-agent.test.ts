@@ -10,6 +10,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -27,6 +28,7 @@ import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
 	AcpAgent,
 	createAcpExtensionUiContext,
+	OMP_REASONING_META_KEY,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
@@ -50,6 +52,7 @@ import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-brid
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -171,6 +174,7 @@ class FakeAgentSession {
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
+	autoResolvedLevel: Effort | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
@@ -299,20 +303,38 @@ class FakeAgentSession {
 		return this.thinkingLevel;
 	}
 
+	autoResolvedThinkingLevel(): Effort | undefined {
+		return this.autoResolvedLevel;
+	}
+
+	resolveAutoThinking(level: Effort): void {
+		this.autoResolvedLevel = level;
+		this.emit({
+			type: "thinking_level_changed",
+			thinkingLevel: level,
+			configured: AUTO_THINKING,
+			resolved: level,
+		});
+	}
+
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
 		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
 	}
 
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
-		if (this.thinkingLevel === level) return;
+		if (this.thinkingLevel === level && this.autoResolvedLevel === undefined) return;
 		this.thinkingLevel = level;
+		this.autoResolvedLevel = undefined;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
 	}
 
 	async setModel(model: Model): Promise<void> {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
-		if (changing) this.emit({ type: "model_changed" });
+		if (changing) {
+			this.autoResolvedLevel = undefined;
+			this.emit({ type: "model_changed" });
+		}
 	}
 
 	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
@@ -552,6 +574,10 @@ function chunkTexts(harness: AgentHarness, sessionId?: string, from = 0): string
 function configValue(holder: { configOptions?: ReadonlyArray<{ id: string }> | null }, id: string): unknown {
 	return (holder.configOptions?.find(option => option.id === id) as { currentValue?: unknown } | undefined)
 		?.currentValue;
+}
+
+function configMeta(holder: { configOptions?: ReadonlyArray<{ id: string }> | null }, id: string): unknown {
+	return (holder.configOptions?.find(option => option.id === id) as { _meta?: unknown } | undefined)?._meta;
 }
 
 function getChunkMessageId(update: SessionUpdate): string | undefined {
@@ -1963,6 +1989,126 @@ describe("ACP agent", () => {
 			release.resolve();
 			await prompt;
 		}
+	});
+
+	it("exposes auto-resolved thinking level in option _meta while preserving currentValue as auto", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		const configured = await harness.agent.setSessionConfigOption({
+			sessionId,
+			configId: "thinking",
+			value: AUTO_THINKING,
+		});
+		expect(configValue(configured, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(configured, "thinking")).toBeUndefined();
+
+		session.prompt = async (text: string) => {
+			session.promptCalls.push(text);
+			session.isStreaming = true;
+			session.sessionManager.appendMessage(userMessage(text));
+			session.resolveAutoThinking(Effort.High);
+			session.finishTurn();
+			session.isStreaming = false;
+			return true;
+		};
+
+		const before = harness.updates.length;
+		await promptText(harness, sessionId, "think hard");
+		const turnUpdates = harness.updates.slice(before).filter(n => n.sessionId === sessionId);
+		const configIndex = turnUpdates.findIndex(n => n.update.sessionUpdate === "config_option_update");
+		const chunkIndex = turnUpdates.findIndex(n => n.update.sessionUpdate === "agent_message_chunk");
+		expect(configIndex).toBeGreaterThanOrEqual(0);
+		expect(chunkIndex).toBeGreaterThan(configIndex);
+		expectAcpNotifications(harness.updates);
+
+		const update = turnUpdates[configIndex]!.update as UpdateOf<"config_option_update">;
+		expect(configValue(update, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(update, "thinking")).toEqual({
+			[OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: Effort.High },
+		});
+	});
+
+	it("clears auto-resolved thinking _meta on manual thinking switch and model_changed", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: AUTO_THINKING });
+		session.resolveAutoThinking(Effort.High);
+		const resolvedUpdate = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect(configMeta(resolvedUpdate, "thinking")).toEqual({
+			[OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: Effort.High },
+		});
+
+		const beforeManual = harness.updates.length;
+		const manual = await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "low" });
+		expect(configValue(manual, "thinking")).toBe("low");
+		expect(configMeta(manual, "thinking")).toBeUndefined();
+		const manualUpdates = updatesOf(harness, "config_option_update", sessionId, beforeManual);
+		expect(manualUpdates).toHaveLength(1);
+		expect(configValue(manualUpdates[0]!, "thinking")).toBe("low");
+		expect(configMeta(manualUpdates[0]!, "thinking")).toBeUndefined();
+
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: AUTO_THINKING });
+		session.resolveAutoThinking(Effort.High);
+		const beforeModel = harness.updates.length;
+		await session.setModel(TEST_MODELS[1]!);
+		const modelUpdates = updatesOf(harness, "config_option_update", sessionId, beforeModel);
+		expect(modelUpdates).toHaveLength(1);
+		expectAcpNotifications(harness.updates);
+		expect(configValue(modelUpdates[0]!, "model")).toBe(MODEL_B);
+		expect(configValue(modelUpdates[0]!, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(modelUpdates[0]!, "thinking")).toBeUndefined();
+	});
+
+	it("omits _meta on the thinking option when auto thinking has no resolved level", async () => {
+		const { harness, sessionId } = await openWithFakeTimers();
+		const before = harness.updates.length;
+		const response = await harness.agent.setSessionConfigOption({
+			sessionId,
+			configId: "thinking",
+			value: AUTO_THINKING,
+		});
+		const responseOption = response.configOptions?.find(option => option.id === "thinking");
+		expect(configValue(response, "thinking")).toBe(AUTO_THINKING);
+		expect(responseOption).toBeDefined();
+		expect("_meta" in responseOption!).toBe(false);
+
+		const updates = updatesOf(harness, "config_option_update", sessionId, before);
+		expect(updates).toHaveLength(1);
+		expectAcpNotifications(harness.updates);
+		const updateOption = updates[0]!.configOptions.find(option => option.id === "thinking");
+		expect(configValue(updates[0]!, "thinking")).toBe(AUTO_THINKING);
+		expect(updateOption).toBeDefined();
+		expect("_meta" in updateOption!).toBe(false);
+	});
+
+	it("updates _meta when auto-resolved thinking level changes mid-turn", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: AUTO_THINKING });
+
+		session.prompt = async (text: string) => {
+			session.promptCalls.push(text);
+			session.isStreaming = true;
+			session.sessionManager.appendMessage(userMessage(text));
+			const reply = makeAssistantMessage("settled");
+			session.resolveAutoThinking(Effort.High);
+			session.emit(textDelta(reply, "part 1"));
+			session.resolveAutoThinking(Effort.Low);
+			session.finishTurn(reply, [textDelta(reply, "part 2")]);
+			session.isStreaming = false;
+			return true;
+		};
+
+		const before = harness.updates.length;
+		await promptText(harness, sessionId, "adjust effort");
+		const updates = updatesOf(harness, "config_option_update", sessionId, before);
+		expect(updates).toHaveLength(2);
+		expectAcpNotifications(harness.updates);
+		expect(configValue(updates[0]!, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(updates[0]!, "thinking")).toEqual({
+			[OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: Effort.High },
+		});
+		expect(configValue(updates[1]!, "thinking")).toBe(AUTO_THINKING);
+		expect(configMeta(updates[1]!, "thinking")).toEqual({
+			[OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: Effort.Low },
+		});
 	});
 
 	it("lists role selectors for ACP mobile voice settings", async () => {
