@@ -1055,11 +1055,18 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
-	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
+	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
+	/**
+	 * Side turns that read the conversation against the reply, in fold order: a hit
+	 * renews the entry, a miss wrote an entry of its own that later side turns read
+	 * instead. Receipts fold in journal order, which a late-settling side turn can
+	 * invert, so their effect is ordered by read time ({@link sideReadWarmedAt}).
+	 */
+	sideReads: { at: number; hit: boolean }[];
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
-	/** A model, thinking or speed change, or a side turn that wrote its own entry, means later side turns may read another entry. */
+	/** A model, thinking or speed change means later side turns may read another entry. */
 	switched: boolean;
 	/** A compaction follows the reply. */
 	compacted: boolean;
@@ -1094,6 +1101,18 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 	/** The branch's newest reply since the last `/clear`, whether or not it used the cache. */
 	lastReply: AssistantMessage | undefined;
+	/**
+	 * Off-branch `model_usage` receipts (side turns that settled after the live
+	 * branch advanced past their initiating leaf), grouped by the entry they
+	 * were anchored to, in append order. Folded when the scan reaches the
+	 * anchor, against the observation as of that entry, so a receipt never
+	 * moves the leaf or transfers across a branch switch or compaction.
+	 */
+	sideTurnReceipts: Map<string, ModelUsageEntry[]>;
+	/** The `SessionManager.getEntriesView()` array `sideTurnReceipts` and `receiptsScanned` belong to. */
+	entries: readonly SessionEntry[];
+	/** Entries of `entries` already considered for {@link sideTurnReceipts}. */
+	receiptsScanned: number;
 }
 
 /** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
@@ -1112,15 +1131,60 @@ function readsCachedPrompt(entry: ModelUsageEntry, reply: AssistantMessage): boo
 	);
 }
 
+/** Folds a side turn's conversation read into `scan`'s current observation, if it read the cached prompt. */
+function foldConversationRead(scan: BranchPromptCacheScan, entry: ModelUsageEntry): void {
+	const observation = scan.observation;
+	const readAt = entry.conversationReadAt;
+	if (readAt === undefined || !observation || observation.switched) return;
+	if (readsCachedPrompt(entry, observation.reply)) {
+		observation.sideReads.push({ at: readAt, hit: true });
+	} else if (entry.usage?.cacheWrite > 0) {
+		// It missed and wrote an entry of its own, which later side turns read instead.
+		observation.sideReads.push({ at: readAt, hit: false });
+	}
+}
+
+/**
+ * The newest side-turn read that renewed `observation`'s entry: hits ordered by
+ * their read time up to the first miss, however the receipts folded. A miss only
+ * ends the renewals that follow it, so a later write replayed ahead of an earlier
+ * hit cannot erase that renewal. 0 without one.
+ */
+function sideReadWarmedAt(observation: BranchPromptCacheObservation): number {
+	let writeAt: number | undefined;
+	for (const read of observation.sideReads) {
+		if (!read.hit && (writeAt === undefined || read.at < writeAt)) writeAt = read.at;
+	}
+	let warmedAt = 0;
+	for (const read of observation.sideReads) {
+		if (!read.hit || (writeAt !== undefined && read.at >= writeAt)) continue;
+		if (read.at > warmedAt) warmedAt = read.at;
+	}
+	return warmedAt;
+}
+
+/** The newest warmth `observation` holds: its latest warm refresh or side-turn renewal. */
+function observationWarmedAt(observation: BranchPromptCacheObservation): number {
+	return Math.max(observation.warmedAt, sideReadWarmedAt(observation));
+}
+
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
+	// Kept in the map: a new branch array re-folds the whole branch from scratch
+	// into fresh observations, and must fold these receipts again.
+	const foldSideTurns = (entry: SessionEntry): void => {
+		const receipts = scan.sideTurnReceipts.get(entry.id);
+		if (!receipts) return;
+		for (const receipt of receipts) foldConversationRead(scan, receipt);
+	};
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
 		const observation = scan.observation;
 		// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
 		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
 			for (const observed of scan.byModel.values()) observed.compacted = true;
+			foldSideTurns(entry);
 			continue;
 		}
 		// `/clear` starts a new transcript: nothing before the boundary is a prefix of the next request.
@@ -1128,16 +1192,21 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			scan.observation = undefined;
 			scan.byModel.clear();
 			scan.lastReply = undefined;
+			foldSideTurns(entry);
 			continue;
 		}
 		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
 		if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
-			if (!observation) continue;
-			const { sentAt, hit } = entry.cacheRefresh;
-			// A refresh that wrote the prefix again left it cached from its send, as a hit does.
-			const cached = hit || entry.usage.cacheWrite > 0;
-			observation.warmedAt = cached ? sentAt : 0;
-			observation.refreshMissed = !cached;
+			if (observation) {
+				const { sentAt, hit } = entry.cacheRefresh;
+				// A refresh that wrote the prefix again left it cached from its send, as a hit does.
+				const cached = hit || entry.usage.cacheWrite > 0;
+				observation.warmedAt = cached ? sentAt : 0;
+				observation.refreshMissed = !cached;
+				// What the refresh found at its send supersedes what side turns read up to then.
+				observation.sideReads = observation.sideReads.filter(read => read.at > sentAt);
+			}
+			foldSideTurns(entry);
 			continue;
 		}
 		// The provider keeps a separate entry per model, thinking level and speed.
@@ -1147,26 +1216,28 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			entry.type === "service_tier_change"
 		) {
 			if (observation) observation.switched = true;
+			foldSideTurns(entry);
 			continue;
 		}
 		// A read restarts the entry's lifetime.
 		if (entry.type === "model_usage") {
-			const readAt = entry.conversationReadAt;
-			if (readAt === undefined || !observation || observation.switched) continue;
-			if (readsCachedPrompt(entry, observation.reply)) {
-				if (readAt > observation.warmedAt) observation.warmedAt = readAt;
-			} else if (entry.usage?.cacheWrite > 0) {
-				// It missed and wrote an entry of its own, which later side turns read instead.
-				observation.switched = true;
-			}
+			foldConversationRead(scan, entry);
+			foldSideTurns(entry);
 			continue;
 		}
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		if (entry.type !== "message" || entry.message.role !== "assistant") {
+			foldSideTurns(entry);
+			continue;
+		}
 		const reply = entry.message;
 		scan.lastReply = reply;
-		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		scan.observation = { reply, warmedAt: 0, refreshMissed: false, switched: false, compacted: false };
+		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) {
+			foldSideTurns(entry);
+			continue;
+		}
+		scan.observation = { reply, warmedAt: 0, sideReads: [], refreshMissed: false, switched: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
+		foldSideTurns(entry);
 	}
 	scan.scanned = branch.length;
 }
@@ -8139,8 +8210,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The branch records no upstream, so its side turns speak only for the newest entry, not `own`.
 		const observed = live && !own ? this.#branchPromptCacheObservation() : undefined;
 		const sideReadAt =
-			observed?.reply.provider === confirmed?.model.provider && observed?.reply.model === confirmed?.model.id
-				? (observed?.warmedAt ?? 0)
+			observed !== undefined &&
+			observed.reply.provider === confirmed?.model.provider &&
+			observed.reply.model === confirmed?.model.id
+				? observationWarmedAt(observed)
 				: 0;
 		const entry: ObservedPromptCacheEntry | undefined = live
 			? { ...confirmed, touchedAt: Math.max(confirmed.touchedAt, sideReadAt), change, inferred: false }
@@ -8232,7 +8305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return {
 			model,
 			tier,
-			touchedAt: Math.max(reply.timestamp, observed.warmedAt),
+			touchedAt: Math.max(reply.timestamp, observationWarmedAt(observed)),
 			ttlMs: promptCacheTtlMs(model, tier),
 			change,
 			refreshMissed: observed.refreshMissed,
@@ -8263,12 +8336,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchPromptCacheScanned(): BranchPromptCacheScan {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map(), lastReply: undefined };
+		const entries = this.sessionManager.getEntriesView();
+		if (scan?.branch !== branch || scan.entries !== entries) {
+			// Carry receipts only for the same journal array; a new, switched or
+			// rolled-back session hands out a new array and must scan from 0.
+			const keepReceipts = scan?.entries === entries ? scan : undefined;
+			scan = {
+				branch,
+				scanned: 0,
+				observation: undefined,
+				byModel: new Map(),
+				lastReply: undefined,
+				sideTurnReceipts: keepReceipts?.sideTurnReceipts ?? new Map(),
+				entries,
+				receiptsScanned: keepReceipts?.receiptsScanned ?? 0,
+			};
 			this.#branchPromptCacheScan = scan;
+			this.#collectOffBranchSideTurnReceipts(scan, branch, entries);
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
 		return scan;
+	}
+
+	/**
+	 * Collect side-turn receipts written off the active branch: `appendModelUsage`
+	 * keeps the leaf on the successor branch when a turn appends while a side
+	 * turn is in flight, leaving the receipt a sibling of the new leaf rather
+	 * than an ancestor. Grouped by initiating entry so the fold counts them
+	 * against the prefix they read, without moving the leaf. Receipts that
+	 * already sit on the branch are folded by the scan itself.
+	 */
+	#collectOffBranchSideTurnReceipts(
+		scan: BranchPromptCacheScan,
+		branch: readonly SessionEntry[],
+		entries: readonly SessionEntry[],
+	): void {
+		const onBranch = new Set<string>();
+		for (const entry of branch) onBranch.add(entry.id);
+		for (let index = scan.receiptsScanned; index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (
+				entry.type !== "model_usage" ||
+				entry.conversationReadAt === undefined ||
+				entry.parentId === null ||
+				entry.activeLeafId === undefined ||
+				onBranch.has(entry.id)
+			) {
+				continue;
+			}
+			const anchored = scan.sideTurnReceipts.get(entry.parentId);
+			if (anchored) anchored.push(entry);
+			else scan.sideTurnReceipts.set(entry.parentId, [entry]);
+		}
+		scan.receiptsScanned = entries.length;
 	}
 
 	/**
@@ -8286,7 +8406,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const tier = observedPromptCacheTier(observed.reply.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return false;
-		let expiresAt = Math.max(observed.reply.timestamp, observed.warmedAt) + promptCacheTtlMs(model, tier);
+		let expiresAt = Math.max(observed.reply.timestamp, observationWarmedAt(observed)) + promptCacheTtlMs(model, tier);
 		// The warmer's live keepalive can outlast what the branch records.
 		const confirmed =
 			this.#promptCacheArmSessionId === this.sessionManager.getSessionId()

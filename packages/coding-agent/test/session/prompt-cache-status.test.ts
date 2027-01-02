@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -7,7 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type ModelUsageRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -50,14 +51,8 @@ describe("AgentSession prompt-cache status", () => {
 	/** Holds a sent warm refresh's response back. */
 	let responseGate: Promise<void> | undefined;
 
-	function createSession(sessionModel: Model): void {
-		warmer?.cancel();
-		model = sessionModel;
-		refreshUsage = usage({ cacheRead: 100_000 });
-		refreshStopReason = "stop";
-		refreshGate = responseGate = undefined;
-		settings = Settings.isolated();
-		warmer = new CacheWarmer({
+	function buildWarmer(): CacheWarmer {
+		return new CacheWarmer({
 			getMode: () => cfgProvidersCacheWarming.get(settings),
 			getPromptTokens: () => 100_000,
 			stream: async (_model, _context, options) => {
@@ -73,6 +68,16 @@ describe("AgentSession prompt-cache status", () => {
 				};
 			},
 		});
+	}
+
+	function createSession(sessionModel: Model): void {
+		warmer?.cancel();
+		model = sessionModel;
+		refreshUsage = usage({ cacheRead: 100_000 });
+		refreshStopReason = "stop";
+		refreshGate = responseGate = undefined;
+		settings = Settings.isolated();
+		warmer = buildWarmer();
 		session = harness.create({ model, settings, cacheWarmer: warmer }).session;
 	}
 
@@ -211,6 +216,165 @@ describe("AgentSession prompt-cache status", () => {
 		vi.advanceTimersByTime(200_000);
 		record();
 		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+	});
+
+	it("counts a side turn that settles after the live branch advances past its initiating leaf", async () => {
+		// File-backed so the same journal can reopen and replay its entries.
+		const manager = SessionManager.create(harness.dir.path(), path.join(harness.dir.path(), "sessions"));
+		session = harness.create({ model, settings, cacheWarmer: warmer, sessionManager: manager }).session;
+		session.setCacheWarmingMode("off");
+		const replyId = append(usage({ cacheWrite: 50_000 }));
+		vi.advanceTimersByTime(200_000);
+		// The side turn reads the conversation now; a tool result then advances the leaf.
+		const readAt = Date.now();
+		const sm = session.sessionManager;
+		const owner = { sessionId: sm.getSessionId(), parentId: replyId };
+		const toolResultId = sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		// It settles long after it read, as a sibling of the tool result, not on the active branch.
+		vi.advanceTimersByTime(30_000);
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ cacheRead: 50_000 }),
+				stopReason: "stop",
+				conversationReadAt: readAt,
+			},
+			owner,
+		);
+		expect(sm.getLeafId()).toBe(toolResultId);
+		// The lifetime restarts from the request's send, not the receipt's append.
+		const expectSendDeadline = (target: AgentSession) => {
+			expect(target.getPromptCacheStatus(readAt + SHORT_TTL_MS - 1)).toMatchObject({
+				state: "warm",
+				touchedAt: readAt,
+			});
+			expect(target.getPromptCacheStatus(readAt + SHORT_TTL_MS)).toMatchObject(expired(readAt + SHORT_TTL_MS));
+		};
+		expectSendDeadline(session);
+
+		// Another off-branch record rebuilds the branch view: the side turn still counts.
+		sm.appendModelUsage(
+			{
+				purpose: "title",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({}),
+				stopReason: "stop",
+			},
+			{ sessionId: sm.getSessionId(), parentId: replyId },
+		);
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+
+		// Reopened, the journal replays the leaf onto the tool result and the scan
+		// rebuilds from the persisted entries: the send-based deadline holds.
+		const sessionFile = sm.getSessionFile()!;
+		await sm.close();
+		const reopenedManager = await SessionManager.open(sessionFile);
+		const reopened = harness.create({
+			model,
+			settings,
+			cacheWarmer: buildWarmer(),
+			sessionManager: reopenedManager,
+		}).session;
+		expect(reopened.sessionManager.getLeafId()).toBe(toolResultId);
+		expectSendDeadline(reopened);
+	});
+
+	it("orders an off-branch cache write after an earlier on-branch renewal of the same reply", () => {
+		session.setCacheWarmingMode("off");
+		const replyId = append(usage({ cacheWrite: 50_000 }));
+		vi.advanceTimersByTime(200_000);
+		const sm = session.sessionManager;
+		const owner = { sessionId: sm.getSessionId(), parentId: replyId };
+		// Two side turns start from the cached reply; the renewal reads it first.
+		const hitReadAt = Date.now();
+		vi.advanceTimersByTime(5_000);
+		const writeReadAt = Date.now();
+		vi.advanceTimersByTime(30_000);
+		// The renewal settles first, while the leaf is still the reply: it lands on the branch.
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ cacheRead: 50_000 }),
+				stopReason: "stop",
+				conversationReadAt: hitReadAt,
+			},
+			owner,
+		);
+		// The miss settles after it, anchored to the same reply as a sibling off the active branch.
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ cacheWrite: 50_000 }),
+				stopReason: "stop",
+				conversationReadAt: writeReadAt,
+			},
+			owner,
+		);
+		// Folded at their shared parent, the write replays ahead of the renewal; the
+		// renewal is the earlier read and still restarts the lifetime.
+		expectStatus(hitReadAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: hitReadAt });
+		expectStatus(hitReadAt + SHORT_TTL_MS, expired(hitReadAt + SHORT_TTL_MS));
+	});
+
+	it("counts off-branch side turns after switching to a new session", async () => {
+		session.setCacheWarmingMode("off");
+		const recordOffBranchSideTurn = () => {
+			const sm = session.sessionManager;
+			const sentAt = Date.now();
+			const replyId = append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const readAt = Date.now();
+			sm.appendModelUsage(
+				{
+					purpose: "recap",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: usage({ cacheRead: 50_000 }),
+					stopReason: "stop",
+					conversationReadAt: readAt,
+				},
+				{ sessionId: sm.getSessionId(), parentId: replyId },
+			);
+			return { readAt, sentAt };
+		};
+
+		// The first session's scan reaches past the entries of the next session.
+		for (let i = 0; i < 5; i++) user();
+		const first = recordOffBranchSideTurn();
+		expectStatus(first.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: first.readAt });
+
+		await session.sessionManager.newSession();
+		const second = recordOffBranchSideTurn();
+		expectStatus(second.sentAt + SHORT_TTL_MS, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS, expired(second.readAt + SHORT_TTL_MS));
 	});
 
 	describe("for a request this process sent", () => {
