@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed eval's `sh()` reporting `undefineds`, `Nones`, or an uncapped timeout when a command times out; it now reports the timeout that actually expired ([#25122](https://github.com/can1357/oh-my-pi/pull/25122) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents

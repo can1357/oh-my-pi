@@ -57,6 +57,8 @@ export interface EvalShellResult {
 	/** Undefined when the command hit its `timeout`. */
 	exitCode?: number;
 	timedOut?: boolean;
+	/** Effective timeout in seconds when the command hit its deadline. */
+	timeout?: number;
 }
 
 /**
@@ -204,7 +206,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			error: "timed out",
 			...jobStatus,
 		});
-		return { output, timedOut: true };
+		return { output, timedOut: true, timeout: seconds };
 	}
 	if (result.cancelled) {
 		signal?.throwIfAborted();
