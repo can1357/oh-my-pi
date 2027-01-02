@@ -575,6 +575,26 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 		await runtimeDisabled.prompt("test runtime disable");
 		await runtimeDisabled.waitForRunEnd();
 
+		// An active goal runs unattended, so its turns never end in a question to the user.
+		const { session: goalSession } = await createYieldAskHarness([
+			{ content: ['Say "commit" and I will add it.'], stopReason: "stop" },
+		]);
+		goalSession.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "g",
+				objective: "ship it",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			},
+		});
+		await goalSession.prompt("test active goal");
+		await goalSession.waitForRunEnd();
+
 		expect(classifySpy).not.toHaveBeenCalled();
 	});
 });
