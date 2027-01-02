@@ -745,11 +745,16 @@ function targetReplaysPlaintextReasoning(model: Model, compat: Model["compat"]):
 		case "openai-completions":
 			return !compat.requiresThinkingAsText && completionsSendsOwnThinking(model, compat);
 		case "openrouter":
-			return !compat.filterReasoningHistory && compat.requiresReasoningContentForToolCalls;
+			return (
+				!compat.filterReasoningHistory &&
+				(compat.requiresReasoningContentForToolCalls || compat.replayReasoningContent)
+			);
 		case "openai-responses":
 			return (
 				!compat.filterReasoningHistory &&
-				(compat.requiresReasoningContentForToolCalls || compat.requiresReasoningContentForAllAssistantTurns)
+				(compat.requiresReasoningContentForToolCalls ||
+					compat.requiresReasoningContentForAllAssistantTurns ||
+					compat.replayReasoningContent)
 			);
 		default:
 			return false;

@@ -20,6 +20,7 @@ describe("classifyModel", () => {
 		["venice", "claude-opus-45", { class: "anthropic", family: "opus", revision: "4.5.0" }],
 		["venice", "openai-gpt-52-codex", { class: "openai", family: "codex", revision: "5.2.0" }],
 		["venice", "openai-gpt-62-astra", { class: "openai", revision: "6.2.0" }],
+		["venice", "grok-41-fast", { class: "xai", family: "grok", revision: "4.1.0" }],
 		["azure", "gpt-35-turbo", { class: "openai", family: "gpt", revision: "3.5.0" }],
 		["openai", "gpt-5.5", { class: "openai", family: "gpt", revision: "5.5.0" }],
 		// Bare o-series names carry no revision.

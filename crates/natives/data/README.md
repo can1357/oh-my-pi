@@ -46,10 +46,18 @@ If the upstream pin moves, also regenerate
 `../src/utok/claude/testdata/fixtures.json` against the same ctok release
 (see the fixture doc in `../src/utok/claude/mod.rs`).
 
-`gemma3.bin.zst` and `gemma4.bin.zst` contain Google's pinned SentencePiece
-model and Hugging Face tokenizer JSON, respectively. For source revisions
-and uncompressed hashes see `gemma3-NOTICE.txt` and `../src/utok/gemma4.rs`. These count raw
-text for the specific Gemini IDs listed by Google's SDK, not Gemini 4.
+`gemma3.bin.zst` is Google's pinned SentencePiece model; `gemma4.bin.zst` is
+the ID-pair merge table `../tools/pack-gemma4.ts` packs from Google's pinned
+Hugging Face tokenizer JSON. For source revisions and hashes see
+`gemma3-NOTICE.txt` and `../src/utok/gemma4.rs`. These count raw text for the
+specific Gemini IDs listed by Google's SDK, not Gemini 4. Regenerate the Gemma 4
+table and its fixture with:
+
+```sh
+cd ..
+bun tools/pack-gemma4.ts                                  # fetches a missing source into tools/cache/
+uv run --with tokenizers tools/gen-hf-fixtures.py gemma4  # fixtures/gemma4.json
+```
 
 **`gemini4.bin.zst`** approximates the text tokenizer billed for Gemini 4
 Argon, Hydrogen, Carbon and Neon. It is a modified Gemma 3 model; see

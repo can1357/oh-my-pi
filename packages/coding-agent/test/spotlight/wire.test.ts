@@ -5,7 +5,11 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -25,9 +29,10 @@ import {
 import { countTokens, SHAPE_INTENT_PROBE, SHAPE_PROBE } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
@@ -877,6 +882,11 @@ describe("spotlight raw reads and path lists", () => {
 	const WIDE = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
 	/** Short lines: a range of them stays under the size a bounded range is shown whole up to. */
 	const NARROW = Array.from({ length: 50 }, (_, i) => `const row${i} = ${i};`).join("\n");
+	/** Multi-line source past `READ_WHOLE` (3,000 chars) that one read page still holds. */
+	const LONG_RAW = Array.from(
+		{ length: 120 },
+		(_, i) => `const editRow${i} = "abcdefghijklmnopqrstuvwxyz0123456789";`,
+	).join("\n");
 
 	async function sessions() {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
@@ -885,6 +895,7 @@ describe("spotlight raw reads and path lists", () => {
 			await Bun.write(path.join(session.cwd, "raw.py"), SOURCE);
 			await Bun.write(path.join(session.cwd, "wide.ts"), WIDE);
 			await Bun.write(path.join(session.cwd, "narrow.ts"), NARROW);
+			await Bun.write(path.join(session.cwd, "edit.ts"), LONG_RAW);
 			await Bun.write(path.join(session.cwd, "b.txt"), "b\n");
 		}
 		return { shaped, plain };
@@ -917,6 +928,48 @@ describe("spotlight raw reads and path lists", () => {
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
 		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
+	});
+
+	it("keeps Cursor's edit reads verbatim and out of Spotlight state", async () => {
+		const { shaped } = await sessions();
+		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
+		const handlers = new CursorExecHandlers({
+			cwd: shaped.session.cwd,
+			tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
+			getToolContext: () => ({ settings: shaped.session.settings }) as AgentToolContext,
+		});
+		const result = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-1", path: target }), {
+			editMaterialization: true,
+		});
+		expect(resultText(result)).toBe(LONG_RAW);
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect((shaped.session.spotlight as SpotlightExperiment).shapeState.calls).toBe(0);
+
+		// Handing back part of a file would have Cursor write that part over the whole.
+		const huge = path.join(shaped.session.cwd, "huge.txt");
+		await Bun.write(huge, `${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
+		const refused = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-2", path: `${huge}:raw` }), {
+			editMaterialization: true,
+		});
+		expect(refused.isError).toBe(true);
+		expect(resultText(refused)).toContain("line-range read");
+
+		// The same read as the model's own call is still shaped: the bypass covers only the edit's read.
+		const ownRead = await new ReadTool(shaped.session).execute("own-1", { path: target });
+		expect(spotlightDetails(ownRead.details)).toBeDefined();
+	});
+
+	it("keeps every line of identical files editable when nothing is cut", async () => {
+		const { session } = await experimentSession(undefined, { "edit.mode": "hashline" }, { holdout: 0 });
+		const source = Array.from({ length: 20 }, (_, i) => `row ${i + 1}\n`).join("");
+		const file = path.join(session.cwd, "two.txt");
+		await Bun.write(path.join(session.cwd, "one.txt"), source);
+		await Bun.write(file, source);
+		const read = new ReadTool(session);
+		await read.execute("raw", { path: "one.txt:raw;two.txt:raw" });
+		const header = resultText(await read.execute("tag", { path: "two.txt:1-1" })).split("\n")[0];
+		await new EditTool(session, "hashline").execute("e", { input: `${header}\nPUT 15.=15:\n+changed\n` });
+		expect(await Bun.file(file).text()).toBe(source.replace("row 15", "changed"));
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
@@ -1382,6 +1435,29 @@ describe("spotlight shaping of any tool", () => {
 				onSource,
 			}),
 		);
+	it.each(["read", "grep"])("lets an edit anchor only on the %s rows the cut left whole", async name => {
+		const { session, manager } = await experimentSession(ranked(), { "edit.mode": "hashline" }, { holdout: 0 });
+		const rows = Array.from({ length: 110 }, (_, i) => `${`row ${i + 1}|`.padEnd(200, "x")}|end`);
+		const source = `${rows.join("\n")}\n`;
+		const file = path.join(session.cwd, "rows.txt");
+		await Bun.write(file, source);
+		const tool = wrapToolWithMetaNotice<Tool>(name === "read" ? new ReadTool(session) : new GrepTool(session));
+		const params = name === "read" ? { path: "rows.txt:1-110" } : { pattern: "row", path: "rows.txt" };
+		const text = resultText(await agentCall(tool, { session, manager }, "c1", params));
+		const hidden = rows.findIndex(row => !text.includes(row));
+		const shown = rows.findIndex(row => text.includes(row));
+		expect(hidden).toBeGreaterThanOrEqual(0);
+		expect(shown).toBeGreaterThanOrEqual(0);
+
+		const edit = new EditTool(session, "hashline");
+		const put = (index: number) =>
+			edit.execute("e", { input: `${text.split("\n")[0]}\nPUT ${index + 1}.=${index + 1}:\n+changed\n` });
+		expect((await put(hidden)).details?.errorKind).toBe("unseen_lines");
+		expect(await Bun.file(file).text()).toBe(source);
+		await put(shown);
+		expect(await Bun.file(file).text()).toBe(source.replace(rows[shown], "changed"));
+	});
+
 	it("cuts a long grep output to the ranked lines under their file headings, recoverable from its artifact", async () => {
 		const sources: string[] = [];
 		const run = await experimentSession(ranked(source => sources.push(source)));
