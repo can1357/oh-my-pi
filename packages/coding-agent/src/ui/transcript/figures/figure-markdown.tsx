@@ -12,7 +12,8 @@
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figures`).
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
-import { lexMarkdown, linkDefinitions } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { lexMarkdown, linkDefinitions, type Token } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
@@ -38,10 +39,24 @@ export interface FigureMarkdownOptions extends FigureOptions {
 
 const SVG_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*svg[ \t]*(?=[\r\n]|$)/m;
 const EMBED_LINE = /^ {0,3}<(?:img|iframe)\b/im;
+const MD_IMAGE_LINE = /^ {0,3}!\[/m;
 
 /** Cheap check before lexing a reply; false positives stay Markdown. */
 export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): boolean {
-	return (svg && SVG_FENCE.test(text)) || (embeds && EMBED_LINE.test(text));
+	return (svg && SVG_FENCE.test(text)) || (embeds && (EMBED_LINE.test(text) || MD_IMAGE_LINE.test(text)));
+}
+
+/** The `<img>` an inline token stands for: an HTML tag as written, a Markdown image as its `<img>` twin. */
+function embedHtml(token: Token): string | undefined {
+	if (token.type === "html") return EMBED_LINE.test(token.raw) ? token.raw : undefined;
+	// CommonMark decodes character references in a destination and label; the HTML escape below adds its own layer.
+	if (token.type === "image")
+		return `<img src="${attributeValue(decodeEntities(token.href))}" alt="${attributeValue(decodeEntities(token.text))}">`;
+	return undefined;
+}
+
+function attributeValue(value: string): string {
+	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
@@ -95,21 +110,25 @@ export function figureSegments(
 		}
 		if (options.renderEmbeds !== false) {
 			if (token.type === "html" && addEmbed(token.raw)) continue;
-			if (token.type === "paragraph" && token.tokens && EMBED_LINE.test(token.raw)) {
-				// Lift only a standalone HTML tag, not an example inside an inline code span.
+			if (
+				token.type === "paragraph" &&
+				token.tokens &&
+				(EMBED_LINE.test(token.raw) || MD_IMAGE_LINE.test(token.raw))
+			) {
+				// Lift only a standalone tag or image, not an example inside an inline code span.
 				let start = 0;
 				let at = 0;
 				for (const inline of token.tokens) {
 					const end = at + inline.raw.length;
+					const html = embedHtml(inline);
 					if (
-						inline.type === "html" &&
+						html !== undefined &&
 						/^ {0,3}$/.test(token.raw.slice(token.raw.lastIndexOf("\n", at - 1) + 1, at)) &&
 						/^[ \t]*(?:\n|$)/.test(token.raw.slice(end)) &&
-						EMBED_LINE.test(inline.raw) &&
-						parseEmbed(inline.raw)
+						parseEmbed(html)
 					) {
 						prose += token.raw.slice(start, at);
-						addEmbed(inline.raw);
+						addEmbed(html);
 						start = end;
 					}
 					at = end;
