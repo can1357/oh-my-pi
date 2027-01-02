@@ -641,10 +641,28 @@ describe("prefix-aware idle compaction routing", () => {
 			contextTokens: 6_000,
 			shakes: 1,
 		},
-	])("$name", async ({ contextTokens, shakes }) => {
+		{
+			// 8.8K above the 51.2K recovery band, but a pass must free 12K to run.
+			name: "shortens old answers on a cold cache between the recovery band and the trigger",
+			contextTokens: 60_000,
+			longAnswers: 15,
+			shakes: 1,
+		},
+		{
+			name: "keeps old answers whole on a cold cache within the recovery band",
+			contextTokens: 50_000,
+			longAnswers: 15,
+			shakes: 0,
+		},
+	])("$name", async ({ contextTokens, longAnswers = 0, shakes }) => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		appendTrimmableTurn(sessionManager, twoHoursAgo);
+		if (longAnswers === 0) appendTrimmableTurn(sessionManager, twoHoursAgo);
+		for (let index = 0; index < longAnswers; index++) {
+			sessionManager.appendMessage({ ...userMessage(`question ${index}`), timestamp: twoHoursAgo });
+			const answer = `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`;
+			sessionManager.appendMessage(assistantMessage(answer, { timestamp: twoHoursAgo }));
+		}
 
 		const { session } = harness.create({
 			sessionManager,
@@ -654,6 +672,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
 				"compaction.spotlightTargetTokens": 200,
+				"compaction.thresholdTokens": 64_000,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

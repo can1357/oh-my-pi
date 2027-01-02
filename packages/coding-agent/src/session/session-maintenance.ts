@@ -1558,13 +1558,27 @@ export class SessionMaintenance {
 		});
 	}
 
-	/** Config of an idle `shake`/`spotlight` pass over `contextTokens`: nothing forces one, so it must free a real share. */
+	/** Tokens a pass over `contextTokens` must free to reach the recovery band; `undefined` when the window is unknown. */
+	#recoverySavings(contextTokens: number): number | undefined {
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+		const thresholdTokens = resolveThresholdTokens(contextWindow, this.#compactionSettings);
+		return Math.max(0, contextTokens - Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND));
+	}
+
+	/**
+	 * Config of an idle `shake`/`spotlight` pass over `contextTokens`: nothing forces one, so it must free a real share.
+	 * Above the recovery band, answers are trimmed until that share is free: below the trigger, the band alone asks for less.
+	 */
 	#idleShakeConfig(contextTokens: number): ShakeConfig {
+		const minSavings = Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO);
+		const recoverySavings = this.#recoverySavings(contextTokens);
 		return {
 			...AGGRESSIVE_SHAKE_CONFIG,
 			protectUnread: true,
 			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
-			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
+			proseSavings: recoverySavings ? Math.max(recoverySavings, minSavings) : recoverySavings,
+			minSavings,
 		};
 	}
 
@@ -1582,7 +1596,8 @@ export class SessionMaintenance {
 			trim.leafId !== leafId ||
 			trim.revision !== revision ||
 			trim.model !== model ||
-			trim.targetTokens !== config.targetTokens
+			trim.targetTokens !== config.targetTokens ||
+			trim.proseSavings !== config.proseSavings
 		) {
 			const entries = manager.getModelBranch();
 			const { tokensFreed } = planProgressiveShake(
@@ -1590,7 +1605,8 @@ export class SessionMaintenance {
 				this.#tokenizer,
 				this.#shakePlanConfig({ ...config, minSavings: 0 }, entries),
 			);
-			trim = { sessionId, leafId, revision, model, targetTokens: config.targetTokens, tokensFreed };
+			const { targetTokens, proseSavings } = config;
+			trim = { sessionId, leafId, revision, model, targetTokens, proseSavings, tokensFreed };
 			this.#idleTrim = trim;
 		}
 		return trim.tokensFreed > 0 && trim.tokensFreed >= minSavings;
@@ -3847,6 +3863,7 @@ export class SessionMaintenance {
 		revision: number;
 		model: Model | undefined;
 		targetTokens: number | undefined;
+		proseSavings: number | undefined;
 		tokensFreed: number;
 	};
 
@@ -7185,6 +7202,8 @@ export class SessionMaintenance {
 			idleTrigger?: IdleCompactionTrigger;
 			/** First method tried in this pass, for the idle divider's fallback label. */
 			fallbackFromMethod?: CompactionMethod;
+			/** Tokens that earlier methods of this pass already trimmed from the history. */
+			freedTokens?: number;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
@@ -7363,11 +7382,12 @@ export class SessionMaintenance {
 		const tryNextMethod = (tokensFreed = 0, heldSmolscan = options.heldSmolscan) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
-				...(reason === "threshold" &&
-					tokensFreed > 0 &&
-					options.triggerContextTokens !== undefined && {
+				...(tokensFreed > 0 && {
+					freedTokens: (options.freedTokens ?? 0) + tokensFreed,
+					...(options.triggerContextTokens !== undefined && {
 						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
 					}),
+				}),
 				methodIndex: methodIndex + 1,
 				heldSmolscan,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
@@ -7391,6 +7411,7 @@ export class SessionMaintenance {
 				options.idleTrigger,
 				options.fallbackFromMethod,
 				!laterMethodUsable(methodIndex),
+				options.freedTokens,
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
 			return await tryNextMethod(outcome.tokensFreed);
@@ -8838,6 +8859,8 @@ export class SessionMaintenance {
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
 		lastMethod = false,
+		/** Tokens that earlier methods of this pass already trimmed from the history. */
+		freedEarlier = 0,
 	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
@@ -8852,12 +8875,29 @@ export class SessionMaintenance {
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
 			const idleConfig = this.#idleShakeConfig(tokensBefore);
-			// A forced pass needs whatever it can get.
+			// A rejected request filled at least the whole window, whatever our own count says, less what an earlier method
+			// freed since. The check after the pass reads the provider-anchored usage, which can be higher still.
+			const filledTokens =
+				reason === "overflow"
+					? Math.max(
+							tokensBefore,
+							(this.#model?.contextWindow ?? 0) - freedEarlier,
+							this.#host.getContextUsage()?.tokens ?? 0,
+						)
+					: tokensBefore;
+			// A forced pass needs whatever it can get from older context. It trims answers no further than the recovery band.
 			const shakeConfig: ShakeConfig =
 				reason === "idle"
 					? idleConfig
 					: action === "spotlight"
-						? { ...idleConfig, minSavings: 0 }
+						? {
+								...DEFAULT_SHAKE_CONFIG,
+								protectUnread: true,
+								keepTail: true,
+								minSavings: 0,
+								targetTokens: idleConfig.targetTokens,
+								proseSavings: this.#recoverySavings(filledTokens),
+							}
 						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,

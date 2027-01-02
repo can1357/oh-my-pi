@@ -1141,6 +1141,26 @@ describe("AgentSession shake", () => {
 			cfgContextPromotionEnabled.set(session.settings, false);
 		}
 
+		/** Real Spotlight passes, with every candidate ranked the same. */
+		function rankWithStub() {
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shake = session.shake.bind(session);
+			return vi.spyOn(session, "shake").mockImplementation((mode, options) =>
+				shake(mode, {
+					...options,
+					spotlightClient: {
+						rank: async ({ items }) => ({
+							scores: { state: items.map(() => 0.1) },
+							inputTokens: 0,
+							costUsd: 0,
+							ms: 0,
+							requestId: "test",
+						}),
+					},
+				}),
+			);
+		}
+
 		it("dispatches the elide path and emits a shake action for threshold maintenance, with isCompacting already set", async () => {
 			useShake({ percent: 1 });
 			// Reclaim enough that the corrected (provider − tokensFreed) figure lands inside the
@@ -1269,27 +1289,159 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 
+		it.each([
+			{ name: "leaves old answers whole when older tool output frees enough", toolLines: 10_000, trimmed: false },
+			{ name: "trims old answers only down to the recovery band", toolLines: 0, trimmed: true },
+		])("Spotlight keeps recent output and $name", async ({ toolLines, trimmed }) => {
+			useShake({ tokens: 70_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			const shakeSpy = rankWithStub();
+
+			const recovered = "recovered line\n".repeat(200);
+			const recent = "recent output\n".repeat(3_000);
+			seedToolResult(recovered, "read", { path: "local://0.log" });
+			if (toolLines > 0) seedToolResult("earlier output\n".repeat(toolLines));
+			const answers = Array.from(
+				{ length: 20 },
+				(_, index) => `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`,
+			);
+			for (const [index, answer] of answers.entries()) {
+				sessionManager.appendMessage(userText(`question ${index}`));
+				sessionManager.appendMessage(assistant([{ type: "text", text: answer }]));
+			}
+			seedToolResult(recent);
+			syncAgent();
+			// The recovery band is 56K. The 40K of earlier output brings 92K below it; without them, answers have to free 15K.
+			endTurn({ input: 70_000, output: 1_000, totalTokens: 71_000 });
+			await session.waitForIdle();
+
+			const results = branchToolResults().map(result => result.content[0]);
+			expect(results[0]).toEqual({ type: "text", text: recovered });
+			expect(results.at(-1)).toEqual({ type: "text", text: recent });
+			const sent = branchAssistants().flatMap(message =>
+				message.content.flatMap(block => (block.type === "text" ? [block.text] : [])),
+			);
+			const whole = answers.filter(answer => sent.includes(answer)).length;
+			expect(whole < answers.length).toBe(trimmed);
+			expect(whole).toBeGreaterThan(answers.length / 2);
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
+		});
+
+		it("Spotlight trims old answers after an overflow until the provider's count fits", async () => {
+			useShake({ tokens: 50_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			session.agent.setModel({ ...SONNET, contextWindow: 64_000 });
+			rankWithStub();
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			vi.spyOn(session.agent, "continue").mockResolvedValue();
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			// Usage is anchored by timestamp, so the billed turn needs one of its own.
+			const now = Date.now();
+			for (let index = 0; index < 24; index++) {
+				sessionManager.appendMessage(userText(`question ${index}`, now - 100));
+				const answer = `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`;
+				sessionManager.appendMessage(assistant([{ type: "text", text: answer }], { timestamp: now - 100 }));
+			}
+			sessionManager.appendMessage(userText("read the log", now - 60));
+			// The provider billed 62K for a history that counts less locally, and the unread result adds to that.
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "call_log", name: "bash", arguments: { command: "cat log" } }], {
+					stopReason: "toolUse",
+					usage: { ...usage, input: 62_000, output: 10, totalTokens: 62_010 },
+					timestamp: now - 50,
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call_log",
+				toolName: "bash",
+				content: [{ type: "text", text: "pump started again\n".repeat(5_000) }],
+				isError: false,
+				timestamp: now - 40,
+			});
+			syncAgent();
+			expect(session.getContextUsage()?.tokens).toBeGreaterThan(64_000 + 50_000 * 0.2);
+
+			endTurn(
+				{ input: 0, output: 0, totalTokens: 0 },
+				{ stopReason: "error", errorMessage: "prompt is too long: 82000 tokens > 64000 maximum" },
+			);
+			await session.waitForIdle();
+
+			expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
+			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
+			expect(session.getContextUsage()?.tokens).toBeLessThan(50_000);
+		});
+
+		it.each([
+			{
+				name: "an overflow",
+				turnUsage: { input: 0, output: 0, totalTokens: 0 },
+				extra: { stopReason: "error", errorMessage: "prompt is too long: 65000 tokens > 64000 maximum" },
+			},
+			{
+				name: "an incomplete reply",
+				turnUsage: { input: 64_000, output: 0, totalTokens: 64_000 },
+				extra: { stopReason: "length" },
+			},
+		] as const)(
+			"Spotlight counts what shake freed before it when it trims old answers after $name",
+			async ({ turnUsage, extra }) => {
+				useShake({ tokens: 50_000 });
+				cfgCompactionMethodOrder.set(session.settings, ["shake", "spotlight", "soft"]);
+				cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+				session.agent.setModel({ ...SONNET, contextWindow: 64_000 });
+				const shakeSpy = rankWithStub();
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				vi.spyOn(session.agent, "continue").mockResolvedValue();
+
+				// Shake frees about 10K here, which leaves the 64K context above the 50K trigger.
+				seedToolResult("earlier output\n".repeat(2_500));
+				const now = Date.now();
+				for (let index = 0; index < 26; index++) {
+					sessionManager.appendMessage(userText(`question ${index}`, now - 100));
+					const answer = `Answer ${index}: ${"keep the pump driver as it is. ".repeat(250)}`;
+					sessionManager.appendMessage(assistant([{ type: "text", text: answer }], { timestamp: now - 100 }));
+				}
+				sessionManager.appendMessage(userText("is it running?", now - 60));
+				sessionManager.appendMessage(
+					assistant([{ type: "text", text: "It is." }], {
+						usage: { ...usage, input: 64_000, output: 0, totalTokens: 64_000 },
+						timestamp: now - 50,
+					}),
+				);
+				sessionManager.appendMessage(userText("go on", now - 40));
+				syncAgent();
+
+				endTurn(turnUsage, extra);
+				await session.waitForIdle();
+
+				expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual([false, true]);
+				expect(findEvent("auto_compaction_end", "spotlight")).toMatchObject({ willRetry: true });
+				expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
+				// The recovery band is 40K, and one answer is about 2K.
+				const tokens = session.getContextUsage()?.tokens;
+				expect(tokens).toBeLessThan(41_000);
+				expect(tokens).toBeGreaterThan(36_000);
+			},
+		);
+
 		it("keeps the unread parallel batch in the next request when Spotlight falls back to soft compaction", async () => {
 			useShake({ tokens: 10_000 });
 			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
 			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
 			cfgCompactionKeepRecentTokens.set(session.settings, 1);
-			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
-			const shake = session.shake.bind(session);
-			vi.spyOn(session, "shake").mockImplementation((mode, options) =>
-				shake(mode, {
-					...options,
-					spotlightClient: {
-						rank: async ({ items }) => ({
-							scores: { state: items.map(() => 0.1) },
-							inputTokens: 0,
-							costUsd: 0,
-							ms: 0,
-							requestId: "test",
-						}),
-					},
-				}),
-			);
+			rankWithStub();
 			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 				summary: "Earlier work summarized.",
 				shortSummary: undefined,

@@ -64,6 +64,8 @@ import {
 export interface ShakeConfig {
 	/** Keep the most recent context tokens (across all entries) intact during Stages 1–3. */
 	protectTokens: number;
+	/** Keep the `protectTokens` tail intact in Stage 4 too. By default a pass with `targetTokens` may cut into it. */
+	keepTail?: boolean;
 	/** Leave everything after the latest assistant message intact in every stage: the model has not read it yet. */
 	protectUnread?: boolean;
 	/** Only shake when total estimated savings meets this threshold. */
@@ -90,6 +92,8 @@ export interface ShakeConfig {
 	toolCallArgMinTokens?: number;
 	/** Minimum token size for non-tail prose text blocks eligible in Stage 4 deep trim. */
 	proseMinTokens?: number;
+	/** With `targetTokens`, trim assistant prose only until the pass has freed this many tokens. Unset: down to `targetTokens`. */
+	proseSavings?: number;
 	/**
 	 * Whether Stage 2 structural compaction runs before full elision.
 	 * Enabled by default; disabled for overflow rescue where maximum immediate
@@ -980,9 +984,10 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  *   collapsed atomically so placeholder framing never starves relevant turns.
  * - Stage 2b → 3b → 3.5b: Only if still over budget, compact/elide/collapse
  *   high-relevance regions in ascending score order.
- * - Stage 4: Older long assistant prose and soft protect-tail trimming (tail thinking
- *   first; still preserving the latest assistant reply, and the newest user
- *   message unless `newestUserBlocks` is set).
+ * - Stage 4: Soft protect-tail trimming unless `keepTail` is set (tail thinking first;
+ *   still preserving the latest assistant reply, and the newest user message unless
+ *   `newestUserBlocks` is set), then older long assistant prose, which stops at
+ *   `proseSavings`.
  *
  * When `config.targetTokens` is unset:
  * - If `config.compactStage === false` (e.g. overflow rescue), elides all
@@ -1096,7 +1101,7 @@ export function planProgressiveShake(
 		if (region.kind === "toolResult" && collapsedToolCallIds.has(region.toolCallId)) return false;
 		const prev = decisions.get(region);
 		if (prev?.level === "elide") return false;
-		const placeholder = elisionText(region, 1, options.artifactId);
+		const placeholder = elisionText(region, candidates.length, options.artifactId);
 		const replTokens = placeholder.length > 0 ? tokenizer.countTokens(placeholder) : 0;
 		const newSaved = Math.max(0, region.tokens - replTokens);
 		const prevSaved = prev?.saved ?? 0;
@@ -1142,7 +1147,7 @@ export function planProgressiveShake(
 		}
 		if (region.kind === "toolResult" && collapsedToolCallIds.has(region.toolCallId)) return false;
 		const compacted = compactShakeText(region.originalText, {
-			footer: omitted => shakeCompactFooter(omitted, region.tokens, 1, options.artifactId),
+			footer: omitted => shakeCompactFooter(omitted, region.tokens, candidates.length, options.artifactId),
 		});
 		if (!compacted) return false;
 		const replTokens = tokenizer.countTokens(compacted);
@@ -1285,30 +1290,8 @@ export function planProgressiveShake(
 			}
 		}
 
-		// Stage 4a: Deep trim of older long assistant prose (outside protect tail and never the newest reply).
-		if (currentTokens > targetTokens) {
-			const proseCandidates = candidates
-				.filter(
-					region =>
-						region.kind === "prose" &&
-						!region.inProtectTail &&
-						region.entryIndex !== scan.lastAssistantEntryIndex,
-				)
-				.sort(byShedOrder);
-			if (allowCompactStage) {
-				for (const region of proseCandidates) {
-					if (currentTokens <= targetTokens) break;
-					applyCompact(region, 4);
-				}
-			}
-			for (const region of proseCandidates) {
-				if (currentTokens <= targetTokens) break;
-				applyElide(region, 4);
-			}
-		}
-
-		// Stage 4b: Relax soft protect tail (still preserving the final assistant reply & (unless `newestUserBlocks`) newest user prompt).
-		if (currentTokens > targetTokens) {
+		// Stage 4a: Relax soft protect tail (still preserving the final assistant reply & (unless `newestUserBlocks`) newest user prompt).
+		if (currentTokens > targetTokens && !config.keepTail) {
 			const tailCandidates = candidates
 				.filter(
 					region =>
@@ -1344,6 +1327,29 @@ export function planProgressiveShake(
 			for (const ex of tailExchanges) {
 				if (currentTokens <= targetTokens) break;
 				applyCollapseExchange(ex, 4);
+			}
+		}
+
+		// Stage 4b: Deep trim of older long assistant prose (outside protect tail and never the newest reply).
+		const proseTarget = Math.max(targetTokens, scan.totalTokens - (config.proseSavings ?? scan.totalTokens));
+		if (currentTokens > proseTarget) {
+			const proseCandidates = candidates
+				.filter(
+					region =>
+						region.kind === "prose" &&
+						!region.inProtectTail &&
+						region.entryIndex !== scan.lastAssistantEntryIndex,
+				)
+				.sort(byShedOrder);
+			if (allowCompactStage) {
+				for (const region of proseCandidates) {
+					if (currentTokens <= proseTarget) break;
+					applyCompact(region, 4);
+				}
+			}
+			for (const region of proseCandidates) {
+				if (currentTokens <= proseTarget) break;
+				applyElide(region, 4);
 			}
 		}
 	} else {
