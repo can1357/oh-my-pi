@@ -24,6 +24,7 @@
 - Branching a `/btw` answer works again, with `b` in the `/btw` history instead of under the answer, where it also caught the first letter of a new message. It now also works after the main chat has moved on, includes follow-ups, and works for saved topics. While the agent works, the branch waits for the turn to end.
 - `edit` and `write` preserve the requested text if the language server cannot sync it for formatting or the formatter's document changes before it replies ([#25346](https://github.com/can1357/oh-my-pi/issues/25346)).
 - A background compaction no longer tells the model that parallel tool calls returned nothing when their results were still being saved ([#25276](https://github.com/can1357/oh-my-pi/pull/25276) by [@alphastorm](https://github.com/alphastorm)).
+- Data returned by `session.compacting` handlers in `preserveData` is now kept through handoffs and no longer overwritten by stale values from an earlier compaction, and legacy hooks combine their results instead of the last one discarding the others ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Wrappers written for Claude Code now work with `CLAUDE_CODE_SHELL_PREFIX`: they get the whole command line as one argument in `$1`, instead of only the first command split into words. `PI_SHELL_PREFIX` works as before ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
 - Zsh completions for `--model` and `--models` now keep model ID suffixes such as `:free` ([#24049](https://github.com/can1357/oh-my-pi/pull/24049) by [@wufei-png](https://github.com/wufei-png)).
 - Refresh in `/usage` now requests fresh reports even when automatic polling is enabled ([#25334](https://github.com/can1357/oh-my-pi/pull/25334) by [@Eurekaimer](https://github.com/Eurekaimer)).
@@ -83,10 +84,6 @@
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
-
-### Fixed
-
-- Data returned by `session.compacting` handlers in `preserveData` is now kept through handoffs and no longer overwritten by stale values from an earlier compaction, and legacy hooks combine their results instead of the last one discarding the others ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.9.1] - 2026-12-30
 
