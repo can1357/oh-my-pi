@@ -52,11 +52,25 @@ export interface ForgeCliResult {
 	stdoutTruncated?: boolean;
 }
 
+/** Why a forge CLI has nothing to work with, when that is something the user can fix. */
+export type ForgeFailureCode = "no_repository" | "cli_missing" | "signed_out";
+
+/** A forge CLI failure whose reason callers act on; any other failure is a plain `ToolError`. */
+export class ForgeCliError extends ToolError {
+	constructor(
+		message: string,
+		readonly code: ForgeFailureCode,
+	) {
+		super(message);
+		this.name = "ForgeCliError";
+	}
+}
+
 /** Static description of a forge CLI binary and how to spawn it. */
 export interface ForgeCliSpec {
 	bin: string;
 	displayName: string;
-	/** Thrown as a `ToolError` when the binary is not on PATH. */
+	/** Message of the `cli_missing` failure when the binary is not on PATH. */
 	installMessage: string;
 	env: Record<string, string | undefined>;
 	timeoutMs: number;
@@ -113,7 +127,7 @@ export async function runForgeCli(
 	trimOutput: boolean,
 ): Promise<ForgeCliResult> {
 	throwIfAborted(signal);
-	if (!$which(spec.bin)) throw new ToolError(spec.installMessage);
+	if (!$which(spec.bin)) throw new ForgeCliError(spec.installMessage, "cli_missing");
 	const timeoutSignal = AbortSignal.timeout(spec.timeoutMs);
 	const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {

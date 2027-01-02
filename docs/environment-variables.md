@@ -326,7 +326,7 @@ Base URL resolution: option `azureBaseUrl` → env `AZURE_OPENAI_BASE_URL` → o
 | Variable                | Default / behavior                                                                                                                                                  |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `STENCIL_API_KEY`       | Stencil credential (a personal `sk-omp-…` key); wins over the `/login stencil` account for the `stencil` model provider, usage, web search, Spotlight and `omp stream` |
-| `STENCIL_CLOUD_URL`     | Stencil Cloud origin (default `https://cloud.stencil.so`; trailing slashes and a trailing `/v1` are dropped). Every Cloud route derives from it: `/v1/models`, inference, `/v1/usage`, `/v1/search`, `/v1/spotlight`, `/v1/systemone` |
+| `STENCIL_CLOUD_URL`     | Stencil Cloud origin (default `https://cloud.stencil.so`; trailing slashes and a trailing `/v1` are dropped). Every Cloud route derives from it: `/v1/models`, `/v1/media/models`, inference, images, speech, video, `/v1/usage`, `/v1/search`, `/v1/spotlight`, `/v1/systemone` |
 | `STENCIL_SEARCH_URL`    | Full URL of the web search endpoint; wins over `STENCIL_CLOUD_URL` (default `<STENCIL_CLOUD_URL>/v1/search`)                                                         |
 | `STENCIL_SPOTLIGHT_URL` | Full URL of the Spotlight ranking endpoint (`spotlight.url`); wins over `STENCIL_CLOUD_URL` (default `<STENCIL_CLOUD_URL>/v1/spotlight`)                             |
 | `STENCIL_AUTH_URL`      | OIDC issuer of `/login stencil` (default `https://auth.stencil.so`)                                                                                                 |
@@ -670,12 +670,14 @@ These affect where coding-agent stores data and which process-local settings ove
 | `CLAUDE_BASH_NO_CI`        | Legacy alias fallback for `PI_BASH_NO_CI`                                                                                            |
 | `PI_BASH_NO_LOGIN`         | Non-empty value disables POSIX login-shell mode (`-c` instead of `-l -c`) and adds PowerShell `-NoProfile`; cmd.exe always uses `/c` |
 | `CLAUDE_BASH_NO_LOGIN`     | Legacy alias fallback for `PI_BASH_NO_LOGIN`                                                                                         |
-| `PI_SHELL_PREFIX`          | Optional command prefix wrapper                                                                                                      |
-| `CLAUDE_CODE_SHELL_PREFIX` | Legacy alias fallback for `PI_SHELL_PREFIX`                                                                                          |
+| `PI_SHELL_PREFIX`          | Text put in front of the command as is, for tools that take a program and its arguments (`strace -f`)                                |
+| `CLAUDE_CODE_SHELL_PREFIX` | Claude Code wrapper, used when `PI_SHELL_PREFIX` is unset or empty; gets the whole command line as one argument (see below)          |
 | `VISUAL`                   | Preferred external editor command                                                                                                    |
 | `EDITOR`                   | Fallback external editor command                                                                                                     |
 
-`PI_BASH_NO_CI`, `PI_BASH_NO_LOGIN`, and `PI_SHELL_PREFIX` use their `CLAUDE_*` aliases when the canonical variable is unset or empty. These controls use non-empty string checks, not boolean parsing: even `0` or `false` activates the corresponding no-CI/no-login control.
+`PI_BASH_NO_CI` and `PI_BASH_NO_LOGIN` use their `CLAUDE_*` aliases when the canonical variable is unset or empty. These controls use non-empty string checks, not boolean parsing: even `0` or `false` activates the corresponding no-CI/no-login control.
+
+The two prefix variables wrap commands differently. `PI_SHELL_PREFIX="strace -f"` runs `strace -f <command>`, so in `a; b` only `a` goes through the wrapper. `CLAUDE_CODE_SHELL_PREFIX=/path/to/wrapper.sh` follows Claude Code and runs `/path/to/wrapper.sh '<command>'`: the wrapper reads the whole command line from `$1` and must run it with a shell, for example `exec bash -c "$1"`. The command then runs in the wrapper's own shell, so variables it exports do not carry over to the next `bash` call.
 
 ### Set for session commands
 
