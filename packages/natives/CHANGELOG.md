@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- `startedSession(sid)` tells whether this process started that session for a command ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ### Changed
 
 - The first `countTokens(..., Encoding.Gemma4)` call (Gemini 3.1 and 3.5) no longer blocks the JS thread for hundreds of milliseconds: the tokenizer loads more than 10 times faster and takes about 110 MB less memory.

@@ -570,7 +570,7 @@ fn sock_exec(
 		let theirs_out = theirs.try_clone().map_err(|err| fork_error(&err))?;
 		cmd.stdin(std::process::Stdio::from(OwnedFd::from(theirs)));
 		cmd.stdout(std::process::Stdio::from(OwnedFd::from(theirs_out)));
-		let spawned = cmd.spawn();
+		let spawned = crate::sessions::spawn(&mut cmd);
 		drop(cmd);
 		let ctl = ConnCtl::default();
 		let child = match spawned {

@@ -64,7 +64,7 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 		});
 	}
 	// `command` drops this process's copies of the slave on return.
-	command.spawn()
+	omp_builtins::sessions::spawn(&mut command)
 }
 
 /// `cwd` when it is a directory, else `env`'s `HOME`; `None` keeps this

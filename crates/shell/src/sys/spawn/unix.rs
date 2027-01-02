@@ -755,6 +755,9 @@ pub(super) fn spawn(
 		}
 	}
 	let (pid, place) = launched?;
+	if place == Place::Session {
+		omp_builtins::sessions::record(pid);
+	}
 	if let PgroupSpec::Job { .. } = pgroup
 		&& let Place::Group(pgid) = place
 	{

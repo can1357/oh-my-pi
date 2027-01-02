@@ -1254,7 +1254,7 @@ fn spawn_piped(
 		no_sigpipe(std::os::fd::AsFd::as_fd(&ours_to));
 		cmd.stdin(std::process::Stdio::from(OwnedFd::from(theirs_in)));
 		cmd.stdout(std::process::Stdio::from(OwnedFd::from(theirs_out)));
-		let child = cmd.spawn();
+		let child = crate::sessions::spawn(&mut cmd);
 		drop(cmd);
 		let child = child?;
 		let (reader, _, probe) = sock_halves(Sock::Unix(ours_from), cancel, ctl);

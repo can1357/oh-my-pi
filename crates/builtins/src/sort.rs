@@ -45,8 +45,7 @@ impl Compressor {
 		if decompress {
 			command.arg("-d");
 		}
-		let mut child = command
-			.spawn()
+		let mut child = crate::sessions::spawn(&mut command)
 			.map_err(|err| SortError::CompressProgExecutionFailed {
 				prog:  self.prog.clone(),
 				error: err,
@@ -1732,8 +1731,8 @@ pub fn ext_sort(
 			probe
 				.stdin(std::process::Stdio::null())
 				.stdout(std::process::Stdio::null())
-				.stderr(std::process::Stdio::null())
-				.spawn()
+				.stderr(std::process::Stdio::null());
+			crate::sessions::spawn(&mut probe)
 		});
 		match probe {
 			Ok(mut child) => {
