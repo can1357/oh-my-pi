@@ -271,7 +271,7 @@ import {
 } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
-import type { GoalModeState, GoalTokenUsage } from "../goals/state";
+import { type GoalModeState, type GoalTokenUsage, isGoalActive } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -3305,6 +3305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#evalToolSession?.tuiTranscript === true &&
 				this.#agentKind === "main" &&
 				this.#interactivePrompts &&
+				!isGoalActive(this.getGoalModeState()) &&
 				!this.#collabReplica &&
 				!this.activeVoiceCall &&
 				this.#extensionRunner?.hasUI() === true &&

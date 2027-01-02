@@ -13,9 +13,12 @@ import type {
 	SessionStartEvent,
 	SessionSwitchEvent,
 	ToolApprovalRequestedEvent,
+	ToolExecutionStartEvent,
 } from "../../src/extensibility/extensions/types";
+import type { GoalUpdatedEvent } from "../../src/extensibility/shared-events";
 import { createWarpEventBridgeExtension, createWarpEventEmitter } from "../../src/modes/warp-events";
 import { SILENT_ABORT_MARKER, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../src/session/messages";
+import type { Goal } from "../../src/tools/details/goal";
 import { startActiveTerminal } from "../helpers/active-terminal";
 
 const protocol = "WARP_CLI_AGENT_PROTOCOL_VERSION";
@@ -28,12 +31,14 @@ const sessionId = "session-123";
 type BridgeEvent =
 	| AgentEndEvent
 	| AgentStartEvent
+	| GoalUpdatedEvent
 	| InputEvent
 	| MessageStartEvent
 	| SessionBranchEvent
 	| SessionStartEvent
 	| SessionSwitchEvent
-	| ToolApprovalRequestedEvent;
+	| ToolApprovalRequestedEvent
+	| ToolExecutionStartEvent;
 
 function captureWarp() {
 	const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
@@ -244,6 +249,39 @@ describe("Warp CLI-agent events", () => {
 			expect.objectContaining({ event: "stop", session_id: "new-id", response: "orphan stop", project }),
 		]);
 		expect(bodies()[1]).not.toHaveProperty("query");
+	});
+
+	it("reports a question only when ask waits for the user, not while an active goal answers it", () => {
+		const { send, bodies, setSession } = bridge();
+		const questions = () => bodies().filter(body => body.event === "question_asked").length;
+		const ask = () => send({ type: "tool_execution_start", toolCallId: "call", toolName: "ask", args: {} });
+		const setGoal = (status: Goal["status"], enabled: boolean) => {
+			const goal: Goal = {
+				id: "g",
+				objective: "ship it",
+				status,
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 0,
+				updatedAt: 0,
+			};
+			send({ type: "goal_updated", goal, state: { enabled, mode: "active", goal } });
+		};
+
+		ask();
+		expect(questions()).toBe(1);
+		setGoal("active", true);
+		ask();
+		expect(questions()).toBe(1);
+		// Out of budget the goal is still enabled, but ask opens its dialog again.
+		setGoal("budget-limited", true);
+		ask();
+		expect(questions()).toBe(2);
+		setGoal("active", true);
+		setSession("next");
+		send({ type: "session_start" });
+		ask();
+		expect(questions()).toBe(3);
 	});
 
 	it("maps approval requests to Warp permission requests", () => {

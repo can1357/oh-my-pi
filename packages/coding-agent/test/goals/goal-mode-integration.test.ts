@@ -109,6 +109,8 @@ describe("InteractiveMode goal mode integration", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		mode.stop();
+		// The terminal stays claimed until the hand-back ends; later test files would write into it.
+		await mode.shell.stop();
 		await session.dispose();
 		tempDir.removeSync();
 		resetSettingsForTest();

@@ -7,6 +7,7 @@
 - Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))
 - The status line updates its tree position faster as replies and tool results extend long sessions ([#23010](https://github.com/can1357/oh-my-pi/pull/23010) by [@itskaism](https://github.com/itskaism))
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
+- While a goal is active, omp no longer stops to ask you questions: `ask` takes the agent's recommended answers at once, and the transcript marks them as not your choice. Pause the goal to be asked again.
 
 ### Fixed
 

@@ -92,6 +92,8 @@ describe("goal tool activation while the prompt cache is warm", () => {
 		setProjectDir(originalProject);
 		vi.restoreAllMocks();
 		mode.stop();
+		// The terminal stays claimed until the hand-back ends; later test files would write into it.
+		await mode.shell.stop();
 		await session.dispose();
 		authStorage.close();
 		tempDir.removeSync();
