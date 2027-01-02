@@ -147,6 +147,7 @@ import {
 	cfgFeaturesYieldToAsk,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryMaxDelayMs,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
@@ -1029,8 +1030,9 @@ export class TurnRecovery {
 	 * with tool calls, so the session used to stop on a pinned error. Resuming
 	 * from the trailing assistant message would be a prefill, which newer Claude
 	 * models reject: keep the partial turn in context, append a developer
-	 * reminder to pick up where the text stopped, and continue. Honors
-	 * `retry.enabled`; bounded per prompt, past the cap the error surfaces as before.
+	 * reminder to pick up where the text stopped, and continue. The turn is marked
+	 * `continued`, which hides its error; {@link persistContinuedTurn} saves the mark.
+	 * Honors `retry.enabled`; bounded per prompt, past the cap the error surfaces as before.
 	 * A socket close counts here but not for tool turns: without tool calls there
 	 * is no executed side effect whose resumption policy it could change. So does a
 	 * Codex native-lane steer rejection: the server dropped the response over our
@@ -1073,6 +1075,11 @@ export class TurnRecovery {
 			provider: message.provider,
 			errorMessage: message.errorMessage,
 		});
+		message.retryRecovery = {
+			kind: "auto-retry",
+			status: "continued",
+			attempt: this.#streamStallContinueCount,
+		};
 		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [
@@ -1092,6 +1099,18 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	/**
+	 * Saves the `continued` mark {@link handleCommittedTextStreamStall} left on `message`, so a
+	 * reloaded transcript does not bring back the error of a turn the session carried on from.
+	 */
+	async persistContinuedTurn(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		const entry = this.#persistedAssistantEntry(message);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
+		entry.message.retryRecovery = message.retryRecovery;
+		await this.#host.sessionManager.rewriteEntries();
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
@@ -1361,6 +1380,21 @@ export class TurnRecovery {
 		return parts.join("; ");
 	}
 
+	/** The branch entry that holds `message`; undefined when it was never persisted. */
+	#persistedAssistantEntry(message: AssistantMessage): SessionEntry | undefined {
+		const persistenceKey = sessionMessagePersistenceKey(message);
+		if (!persistenceKey) return undefined;
+		return this.#host.sessionManager
+			.getBranchView()
+			.findLast(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+					(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
+			);
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
@@ -1368,16 +1402,8 @@ export class TurnRecovery {
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
-		if (!persistenceKey) return;
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = branch.findLast(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				sessionMessagePersistenceKey(entry.message) === persistenceKey &&
-				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
-		);
-		if (!branchEntry) return;
+		const branchEntry = this.#persistedAssistantEntry(message);
+		if (!persistenceKey || !branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = this.#retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
@@ -2456,9 +2482,10 @@ export class TurnRecovery {
 
 	/**
 	 * Mid-generation transport death: the local idle watchdog's stream stall, an
-	 * HTTP/2 stream reset, a gateway close without the terminal event, or a
-	 * truncated stream envelope. A premature close (no finish_reason/terminal
-	 * event) and an envelope that never reached its terminal frame — including a
+	 * HTTP/2 stream reset, a dropped WebSocket or delta tunnel, a gateway close
+	 * without the terminal event, or a truncated stream envelope. A premature
+	 * close (no finish_reason/terminal event) and an envelope that never reached
+	 * its terminal frame — including a
 	 * gateway's in-band `error` frame, which the provider reports as the same
 	 * envelope truncation — are the same failure class as a stall or reset.
 	 * Resets and closes are ignored while a deliberate abort, disposal, or
@@ -2473,6 +2500,7 @@ export class TurnRecovery {
 		}
 		return (
 			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
+			AIError.isTransientStreamDropError(errorMessage) ||
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
 			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
 			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
@@ -2545,7 +2573,11 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
 		const errorMessage = message.errorMessage ?? "";
-		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
+		if (
+			!isUnexpectedSocketCloseMessage(errorMessage) &&
+			!AIError.isTransientStreamDropError(errorMessage) &&
+			!GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)
+		) {
 			return false;
 		}
 		return message.content.some(
@@ -3914,11 +3946,15 @@ export class TurnRecovery {
 						recordedUsageLimitOutcome?.retryAfterMs ?? parsedRetryAfterMs ?? Infinity,
 						siblingAvailabilityWaitMs,
 					));
+		// A disabled cap permits any wait, but must not prefer a multi-hour one over a
+		// usable fallback model: the preference keeps the default cap as its bound.
+		const siblingPreferenceMaxMs =
+			retrySettings.maxDelayMs > 0 ? retrySettings.maxDelayMs : cfgRetryMaxDelayMs.default;
 		const waitForSiblingCredential =
 			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			effectiveUsageLimitWaitMs <= siblingPreferenceMaxMs;
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&

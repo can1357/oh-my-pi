@@ -57,12 +57,22 @@ pub const TERM_GRACE: Duration = Duration::from_secs(1);
 /// Told about every external a [`PiHost`] spawns, from the engine thread.
 ///
 /// The [`Session`](crate::session::Session) lists a run's live children
-/// through it (pi's `Shell::pids()`). Implementations must not block.
+/// through it (pi's `Shell::pids()`). Implementations must not block beyond
+/// the spawn they run.
 pub trait SpawnObserver: Send + Sync {
-	/// `pid` was spawned; it leads its own session and process group, so
-	/// its process group id is `pid` too (Unix). `detached`: it runs in a
-	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]).
-	fn spawned(&self, pid: u32, lineage: Lineage);
+	/// Runs `spawn`, which starts an external, and records the child. It
+	/// leads its own session and process group, so its process group id is
+	/// its pid too (Unix). `detached`: it runs in a detached (`nohup`) tree
+	/// ([`crate::bash::Lineage::detached`]).
+	///
+	/// The child runs before `spawn` returns, so an implementation that
+	/// answers what is running must not answer from before the spawn until
+	/// the child is recorded.
+	fn launch(
+		&self,
+		lineage: Lineage,
+		spawn: Box<dyn FnOnce() -> io::Result<Box<dyn ExtProc>> + '_>,
+	) -> io::Result<Box<dyn ExtProc>>;
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
@@ -636,10 +646,16 @@ impl Launcher {
 		// Custody of observed work belongs to its controller. Dropping its
 		// native handle (including at external-host exit) is not cancellation.
 		spec.lineage.detached |= lineage.unit.is_some();
-		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
-		} else {
-			self.spawner.spawn_tracked(spec, changes)?
+		let spawn = move || {
+			if self.spawns.measured(lineage.label) {
+				self.spawner.spawn_measured_tracked(spec, changes)
+			} else {
+				self.spawner.spawn_tracked(spec, changes)
+			}
+		};
+		let mut child = match &self.observer {
+			Some(observer) => observer.launch(lineage, Box::new(spawn))?,
+			None => spawn()?,
 		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
@@ -647,8 +663,6 @@ impl Launcher {
 		child = self.spawns.track(lineage, child);
 		Ok(match &self.observer {
 			Some(observer) => {
-				let pid = child.pid();
-				observer.spawned(pid, lineage);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,

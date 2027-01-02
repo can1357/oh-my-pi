@@ -566,10 +566,7 @@ async function runLspWritethrough(
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
 				}
 
-				// 1. Sync original content to LSP servers
-				await syncFileContent(documentPath, content, cwd, lspServers, operationSignal);
-
-				// 2. Format in-memory via LSP
+				// Formatting synchronizes the input and uses that same client and revision.
 				if (enableFormat) {
 					const formatted = await formatContent(documentPath, content, cwd, lspServers, operationSignal);
 					finalContent = formatted.content;
@@ -580,14 +577,16 @@ async function runLspWritethrough(
 					} else {
 						formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
 					}
+				} else {
+					await syncFileContent(documentPath, content, cwd, lspServers, operationSignal);
 				}
 
-				// 3. If formatted, sync formatted content to LSP servers
+				// If formatted, sync the final content to LSP servers.
 				if (finalContent !== content) {
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal);
 				}
 
-				// 4. Write to disk. A formatter-altered body is the only thing left to
+				// A formatter-altered body is the only thing left to
 				// commit when the create already landed above; the hook runs either way.
 				await commitFinalWrite();
 				await notifyWriteCommitted(operationSignal);
