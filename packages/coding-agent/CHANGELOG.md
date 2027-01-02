@@ -84,6 +84,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Breaking Changes
+
+- An agent's explicit `tools:` list now also limits automatic activation of extension-registered tools, including filesystem-discovered custom tools (which load as extension tools), so subagents without `bash` no longer receive every extension tool as a full schema. Agents with a `tools:` list that relied on inheriting extension tools on top of the list must now name each extension tool they need, with or without `bash` in the list. Host-supplied SDK tools (`customTools`/`mcpTools` handed to the spawn) are unaffected, manager-owned MCP tools remain governed by `mcp:`, and an extension may still activate any registered tool with `pi.setActiveTools(...)` — this changes only automatic activation at spawn. Whether an explicit `tools:` list should change behaviour for existing agents by default, rather than extension scoping being opt-in, is still the maintainer's decision to confirm ([#22394](https://github.com/can1357/oh-my-pi/issues/22394), [#22925](https://github.com/can1357/oh-my-pi/pull/22925) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
