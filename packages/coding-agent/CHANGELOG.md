@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Python eval `%reset` now restores the standard helpers and enabled capability preludes while clearing user variables ([#24968](https://github.com/can1357/oh-my-pi/pull/24968) by [@eggpeat](https://github.com/eggpeat))
+- Models a provider added since the last omp release no longer vanish from `/model` and `^` mentions when a sign-in token rotates or you switch accounts: the last discovered list stays until a new one is fetched, instead of falling back to the built-in list
+- The `perl` builtin runs loops, array access, sub calls and method calls several times faster
+- The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
+- The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
+- `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
+- `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents

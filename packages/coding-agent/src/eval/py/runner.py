@@ -215,6 +215,10 @@ class _RunnerState:
             "__doc__": None,
             "__builtins__": builtins,
         }
+        # Runtime-owned source stays outside user_ns so %reset can recreate
+        # the prelude without retaining any user bindings.
+        self.base_prelude_source: str | None = None
+        self.prelude_sources: dict[str, str] = {}
         self.last_install_marker: int = 0
         self.loop: asyncio.AbstractEventLoop | None = None
         self.active_executions: int = 0
@@ -442,7 +446,7 @@ def transform_cell(source: str) -> str:
     Rules
     -----
     * ``%name args``              -> ``__omp_magic("name", "args")``
-    * ``%load path``              -> ``await __omp_magic_async("load", "path")``
+    * ``%load path`` / ``%reset`` -> ``await __omp_magic_async("<name>", ...)``
     * ``var = %name args``        -> ``var = __omp_magic("name", "args")``
     * ``!cmd``                    -> ``__omp_shell("cmd")``
     * ``var = !cmd``              -> ``var = __omp_shell("cmd")``
@@ -494,8 +498,8 @@ def transform_cell(source: str) -> str:
             indent = folded[: len(folded) - len(stripped_folded)]
             head, _ = _split_magic_head(stripped_folded[1:])
             name, args = head
-            call = "__omp_magic_async" if name == "load" else "__omp_magic"
-            prefix = "await " if name == "load" else ""
+            call = "__omp_magic_async" if name in _ASYNC_LINE_MAGICS else "__omp_magic"
+            prefix = "await " if name in _ASYNC_LINE_MAGICS else ""
             out.append(f"{indent}{prefix}{call}({_quote_arg(name)}, {_quote_arg(args)})")
             i += consumed
             continue
@@ -523,8 +527,8 @@ def transform_cell(source: str) -> str:
             if rhs.startswith("%") and not rhs.startswith("%%"):
                 head, _ = _split_magic_head(rhs[1:])
                 name, args = head
-                call = "__omp_magic_async" if name == "load" else "__omp_magic"
-                prefix = "await " if name == "load" else ""
+                call = "__omp_magic_async" if name in _ASYNC_LINE_MAGICS else "__omp_magic"
+                prefix = "await " if name in _ASYNC_LINE_MAGICS else ""
                 out.append(
                     f"{m.group('indent')}{m.group('lhs').rstrip()} = {prefix}{call}({_quote_arg(name)}, {_quote_arg(args)})"
                 )
@@ -555,6 +559,8 @@ def _split_magic_head(text: str) -> tuple[tuple[str, str], str]:
 
 _LINE_MAGICS: dict[str, Callable[[str], Any]] = {}
 _CELL_MAGICS: dict[str, Callable[[str, str], Any]] = {}
+# Line magics that run asynchronously (e.g. replay or load sources with top-level await).
+_ASYNC_LINE_MAGICS = frozenset({"load", "reset"})
 
 
 def line_magic(name: str) -> Callable[[Callable[[str], Any]], Callable[[str], Any]]:
@@ -1071,12 +1077,19 @@ def _magic_whos(_args: str) -> list[tuple[str, str]]:
 
 
 @line_magic("reset")
-def _magic_reset(_args: str) -> None:
+async def _magic_reset(_args: str) -> None:
     _STATE.user_ns.clear()
     _STATE.user_ns.update(
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
     )
     _install_builtins(_STATE.user_ns)
+    _SYNC_HELPERS.clear()
+    sources: list[str] = []
+    if _STATE.base_prelude_source is not None:
+        sources.append(_STATE.base_prelude_source)
+    sources.extend(_STATE.prelude_sources.values())
+    for source in sources:
+        await _exec_prelude_source(source)
     _emit_status("reset")
 
 
@@ -1885,16 +1898,23 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 
 # Genuine prelude helpers that are synchronous in Python but awaited in JS,
-# keyed by name. Models carry `await sh(...)` across languages; awaiting the
-# plain return value raises TypeError after the cell's earlier statements ran,
-# so `_compile_source` drops that `await` while the name binds the helper.
-_SYNC_HELPERS: dict[str, Callable[..., Any]] = {}
+# by name. Models carry `await sh(...)` across languages; awaiting the plain
+# return value raises TypeError after the command's side effects already ran.
+# `_compile_source` routes `await helper(...)` for these names through
+# `__omp_await_sync_helper__`, which checks the call's result at run time so
+# mid-cell rebinding (such as `%reset`) never misclassifies the binding.
+_SYNC_HELPERS: set[str] = set()
 
 
 def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
-    """Prelude hook: record the helpers `_compile_source` may un-await."""
+    """Prelude hook: record the helper names `_compile_source` may un-await."""
     for helper in helpers:
-        _SYNC_HELPERS[helper.__name__] = helper
+        _SYNC_HELPERS.add(helper.__name__)
+
+
+async def _await_sync_helper_result(value: Any) -> Any:
+    """Pass through a sync helper's plain result and await an awaitable one."""
+    return await value if inspect.isawaitable(value) else value
 
 
 def _current_run_id() -> str | None:
@@ -1910,9 +1930,26 @@ def _current_run_id() -> str | None:
     return rid if rid in _STATE.executing_tasks or rid in _TOOL_CALLS else None
 
 
+def _register_prelude(name: str | None, source: str) -> None:
+    """Retain runtime prelude source for reconstruction after %reset."""
+    if name is None:
+        _STATE.base_prelude_source = source
+        return
+    # Reinsert changed capabilities in their latest synchronization order.
+    _STATE.prelude_sources.pop(name, None)
+    _STATE.prelude_sources[name] = source
+
+
+def _unregister_prelude(name: str) -> None:
+    _STATE.prelude_sources.pop(name, None)
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
+    ns["__omp_await_sync_helper__"] = _await_sync_helper_result
+    ns["__omp_register_prelude"] = _register_prelude
+    ns["__omp_unregister_prelude"] = _unregister_prelude
     ns["__omp_emit_image"] = _emit_image_dict
     ns["__omp_magic"] = __omp_magic
     ns["__omp_magic_async"] = __omp_magic_async
@@ -1972,28 +2009,8 @@ async def _run_compiled_async(code, ns: dict, *, want_value: bool) -> Any:
     return None
 
 
-
-def _cell_bound_names(module: ast.Module) -> set[str]:
-    """Names the cell may bind in any scope; `*` when it star-imports."""
-    names: set[str] = set()
-    for node in ast.walk(module):
-        if isinstance(node, ast.Name):
-            if isinstance(node.ctx, (ast.Store, ast.Del)):
-                names.add(node.id)
-        elif isinstance(node, ast.alias):
-            names.add(node.asname or node.name.partition(".")[0])
-        elif isinstance(node, ast.arg):
-            names.add(node.arg)
-        else:
-            # defs, classes, `except ... as`, match captures and `**rest`
-            for attr in ("name", "rest"):
-                value = getattr(node, attr, None)
-                if isinstance(value, str):
-                    names.add(value)
-    return names
-
-class _SyncHelperAwaitStripper(ast.NodeTransformer):
-    """Rewrite `await helper(...)` to `helper(...)` for the given helper names."""
+class _SyncHelperAwaitTransformer(ast.NodeTransformer):
+    """Wrap `await helper(...)` so only an awaitable result is awaited at run time."""
 
     def __init__(self, names: frozenset[str]) -> None:
         self._names = names
@@ -2002,26 +2019,31 @@ class _SyncHelperAwaitStripper(ast.NodeTransformer):
         self.generic_visit(node)
         call = node.value
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in self._names:
-            return call
+            return ast.copy_location(
+                ast.Await(
+                    value=ast.Call(
+                        func=ast.Name(id="__omp_await_sync_helper__", ctx=ast.Load()),
+                        args=[call],
+                        keywords=[],
+                    )
+                ),
+                node,
+            )
         return node
 
 
-def _compile_source(
-    source: str, ns: dict, filename: str = "<cell>"
-) -> tuple[Any, Any | None, bool]:
+def _parse_module(source: str, filename: str) -> ast.Module:
     module = ast.parse(source, filename, "exec")
-    bound = _cell_bound_names(module)
-    # A name the cell may rebind keeps its `await`: the binding at run time
-    # could be async.
-    if "*" not in bound:
-        sync = frozenset(
-            name
-            for name, helper in _SYNC_HELPERS.items()
-            if name not in bound and ns.get(name) is helper
-        )
-        if sync:
-            module = _SyncHelperAwaitStripper(sync).visit(module)
+    if _SYNC_HELPERS:
+        module = _SyncHelperAwaitTransformer(frozenset(_SYNC_HELPERS)).visit(module)
     ast.fix_missing_locations(module)
+    return module
+
+
+def _compile_source(
+    source: str, filename: str = "<cell>"
+) -> tuple[Any, Any | None, bool]:
+    module = _parse_module(source, filename)
     if not module.body:
         return None, None, False
 
@@ -2058,7 +2080,7 @@ def _prepare_file_source(
 
 def _exec_source(source: str, ns: dict) -> None:
     """Synchronous source execution for legacy magic helpers."""
-    body_code, expr_code, has_expr = _compile_source(source, ns)
+    body_code, expr_code, has_expr = _compile_source(source)
     if body_code is None:
         return
     _run_compiled_sync(body_code, ns, want_value=False)
@@ -2079,7 +2101,7 @@ async def _exec_source_async(
     its value like ``print(repr(value))`` (with the same images and views).
     Top-level ``await`` / ``async for`` / ``async with`` is permitted; awaited
     regions yield to other requests in the runner's persistent event loop."""
-    body_code, expr_code, has_expr = _compile_source(source, ns, filename)
+    body_code, expr_code, has_expr = _compile_source(source, filename)
     _prepare_file_source(source, ns, filename, linecache_source)
     if body_code is None:
         return
@@ -2088,6 +2110,17 @@ async def _exec_source_async(
         value = await _run_compiled_async(expr_code, ns, want_value=True)
         if value is not None:
             _echo_value(value)
+
+
+async def _exec_prelude_source(source: str) -> None:
+    """Run retained prelude source with the cell compiler's top-level-await semantics."""
+    transformed = transform_cell(source)
+    _prepare_file_source(transformed, _STATE.user_ns, "<omp-prelude>", source)
+    module = _parse_module(transformed, "<omp-prelude>")
+    if not module.body:
+        return
+    code = compile(module, "<omp-prelude>", "exec", flags=_TLA_FLAG)
+    await _run_compiled_async(code, _STATE.user_ns, want_value=False)
 
 
 # ---------------------------------------------------------------------------

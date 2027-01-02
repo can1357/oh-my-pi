@@ -73,6 +73,15 @@ export const PYTHON_KERNEL_CANCEL_BUDGET_MS = INTERRUPT_ESCALATION_MS + 3 * SHUT
 const WINDOWS_BUSY_KERNEL_TOOL_ERROR =
 	"Python kernel-defined tools cannot be served while a Python cell is running on Windows: the kernel reads requests only between cells. Pass `tools` from the model-facing `task` tool instead of from a cell, and do not `wait()` in a cell on subagents that call Python kernel tools.";
 
+function pythonPreludeRegistration(name: string | null, source: string): string {
+	const pythonName = name === null ? "None" : JSON.stringify(name);
+	return `__omp_register_prelude(${pythonName}, ${JSON.stringify(source)})`;
+}
+
+function pythonPreludeRemoval(name: string): string {
+	return `__omp_unregister_prelude(${JSON.stringify(name)})`;
+}
+
 const PYTHON_RESERVED_PRELUDE_EXPORTS: Record<string, true> = {
 	__omp_tools__: true,
 	_omp_prelude: true,
@@ -369,18 +378,20 @@ export class PythonKernel extends BaseKernel {
 		const desired = indexPreludeSnippets(preludes, name => Object.hasOwn(PYTHON_RESERVED_PRELUDE_EXPORTS, name));
 
 		const removedExports: string[] = [];
+		const removed: string[] = [];
 		const changed: PythonPreludeSource[] = [];
 		for (const [name, installed] of this.#installedPreludes) {
 			const next = desired.get(name);
 			if (next && samePreludeSnippet(next, installed)) continue;
 			removedExports.push(...installed.exports);
+			removed.push(name);
 		}
 		for (const [name, prelude] of desired) {
 			const installed = this.#installedPreludes.get(name);
 			if (installed && samePreludeSnippet(prelude, installed)) continue;
 			changed.push(prelude);
 		}
-		if (removedExports.length === 0 && changed.length === 0) return;
+		if (removed.length === 0 && changed.length === 0) return;
 
 		const source: string[] = [];
 		if (removedExports.length > 0) {
@@ -390,6 +401,8 @@ export class PythonKernel extends BaseKernel {
 			);
 		}
 		for (const prelude of changed) source.push(prelude.source);
+		for (const name of removed) source.push(pythonPreludeRemoval(name));
+		for (const prelude of changed) source.push(pythonPreludeRegistration(prelude.name, prelude.source));
 		await this.executeWithBudget(source.join("\n"), signal, timeoutMs, "Python eval prelude sync");
 
 		this.#installedPreludes.clear();
@@ -491,7 +504,12 @@ export class PythonKernel extends BaseKernel {
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);
 			await kernel.executeWithBudget(initScript, startup.signal, startupBudget, "Python kernel init");
-			await kernel.executeWithBudget(PYTHON_PRELUDE, startup.signal, startupBudget, "Python kernel prelude");
+			await kernel.executeWithBudget(
+				[PYTHON_PRELUDE, pythonPreludeRegistration(null, PYTHON_PRELUDE)].join("\n"),
+				startup.signal,
+				startupBudget,
+				"Python kernel prelude",
+			);
 			return kernel;
 		} catch (err) {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});

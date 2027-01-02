@@ -8,7 +8,10 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import {
+	callPythonTool,
+	describePythonTools,
 	disposeAllKernelSessions,
 	executePython,
 	executePythonWithKernel,
@@ -17,6 +20,7 @@ import {
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { filterEnv, resolvePythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
@@ -770,6 +774,119 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 
 		// %pwd returns the cwd; macOS may resolve /var to /private/var, so check by basename.
 		expect((await k.run("%pwd")).output).toContain(path.basename(k.dir));
+	});
+
+	it("restores helpers on %reset in the same and next cell while clearing user bindings and tools", async () => {
+		using dir = TempDir.createSync("python-runner-reset-");
+		const cwd = dir.path();
+		await Bun.write(path.join(cwd, "note.txt"), "from-disk");
+		const sessionId = `reset-helpers-${crypto.randomUUID()}`;
+		const toolSession: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			settings: Settings.isolated(),
+			getSessionId: () => sessionId,
+			getEvalPreludes: () => [],
+		};
+		const options = { sessionId, cwd, toolSession, timeoutMs: 15_000 };
+
+		const defined = await executePython(
+			lines(
+				"user_flag = 'user-value'",
+				"async def sh(command):",
+				"    return 'shadowed:' + command",
+				"@tool",
+				"def user_ping() -> str:",
+				"    return 'pong'",
+				"print(await sh('check'))",
+			),
+			options,
+		);
+		expect(defined.exitCode).toBe(0);
+		expect(defined.output).toContain("shadowed:check");
+		expect(await callPythonTool("user_ping", {}, options)).toEqual({ ok: true, value: "pong" });
+
+		// `sh` binds an async function at compile time and the sync helper at run time.
+		const sameCell = await executePython(
+			lines(
+				"%reset",
+				"print('READ1', read('note.txt'))",
+				"print('SH1', await sh('printf shell-ok'))",
+				"print('CLEAN1', 'user_flag' in globals(), tool.defined())",
+			),
+			options,
+		);
+		expect(sameCell.exitCode).toBe(0);
+		expect(sameCell.output).toContain("READ1 from-disk");
+		expect(sameCell.output).toContain("SH1 shell-ok");
+		expect(sameCell.output).toContain("CLEAN1 False []");
+
+		const nextCell = await executePython(
+			lines(
+				"print('READ2', read('note.txt'))",
+				"print('SH2', await sh('printf next-ok'))",
+				"print('CLEAN2', 'user_flag' in globals(), tool.defined())",
+			),
+			options,
+		);
+		expect(nextCell.exitCode).toBe(0);
+		expect(nextCell.output).toContain("READ2 from-disk");
+		expect(nextCell.output).toContain("SH2 next-ok");
+		expect(nextCell.output).toContain("CLEAN2 False []");
+		expect(await callPythonTool("user_ping", {}, options)).toMatchObject({ ok: false });
+		expect(await describePythonTools(["user_ping"], options)).toEqual({ tools: [], missing: ["user_ping"] });
+	}, 60_000);
+
+	it("replays current capability preludes with top-level await on %reset without reviving old exports", async () => {
+		await using k = await startKernel();
+		const prelude = (name: string, python: string, exports: string[]): EvalPreludeDefinition => ({
+			name,
+			documentation: name,
+			javascript: "",
+			python,
+			exports,
+		});
+		let preludes: readonly EvalPreludeDefinition[] = [
+			prelude(
+				"alpha",
+				"import asyncio\nshared_cap = await asyncio.sleep(0, result='alpha-v1')\nalpha_old = 'old-only'\n",
+				["shared_cap", "alpha_old"],
+			),
+			prelude("beta", "beta_value = 7\n", ["beta_value"]),
+		];
+		const toolSession: ToolSession = {
+			cwd: k.dir,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			settings: Settings.isolated(),
+			getEvalPreludes: () => preludes,
+		};
+		const run = (code: string) => k.run(code, { toolSession });
+
+		const initial = await run("print('INIT', shared_cap, alpha_old, beta_value)");
+		expect(initial.exitCode).toBe(0);
+		expect(initial.output).toContain("INIT alpha-v1 old-only 7");
+
+		// Replace `alpha` (dropping `alpha_old`) and remove `beta` entirely.
+		preludes = [
+			prelude("alpha", "import asyncio\nshared_cap = await asyncio.sleep(0, result='alpha-v2')\n", ["shared_cap"]),
+		];
+		const synced = await run("print('SYNCED', shared_cap, 'alpha_old' in globals(), 'beta_value' in globals())");
+		expect(synced.exitCode).toBe(0);
+		expect(synced.output).toContain("SYNCED alpha-v2 False False");
+
+		const reset = await run(
+			"%reset\nprint('RESET', shared_cap, 'alpha_old' in globals(), 'beta_value' in globals())",
+		);
+		expect(reset.exitCode).toBe(0);
+		expect(reset.output).toContain("RESET alpha-v2 False False");
+
+		const next = await run("print('NEXT', shared_cap)");
+		expect(next.exitCode).toBe(0);
+		expect(next.output).toContain("NEXT alpha-v2");
 	});
 
 	const longDict =
