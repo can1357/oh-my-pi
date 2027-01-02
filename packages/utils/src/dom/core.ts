@@ -1418,7 +1418,7 @@ export function serializeNode(node: Node): string {
 	if (hasAttributes) {
 		for (const attr of node.attributes) {
 			opening +=
-				attr.value === "" && BOOLEAN_ATTRIBUTES[attr.name.toLowerCase()]
+				attr.value === "" && Object.hasOwn(BOOLEAN_ATTRIBUTES, attr.name.toLowerCase())
 					? ` ${attr.name}`
 					: ` ${attr.name}="${escapeAttribute(attr.value)}"`;
 		}
@@ -1428,7 +1428,7 @@ export function serializeNode(node: Node): string {
 		opening += ` style="${escapeAttribute(cssText)}"`;
 	}
 	opening += ">";
-	if (VOID_ELEMENTS[node.localName]) return opening;
+	if (Object.hasOwn(VOID_ELEMENTS, node.localName)) return opening;
 	const raw = node.localName === "script" || node.localName === "style";
 	const content = serializeChildren(node instanceof HTMLTemplateElement ? node.content : node, raw);
 	return `${opening}${content}</${node.qualifiedName}>`;
