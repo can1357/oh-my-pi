@@ -101,19 +101,25 @@ export async function readArchive(
 	let pdfImageRead: PdfImageReadTarget | null = null;
 	let node = archive.getNode(archiveSubPath);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
-	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
-	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
-	if (jsonTarget && jsonSelector) {
-		archiveSubPath = jsonTarget.jsonPath;
+	let jsonQuery = node ? null : resolvedArchivePath.jsonQuery;
+	if (jsonQuery === undefined) {
+		const target = splitJsonQueryTarget(archiveSubPath);
+		const selector = target && parseJsonSelector(target.queryString);
+		jsonQuery = target && selector ? { memberPath: target.jsonPath, selector } : null;
+	}
+	const jsonSelector = jsonQuery?.selector;
+	if (jsonQuery) {
+		archiveSubPath = jsonQuery.memberPath;
 		node = archive.getNode(archiveSubPath);
 	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.
 		const wholeSel = parseSel(archiveSubPath);
 		if (wholeSel.kind !== "none") {
+			// Join the line selector split off after the subPath (`raw:1-2` is `raw` and `1-2`) back on before the subPath is cleared.
+			sel = parseSel(lineSelector ? `${archiveSubPath}:${lineSelector}` : archiveSubPath);
 			node = archive.getNode("");
 			archiveSubPath = "";
-			sel = wholeSel;
 		}
 	}
 	if (!node && sel.kind === "none") {
