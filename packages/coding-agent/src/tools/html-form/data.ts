@@ -117,9 +117,14 @@ function normalizeChoice(field: ChoiceField, input: HtmlFormValue | null): HtmlF
 		const index = field.options.findIndex(
 			(option, i) => !option.disabled && option.value === value && !checked.has(i),
 		);
-		if (index !== -1) checked.add(index);
-		else if (field.other && other === undefined) other = formInputText(value);
-		else return false;
+		if (index !== -1) {
+			checked.add(index);
+			continue;
+		}
+		// A disabled or repeated option is a wrong answer, never the text of "Other".
+		if (!field.other || other !== undefined || field.options.some(option => option.value === value)) return false;
+		other = formInputText(value);
+		if (!other.trim()) return false;
 	}
 	return choiceValue(field, checked, other);
 }

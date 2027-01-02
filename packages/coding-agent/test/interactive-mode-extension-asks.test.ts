@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -226,5 +227,99 @@ describe("interactive asks from a loaded extension", () => {
 		expect(extension.getPendingAsks()).toEqual([]);
 		abort.abort();
 		await expect(result).rejects.toThrow("Ask input was cancelled");
+	});
+
+	it("refuses unavailable, repeated and blank choices instead of taking them as Other text", async () => {
+		const { result } = runAsk(`<form><p>Choose</p>
+<label><input name="db" type="radio" value="a" checked>A</label>
+<label><input name="db" type="radio" value="b" disabled>B</label>
+<label><input name="tags" type="checkbox" value="x">X</label>
+<label><input name="tags" type="checkbox" value="same">First</label>
+<label><input name="tags" type="checkbox" value="same">Second</label></form>`);
+		const { askId } = await nextRequest.promise;
+		for (const data of [
+			{ db: "b", tags: [] },
+			{ db: "", tags: [] },
+			{ db: " ", tags: [] },
+			{ db: "a", tags: ["x", "x"] },
+			{ db: "a", tags: ["same", "same", "same"] },
+			{ db: "a", tags: ["x", ""] },
+		]) {
+			expect(extension.resolveAsk(askId, { data })).toBe(false);
+		}
+		expect(h.mode.isAskWaiting).toBe(true);
+		expect(extension.resolveAsk(askId, { data: { db: "my own", tags: ["same", "same", "typed"] } })).toBe(true);
+		expect((await result).content).toEqual([
+			{
+				type: "text",
+				text: `User answers:\n${JSON.stringify({ db: "my own", tags: ["same", "same", "typed"] }, null, 2)}`,
+			},
+		]);
+	});
+
+	it("keeps a form with a known secret at the desk and still relays one without", async () => {
+		const secret = "fixture-secret-7f3a91";
+		await h.session.registerNamedSecret("database", secret);
+		const ui = h.mode.getToolUIContext()!;
+		const abort = new AbortController();
+		const local = ui.formDialog!(`<form><label>${secret} <input name="port"></label></form>`, {
+			asAsk: {},
+			signal: abort.signal,
+		});
+		expect(h.mode.isAskWaiting).toBe(true);
+		expect(extension.getPendingAsks()).toEqual([]);
+		abort.abort();
+		expect(await local).toBeUndefined();
+
+		const relayed = ui.formDialog!(FORM, { asAsk: {} });
+		const asks = extension.getPendingAsks();
+		expect(asks.map(ask => ask.html)).toEqual([FORM]);
+		expect(extension.resolveAsk(asks[0]!.askId, { data: { db: "sqlite", port: 7 } })).toBe(true);
+		expect(await relayed).toMatchObject({ data: { token: "fixed", db: "sqlite", port: 7 } });
+	});
+
+	it("cancels the visible and the queued form when the session switches, without showing the queued one", async () => {
+		const resolutions: AskResolvedEvent[] = [];
+		await load("resolution-log", pi => {
+			pi.on("ask_resolved", event => {
+				resolutions.push(event);
+			});
+		});
+		const ui = h.mode.getToolUIContext()!;
+		const mounts = vi.spyOn(h.mode, "dialogVim");
+		const visible = ui.formDialog!(FORM, { asAsk: {} });
+		const queued = ui.formDialog!(FORM, { asAsk: {} });
+		const ids = extension.getPendingAsks().map(ask => ask.askId);
+		expect(ids).toHaveLength(2);
+		expect(mounts).toHaveBeenCalledTimes(1);
+
+		expect(await h.session.newSession()).toBe(true);
+		expect(await Promise.all([visible, queued])).toEqual([undefined, undefined]);
+		await h.term.settle();
+		expect(mounts).toHaveBeenCalledTimes(1);
+		expect(h.mode.isAskWaiting).toBe(false);
+		expect(extension.getPendingAsks()).toEqual([]);
+		expect(resolutions.map(event => event.askId).sort()).toEqual(ids.sort());
+		for (const event of resolutions) expect(event).toMatchObject({ status: "cancelled", by: "local" });
+	});
+
+	it("leaves the form open and answerable when a session switch rolls back", async () => {
+		let switched = false;
+		await load("switch-log", pi => {
+			pi.on("session_switch", () => {
+				switched = true;
+			});
+		});
+		const form = h.mode.getToolUIContext()!.formDialog!(FORM, { asAsk: {} });
+		const { askId } = await nextRequest.promise;
+		vi.spyOn(h.session.agent, "replaceMessages").mockImplementationOnce(() => {
+			throw new Error("switch failed");
+		});
+		await expect(h.session.switchSession(path.join(h.dir, "other.jsonl"))).rejects.toThrow("switch failed");
+		expect(switched).toBe(true);
+		expect(h.mode.isAskWaiting).toBe(true);
+		expect(extension.getPendingAsks().map(ask => ask.askId)).toEqual([askId]);
+		expect(extension.resolveAsk(askId, { data: { db: "sqlite", port: 5 } })).toBe(true);
+		expect(await form).toMatchObject({ data: { token: "fixed", db: "sqlite", port: 5 } });
 	});
 });
