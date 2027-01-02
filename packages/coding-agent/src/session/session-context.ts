@@ -31,6 +31,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isReplacedAttempt,
+	isUserInterruptAbort,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -58,6 +59,12 @@ import {
 // carry shape metadata; only legacy archives with frame payload risk get this
 // conservative LLM-payload guard, and transcript rendering remains intact.
 const LEGACY_SNAPCOMPACT_FRAME_COUNT_GUARD = 16;
+
+/**
+ * `custom` entry `/retry` appends when it discards a user-interrupted reply (`data.entryId`). Model context
+ * drops that reply only on branches that contain the marker.
+ */
+export const RETRY_DISCARD_CUSTOM_TYPE = "retry-discard";
 const LEGACY_SNAPCOMPACT_ARCHIVE_TEXT_GUARD = 250_000;
 const LEGACY_SNAPCOMPACT_TRUNCATED_CHARS_GUARD = 1_000_000;
 const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided after a newer compaction]";
@@ -511,6 +518,7 @@ export function buildBranchContext(
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
+	const discardedEntryIds = new Set<string>();
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
 	// Track whether an explicit `model_change` with role="default" has been
@@ -575,6 +583,13 @@ export function buildBranchContext(
 			// A recorded plan pause already restored the normal tools and model.
 			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === RETRY_DISCARD_CUSTOM_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.entryId === "string"
+		) {
+			discardedEntryIds.add(entry.data.entryId);
 		}
 		previous = entry;
 	}
@@ -663,19 +678,28 @@ export function buildBranchContext(
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
 
+	// Calls of a user-interrupted turn that /retry discarded: their results leave context with it.
+	let supersededCallIds: Set<string> | undefined;
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (
-				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(isReplacedAttempt(entry.message) ||
+			if (!options?.transcript && entry.message.role === "assistant") {
+				const { content } = entry.message;
+				const discarded = discardedEntryIds.has(entry.id);
+				supersededCallIds = discarded
+					? new Set(content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])))
+					: undefined;
+				if (
+					discarded ||
+					isReplacedAttempt(entry.message) ||
 					isEmptyErrorTurn(entry.message) ||
-					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
-			) {
-				return;
+					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true)
+				) {
+					return;
+				}
 			}
+			if (entry.message.role === "toolResult" && supersededCallIds?.has(entry.message.toolCallId)) return;
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
 			if (
@@ -1069,6 +1093,7 @@ export function buildBranchContext(
 	// later user message follows through non-context entries (`session_exit`,
 	// labels, etc.); otherwise a resumed session replays a dead partial turn
 	// and can spend minutes reprocessing old context before the new prompt.
+	// Keep user-interrupted turns (live sends them; convertToLlm handles empty ones).
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
 	// continuity note instead. Keep a partial turn the session continued from
@@ -1078,6 +1103,7 @@ export function buildBranchContext(
 			const message = messages[i];
 			if (message?.role !== "assistant") continue;
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
+			if (message.stopReason === "aborted" && isUserInterruptAbort(message)) continue;
 			if (message.retryRecovery?.status === "continued") continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;

@@ -1,15 +1,22 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInputContext } from "./helpers/tcodingagen16";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 const refusal: MockResponse = {
@@ -74,7 +81,43 @@ function lastAgentMessage(session: AgentSession): AssistantMessage {
 	return message;
 }
 
-type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
+/** A reply that streams `block` (if any), then hangs until the user interrupts it. */
+function hangingReply(
+	block: "text" | "toolCall" | undefined,
+	signal: AbortSignal | undefined,
+	started: () => void,
+): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const partial = assistant({ stopReason: "stop" });
+	stream.push({ type: "start", partial });
+	if (block === "text") {
+		partial.content.push({ type: "text", text: "DISCARDED" });
+		stream.push({ type: "text_start", contentIndex: 0, partial });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: "DISCARDED", partial });
+	} else if (block === "toolCall") {
+		const toolCall: ToolCall = { type: "toolCall", id: "cut_call", name: "probe", arguments: { value: "DISCARDED" } };
+		partial.content.push(toolCall);
+		stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+		stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+	}
+	signal?.addEventListener(
+		"abort",
+		() => stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } }),
+		{ once: true },
+	);
+	started();
+	return stream;
+}
+
+/** What a request carries, without per-load bookkeeping. */
+const wire = (messages: AgentMessage[]) =>
+	convertToLlm(messages).map((message: Message) => ({
+		role: message.role,
+		content: message.content,
+		...(message.role === "toolResult" ? { toolCallId: message.toolCallId } : {}),
+	}));
+
+type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm" | "streamFn"> & {
 	tools?: AgentTool[];
 	messages?: AgentMessage[];
 	sessionManager?: SessionManager;
@@ -416,6 +459,338 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({
 			type: "text",
 			text: "recovered after session reopen",
+		});
+	});
+
+	describe("a user-interrupted reply that /retry discarded stays discarded after reopening", () => {
+		const tempDirs: string[] = [];
+
+		afterEach(async () => {
+			vi.restoreAllMocks();
+			for (const dir of tempDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+		});
+
+		type Step = MockResponse | "text" | "toolCall" | "silent";
+
+		/** A file-backed session whose model calls follow `steps`; hanging steps wait for Esc. */
+		async function startScripted(steps: Step[]) {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "manual-retry-"));
+			tempDirs.push(dir);
+			const sessionManager = SessionManager.create(dir, dir);
+			const mock = createMockModel();
+			const started: Array<PromiseWithResolvers<void>> = steps.map(() => Promise.withResolvers<void>());
+			let calls = 0;
+			let probes = 0;
+			const sent: Array<ReturnType<typeof wire>> = [];
+			const session = startSession(mock, {
+				sessionManager,
+				convertToLlm,
+				tools: [
+					bareTool("probe", async () => {
+						probes++;
+						throw new Error("probe failed");
+					}),
+				],
+				streamFn: (requested, context, options) => {
+					const index = calls++;
+					sent.push(wire(context.messages));
+					const step = steps[Math.min(index, steps.length - 1)];
+					if (typeof step === "string") {
+						return hangingReply(step === "silent" ? undefined : step, options?.signal, () =>
+							started[index]?.resolve(),
+						);
+					}
+					mock.push(step);
+					return mock.stream(requested, context, options);
+				},
+			});
+
+			async function escape(index: number, run: Promise<unknown>) {
+				await started[index]!.promise;
+				// Let the loop consume the streamed block before interrupting it.
+				await Bun.sleep(10);
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await run.catch(() => {});
+				await session.waitForIdle();
+			}
+
+			/** The request a reload builds, on the file's own leaf or on the branch ending at `leafId`. */
+			async function reopenedRequest(leafId?: string) {
+				await sessionManager.flush();
+				const reopened = await SessionManager.open(sessionManager.getSessionFile()!, dir);
+				if (leafId) reopened.branch(leafId);
+				const messages = reopened.buildSessionContext().messages;
+				await reopened.close();
+				return wire(messages);
+			}
+
+			return {
+				session,
+				sessionManager,
+				escape,
+				reopenedRequest,
+				sent,
+				requests: () => calls,
+				toolRuns: () => probes,
+			};
+		}
+
+		function expectDiscarded(rebuilt: ReturnType<typeof wire>, session: AgentSession) {
+			expect(JSON.stringify(rebuilt)).not.toContain("DISCARDED");
+			// Never persisted or never replayed: empty-stop reminders and contentless failed turns.
+			const live = wire(session.agent.state.messages).filter(
+				message => message.role !== "developer" && !(message.role === "assistant" && message.content.length === 0),
+			);
+			expect(rebuilt.filter(message => message.role !== "assistant" || message.content.length > 0)).toEqual(live);
+		}
+
+		it.each([
+			{ ending: "a provider refusal", response: refusal },
+			{
+				ending: "a context overflow",
+				response: { stopReason: "error", errorMessage: "prompt is too long: 300000 tokens > 200000 maximum" },
+			},
+			{
+				ending: "only empty stops",
+				response: { content: [], stopReason: "stop", usage: { output: 0, cacheRead: 100 } },
+			},
+		] satisfies Array<{ ending: string; response: MockResponse }>)(
+			"when the retry ends in $ending",
+			async ({ response }) => {
+				const { session, escape, reopenedRequest } = await startScripted(["text", response]);
+				await escape(0, session.prompt("explain"));
+				expect(JSON.stringify(session.agent.state.messages)).toContain("DISCARDED");
+
+				await expect(session.retry()).resolves.toBe(true);
+				await session.waitForIdle();
+
+				expectDiscarded(await reopenedRequest(), session);
+			},
+		);
+
+		it("keeps the reply on a sibling branch that was taken before /retry", async () => {
+			const { session, sessionManager, escape, reopenedRequest, sent } = await startScripted([
+				"text",
+				{ content: ["follow-up answer"], stopReason: "stop" },
+				{ content: ["retried answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			const reply = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!reply) throw new Error("Expected the interrupted reply to be persisted");
+			await prompt(session, "follow-up");
+			const siblingLeaf = sessionManager.getLeafId();
+			if (!siblingLeaf) throw new Error("Expected the follow-up branch to be persisted");
+
+			await session.navigateTree(reply.id, { summarize: false });
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			const [, siblingRequest, retryRequest] = sent;
+			expect(JSON.stringify(siblingRequest)).toContain("DISCARDED");
+			expect(JSON.stringify(retryRequest)).not.toContain("DISCARDED");
+			// Each rebuild is its branch's live request followed by the reply that request got.
+			expect((await reopenedRequest()).slice(0, -1)).toEqual(retryRequest);
+			expect((await reopenedRequest(siblingLeaf)).slice(0, -1)).toEqual(siblingRequest);
+		});
+
+		/** Fail the next atomic replace of a session file; appends still reach disk. */
+		function failNextPublish() {
+			vi.spyOn(FileSessionStorage.prototype, "renameSync").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+		}
+
+		it("keeps the reply and sends nothing when recording the /retry fails", async () => {
+			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			failNextPublish();
+
+			await expect(session.retry()).rejects.toThrow("disk full");
+			// Well past the 1ms delay of a scheduled continuation.
+			await Bun.sleep(50);
+			await session.waitForIdle();
+
+			expect(requests()).toBe(1);
+			const live = wire(session.agent.state.messages);
+			expect(JSON.stringify(live)).toContain("DISCARDED");
+			expect(wire(sessionManager.buildSessionContext().messages)).toEqual(live);
+			expect(await reopenedRequest()).toEqual(live);
+		});
+
+		it("shows an error for an F5 retry that cannot be recorded", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			failNextPublish();
+			const showError = vi.fn();
+			const controller = { ctx: { viewSession: session, showError, showStatus: vi.fn() } };
+
+			await InputController.prototype.handleRetry.call(controller as unknown as InputController);
+			await session.waitForIdle();
+
+			expect(showError).toHaveBeenCalledTimes(1);
+			expect(showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(requests()).toBe(1);
+		});
+
+		it("keeps the draft and shows an error for a focused follow-up /retry that cannot be recorded", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			failNextPublish();
+			const t = createInputContext({ ctx: { viewSession: session, focusedAgentId: "Worker", collabGuest: false } });
+			const controller = new InputController(t.ctx);
+			t.editor.setText("/retry");
+
+			await expect(controller.handleFollowUp()).resolves.toBeUndefined();
+			await session.waitForIdle();
+
+			expect(t.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(t.editor.text()).toBe("/retry");
+			expect(requests()).toBe(1);
+		});
+
+		/** Hold the next atomic replace of a session file until the returned release runs. */
+		function holdNextPublish() {
+			const held = Promise.withResolvers<void>();
+			const writing = Promise.withResolvers<void>();
+			const publish = FileSessionStorage.prototype.writeLinesAtomic;
+			vi.spyOn(FileSessionStorage.prototype, "writeLinesAtomic").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args
+			) {
+				writing.resolve();
+				await held.promise;
+				return publish.apply(this, args);
+			});
+			return { writing: writing.promise, release: () => held.resolve() };
+		}
+
+		it("leaves a branch navigated to while /retry is being recorded intact", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted([
+				"text",
+				{ content: ["follow-up answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			const reply = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!reply) throw new Error("Expected the interrupted reply to be persisted");
+			await prompt(session, "follow-up");
+			const siblingLeaf = sessionManager.getLeafId();
+			if (!siblingLeaf) throw new Error("Expected the follow-up branch to be persisted");
+			await session.navigateTree(reply.id, { summarize: false });
+			await sessionManager.flush();
+			const { writing, release } = holdNextPublish();
+
+			const retried = session.retry();
+			await writing;
+			await session.navigateTree(siblingLeaf, { summarize: false });
+			release();
+			await expect(retried).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(JSON.stringify(wire(session.agent.state.messages))).toContain("DISCARDED");
+			expect(wire(session.agent.state.messages)).toEqual(wire(sessionManager.buildSessionContext().messages));
+			expect(requests()).toBe(2);
+		});
+
+		it("keeps a prompt that arrives while /retry is being recorded", async () => {
+			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted([
+				"text",
+				{ content: ["next answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			const { writing, release } = holdNextPublish();
+
+			const retried = session.retry();
+			await writing;
+			await prompt(session, "next prompt");
+			release();
+			await expect(retried).resolves.toBe(true);
+			await Bun.sleep(50);
+			await session.waitForIdle();
+
+			const live = wire(session.agent.state.messages);
+			expect(JSON.stringify(live)).toContain("next prompt");
+			expect(JSON.stringify(live)).toContain("next answer");
+			expect(JSON.stringify(live)).not.toContain("DISCARDED");
+			expect(requests()).toBe(2);
+			expect(await reopenedRequest()).toEqual(live);
+		});
+
+		it("when Esc lands in the same tick as /retry", async () => {
+			const { session, escape, reopenedRequest, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+
+			const retried = session.retry();
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await expect(retried).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(requests()).toBe(1);
+			expectDiscarded(await reopenedRequest(), session);
+		});
+
+		it("when a second Esc cuts the retry before any reply", async () => {
+			const { session, escape, reopenedRequest } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+
+			await expect(session.retry()).resolves.toBe(true);
+			await escape(1, session.waitForIdle());
+
+			expectDiscarded(await reopenedRequest(), session);
+		});
+
+		it("drops an interrupted tool call together with its result", async () => {
+			const { session, escape, reopenedRequest } = await startScripted(["toolCall", refusal]);
+			await escape(0, session.prompt("run it"));
+			expect(session.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			const rebuilt = await reopenedRequest();
+			expect(rebuilt.map(message => message.role)).toEqual(["user"]);
+			expectDiscarded(rebuilt, session);
+		});
+
+		it("when a tool replay is interrupted before anything follows", async () => {
+			const { session, escape, reopenedRequest } = await startScripted([
+				{ content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: {} }] },
+				"text",
+			]);
+			await escape(1, session.prompt("run it"));
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await session.waitForIdle();
+
+			// The file still holds the failed results the replay stripped, so they return paired with their call.
+			const rebuilt = await reopenedRequest();
+			expect(rebuilt.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			expect(JSON.stringify(rebuilt)).not.toContain("DISCARDED");
+		});
+
+		it("when Esc lands in the same tick as a tool-replay /retry", async () => {
+			const { session, escape, reopenedRequest, requests, toolRuns } = await startScripted([
+				{ content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: {} }] },
+				"text",
+			]);
+			await escape(1, session.prompt("run it"));
+
+			const retried = session.retry();
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await retried;
+			await session.waitForIdle();
+
+			expect(requests()).toBe(2);
+			expect(toolRuns()).toBe(1);
+			expect(JSON.stringify(await reopenedRequest())).not.toContain("DISCARDED");
 		});
 	});
 
