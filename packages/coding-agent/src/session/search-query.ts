@@ -27,7 +27,8 @@ interface PlacedToken {
 }
 
 const TOKEN = /[\p{L}\p{N}]+/gu;
-const ASCII = /^[\x00-\x7f]*$/;
+/** ASCII, general punctuation (dashes, curly quotes, `…`) and arrows: {@link ftsFold} only lowercases these. */
+const CASE_FOLD_ONLY = /^[\x00-\x7f\u2010-\u205e\u2190-\u2199]*$/;
 const ASCII_ALNUM = /^[a-z0-9]+$/;
 /** Latin letters with diacritics or combining marks that {@link ftsFold} can fold into ASCII tokens. */
 const LATIN_DIACRITIC = /[\u0300-\u036f\u00c0-\u024f\u1e00-\u1eff\u212a]/u;
@@ -47,6 +48,8 @@ function ftsTokens(term: string): string[] {
 
 /** `text` case-folded with Latin diacritics removed, as the unicode61 tokenizer indexes it. */
 function ftsFold(text: string): string {
+	// Normalizing and scanning for marks cost far more than lowercasing, and change nothing here.
+	if (CASE_FOLD_ONLY.test(text)) return text.toLowerCase();
 	return text
 		.toLowerCase()
 		.normalize("NFD")
@@ -67,11 +70,6 @@ function hasPhrasePrefix(tokens: string[], phrase: string[]): boolean {
 	return false;
 }
 
-/** One token folded as {@link ftsFold} folds text; ASCII, nearly every token, only needs lowercasing. */
-function foldToken(token: string): string {
-	return ASCII.test(token) ? token.toLowerCase() : ftsFold(token);
-}
-
 /** Parses `query`; `undefined` when no term holds a letter or digit, which matches nothing. */
 export function wordQuery(query: string): WordQuery | undefined {
 	const terms = query.split(/\s+/u);
@@ -83,7 +81,10 @@ export function wordQuery(query: string): WordQuery | undefined {
 	return {
 		match: phrases.map(phrase => `"${phrase.join(" ")}"*`).join(" "),
 		test: text => {
-			const tokens = ftsTokens(ftsFold(text));
+			const foldedText = ftsFold(text);
+			// A matching phrase has each token somewhere in the text, so a missing one rules it out without splitting.
+			if (!folded.every(phrase => phrase.every(token => foldedText.includes(token)))) return false;
+			const tokens = ftsTokens(foldedText);
 			return folded.every(phrase => hasPhrasePrefix(tokens, phrase));
 		},
 		locate: text => {
@@ -108,7 +109,7 @@ export function wordQuery(query: string): WordQuery | undefined {
 			// The newest `longest` tokens: a hit is a phrase ending at the newest one.
 			const recent: PlacedToken[] = [];
 			for (const run of text.matchAll(TOKEN)) {
-				recent.push({ token: foldToken(run[0]), start: run.index, end: run.index + run[0].length });
+				recent.push({ token: ftsFold(run[0]), start: run.index, end: run.index + run[0].length });
 				if (recent.length > longest) recent.shift();
 				for (const phrase of folded) {
 					const first = recent.length - phrase.length;

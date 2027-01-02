@@ -259,6 +259,16 @@ provider "openrouter" {
 			filter-reasoning-history #true
 			allows-synthetic-reasoning-content-for-tool-calls #false
 		}
+		// Meta 400s any replayed reasoning item that has `content` ("Remove
+		// `content` from reasoning items in `input`", #25316) but accepts its own
+		// `encrypted_content`. Replay those items and never synthesize one for a
+		// tool-call turn without them.
+		family "muse-ember" {
+			requires-reasoning-content-for-tool-calls #false
+		}
+		family "muse-wonder" {
+			requires-reasoning-content-for-tool-calls #false
+		}
 	}
 	// OpenRouter forwards these hosted Muse SKUs to Meta's backend, which
 	// accepts only tool_choice "auto" and 400s on "none" (see providers/meta.kdl).

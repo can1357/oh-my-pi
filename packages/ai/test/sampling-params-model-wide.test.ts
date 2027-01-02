@@ -56,6 +56,19 @@ describe("sampling params are gated by model, on every provider", () => {
 		expect(inference.maxTokens).toBe(16);
 	});
 
+	test("Bedrock Kimi K3.2 Flash omits temperature and topP", async () => {
+		// Built from a spec: discovery serves this row, the bundled catalog does not.
+		const model = buildModel({
+			...bundled<"bedrock-converse-stream">("amazon-bedrock", "global.moonshotai.kimi-k3"),
+			id: "global.moonshotai.kimi-k3.2-flash",
+			compat: undefined,
+			thinking: undefined,
+		});
+		const inference = bedrockInference(await simplePayload(model));
+		expect(inference).not.toHaveProperty("temperature");
+		expect(inference).not.toHaveProperty("topP");
+	});
+
 	test("Bedrock Claude Sonnet 4.5 still sends temperature and topP", async () => {
 		const inference = bedrockInference(
 			await simplePayload(bundled("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")),

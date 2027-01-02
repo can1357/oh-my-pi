@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -34,7 +35,7 @@ import {
 	type TextEdit,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import { FileFormatResult, type LspParams, type LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import {
 	applyCodeAction,
 	collectGlobMatches,
@@ -51,6 +52,7 @@ import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
@@ -134,6 +136,7 @@ interface FakeLspOptions {
 	killResolvesExit?: boolean;
 	stderr?: string;
 	stdoutClosesBeforeExit?: boolean;
+	rejectWriteMethod?: string;
 }
 
 // In-memory LSP transport fake. Replaces the real subprocess (`ptree.spawn`)
@@ -267,6 +270,11 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 		},
 		stdin: {
 			write(chunk: string | Uint8Array) {
+				if (options?.rejectWriteMethod) {
+					const frame = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+					const message: RpcMessage = JSON.parse(frame.slice(frame.indexOf("\r\n\r\n") + 4));
+					if (message.method === options.rejectWriteMethod) throw new Error("LSP transport rejected the write");
+				}
 				feed(chunk);
 				return typeof chunk === "string" ? Buffer.byteLength(chunk, "utf-8") : chunk.byteLength;
 			},
@@ -1846,6 +1854,85 @@ describe("lsp regressions", () => {
 		await lspClient.notifyWorkspaceWatchedFiles(cwd, [{ filePath: modulePath, type: FileChangeType.Created }]);
 
 		expect(await fresh()).toEqual([]);
+	});
+
+	it.each(["edit", "write"])("%s preserves CRLF Rust source when formatter sync fails", async tool => {
+		const target = path.join(cwd, "main.rs");
+		const original = "pub fn base() -> u32 {\n    1\n}\n";
+		const proposed = "pub fn revised() -> u32 {\n    let x = 1;\n    x + 1\n}\n";
+		const originalOnDisk = original.replaceAll("\n", "\r\n");
+		await Bun.write(target, originalOnDisk);
+
+		const server = fakeServer(
+			{ documentFormattingProvider: true },
+			(message, srv) => {
+				if (message.method === "textDocument/formatting") {
+					// The rejected didChange leaves the server formatting its three-line didOpen text.
+					srv.reply(message, [
+						{
+							range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } },
+							newText: originalOnDisk,
+						},
+					] satisfies TextEdit[]);
+				}
+			},
+			{ rejectWriteMethod: "textDocument/didChange" },
+		);
+		const config = { ...FAKE_TS, fileTypes: [".rs"] };
+		useServers({ "fake-lsp": config });
+		await lspClient.ensureFileOpen(await startClient(config), target);
+		await server.waitFor("textDocument/didOpen");
+
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"lsp.formatOnWrite": true,
+				"lsp.diagnosticsOnEdit": false,
+				"lsp.diagnosticsOnWrite": false,
+			}),
+		};
+		const result =
+			tool === "edit"
+				? await new EditTool(session, "replace").execute(tool, {
+						path: "main.rs",
+						old_string: original.trimEnd(),
+						new_string: proposed.trimEnd(),
+					})
+				: await new WriteTool(session).execute(tool, { path: "main.rs", content: proposed });
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(target).text()).toBe(proposed.replaceAll("\n", "\r\n"));
+		expect(result.details?.diagnostics?.formatter).toBe(FileFormatResult.FAILED);
+	});
+
+	it.each([
+		{ name: "accepts a reply for the synced document", superseded: false },
+		{ name: "rejects a reply after the document is superseded", superseded: true },
+	])("format-on-write $name", async ({ superseded }) => {
+		const target = path.join(cwd, "main.ts");
+		const proposed = "const value=1;\n";
+		const formatted = "const value = 1;\n";
+		await Bun.write(target, "const original = 0;\n");
+
+		const server = fakeServer({ documentFormattingProvider: true });
+		useServers({ "fake-lsp": FAKE_TS });
+		const client = await startClient();
+		await lspClient.ensureFileOpen(client, target);
+
+		const write = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false });
+		const writing = write(target, proposed);
+		const request = await server.waitFor("textDocument/formatting");
+		if (superseded) await lspClient.syncContent(client, target, "const concurrent = 42;\n");
+		server.reply(request, [
+			{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: formatted },
+		] satisfies TextEdit[]);
+
+		const result = await writing;
+		expect(await Bun.file(target).text()).toBe(superseded ? proposed : formatted);
+		expect(result.diagnostics?.formatter).toBe(superseded ? FileFormatResult.FAILED : FileFormatResult.FORMATTED);
 	});
 
 	it("reloads TypeScript projects after create before opening the new module (#12924, #12925)", async () => {

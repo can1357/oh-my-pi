@@ -3,14 +3,14 @@ import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import { generateEphemeralSecretId, normalizeSecretId } from "../src/secrets/id";
 import { UserSecretStore } from "../src/secrets/store";
 
 let root: string;
 let agentDir: string;
-const cipher = new CredentialCipher(Buffer.alloc(32, 7));
+const cipher = new vault.CredentialCipher(Buffer.alloc(32, 7));
 
 beforeEach(() => {
 	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-secrets-store-"));
@@ -20,6 +20,18 @@ beforeEach(() => {
 afterEach(() => {
 	vi.restoreAllMocks();
 	fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("refuses to save a secret in plaintext while the keyring is locked", async () => {
+	vi.spyOn(vault, "credentialVaultAvailable").mockResolvedValue(true);
+	vi.spyOn(vault, "loadCredentialCipher").mockRejectedValue(new vault.CredentialVaultLockedError());
+	const store = await UserSecretStore.open(agentDir);
+	try {
+		expect(() => store.set("token", "value")).toThrow(vault.CredentialVaultLockedError);
+		expect(store.listMeta()).toEqual([]);
+	} finally {
+		store.close();
+	}
 });
 
 test("encrypts exact values and atomically renames a row without replacing its destination", async () => {
