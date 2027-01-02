@@ -29,6 +29,7 @@ export interface WordReplacements {
 }
 
 const COMPLETED_WORD = /([\p{L}\p{M}']+)([\s.,;:!?"\])}])$/u;
+/** Entries a cache holds before it drops what it can. */
 const CACHE_LIMIT = 256;
 const WORD_BOUNDARY = /[\s.,;:!?"\])}]/u;
 
@@ -75,6 +76,10 @@ export class MacOSSpellingProvider {
 	#availabilityChecked = false;
 	#cacheGeneration = 0;
 	#typoCache = new Map<string, readonly native.SpellingRange[]>();
+	/** Size at which {@link #typoCache} drops the lines the draft no longer holds. */
+	#typoCacheLimit = CACHE_LIMIT;
+	/** The draft's lines when {@link typoRanges} was last asked. */
+	#draftLines: readonly string[] = [];
 	/** {@link #projectTypoRanges} answers for the current {@link #typoCache}; render segments re-ask every frame. */
 	#projectionMemo = new Map<string, readonly native.SpellingRange[] | undefined>();
 	#typoInFlight = new Map<string, Promise<readonly native.SpellingRange[]>>();
@@ -123,6 +128,7 @@ export class MacOSSpellingProvider {
 		)
 			return [];
 		if (!this.#prose.isProse(context, context.startCol, segmentEnd)) return [];
+		this.#draftLines = context.lines;
 		const lane = `${context.line}:0`;
 		const cached = this.#typoCache.get(line);
 		// A cache hit obsoletes any older text queued for this lane. A miss must
@@ -338,16 +344,31 @@ export class MacOSSpellingProvider {
 			})
 			.toSorted((left, right) => left.start - right.start);
 		const hadProjectedRanges = (this.#projectTypoRanges(text)?.length ?? 0) > 0;
-		if (this.#typoCache.size >= CACHE_LIMIT) this.#typoCache.clear();
+		if (this.#typoCache.size >= this.#typoCacheLimit) this.#pruneTypoCache();
 		this.#typoCache.set(text, ranges);
 		this.#projectionMemo.clear();
 		if (ranges.length > 0 || hadProjectedRanges) this.onUpdate?.();
 		return ranges;
 	}
 
+	/**
+	 * Drops the lines the draft no longer holds. Its own stay, however many:
+	 * rendering asks for each of them again, so a dropped one would be checked
+	 * and redrawn without end. The limit follows the draft, so a long one is not
+	 * searched for every line checked.
+	 */
+	#pruneTypoCache(): void {
+		const held = new Set(this.#draftLines);
+		for (const line of this.#typoCache.keys()) {
+			if (!held.has(line)) this.#typoCache.delete(line);
+		}
+		this.#typoCacheLimit = Math.max(CACHE_LIMIT, 2 * this.#typoCache.size);
+	}
+
 	#clearCaches(): void {
 		this.#cacheGeneration++;
 		this.#typoCache.clear();
+		this.#typoCacheLimit = CACHE_LIMIT;
 		this.#projectionMemo.clear();
 		this.#typoInFlight.clear();
 		this.#automaticTypoQueue.clear();
