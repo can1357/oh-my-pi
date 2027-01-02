@@ -30,7 +30,7 @@ use uucore::{
 use crate::{
 	cp::{CpError, MoveCopier},
 	file_backup::{backup_display, backup_path, determine_backup_mode, determine_backup_suffix},
-	host::{Host, Utility, format_usage, matches_parser},
+	host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, matches_parser},
 };
 
 #[derive(Debug, Error)]
@@ -194,7 +194,9 @@ impl Utility for Mv {
 		}
 
 		match run_matches(&self.matches, host) {
+			Ok(()) if host.is_cancelled() => INTERRUPTED_EXIT_CODE,
 			Ok(()) => host.exit_code(),
+			Err(_) if host.is_cancelled() => INTERRUPTED_EXIT_CODE,
 			Err(err) => {
 				let _ = writeln!(host.stderr, "{}: {err}", Self::NAME);
 				1
@@ -673,6 +675,9 @@ fn move_files_into_dir(host: &mut Host, files: &[PathBuf], target_dir: &Path, op
 	}
 
 	for sourcepath in files {
+		if host.is_cancelled() {
+			return Ok(());
+		}
 		if host.fs().symlink_metadata(host.resolve(sourcepath)).is_err() {
 			show(host, &MvError::NoSuchFile(sourcepath.quote().to_string()));
 			continue;
@@ -1148,5 +1153,42 @@ mod tests {
 		let (code, capture) = run_util::<Mv>(&["missing", "target"], "", fixture.path());
 		assert_eq!(code, 1);
 		assert_eq!(capture.err(), "mv: cannot stat 'missing': No such file or directory\n");
+	}
+
+	#[test]
+	fn cancellation_stops_before_moving_remaining_files() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let fixture = tempdir().unwrap();
+		let root = fixture.path();
+		let dst = root.join("dst");
+		fs::create_dir(&dst).unwrap();
+		let names: Vec<String> = (0..500).map(|i| format!("f{i:03}")).collect();
+		for name in &names {
+			fs::write(root.join(name), b"x").unwrap();
+		}
+		let first_dst = dst.join(&names[0]);
+		let last_src = root.join(&names[names.len() - 1]);
+		let (mut host, _capture) = Host::for_test(Mv::NAME, "", root);
+		let cancel = host.cancel_flag_for_test();
+		let done = AtomicBool::new(false);
+		let argv: Vec<String> = std::iter::once("mv".to_owned())
+			.chain(names.iter().cloned())
+			.chain(std::iter::once("dst".to_owned()))
+			.collect();
+		let cmd = <Mv as clap::Parser>::try_parse_from(argv).unwrap();
+
+		let code = std::thread::scope(|scope| {
+			scope.spawn(|| {
+				while !first_dst.exists() && !done.load(Ordering::Relaxed) {}
+				cancel.store(true, Ordering::Relaxed);
+			});
+			let code = cmd.run(&mut host);
+			done.store(true, Ordering::Relaxed);
+			code
+		});
+
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert!(last_src.exists());
 	}
 }

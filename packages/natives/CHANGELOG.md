@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Embedded `truncate`, `touch`, `sd`, `column`, `mv`, `mkdir`, `ln`, and `stat` now stop promptly when cancelled or timed out instead of continuing to process remaining operands or large inputs ([#25087](https://github.com/can1357/oh-my-pi/issues/25087), [#25380](https://github.com/can1357/oh-my-pi/pull/25380) by [@bengidev](https://github.com/bengidev)).
 - On Windows, pasting a Win+Shift+S screenshot attaches it again instead of failing with "Image not found" or "Clipboard is empty" ([#24970](https://github.com/can1357/oh-my-pi/issues/24970)).
 - Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
 - Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).

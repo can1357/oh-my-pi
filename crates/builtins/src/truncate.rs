@@ -11,7 +11,7 @@ use uucore::{
 	parser::parse_size::{ParseSizeError, Parser, allow_list_with_all_suffixes},
 };
 
-use crate::host::{Host, Utility, format_usage, matches_parser};
+use crate::host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, matches_parser};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum TruncateMode {
@@ -119,6 +119,9 @@ impl Utility for Truncate {
 
 		if let Err(error) = truncate(host, no_create, io_blocks, reference, size, &files) {
 			host.error(error, 1);
+		}
+		if host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
 		}
 		host.exit_code()
 	}
@@ -315,6 +318,9 @@ fn truncate(
 	}
 
 	for filename in filenames {
+		if host.is_cancelled() {
+			return Ok(());
+		}
 		if let Err(error) =
 			file_truncate(host, no_create, io_blocks, reference_size, &mode, filename)
 		{
@@ -567,5 +573,42 @@ mod tests {
 		assert!(stdout.contains("Usage:"));
 		assert!(stdout.contains("round up to multiple of"));
 		assert_eq!(stderr, "");
+	}
+
+	#[test]
+	fn cancellation_stops_before_truncating_remaining_files() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let (_dir, root) = canonical_tempdir();
+		let names: Vec<String> = (0..500).map(|i| format!("f{i:03}")).collect();
+		for name in &names {
+			fs::write(root.join(name), b"data").unwrap();
+		}
+		let first = root.join(&names[0]);
+		let last = root.join(&names[names.len() - 1]);
+		let (mut host, _capture) = Host::for_test(Truncate::NAME, "", &root);
+		let cancel = host.cancel_flag_for_test();
+		let done = AtomicBool::new(false);
+		let argv: Vec<String> = ["truncate", "-s", "1"]
+			.into_iter()
+			.map(String::from)
+			.chain(names.iter().cloned())
+			.collect();
+		let cmd = <Truncate as clap::Parser>::try_parse_from(argv).unwrap();
+
+		let code = std::thread::scope(|scope| {
+			scope.spawn(|| {
+				while fs::metadata(&first).is_ok_and(|m| m.len() != 1)
+					&& !done.load(Ordering::Relaxed)
+				{}
+				cancel.store(true, Ordering::Relaxed);
+			});
+			let code = cmd.run(&mut host);
+			done.store(true, Ordering::Relaxed);
+			code
+		});
+
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert_eq!(fs::metadata(&last).unwrap().len(), 4);
 	}
 }

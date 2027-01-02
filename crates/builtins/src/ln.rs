@@ -23,7 +23,7 @@ use uucore::{
 
 use crate::{
 	file_backup::{backup_display, backup_path},
-	host::{Host, Utility, format_usage, matches_parser, strip_errno},
+	host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, matches_parser, strip_errno},
 };
 
 struct Settings {
@@ -137,7 +137,9 @@ impl Utility for Ln {
 
 	fn run(self, host: &mut Host) -> i32 {
 		match ln_main(&self.matches, host) {
+			Ok(()) if host.is_cancelled() => INTERRUPTED_EXIT_CODE,
 			Ok(()) => host.exit_code(),
+			Err(_) if host.is_cancelled() => INTERRUPTED_EXIT_CODE,
 			Err(err) => {
 				show_error(host, err);
 				1
@@ -368,6 +370,9 @@ fn link_files_in_dir(
 
 	let mut all_successful = true;
 	for srcpath in files {
+		if host.is_cancelled() {
+			return Ok(());
+		}
 		let targetpath = if settings.no_dereference && filesystem.is_symlink(&target_dir_fs) {
 			let remove_target = |host: &mut Host| {
 				// In that case, we don't want to do link resolution.
@@ -788,5 +793,45 @@ mod tests {
 		assert!(capture.out().contains("Usage:"));
 		assert!(capture.out().contains("Make links between files."));
 		assert_eq!(capture.err(), "");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn cancellation_stops_before_linking_remaining_files() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use crate::host::{Host, Utility as _};
+
+		let (_dir, root) = canonical_tempdir();
+		let dst = root.join("dst");
+		fs::create_dir(&dst).unwrap();
+		let names: Vec<String> = (0..500).map(|i| format!("f{i:03}")).collect();
+		for name in &names {
+			fs::write(root.join(name), b"x").unwrap();
+		}
+		let first_dst = dst.join(&names[0]);
+		let last_dst = dst.join(&names[names.len() - 1]);
+		let (mut host, _capture) = Host::for_test(Ln::NAME, "", &root);
+		let cancel = host.cancel_flag_for_test();
+		let done = AtomicBool::new(false);
+		let argv: Vec<String> = ["ln", "-s"]
+			.into_iter()
+			.map(String::from)
+			.chain(names.iter().cloned())
+			.chain(std::iter::once("dst".to_owned()))
+			.collect();
+		let cmd = <Ln as clap::Parser>::try_parse_from(argv).unwrap();
+
+		let code = std::thread::scope(|scope| {
+			scope.spawn(|| {
+				while fs::symlink_metadata(&first_dst).is_err() && !done.load(Ordering::Relaxed) {}
+				cancel.store(true, Ordering::Relaxed);
+			});
+			let code = cmd.run(&mut host);
+			done.store(true, Ordering::Relaxed);
+			code
+		});
+
+		assert_eq!(code, crate::host::INTERRUPTED_EXIT_CODE);
+		assert!(fs::symlink_metadata(&last_dst).is_err());
 	}
 }

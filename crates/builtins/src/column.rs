@@ -22,19 +22,48 @@ use std::{
 	collections::HashMap,
 	ffi::OsString,
 	fmt::Write as _,
-	io::{Read, Write},
+	io::{self, Read, Write},
 	iter,
+	sync::atomic::{AtomicBool, Ordering},
 };
 
 use clap::Parser;
 
 use crate::{
-	host::{Host, Utility, format_usage, strip_errno},
+	host::{Host, INTERRUPTED_EXIT_CODE, Utility, format_usage, strip_errno},
 	locale,
 };
 
 /// Cells between tab stops.
 const TAB: usize = 8;
+/// Check the cancel flag every 4,096 items so large inputs stop promptly.
+const CANCEL_CHECK_MASK: usize = 0xfff;
+/// Chunk size for cancellable reads.
+const READ_CHUNK_SIZE: usize = 64 * 1024;
+
+fn cancelled(flag: &AtomicBool) -> bool {
+	flag.load(Ordering::Relaxed)
+}
+
+fn read_all_cancellable(
+	reader: &mut impl Read,
+	cancel: &AtomicBool,
+	buf: &mut Vec<u8>,
+) -> io::Result<()> {
+	let mut chunk = [0u8; READ_CHUNK_SIZE];
+	loop {
+		if cancelled(cancel) {
+			return Err(omp_vfs::cancelled());
+		}
+		match reader.read(&mut chunk) {
+			Ok(0) => return Ok(()),
+			Ok(n) => buf.extend_from_slice(&chunk[..n]),
+			Err(err) if omp_vfs::is_cancelled(&err) => return Err(err),
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+			Err(err) => return Err(err),
+		}
+	}
+}
 
 /// Parsed `column` invocation.
 #[derive(Parser)]
@@ -137,15 +166,23 @@ impl Utility for Column {
 
 	fn run(self, host: &mut Host) -> i32 {
 		let mut out = Vec::new();
-		if let Err(message) = self.render(host, &mut out) {
-			host.error(message, 1);
-			return 1;
+		match self.render(host, &mut out) {
+			Ok(()) if host.is_cancelled() => return INTERRUPTED_EXIT_CODE,
+			Err(_) if host.is_cancelled() => return INTERRUPTED_EXIT_CODE,
+			Err(message) => {
+				host.error(message, 1);
+				return 1;
+			},
+			Ok(()) => {},
 		}
 		let written = {
 			let mut stdout = host.stdout_writer();
 			stdout.write_all(&out).and_then(|()| stdout.flush())
 		};
 		if let Err(err) = written {
+			if omp_vfs::is_cancelled(&err) || host.is_cancelled() {
+				return INTERRUPTED_EXIT_CODE;
+			}
 			host.error(strip_errno(&err), 1);
 			return 1;
 		}
@@ -203,9 +240,13 @@ impl Column {
 			return Err("option --table-columns or --table-column required for --json".to_owned());
 		}
 
-		let lines = read_lines(host, &self.files)?;
+		let cancel = host.cancel_flag();
+		let lines = read_lines(host, &self.files, &cancel)?;
+		if cancelled(&cancel) {
+			return Ok(());
+		}
 		if table {
-			self.render_table(host, &lines, width, limit, out)
+			self.render_table(host, &lines, width, limit, out, &cancel)
 		} else {
 			let entries: Vec<&str> = lines
 				.iter()
@@ -219,7 +260,7 @@ impl Column {
 			} else {
 				Fill::Columns
 			};
-			fill(&entries, width, order, gap, out);
+			fill(&entries, width, order, gap, out, &cancel);
 			Ok(())
 		}
 	}
@@ -231,10 +272,14 @@ impl Column {
 		width: Option<usize>,
 		limit: Option<usize>,
 		out: &mut Vec<u8>,
+		cancel: &AtomicBool,
 	) -> Result<(), String> {
 		let mut table = Table::new(self);
 		let split = Splitter { separators: self.separator.as_deref(), limit };
-		for line in lines {
+		for (i, line) in lines.iter().enumerate() {
+			if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return Ok(());
+			}
 			match line {
 				Some(text) => table.add_line(split.cells(text))?,
 				None if self.keep_empty_lines => table.rows.push(Row::default()),
@@ -244,10 +289,13 @@ impl Column {
 		if table.rows.is_empty() {
 			return Ok(());
 		}
-		table.modify(self)?;
+		table.modify(self, cancel)?;
+		if cancelled(cancel) {
+			return Ok(());
+		}
 
 		if self.json {
-			table.print_json(self.table_name.as_deref().unwrap_or("table"), out);
+			table.print_json(self.table_name.as_deref().unwrap_or("table"), out, cancel);
 			return Ok(());
 		}
 		let symbols = if locale::ctype_is_utf8(host) {
@@ -255,11 +303,18 @@ impl Column {
 		} else {
 			&ASCII_SYMBOLS
 		};
-		let arts: Vec<String> = (0..table.rows.len())
-			.map(|row| table.art(row, symbols))
-			.collect();
+		let mut arts = Vec::with_capacity(table.rows.len());
+		for row in 0..table.rows.len() {
+			if row & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return Ok(());
+			}
+			arts.push(table.art(row, symbols));
+		}
 		let separator = self.output_separator.as_deref().unwrap_or("  ");
-		table.measure(&arts, width);
+		table.measure(&arts, width, cancel);
+		if cancelled(cancel) {
+			return Ok(());
+		}
 		if let Some(width) = width {
 			table.fit(width, text_width(separator));
 		}
@@ -275,7 +330,7 @@ impl Column {
 			out,
 			lines: 0,
 		};
-		printer.print(&table.order(), page);
+		printer.print(&table.order(), page, cancel);
 		Ok(())
 	}
 }
@@ -311,20 +366,27 @@ fn terminal_extent(host: &Host, pick: fn((u16, u16)) -> u16, var: &str) -> Optio
 /// it: cut at a NUL, invalid UTF-8 bytes spelled `\xHH`, and `None` when
 /// blank. An operand that cannot be opened is reported and skipped; a read
 /// error is fatal.
-fn read_lines(host: &mut Host, files: &[OsString]) -> Result<Vec<Option<String>>, String> {
+fn read_lines(
+	host: &mut Host,
+	files: &[OsString],
+	cancel: &AtomicBool,
+) -> Result<Vec<Option<String>>, String> {
 	let read_failed = |err: std::io::Error| format!("read failed: {}", strip_errno(&err));
 	let mut lines = Vec::new();
 	let mut buf = Vec::new();
 	if files.is_empty() {
-		host.stdin.read_to_end(&mut buf).map_err(read_failed)?;
-		split_lines(&buf, &mut lines);
+		read_all_cancellable(&mut host.stdin, cancel, &mut buf).map_err(read_failed)?;
+		split_lines(&buf, &mut lines, cancel);
 	}
 	for name in files {
+		if cancelled(cancel) {
+			return Ok(lines);
+		}
 		match host.fs().open(host.resolve(name)) {
 			Ok(mut file) => {
 				buf.clear();
-				file.read_to_end(&mut buf).map_err(read_failed)?;
-				split_lines(&buf, &mut lines);
+				read_all_cancellable(&mut file, cancel, &mut buf).map_err(read_failed)?;
+				split_lines(&buf, &mut lines, cancel);
 			},
 			Err(err) => host.error(format!("{}: {}", name.display(), strip_errno(&err)), 1),
 		}
@@ -332,8 +394,11 @@ fn read_lines(host: &mut Host, files: &[OsString]) -> Result<Vec<Option<String>>
 	Ok(lines)
 }
 
-fn split_lines(buf: &[u8], lines: &mut Vec<Option<String>>) {
-	for line in buf.split_inclusive(|&byte| byte == b'\n') {
+fn split_lines(buf: &[u8], lines: &mut Vec<Option<String>>, cancel: &AtomicBool) {
+	for (i, line) in buf.split_inclusive(|&byte| byte == b'\n').enumerate() {
+		if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+			break;
+		}
 		let line = line.strip_suffix(b"\n").unwrap_or(line);
 		let line = line
 			.iter()
@@ -426,11 +491,23 @@ fn fill(
 	order: Fill,
 	gap: Option<usize>,
 	out: &mut Vec<u8>,
+	cancel: &AtomicBool,
 ) {
-	let widths: Vec<usize> = entries.iter().map(|entry| text_width(entry)).collect();
-	let widest = widths.iter().copied().max().unwrap_or(0);
+	let mut widths = Vec::with_capacity(entries.len());
+	let mut widest = 0;
+	for (i, entry) in entries.iter().enumerate() {
+		if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+			return;
+		}
+		let w = text_width(entry);
+		widest = widest.max(w);
+		widths.push(w);
+	}
 	let Some(width) = width.filter(|&width| widest < width) else {
-		for entry in entries {
+		for (i, entry) in entries.iter().enumerate() {
+			if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return;
+			}
 			out.extend_from_slice(entry.as_bytes());
 			out.push(b'\n');
 		}
@@ -463,6 +540,9 @@ fn fill(
 	if order == Fill::Rows {
 		let (mut column, mut used, mut end) = (0, 0, slot);
 		for (at, entry) in entries.iter().enumerate() {
+			if at & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return;
+			}
 			out.extend_from_slice(entry.as_bytes());
 			used += widths[at];
 			if at + 1 == entries.len() {
@@ -483,6 +563,9 @@ fn fill(
 	} else {
 		let rows = entries.len().div_ceil(columns);
 		for row in 0..rows {
+			if row & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return;
+			}
 			let (mut used, mut end) = (0, slot);
 			let mut at = row;
 			loop {
@@ -916,7 +999,7 @@ impl Table {
 
 	/// Applies the column options, in util-linux's order: flags, the
 	/// default no-extremes last column, the tree, then the order.
-	fn modify(&mut self, opts: &Column) -> Result<(), String> {
+	fn modify(&mut self, opts: &Column, cancel: &AtomicBool) -> Result<(), String> {
 		let lists = [
 			(&opts.table_hide, Flag::Hidden),
 			(&opts.table_right, Flag::Right),
@@ -935,7 +1018,7 @@ impl Table {
 			self.cols[last].noextremes = true;
 		}
 		if let (Some(tree), Some(id), Some(parent)) = (&opts.tree, &opts.tree_id, &opts.tree_parent) {
-			self.build_tree(tree, id, parent)?;
+			self.build_tree(tree, id, parent, cancel)?;
 		}
 		if let Some(order) = &opts.table_order {
 			self.reorder(order)?;
@@ -1030,7 +1113,13 @@ impl Table {
 	/// `-r`/`-i`/`-p`: hangs every row under each row whose `id` cell equals
 	/// its `parent` cell (the last such row winning), unless that would
 	/// make it its own ancestor, and draws the tree in column `tree`.
-	fn build_tree(&mut self, tree: &str, id: &str, parent: &str) -> Result<(), String> {
+	fn build_tree(
+		&mut self,
+		tree: &str,
+		id: &str,
+		parent: &str,
+		cancel: &AtomicBool,
+	) -> Result<(), String> {
 		let tree = self.lookup(tree)?;
 		let parent = self.cols[self.lookup(parent)?].cell;
 		let id = self.cols[self.lookup(id)?].cell;
@@ -1038,11 +1127,17 @@ impl Table {
 
 		let mut by_parent: HashMap<String, Vec<usize>> = HashMap::new();
 		for (row, line) in self.rows.iter().enumerate() {
+			if row & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return Ok(());
+			}
 			if let Some(parent) = line.cell(parent) {
 				by_parent.entry(parent.to_owned()).or_default().push(row);
 			}
 		}
 		for row in 0..self.rows.len() {
+			if row & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return Ok(());
+			}
 			let Some(children) = self.rows[row].cell(id).and_then(|id| by_parent.get(id)) else {
 				continue;
 			};
@@ -1155,7 +1250,7 @@ impl Table {
 	/// Sets each visible column's width to its widest text (tree art
 	/// included), widened to its header and its `-C width=` hint, and its
 	/// shrink limit.
-	fn measure(&mut self, arts: &[String], width: Option<usize>) {
+	fn measure(&mut self, arts: &[String], width: Option<usize>, cancel: &AtomicBool) {
 		let last = self.last_visible(0);
 		for at in self.visible().collect::<Vec<_>>() {
 			let col = &self.cols[at];
@@ -1176,16 +1271,14 @@ impl Table {
 				.flatten()
 				.map(text_width);
 			min = min.max(header.unwrap_or(0)).max(1);
-			let widest = self
-				.rows
-				.iter()
-				.zip(arts)
-				.map(|(row, art)| {
-					let art = if col.tree { text_width(art) } else { 0 };
-					art + row.cell(col.cell).map_or(0, text_width)
-				})
-				.max()
-				.unwrap_or(0);
+			let mut widest = 0;
+			for (i, (row, art)) in self.rows.iter().zip(arts).enumerate() {
+				if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+					return;
+				}
+				let art = if col.tree { text_width(art) } else { 0 };
+				widest = widest.max(art + row.cell(col.cell).map_or(0, text_width));
+			}
 			let hint = col.hint as usize;
 			let mut width = widest;
 			if width < min && !col.strict {
@@ -1262,12 +1355,15 @@ impl Table {
 
 	/// `-J`: the rows as an array of objects named `name`, keyed by
 	/// lowercased column names; a tree nests children under `children`.
-	fn print_json(&self, name: &str, out: &mut Vec<u8>) {
+	fn print_json(&self, name: &str, out: &mut Vec<u8>, cancel: &AtomicBool) {
 		let mut json = Json { out, indent: 0, after_close: false };
 		json.open(None, Node::Object);
 		json.open(Some(name), Node::Array);
 		let last_root = (0..self.rows.len()).rfind(|&row| self.rows[row].parent.is_none());
-		for row in self.order() {
+		for (i, row) in self.order().into_iter().enumerate() {
+			if i & CANCEL_CHECK_MASK == 0 && cancelled(cancel) {
+				return;
+			}
 			json.open(None, Node::Object);
 			for at in self.visible() {
 				let col = &self.cols[at];
@@ -1461,13 +1557,16 @@ struct Printer<'a> {
 impl<'a> Printer<'a> {
 	/// The header (repeated every `page` lines with `-e`), then the rows in
 	/// `order`.
-	fn print(&mut self, order: &[usize], page: Option<usize>) {
+	fn print(&mut self, order: &[usize], page: Option<usize>, cancel: &AtomicBool) {
 		let mut next_header = None;
 		if self.table.headings {
 			self.header();
 			next_header = page.map(|page| self.lines + page);
 		}
 		for (at, &row) in order.iter().enumerate() {
+			if at & 0x3ff == 0 && cancelled(cancel) {
+				return;
+			}
 			self.row(row);
 			if at + 1 == order.len() {
 				break;
@@ -1782,5 +1881,35 @@ mod tests {
 		assert_eq!(code, 1);
 		assert_eq!(capture.out(), "x    yy\nzzz  w\n");
 		assert_eq!(capture.err(), "column: missing: No such file or directory\n");
+	}
+
+	#[test]
+	fn cancellation_stops_table_and_fill_formatting() {
+		use std::sync::atomic::Ordering;
+		use clap::Parser as _;
+		use crate::host::{Host, INTERRUPTED_EXIT_CODE, Utility as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("big"), "a b c\n".repeat(100_000)).unwrap();
+
+		for argv in [&["column", "-t", "big"][..], &["column", "big"][..]] {
+			let (mut host, capture) = Host::for_test(Column::NAME, "", dir.path());
+			host.cancel_flag_for_test().store(true, Ordering::Relaxed);
+			let cmd = Column::try_parse_from(argv).unwrap();
+			assert_eq!(cmd.run(&mut host), INTERRUPTED_EXIT_CODE, "{argv:?}");
+			assert_eq!((capture.out(), capture.err()), (String::new(), String::new()), "{argv:?}");
+		}
+
+		let (mut host, capture) = Host::for_test(Column::NAME, "", dir.path());
+		let cancel = host.cancel_flag_for_test();
+		let cmd = Column::try_parse_from(["column", "-t", "big"]).unwrap();
+		let canceller = std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			cancel.store(true, Ordering::Relaxed);
+		});
+		let code = cmd.run(&mut host);
+		canceller.join().unwrap();
+		assert_eq!(code, INTERRUPTED_EXIT_CODE);
+		assert_eq!((capture.out(), capture.err()), (String::new(), String::new()));
 	}
 }

@@ -26,17 +26,22 @@ use std::{
 	collections::HashSet,
 	ffi::{OsStr, OsString},
 	io::{self, Read, Write},
-	path::PathBuf,
+	path::{Path, PathBuf},
 };
 
 use clap::Parser;
+use regex::bytes::{Regex, RegexBuilder, Replacer as RegexReplacer};
 use stencil_diff::{HunkLine, diff_line_tokens, line_tokens, structured_patch_hunk_rows};
-use regex::bytes::{NoExpand, Regex, RegexBuilder};
 
 use crate::{
 	atomic_write,
-	host::{Host, Utility, strip_errno},
+	host::{Host, INTERRUPTED_EXIT_CODE, Utility, strip_errno},
 };
+
+/// Check `host.is_cancelled()` every 4,096 matches so large inputs stop promptly.
+const CANCEL_CHECK_MASK: usize = 0xfff;
+/// Chunk size for cancellable file reads.
+const READ_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Parsed `sd` invocation.
 #[derive(Parser)]
@@ -145,6 +150,13 @@ struct Replacer {
 	expect:      Option<usize>,
 }
 
+/// Result of running [`Replacer::replace`] on one input.
+enum ReplaceOutcome<'a> {
+	Output(Cow<'a, [u8]>),
+	Mismatch,
+	Cancelled,
+}
+
 impl Replacer {
 	/// # Errors
 	///
@@ -170,22 +182,92 @@ impl Replacer {
 
 	/// `input` with up to `limit` matches replaced; borrowed when nothing
 	/// matched. A count mismatch is diagnosed without performing replacement.
-	fn replace<'a>(&self, input: &'a [u8], name: &OsStr, host: &mut Host) -> Option<Cow<'a, [u8]>> {
+	fn replace<'a>(&self, input: &'a [u8], name: &OsStr, host: &mut Host) -> ReplaceOutcome<'a> {
+		if host.is_cancelled() {
+			return ReplaceOutcome::Cancelled;
+		}
 		if let Some(expected) = self.expect {
-			let actual = self.regex.find_iter(input).count();
+			let mut actual = 0usize;
+			for _ in self.regex.find_iter(input) {
+				if actual & CANCEL_CHECK_MASK == 0 && host.is_cancelled() {
+					return ReplaceOutcome::Cancelled;
+				}
+				actual += 1;
+			}
 			if actual != expected {
 				host.error(format_args!("{}: expected {expected} matches, found {actual}", name.display()), 1);
-				return None;
+				return ReplaceOutcome::Mismatch;
 			}
 			if actual == 0 {
-				return Some(Cow::Borrowed(input));
+				return ReplaceOutcome::Output(Cow::Borrowed(input));
 			}
 		}
-		Some(if self.literal {
-			self.regex.replacen(input, self.limit, NoExpand(&self.replacement))
+		let mut rep = self.replacement.as_slice();
+		let fixed = if self.literal {
+			Some(Cow::Borrowed(self.replacement.as_slice()))
 		} else {
-			self.regex.replacen(input, self.limit, self.replacement.as_slice())
-		})
+			RegexReplacer::no_expansion(&mut rep)
+		};
+		let mut new = Vec::new();
+		let mut last_match = 0usize;
+		let mut count = 0usize;
+		if let Some(fixed) = fixed {
+			let mut matches = self.regex.find_iter(input).peekable();
+			if matches.peek().is_none() {
+				return ReplaceOutcome::Output(Cow::Borrowed(input));
+			}
+			for m in matches {
+				if count & CANCEL_CHECK_MASK == 0 && host.is_cancelled() {
+					return ReplaceOutcome::Cancelled;
+				}
+				new.extend_from_slice(&input[last_match..m.start()]);
+				new.extend_from_slice(&fixed);
+				last_match = m.end();
+				count += 1;
+				if self.limit != 0 && count >= self.limit {
+					break;
+				}
+			}
+		} else {
+			let mut matches = self.regex.captures_iter(input).peekable();
+			if matches.peek().is_none() {
+				return ReplaceOutcome::Output(Cow::Borrowed(input));
+			}
+			for caps in matches {
+				if count & CANCEL_CHECK_MASK == 0 && host.is_cancelled() {
+					return ReplaceOutcome::Cancelled;
+				}
+				let m = caps.get(0).expect("group 0 always exists");
+				new.extend_from_slice(&input[last_match..m.start()]);
+				caps.expand(&self.replacement, &mut new);
+				last_match = m.end();
+				count += 1;
+				if self.limit != 0 && count >= self.limit {
+					break;
+				}
+			}
+		}
+		new.extend_from_slice(&input[last_match..]);
+		ReplaceOutcome::Output(Cow::Owned(new))
+	}
+}
+
+/// Reads `path` in chunks, aborting promptly when `host` is cancelled.
+fn read_file_cancellable(host: &Host, path: &Path) -> io::Result<Vec<u8>> {
+	let mut file = host.fs().open(path)?;
+	let mut buf = Vec::new();
+	let mut chunk = [0u8; READ_CHUNK_SIZE];
+	loop {
+		if host.is_cancelled() {
+			return Err(omp_vfs::cancelled());
+		}
+		match file.read(&mut chunk) {
+			Ok(0) => return Ok(buf),
+			Ok(n) => buf.extend_from_slice(&chunk[..n]),
+			Err(err) if omp_vfs::is_cancelled(&err) => return Err(err),
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+			Err(err) => return Err(err),
+		}
 	}
 }
 
@@ -333,12 +415,20 @@ fn hex_char(s: &str, digits: usize) -> Option<char> {
 fn filter_stdin(replacer: &Replacer, host: &mut Host) -> i32 {
 	let mut input = Vec::new();
 	if let Err(err) = host.stdin.read_to_end(&mut input) {
+		if omp_vfs::is_cancelled(&err) || host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
+		}
 		host.error(format_args!("stdin: {}", strip_errno(&err)), 1);
 		return 1;
 	}
-	let Some(output) = replacer.replace(&input, OsStr::new("stdin"), host) else {
-		return 1;
+	let output = match replacer.replace(&input, OsStr::new("stdin"), host) {
+		ReplaceOutcome::Output(output) => output,
+		ReplaceOutcome::Mismatch => return 1,
+		ReplaceOutcome::Cancelled => return INTERRUPTED_EXIT_CODE,
 	};
+	if host.is_cancelled() {
+		return INTERRUPTED_EXIT_CODE;
+	}
 	match host.stdout.write_all(&output).and_then(|()| host.stdout.flush()) {
 		Ok(()) => 0,
 		Err(err) => stdout_failed(host, &err),
@@ -361,10 +451,14 @@ fn preview_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i3
 	let mut pending = Vec::new();
 	for file in files {
 		if host.is_cancelled() {
-			return 130;
+			return INTERRUPTED_EXIT_CODE;
 		}
-		let input = match host.fs().read(host.resolve(file)) {
+		let path = host.resolve(file);
+		let input = match read_file_cancellable(host, &path) {
 			Ok(input) => input,
+			Err(err) if omp_vfs::is_cancelled(&err) || host.is_cancelled() => {
+				return INTERRUPTED_EXIT_CODE;
+			},
 			Err(err) => {
 				host.error(format_args!("{}: {}", file.display(), strip_errno(&err)), 1);
 				if replacer.expect.is_some() {
@@ -373,8 +467,10 @@ fn preview_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i3
 				continue;
 			},
 		};
-		let Some(output) = replacer.replace(&input, file, host) else {
-			return 1;
+		let output = match replacer.replace(&input, file, host) {
+			ReplaceOutcome::Output(output) => output,
+			ReplaceOutcome::Mismatch => return 1,
+			ReplaceOutcome::Cancelled => return INTERRUPTED_EXIT_CODE,
 		};
 		if replacer.expect.is_some() && files.len() > 1 {
 			let bytes = match output {
@@ -387,6 +483,9 @@ fn preview_files(replacer: &Replacer, files: &[OsString], host: &mut Host) -> i3
 		}
 	}
 	for (file, contents) in pending {
+		if host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
+		}
 		if let Err(err) = emit(file, &contents) {
 			return stdout_failed(host, &err);
 		}
@@ -412,19 +511,24 @@ fn edit_files(replacer: &Replacer, files: &[OsString], unified: Option<u32>, hos
 	let mut edits = Vec::new();
 	for file in files {
 		if host.is_cancelled() {
-			return 130;
+			return INTERRUPTED_EXIT_CODE;
 		}
 		let path = host.resolve(file);
-		match host.fs().read(&path) {
+		match read_file_cancellable(host, &path) {
 			Ok(input) => {
-				let Some(output) = replacer.replace(&input, file, host) else {
-					return 1;
+				let output = match replacer.replace(&input, file, host) {
+					ReplaceOutcome::Output(output) => output,
+					ReplaceOutcome::Mismatch => return 1,
+					ReplaceOutcome::Cancelled => return INTERRUPTED_EXIT_CODE,
 				};
 				if let Cow::Owned(after) = output
 					&& after != input
 				{
 					edits.push(FileEdit { file, path, after, before: unified.map(|_| input) });
 				}
+			},
+			Err(err) if omp_vfs::is_cancelled(&err) || host.is_cancelled() => {
+				return INTERRUPTED_EXIT_CODE;
 			},
 			Err(err) => host.error(format_args!("{}: {}", file.display(), strip_errno(&err)), 1),
 		}
@@ -438,7 +542,7 @@ fn edit_files(replacer: &Replacer, files: &[OsString], unified: Option<u32>, hos
 	let mut written = (patches.is_some() && edits.len() > 1).then(HashSet::new);
 	for FileEdit { file, path, after, before } in edits {
 		if host.is_cancelled() {
-			return 130;
+			return INTERRUPTED_EXIT_CODE;
 		}
 		let fs = host.fs();
 		let target = match fs.canonicalize(&path) {
@@ -833,5 +937,52 @@ mod tests {
 		] {
 			assert_eq!(unescape(input), expected, "{input:?}");
 		}
+	}
+
+	#[test]
+	fn cancellation_stops_replacement_mid_input() {
+		use std::sync::atomic::Ordering;
+		use clap::Parser as _;
+		use crate::host::{Host, INTERRUPTED_EXIT_CODE, Utility as _};
+
+		let dir = tempfile::tempdir().unwrap();
+
+		// Pre-cancelled stdin exits quietly with INTERRUPTED_EXIT_CODE.
+		let (mut host, capture) = Host::for_test(Sd::NAME, "12", dir.path());
+		host.cancel_flag_for_test().store(true, Ordering::Relaxed);
+		let sd = Sd::try_parse_from(["sd", r"(\d)(\d)", "$2$1"]).unwrap();
+		assert_eq!(sd.run(&mut host), INTERRUPTED_EXIT_CODE);
+		assert_eq!((capture.out(), capture.err()), (String::new(), String::new()));
+
+		// Mid-replacement cancellation on a single large file stops inside
+		// `Replacer::replace` rather than waiting for the whole file.
+		let big = dir.path().join("big");
+		fs::write(&big, "12".repeat(8_000_000)).unwrap();
+		let (mut host, capture) = Host::for_test(Sd::NAME, "", dir.path());
+		let cancel = host.cancel_flag_for_test();
+		let sd = Sd::try_parse_from(["sd", r"(\d)(\d)", "$2$1", "big"]).unwrap();
+		let canceller = std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			cancel.store(true, Ordering::Relaxed);
+		});
+		let code = sd.run(&mut host);
+		canceller.join().unwrap();
+		assert_eq!(code, INTERRUPTED_EXIT_CODE);
+		assert_eq!(capture.err(), "");
+		let prefix = fs::read(&big).unwrap();
+		assert!(prefix.starts_with(b"12"), "file was rewritten despite cancellation");
+
+		// Mid-count cancellation under `--expect` exits quietly without a mismatch error.
+		let (mut host, capture) = Host::for_test(Sd::NAME, "", dir.path());
+		let cancel = host.cancel_flag_for_test();
+		let sd = Sd::try_parse_from(["sd", "--expect", "1", r"(\d)(\d)", "$2$1", "big"]).unwrap();
+		let canceller = std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			cancel.store(true, Ordering::Relaxed);
+		});
+		let code = sd.run(&mut host);
+		canceller.join().unwrap();
+		assert_eq!(code, INTERRUPTED_EXIT_CODE);
+		assert_eq!(capture.err(), "");
 	}
 }

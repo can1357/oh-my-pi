@@ -26,7 +26,7 @@ use uucore::{
 
 use super::imp::{allocated_blocks, file_mode, file_time};
 use crate::{
-	host::{Host, strip_errno},
+	host::{Host, INTERRUPTED_EXIT_CODE, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -227,6 +227,9 @@ pub(super) fn run(args: &[OsString], host: &mut Host) -> i32 {
 	};
 	let mut status = 0;
 	for (index, operand) in operands.into_iter().enumerate() {
+		if host.is_cancelled() {
+			return INTERRUPTED_EXIT_CODE;
+		}
 		let (name, path, result) = match operand {
 			Some(file) => {
 				let path = host.resolve(file);
