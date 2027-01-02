@@ -7,6 +7,7 @@
 - Fixed pasted images that sometimes stayed on "Loading…" and locked the prompt after Enter ([#25353](https://github.com/can1357/oh-my-pi/pull/25353) by [@Ilm-Alan](https://github.com/Ilm-Alan)).
 - Fixed long prompts sent from Tern being lost and their JSON typed into the composer when part of the message arrived late ([#25279](https://github.com/can1357/oh-my-pi/issues/25279)).
 - Fixed repeated screen switches and transcript redraws when resizing Warp on Windows or WSL ([#25303](https://github.com/can1357/oh-my-pi/pull/25303) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858), [#23076](https://github.com/can1357/oh-my-pi/pull/23076) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.9.1] - 2026-12-30
 
