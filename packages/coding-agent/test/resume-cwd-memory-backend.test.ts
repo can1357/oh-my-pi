@@ -8,6 +8,7 @@ import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { getProjectAgentDir, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -112,7 +113,7 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 			modelRegistry: new ModelRegistry(authStorage, path.join(root.path(), "models.yml")),
 			settings,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			toolNames: ["read"],
+			toolNames: ["read", "grep"],
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -278,6 +279,24 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 		expect(await move()).toMatchObject(stateAt(sourceCwd));
 		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
 		expect(warnings()).toEqual([]);
+	});
+
+	it("keeps the context mode when /move cannot enter the destination", async () => {
+		const { session, move, screen, sourceCwd } = await tuiFixture({
+			source: "memory off",
+			destination: "memory off",
+		});
+		const contextTools = expect.arrayContaining(["context_notes", "new_context"]);
+		cfgCompactionExperimentalContextManagement.set(session.settings, true);
+		await session.reconcileBuiltinTools();
+		expect(session.getEnabledToolNames()).toEqual(contextTools);
+
+		vi.spyOn(process, "chdir").mockImplementationOnce(() => {
+			throw new Error("EACCES: permission denied");
+		});
+		expect(await move()).toMatchObject(stateAt(sourceCwd));
+		expect(screen).toEqual([expect.stringContaining("EACCES")]);
+		expect(session.getEnabledToolNames()).toEqual(contextTools);
 	});
 
 	it("rolls /move back even when the abandoned destination started Mnemopi", async () => {

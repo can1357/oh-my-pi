@@ -35,10 +35,11 @@ export async function rescopeSessionToCwd(
 ): Promise<string | undefined> {
 	let memoryWarning: string | undefined;
 	if (settings) {
+		// First, so a return gives back this mode whichever step below fails.
+		if (!options?.restore) session.holdContextNotesMode();
 		// A forward move reads memory before the reload, whose memory scope hooks can already tear the running
 		// backend down. A return reads none: what runs now is the rejected destination's.
 		const memoryBefore = options?.restore ? undefined : await memoryBeforeCwdMove(session);
-		if (!options?.restore) session.holdContextNotesMode();
 		await settings.reloadForCwd(cwd);
 		await session.moveContextNotesMode(options?.restore === true);
 		// The reload fired the memory scope hooks; complete the rebind before the move

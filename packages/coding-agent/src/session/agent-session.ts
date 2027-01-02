@@ -16741,6 +16741,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		// A move can still fail before it re-scopes the settings, and its rollback restores this mode.
+		this.holdContextNotesMode();
 	}
 
 	// =========================================================================
