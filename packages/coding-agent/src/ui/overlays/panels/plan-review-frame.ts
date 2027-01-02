@@ -271,11 +271,17 @@ function optionRows(model: PlanReviewModel, theme: Theme): string[] {
 		const selected = i === model.selected;
 		const disabled = model.isDisabled(i);
 		const cursor = selected ? theme.fg(active ? "accent" : "dim", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
-		let text = disabled
-			? theme.fg("dim", label)
-			: selected && active
-				? theme.style("strong", theme.fg("accent", label))
-				: theme.fg("text", label);
+		const box =
+			entry.kind === "toggle"
+				? `${theme.fg(model.toggleChecked ? "success" : "dim", theme.symbols.symbol(model.toggleChecked ? "checkbox.checked" : "checkbox.unchecked"))} `
+				: "";
+		let text =
+			box +
+			(disabled
+				? theme.fg("dim", label)
+				: selected && active
+					? theme.style("strong", theme.fg("accent", label))
+					: theme.fg("text", label));
 		if (meta) text += ` ${theme.fg("dim", `(${meta})`)}`;
 		if (!disabled && i === model.hovered) text = theme.bg("selectedBg", ` ${text} `);
 		return cursor + text;
@@ -286,6 +292,7 @@ function helpText(model: PlanReviewModel): string {
 	const parts: string[] = [];
 	if (model.focus === "actions") {
 		parts.push(`${keys("up", "down")} select`, `${keys("confirm")} confirm`);
+		if (model.toggle) parts.push(`${keys("space")} toggle`);
 		if (model.slider) parts.push(`${keys("left", "right")} model`);
 	} else if (model.focus === "toc") {
 		parts.push(

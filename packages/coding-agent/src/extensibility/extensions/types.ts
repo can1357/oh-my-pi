@@ -1063,11 +1063,16 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
+	 * `input.orchestrate` sets the review's orchestrate checkbox; false when the review offers no checkbox.
 	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
 	 * or the mode has no plan review.
 	 */
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; orchestrate?: boolean },
+	): boolean;
 	/**
 	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it
 	 * with `options` re-measured for the currently selected tier, or `undefined`. Lets an extension that
@@ -1820,6 +1825,8 @@ export interface PlanReviewRequestedEvent {
 	options: PlanReviewOption[];
 	/** Execution tiers in slider order (not selection order); omitted when fewer than two resolve. */
 	tiers?: PlanReviewTier[];
+	/** Present only when the review offers the checkbox (`task` enabled); its current state. */
+	orchestrate?: boolean;
 }
 /**
  * The plan review closed: a choice, or `undefined` when it was dismissed or cancelled (session switch,
@@ -1831,6 +1838,8 @@ export interface PlanReviewResolvedEvent {
 	sessionId: string;
 	choice: PlanReviewChoice | undefined;
 	by: "local" | "extension";
+	/** Present only when the review offered the checkbox (`task` enabled); its final state. */
+	orchestrate?: boolean;
 }
 
 /**
@@ -2906,7 +2915,7 @@ export interface ExtensionContextActions {
 	resolvePlanReview?: (
 		reviewId: string,
 		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
+		input?: { feedback?: string; role?: string; orchestrate?: boolean },
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
 	openPlanReview?: () => Promise<boolean>;
