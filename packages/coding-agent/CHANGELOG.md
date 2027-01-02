@@ -41,7 +41,7 @@
 - Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337), [#25362](https://github.com/can1357/oh-my-pi/pull/25362) by [@krishna-bairagi](https://github.com/krishna-bairagi)).
 ### Added
 
-- `retry.usageReservePolicy: wait` holds requests when a coding plan nears its limit and no fallback model is available, and goes on by itself once the quota resets, or when you run `/usage continue`. Each agent waits for its own model, so subagents on other plans keep working ([#10191](https://github.com/can1357/oh-my-pi/issues/10191)).
+- `retry.usageReservePolicy: wait` holds requests when a coding plan nears its limit and no fallback model is available, and goes on by itself once the quota resets, or when you run `/usage continue`. Each agent waits for its own model, so subagents on other plans keep working ([#10191](https://github.com/can1357/oh-my-pi/issues/10191), [#25391](https://github.com/can1357/oh-my-pi/pull/25391) by [@BarryTheShen](https://github.com/BarryTheShen)).
 
 ## [19.9.2] - 2027-01-01
 

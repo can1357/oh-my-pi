@@ -12,7 +12,7 @@
 - Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
-- `ModelUsageAccountHealth.recoversAt` says when an account in its reserve or depleted should have quota again.
+- `ModelUsageAccountHealth.recoversAt` says when an account in its reserve or depleted should have quota again ([#25391](https://github.com/can1357/oh-my-pi/pull/25391) by [@BarryTheShen](https://github.com/BarryTheShen)).
 
 ## [19.9.2] - 2027-01-01
 
