@@ -117,6 +117,8 @@ class FakeLiveSession implements RpcLiveSession {
 	}
 }
 
+let warnedBeforeCancel = false;
+
 class FakeDictationController implements RpcDictationController {
 	state: SttState = "idle";
 	#callbacks: SttCallbacks | undefined;
@@ -134,6 +136,10 @@ class FakeDictationController implements RpcDictationController {
 		callbacks.onStateChange("recording");
 		callbacks.onLevel?.(0.25);
 		target.setVolatileText("hello");
+		if (process.env.RPC_WARN_DICTATION && !warnedBeforeCancel) {
+			warnedBeforeCancel = true;
+			callbacks.showWarning("warning before cancel");
+		}
 	}
 
 	async stop(): Promise<void> {
@@ -142,6 +148,10 @@ class FakeDictationController implements RpcDictationController {
 		if (this.state !== "recording") return;
 		this.state = "transcribing";
 		this.#callbacks?.onStateChange("transcribing");
+		if (process.env.RPC_GATED_DICTATION_STOP) {
+			const release = path.join(cwd, "dictation-stop-release");
+			while (!(await Bun.file(release).exists())) await Bun.sleep(5);
+		}
 		if (process.env.RPC_FAIL_DICTATION) {
 			this.state = "idle";
 			this.#callbacks?.onStateChange("idle");
@@ -161,6 +171,12 @@ class FakeDictationController implements RpcDictationController {
 		this.#startGate.resolve();
 		fs.writeFileSync(path.join(cwd, "dictation-stopped.json"), JSON.stringify({ state: this.state }));
 		this.state = "idle";
+		if (process.env.RPC_LATE_DICTATION_CALLBACK) {
+			queueMicrotask(() => {
+				this.#target?.commitVolatileText("late");
+				this.#callbacks?.showWarning("late warning");
+			});
+		}
 	}
 }
 
