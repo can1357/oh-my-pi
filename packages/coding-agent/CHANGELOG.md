@@ -111,6 +111,7 @@
 ### Fixed
 
 - OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
+- The `lsp.shared` setting and its docs now say that a released language server stays warm for 5 minutes, also after the last omp session exits, instead of only while another omp runs in the project ([#25314](https://github.com/can1357/oh-my-pi/pull/25314) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.9.1] - 2026-12-30
 
