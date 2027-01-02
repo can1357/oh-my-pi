@@ -238,6 +238,18 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		);
 	});
 
+	// Like a compaction, a rewind rebuilds the running loop's history, which never held the unpersisted rules.
+	it("keeps plan-mode rules in the request that follows a rewind", async () => {
+		const { session, mock } = await createHarness(cycle());
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await session.prompt("investigate with a checkpoint");
+
+		expect(mock.calls).toHaveLength(3);
+		const messages = mock.calls[2]!.context.messages;
+		expect(messages.filter(message => messageText(message).includes("Plan mode active."))).toHaveLength(1);
+	});
+
 	const siblingTurn = (report: string): MockResponse => ({
 		content: [
 			{ type: "toolCall", id: "rewind", name: "rewind", arguments: { report } },
