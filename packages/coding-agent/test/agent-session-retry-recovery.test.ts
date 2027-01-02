@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { setTimeout as abortableDelay } from "node:timers/promises";
+import { setTimeout as abortableDelay, scheduler } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -20,6 +21,9 @@ const RATE_LIMIT_ERROR =
 const SOCKET_CLOSE_MID_STREAM =
 	"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
+const USAGE_LIMIT_ERROR = "429 Usage limit reached. retry-after-ms=2000";
+const ACCOUNT_DENIED_ERROR =
+	'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}';
 const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
 const CODEX_UPSTREAM_TRUNCATION =
@@ -271,6 +275,81 @@ describe("AgentSession retry recovery", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after local overlap" }],
 		});
+	});
+
+	// A turn started by a background result leaves the session idle while it waits to retry, so an arrival
+	// starts a turn of its own. When that fails too, it takes over the wait and must still be retried (#25102).
+	it.each([
+		{ arrival: "background result", wait: "backoff", error: RETRIABLE_SERVER_ERROR },
+		{ arrival: "typed prompt", wait: "backoff", error: RETRIABLE_SERVER_ERROR },
+		{ arrival: "background result", wait: "usage-limit wait", error: USAGE_LIMIT_ERROR },
+		{ arrival: "background result", wait: "saved-reset check", error: USAGE_LIMIT_ERROR },
+		{ arrival: "background result", wait: "account switch", error: ACCOUNT_DENIED_ERROR },
+	])("still retries after a $arrival fails during the $wait", async ({ arrival, wait, error }) => {
+		if (wait === "saved-reset check") {
+			// A throttled listing makes the check wait before it asks again.
+			const throttled = { error: "Rate limited", retryAfterMs: 1_000, availableCount: 0, credits: [], active: true };
+			vi.spyOn(harness.auth.oauth, "identity").mockReturnValue({ accountId: "account" });
+			vi.spyOn(harness.auth.resets, "list")
+				.mockResolvedValue([])
+				.mockResolvedValueOnce([{ provider: "anthropic", credentialId: 1, ...throttled }]);
+		}
+		if (wait === "account switch") {
+			// Three accounts leave one to switch to after both denials; a switch waits for a blocked account.
+			const accounts = ["a", "b", "c"].map(key => ({ type: "api_key" as const, key }));
+			await harness.auth.credentials.set("anthropic", accounts);
+			vi.spyOn(harness.auth.limits, "rotate").mockImplementation(async (_provider, _sessionId, options) => {
+				await scheduler.wait(1_000, { signal: options?.signal });
+				return { switched: true };
+			});
+		}
+		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const firstWaiting = Promise.withResolvers<void>();
+		const firstSettled = Promise.withResolvers<void>();
+		let waiting = false;
+		let replaced = false;
+		const extensionRunner = await harness.extensions(pi => {
+			pi.on("agent_end", () => {
+				if (waiting) firstSettled.resolve();
+			});
+		}, sessionManager);
+		const jobs = new AsyncJobManager({});
+		const { session, agent, mock, retryEndEvents, prompt, schedulerWait } = start({
+			sessionManager,
+			extensionRunner,
+			agentId: "Main",
+			asyncJobManager: jobs,
+			retry: { "retry.maxRetries": 3, "retry.maxDelayMs": 5_000, "claudeResets.autoRedeem": "yes" },
+			mock: {
+				responses: [{ content: ["started"] }, { throw: error }, { throw: error }, { content: ["recovered"] }],
+			},
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") replaced = event.attempt === 2;
+		});
+		const advanceClock = schedulerWait.getMockImplementation()!;
+		schedulerWait.mockImplementation(async (delayMs, options) => {
+			if (!waiting && session.isRetrying) {
+				// Only the turn that takes this wait over ends it.
+				waiting = true;
+				firstWaiting.resolve();
+				await abortableDelay(60_000, undefined, options);
+			}
+			// The retry goes on only once the turn that lost the wait has settled.
+			if (replaced) await firstSettled.promise;
+			return advanceClock(delayMs, options);
+		});
+		await prompt("Start the jobs");
+		jobs.register("bash", "build", async () => "build passed", { ownerId: "Main" });
+		await firstWaiting.promise;
+		if (arrival === "typed prompt") await session.prompt("Any progress?");
+		else jobs.register("bash", "tests", async () => "tests passed", { ownerId: "Main" });
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(4);
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 2, success: true })]);
+		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "recovered" }] });
 	});
 
 	it("does not issue another provider request when a retry races session abort", async () => {
