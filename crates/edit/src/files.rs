@@ -260,6 +260,7 @@ impl FileCache {
 		let raw = String::from_utf8(bytes).map_err(|err| EditError::InvalidUtf8 {
 			display:     resolved.display.clone(),
 			valid_up_to: err.utf8_error().valid_up_to(),
+			trailer:     String::new(),
 		})?;
 		let is_notebook = notebook::is_notebook_path(path);
 		let (bom, text) = if is_notebook {
