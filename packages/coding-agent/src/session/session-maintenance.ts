@@ -1214,9 +1214,6 @@ export class SessionMaintenance {
 				trigger: "shake",
 				tokensBefore: Math.round(this.#host.getContextUsage()?.tokens ?? 0),
 			}),
-			// Without a ranking, the trim ran on shake's local scores.
-			...(idle &&
-				result.usedSpotlight === false && { method: "shake", fallbackFrom: idle.fallbackFrom ?? "spotlight" }),
 			tokensFreed: result.tokensFreed,
 			...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
 		};
@@ -8846,7 +8843,7 @@ export class SessionMaintenance {
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		const signal = controller.signal;
-		let emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
+		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		let reclaimed = false;
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
@@ -8874,11 +8871,9 @@ export class SessionMaintenance {
 					},
 				}),
 				useSpotlight: action === "spotlight",
+				requireSpotlight: action === "spotlight",
 				query: action === "spotlight" ? followupQuery : undefined,
 			});
-			// The ranking failed and the trim used local scores, so the pass ends as a shake.
-			const usedMethod = result.usedSpotlight === false ? "shake" : action;
-			if (usedMethod !== action) emitAuto = this.#autoCompactionEmitter(usedMethod, idleTrigger);
 			let { tokensFreed } = result;
 			reclaimed = countShakenItems(result) > 0;
 			signal.throwIfAborted();
@@ -8916,7 +8911,9 @@ export class SessionMaintenance {
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
-			if (reason === "overflow" && willRetry && (!reclaimed || stillOverThreshold)) {
+			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
+			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
+			if (reason === "overflow" && willRetry && !spotlightFailed && (!reclaimed || stillOverThreshold)) {
 				if (this.#dropUnactionableTrailingTurn(reason) || reclaimed) this.#host.rebaseAfterCompaction();
 				// The newest user message gives up its large blocks when the retry has no other way to fit: no method is
 				// left, or the next one would summarize the history and still not make room.
@@ -8937,12 +8934,15 @@ export class SessionMaintenance {
 				}
 			}
 			const shouldFallBack =
+				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
-				const label = usedMethod === "spotlight" ? "Auto-spotlight" : "Auto-shake";
-				// An idle pass that would free too little moves on quietly: leaving the history alone is the right outcome.
-				const savesTooLittle = reason === "idle";
+				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
+				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
+				// advance quietly to the next method without warning spam, matching how `find` skips Spotlight.
+				// So does an idle pass that would free too little: leaving the history alone is the right outcome.
+				const savesTooLittle = reason === "idle" && !spotlightFailed;
 				if (savesTooLittle) {
 					logger.debug("Idle shake skipped: savings below the minimum share of the context", {
 						action,
@@ -8950,11 +8950,14 @@ export class SessionMaintenance {
 						minSavings: shakeConfig.minSavings,
 					});
 				}
-				const errorMessage = savesTooLittle
-					? undefined
-					: reclaimed
-						? `${label} reclaimed ~${tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
-						: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
+				const errorMessage =
+					spotlightUnavailable || savesTooLittle
+						? undefined
+						: spotlightFailed
+							? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
+							: reclaimed
+								? `${label} reclaimed ~${tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+								: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
