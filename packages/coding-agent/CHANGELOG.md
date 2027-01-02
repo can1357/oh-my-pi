@@ -74,6 +74,9 @@
 - `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent. ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 - Extensions can use `approvalId` on `tool_call_final` to match a tool call to its approval request ([#25181](https://github.com/can1357/oh-my-pi/pull/25181) by [@geibos](https://github.com/geibos)).
 
+- `/live` calls end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute; set `live.idleStopMinutes` to change the wait or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251))
+- `modelOverrides` keys accept `*` wildcards (e.g. `codex/gpt-6*`), so one entry can cover a family of models; matching entries layer in file order under the model's exact key, merging nested settings field by field
+
 ### Changed
 
 - `/tan` and `/plan-review` are now built-in commands in RPC mode and take precedence over your own commands with those names; ACP and RPC hosts that cannot run them use your own command, or answer that they are not available instead of sending them to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
@@ -733,6 +736,7 @@
 - Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707)).
 - Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
+- Gateway concurrency-admission 429s (`rate_limit_type: max_parallel_requests`) now recover after a bounded 5s wait instead of sleeping for the gateway's limiter window or failing fast; concurrency-quota wording keeps its transient classification, and an advisor batch drops only when a timed 429 wait exceeds `retry.maxDelayMs` ([#8854](https://github.com/can1357/oh-my-pi/issues/8854)).
 - Cancelling a tool call while a shared language server is still starting no longer breaks that server for the rest of the session. Before, every later LSP call failed with the original "The operation was aborted." and `rename_file` moved files without rewriting their imports ([#23558](https://github.com/can1357/oh-my-pi/issues/23558)).
 
 ## [19.8.4] - 2026-12-19

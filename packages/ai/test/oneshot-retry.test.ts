@@ -1,6 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 
 import { assistant } from "./helpers/tai7";
 
@@ -174,6 +176,155 @@ describe("retryTransientCompletion", () => {
 		else expect(outcome.stopReason).toBe("stop");
 	});
 
+	it("retries a marker-bearing 429 with a window-sized hint at the 5s concurrency bound", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = message({
+				stopReason: "error",
+				errorStatus: 429,
+				errorMessage: "rate_limit_error: too many requests. Limit type: max_parallel_requests",
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const outcome = retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+				baseDelayMs: 1,
+				maxAttempts: 2,
+				maxDelayMs: 60_000,
+				getResponseHeaders: () => ({ "retry-after": "18000" }),
+				onRetry: info => waits.push(info.delayMs),
+			});
+			const flush = async () => {
+				for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			};
+			await flush();
+			expect(waits).toEqual([5_000]);
+			vi.advanceTimersByTime(5_000);
+			await flush();
+			expect((await outcome).stopReason).toBe("stop");
+			expect(calls).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("surfaces a generic 429 with a window-sized hint over maxDelayMs immediately", async () => {
+		const failure = message({
+			stopReason: "error",
+			errorStatus: 429,
+			errorMessage: "rate_limit_error: too many requests",
+		});
+		let calls = 0;
+		const waits: number[] = [];
+		const outcome = await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+			baseDelayMs: 1,
+			maxAttempts: 3,
+			getResponseHeaders: () => ({ "retry-after": "18000" }),
+			onRetry: info => waits.push(info.delayMs),
+		});
+		expect(calls).toBe(1);
+		expect(waits).toEqual([]);
+		expect(outcome).toBe(failure);
+	});
+
+	it("does not retry a finalized 429 that carries a retry veto despite a capped hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = message({
+				stopReason: "error",
+				errorStatus: 429,
+				errorMessage: "rate_limit_error: too many requests retry-after-ms=18000000",
+				errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const outcome = retryTransientCompletion(
+				() => {
+					calls += 1;
+					return Promise.resolve(failure);
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(await outcome).toBe(failure);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("surfaces a structured insufficient_quota 429 immediately despite a generic message and long hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const captured = await captureOpenAIHttpError(
+				Response.json(
+					{
+						error: {
+							message: "Rate limit reached for this model",
+							code: "insufficient_quota",
+							type: "insufficient_quota",
+						},
+					},
+					{ status: 429, headers: { "retry-after-ms": "18000000" } },
+				),
+			);
+			expect(AIError.is(AIError.classify(captured), AIError.Flag.UsageLimit)).toBe(true);
+
+			let calls = 0;
+			const waits: number[] = [];
+			let settled = false;
+			let settledError: unknown;
+			const outcome = retryTransientCompletion(
+				() => {
+					calls += 1;
+					return Promise.reject(captured);
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			);
+			outcome.then(
+				() => {
+					settled = true;
+				},
+				(error: unknown) => {
+					settled = true;
+					settledError = error;
+				},
+			);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(settled).toBe(true);
+			expect(settledError).toBe(captured);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not retry a thrown 429 with x-should-retry: false despite a capped hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = Object.assign(new Error("rate_limit_error: too many requests"), {
+				status: 429,
+				headers: { "x-should-retry": "false", "retry-after-ms": "18000000" },
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const attempt = retryTransientCompletion(
+				() => {
+					calls += 1;
+					throw failure;
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			).catch((error: unknown) => error);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(await attempt).toBe(failure);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("recovers retry-after from a thrown provider error's own headers", async () => {
 		let calls = 0;
 		const delays: number[] = [];
@@ -195,14 +346,15 @@ describe("retryTransientCompletion", () => {
 	it("applies the provider reset-timezone policy to a naive absolute reset", async () => {
 		// "2099-09-01 06:00:00" with no offset: Z.AI reads it as Beijing time
 		// (2099-08-31T22:00Z, already elapsed → discarded → normal backoff retry),
-		// while a provider with no declared offset reads it as UTC (now+6h, over
-		// the 3h cap → fail fast). Same body; provider policy flips the flow.
+		// while a provider with no declared offset reads it as UTC (now+6h). The
+		// transient hint is capped to the 30s class bound, still over this test's
+		// 1s cap → fail fast. Same body; provider policy flips the flow.
 		const fixedNow = Date.parse("2099-09-01T00:00:00Z");
 		const realNow = Date.now;
 		Date.now = () => fixedNow;
 		try {
 			const errorMessage = "rate_limit_error: too many requests. Your limit will reset at 2099-09-01 06:00:00";
-			const opts = { baseDelayMs: 1, maxAttempts: 2, maxDelayMs: 3 * 60 * 60_000 } as const;
+			const opts = { baseDelayMs: 1, maxAttempts: 2, maxDelayMs: 1_000 } as const;
 
 			let genericCalls = 0;
 			const generic = await retryTransientCompletion(() => {

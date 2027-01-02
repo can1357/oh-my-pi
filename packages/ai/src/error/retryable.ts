@@ -5,7 +5,6 @@ import {
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
 	Flag,
 	is,
-	isPromptPolicyRefusal,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
@@ -15,6 +14,7 @@ import {
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
+import { isPromptPolicyRefusal } from "./prompt-policy";
 
 /**
  * Whether a numeric HTTP status is in the canonical transient/retryable set:

@@ -1,9 +1,11 @@
 import * as AIError from "./error";
+import { capRetryHintUnlessUsageLimit } from "./error/rate-limit";
 import type { AssistantMessage } from "./types";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
 	getRetryAfterMsFromHeaders,
+	getShouldRetryFromHeaders,
 	type HeadersLike,
 } from "./utils/retry-after";
 
@@ -110,10 +112,17 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 }
 
 /** Retryable when the provider says transient, or when it says "wait, then retry". */
-function isRetryableOneshotFailure(errorId: number, errorStatus: number | undefined, errorMessage: string): boolean {
+function isRetryableOneshotFailure(
+	errorId: number,
+	errorStatus: number | undefined,
+	errorMessage: string,
+	headers: HeadersLike,
+): boolean {
 	// llama.cpp reports deterministic tool-call JSON parse failures as HTTP 500.
 	// Replaying the same prompt produces the same malformed output.
 	if (AIError.LLAMA_CPP_TOOL_CALL_PARSE_PATTERN.test(errorMessage)) return false;
+	if (AIError.is(errorId, AIError.Flag.RetriesExhausted)) return false;
+	if (getShouldRetryFromHeaders(headers) === false) return false;
 	if (AIError.is(errorId, AIError.Flag.ContentBlocked)) return false;
 	// A oneshot replays a FIXED prompt, so an input the model cannot fit fails
 	// identically on every attempt. Retrying burns the caller's deadline instead
@@ -196,18 +205,18 @@ export async function retryTransientCompletion(
 					? thrown.message
 					: String(thrown)
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
-		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
-		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
-			if (thrown !== undefined) throw thrown;
-			return message as AssistantMessage;
-		}
-
+		const errorStatus = AIError.status(thrown ?? message);
 		// Headers first: a real Anthropic 429/529 carries `retry-after` /
 		// `x-ratelimit-reset*` in the response, and the resolved AssistantMessage
 		// has none — the caller supplies them via `getResponseHeaders`. Thrown
-		// errors (e.g. AnthropicApiError) carry their own headers.
+		// errors (e.g. AnthropicApiError) carry their own headers. The same headers
+		// can veto replay through `x-should-retry: false`, before hint capping.
 		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
+		const lastAttempt = attempt >= maxAttempts;
+		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage, headers)) {
+			if (thrown !== undefined) throw thrown;
+			return message as AssistantMessage;
+		}
 		const headerHintMs = getRetryAfterMsFromHeaders(headers);
 		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage, options?.baseUrl);
 		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(errorMessage)?.[1];
@@ -220,10 +229,19 @@ export async function retryTransientCompletion(
 			extractedTextHintMs === undefined && suffixHintMs === undefined
 				? undefined
 				: Math.max(extractedTextHintMs ?? 0, suffixHintMs ?? 0);
-		const hintMs =
+		const rawHintMs =
 			headerHintMs === undefined && textHintMs === undefined
 				? undefined
 				: Math.max(headerHintMs ?? 0, textHintMs ?? 0);
+		// Usage/quota failures keep their provider timing: shortening a structurally
+		// classified quota hint (e.g. OpenAI `code: insufficient_quota` with generic
+		// wording) would replay an exhausted account instead of surfacing it.
+		const hintMs = capRetryHintUnlessUsageLimit(
+			errorStatus,
+			errorMessage,
+			rawHintMs,
+			AIError.is(errorId, AIError.Flag.UsageLimit),
+		);
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
 		if (hintMs !== undefined && hintMs > maxDelayMs) {

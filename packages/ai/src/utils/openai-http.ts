@@ -27,6 +27,11 @@ import { OpenAIHttpError } from "../error";
 export { OpenAIHttpError };
 
 import type { FetchImpl } from "../types";
+import {
+	formatConcurrencyAdmissionNotice,
+	isConcurrencyAdmissionHeaderValue,
+	isConcurrencyAdmissionText,
+} from "./concurrency-admission";
 import type { CapturedHttpErrorResponse } from "./http-inspector";
 import { getShouldRetryFromHeaders, getZeroRateLimitHeader } from "./retry-after";
 
@@ -43,28 +48,21 @@ const DEFAULT_MAX_ATTEMPTS = 6;
 const MAX_DETAIL_CHARS = 4096;
 
 /**
- * LiteLLM (and compatible proxies) shed over-concurrency requests *before* the
- * upstream call with an immediate HTTP 429 marked `rate_limit_type:
- * max_parallel_requests` — as a response header and/or a structured body field.
- * This is an admission failure, not an upstream rate/quota limit: the request
- * never reached a model. Retrying it inside the transport (honoring the proxy's
- * `Retry-After`, up to {@link DEFAULT_MAX_ATTEMPTS} times) duplicates — worse,
- * at 60s per sleep instead of 5s — the concurrency backoff and model fallback
- * that `TurnRecovery` already owns, stalling one turn for up to ~300s
- * (issue #8854). {@link isConcurrencyAdmissionRejection} lets the transport
- * surface it on the first attempt so session recovery runs promptly. Genuine
- * RPM/quota 429s carry no such marker and keep honoring `Retry-After`.
+ * Proxy concurrency-admission 429s (LiteLLM `rate_limit_type:
+ * max_parallel_requests`) are a transient gauge: the slot frees as soon as an
+ * in-flight request finishes, even when the gateway reports its limiter window
+ * as `Retry-After`. They must reach session recovery promptly rather than
+ * being slept-and-retried inside the transport (issues #8854, #8973).
+ *
+ * Only the admission marker (header or body text) defers: every other 429
+ * (including sub-60s first-party hints) keeps the existing transport retry
+ * behavior.
  */
-const CONCURRENCY_ADMISSION_LIMITER = "max_parallel_requests";
-
-/** Body form of the marker: `"rate_limit_type": "max_parallel_requests"` (top level or under `error`). */
-const CONCURRENCY_ADMISSION_BODY_PATTERN = /"rate_limit_type"\s*:\s*"max_parallel_requests"/;
-
-/** `true` for a proxy concurrency-admission 429 that must bypass transport-level retry. */
-function isConcurrencyAdmissionRejection(response: Response, bodyText: string): boolean {
+function shouldDeferTransient429(response: Response, bodyText: string): boolean {
 	return (
-		response.headers.get("rate_limit_type")?.trim() === CONCURRENCY_ADMISSION_LIMITER ||
-		CONCURRENCY_ADMISSION_BODY_PATTERN.test(bodyText)
+		response.status === 429 &&
+		(isConcurrencyAdmissionHeaderValue(response.headers.get("rate_limit_type")) ||
+			isConcurrencyAdmissionText(bodyText))
 	);
 }
 
@@ -128,15 +126,15 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 					: Number.POSITIVE_INFINITY,
 			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
-			// under the removed SDK client. A proxy concurrency-admission 429
-			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of
-			// being slept-and-retried here; session recovery owns its backoff/fallback
-			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
-			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
+			// under the removed SDK client. A zero-allowance 429 is a plan wall, so
+			// no replay succeeds (#19300). A concurrency-admission 429 (marker
+			// `rate_limit_type: max_parallel_requests`) surfaces to session recovery
+			// instead of being slept-and-retried here; recovery owns the bounded
+			// concurrency backoff and model fallback (#8854, #8973).
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
-				!isConcurrencyAdmissionRejection(response, bodyText) &&
+				!shouldDeferTransient429(response, bodyText) &&
 				// A relayed 5xx carrying a usage-policy refusal fails identically on replay.
 				!AIError.isPromptPolicyRefusal(bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
@@ -268,5 +266,9 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	// retry/rotation classifiers and the user both see it (#19300).
 	const zeroLimitHeader = response.status === 429 ? getZeroRateLimitHeader(response.headers) : undefined;
 	if (zeroLimitHeader) message += ` ${AIError.formatZeroAllowanceNotice(zeroLimitHeader)}`;
+	// Headers do not survive into persisted turns, so carry the marker in the
+	// text for the generic transient-429 classifier and hint policy.
+	const concurrencyAdmission = shouldDeferTransient429(response, sanitizedBodyText ?? "");
+	if (concurrencyAdmission) message += ` ${formatConcurrencyAdmissionNotice()}`;
 	return new AIError.OpenAIHttpError(message, captured, code);
 }

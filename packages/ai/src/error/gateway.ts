@@ -1,4 +1,5 @@
-import { isPromptPolicyRefusal, isUsageLimit } from "./flags";
+import { isUsageLimit } from "./flags";
+import { isPromptPolicyRefusal } from "./prompt-policy";
 
 /** A gateway-facing classification of an arbitrary upstream/internal error. */
 export interface GatewayErrorClassification {
