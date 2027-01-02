@@ -1,7 +1,6 @@
 /**
- * Drop `github-cache` rows touched by `gh`/`glab` issue/PR mutations inside a bash command, before it runs, so the
- * next `issue://`/`pr://` read is fresh. A failed command costs at most one extra fetch; a stale cache would show
- * e.g. OPEN for up to softTtlSec after `gh issue close`, so we deliberately over-invalidate. Plain `git push` calls
+ * Drop `github-cache` rows touched by `gh`/`glab` issue/PR mutations at dispatch and completion so a concurrent
+ * read cannot leave `issue://` or `pr://` serving the pre-mutation state. Plain `git push` calls
  * are handled after a 0 exit, once their destination is resolvable (`invalidateGithubCacheForBashResult`).
  */
 import * as path from "node:path";
@@ -219,6 +218,8 @@ export async function invalidateGithubCacheForBashResult(
 	cwd: string,
 	result: { exitCode?: number },
 ): Promise<void> {
+	// Clear refills and fence reads started during execution, even if a later shell segment failed.
+	invalidateGithubCacheForBashCommand(command);
 	if (result.exitCode !== 0 || !command.includes("push")) return;
 	for (const tokens of tokenizeShellSegments(command)) {
 		try {
