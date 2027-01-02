@@ -10,6 +10,7 @@ import {
 	setProgramStatusSupported,
 	setRunActivity,
 	setRunStatus,
+	setScheduledWorkDue,
 	settleStartupRun,
 } from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -221,6 +222,39 @@ describe("run status OSC 7501 reporting", () => {
 		setProgramStatusEnabled(true);
 
 		expect(writes).toEqual([CLEAR, status("blocked", undefined, "permission")]);
+	});
+
+	it("reports the next scheduled time once per change, beside any status, and withdraws it when it no longer holds", () => {
+		const due = (at: number) => `\x1b]7578;${at}\x1b\\`;
+		setScheduledWorkDue(undefined);
+		setScheduledWorkDue(5_000.4);
+		setScheduledWorkDue(5_001);
+		setRunStatus({ state: "done" });
+		// The shell command line that brought omp back dropped it, but not the `done`.
+		resendProgramStatus();
+		setScheduledWorkDue(9_000);
+		setProgramStatusEnabled(false);
+		setScheduledWorkDue(8_000);
+		setProgramStatusEnabled(true);
+		setScheduledWorkDue(undefined);
+		setScheduledWorkDue(7_000);
+		disposeProgramStatus();
+		setScheduledWorkDue(6_000);
+
+		expect(writes).toEqual([
+			due(5_001),
+			status("done"),
+			due(5_001),
+			due(9_000),
+			due(0),
+			CLEAR,
+			status("done"),
+			due(8_000),
+			due(0),
+			due(7_000),
+			due(0),
+			CLEAR,
+		]);
 	});
 
 	it("re-sends prompt-invalidated working and blocked records but never repeats a done result", () => {

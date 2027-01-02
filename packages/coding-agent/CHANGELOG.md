@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tern no longer puts a session to sleep while a `/schedule` prompt waits for its time. Needs Tern 1.0.8. ([#25213](https://github.com/can1357/oh-my-pi/pull/25213) by [@camjac251](https://github.com/camjac251))
+
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
