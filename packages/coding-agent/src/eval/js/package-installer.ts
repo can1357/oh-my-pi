@@ -127,8 +127,9 @@ function installFailure(
 /**
  * Reconcile explicit JavaScript requirements in a host-owned package
  * environment. This never touches the persistent eval worker, so an install
- * failure or cancellation cannot discard its namespace; the executor restarts
- * a retained worker only after a successful install.
+ * failure, cancellation, or success cannot discard its namespace. After a
+ * successful install the worker forgets what it cached about the environment's
+ * packages; only an explicit reset recreates it.
  */
 export async function installJsPackages(options: InstallJsPackagesOptions): Promise<JsPackageInstallResult> {
 	const mode = options.environment ?? "managed";

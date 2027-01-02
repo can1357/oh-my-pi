@@ -307,6 +307,12 @@ export class JsRuntime {
 		this.#moduleLoader.setPackageRoot(packageRoot);
 	}
 
+	/** Call after installing packages into `root`, so later imports see the new versions. */
+	async forgetInstalledPackages(root: string): Promise<void> {
+		if (this.#disposed) throw new Error("Cannot reload packages on a disposed JS runtime");
+		await this.#moduleLoader.forgetInstalledPackages(root);
+	}
+
 	/** The session's internal-URL roots move with it (a re-adopted session has a new artifacts dir). */
 	setLocalRoots(localRoots: Record<string, string> | undefined): void {
 		this.#localRoots = localRoots ?? {};
