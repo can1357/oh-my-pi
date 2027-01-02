@@ -13,7 +13,6 @@
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.embed`).
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	computed,
@@ -30,6 +29,11 @@ import {
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
+import {
+	decodeBoundedImageDataUrl,
+	readBoundedImageFile,
+	readBoundedImageResponse,
+} from "../../../utils/bounded-image-source";
 import { holdSettle } from "../../shell/transcript";
 import { closePartialSvg, type FigureRaster, PX_PER_ROW, trackFigureWork } from "./svg";
 import { type FigureOptions, SvgRaster } from "./svg-figure";
@@ -145,17 +149,14 @@ async function fetchSource(
 	link: EmbedLink | undefined,
 	signal: AbortSignal,
 ): Promise<{ bytes: Uint8Array; mime?: string }> {
-	const data = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(src);
-	if (data) {
-		const body = data[2] ? Buffer.from(data[3]!, "base64") : Buffer.from(decodeURIComponent(data[3]!));
-		return { bytes: body, mime: data[1] || undefined };
-	}
+	const data = decodeBoundedImageDataUrl(src);
+	if (data) return data;
 	if (!link) throw new Error("not a web address or file");
-	if ("file" in link) return { bytes: await fs.readFile(link.file, { signal }) };
+	if ("file" in link) return { bytes: await readBoundedImageFile(link.file, signal) };
 	const response = await fetch(link.url, { signal });
 	if (!response.ok) throw new Error(`HTTP ${response.status}`);
 	return {
-		bytes: new Uint8Array(await response.arrayBuffer()),
+		bytes: await readBoundedImageResponse(response, signal),
 		mime: response.headers.get("content-type") ?? undefined,
 	};
 }
