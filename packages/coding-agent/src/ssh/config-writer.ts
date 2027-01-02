@@ -6,6 +6,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { writeFileAtomically } from "../utils/atomic-file";
 
 export interface SSHHostConfig {
 	host: string;
@@ -46,17 +48,28 @@ export async function readSSHConfigFile(filePath: string): Promise<SSHConfigFile
  * Creates parent directories if they don't exist.
  */
 export async function writeSSHConfigFile(filePath: string, config: SSHConfigFile): Promise<void> {
-	// Ensure parent directory exists
-	const dir = path.dirname(filePath);
-	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+	await ensureConfigDir(filePath);
+	await writeFileAtomically(filePath, JSON.stringify(config, null, 2));
+}
 
-	// Write to temp file first (atomic write)
-	const tmpPath = `${filePath}.tmp`;
-	const content = JSON.stringify(config, null, 2);
-	await fs.promises.writeFile(tmpPath, content, { encoding: "utf-8", mode: 0o600 });
+async function ensureConfigDir(filePath: string): Promise<void> {
+	await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+}
 
-	// Rename to final path (atomic on most systems)
-	await fs.promises.rename(tmpPath, filePath);
+/**
+ * Read, change and write back an SSH config file under its cross-process lock,
+ * so concurrent changes cannot overwrite each other. Nothing is written when
+ * `change` throws.
+ */
+async function updateSSHConfigFile(
+	filePath: string,
+	change: (existing: SSHConfigFile) => SSHConfigFile,
+): Promise<void> {
+	// The lock file sits beside the config, so its directory must exist first.
+	await ensureConfigDir(filePath);
+	await withFileLock(filePath, async () => {
+		await writeSSHConfigFile(filePath, change(await readSSHConfigFile(filePath)));
+	});
 }
 
 /**
@@ -94,25 +107,12 @@ export async function addSSHHost(filePath: string, name: string, hostConfig: SSH
 		throw new Error("Host address cannot be empty");
 	}
 
-	// Read existing config
-	const existing = await readSSHConfigFile(filePath);
-
-	// Check for duplicate name
-	if (existing.hosts?.[name]) {
-		throw new Error(`Host "${name}" already exists in ${filePath}`);
-	}
-
-	// Add host
-	const updated: SSHConfigFile = {
-		...existing,
-		hosts: {
-			...existing.hosts,
-			[name]: hostConfig,
-		},
-	};
-
-	// Write back
-	await writeSSHConfigFile(filePath, updated);
+	await updateSSHConfigFile(filePath, existing => {
+		if (existing.hosts?.[name]) {
+			throw new Error(`Host "${name}" already exists in ${filePath}`);
+		}
+		return { ...existing, hosts: { ...existing.hosts, [name]: hostConfig } };
+	});
 }
 
 /**
@@ -121,21 +121,11 @@ export async function addSSHHost(filePath: string, name: string, hostConfig: SSH
  * @throws Error if host doesn't exist
  */
 export async function removeSSHHost(filePath: string, name: string): Promise<void> {
-	// Read existing config
-	const existing = await readSSHConfigFile(filePath);
-
-	// Check if host exists
-	if (!existing.hosts?.[name]) {
-		throw new Error(`Host "${name}" not found in ${filePath}`);
-	}
-
-	// Remove host
-	const { [name]: _removed, ...remaining } = existing.hosts;
-	const updated: SSHConfigFile = {
-		...existing,
-		hosts: remaining,
-	};
-
-	// Write back
-	await writeSSHConfigFile(filePath, updated);
+	await updateSSHConfigFile(filePath, existing => {
+		if (!existing.hosts?.[name]) {
+			throw new Error(`Host "${name}" not found in ${filePath}`);
+		}
+		const { [name]: _removed, ...remaining } = existing.hosts;
+		return { ...existing, hosts: remaining };
+	});
 }
