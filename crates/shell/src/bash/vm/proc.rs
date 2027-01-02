@@ -839,10 +839,17 @@ impl Vproc {
 			frame.scratch.as_ref().is_some_and(|scratch| {
 				!scratch.children.is_empty()
 					|| scratch.sub.is_some()
-					|| matches!(
-						scratch.exec.as_ref().and_then(|exec| exec.waiting),
-						Some(Awaited::Call(_) | Awaited::Task(_) | Awaited::Ext { .. })
-					)
+					|| scratch
+						.exec
+						.as_ref()
+						.is_some_and(|exec| match exec.waiting {
+							Some(Awaited::Call(_) | Awaited::Task(_) | Awaited::Ext { .. }) => true,
+							Some(Awaited::Jobs { .. }) => {
+								!exec.wait_for.is_empty()
+									&& exec.target != Some(Target::Intrinsic(IntrinsicId::Wait))
+							},
+							_ => false,
+						})
 			})
 		})
 	}
