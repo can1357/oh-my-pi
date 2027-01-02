@@ -1,10 +1,16 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { directoryExists, getProjectDir, normalizePathForComparison, setProjectDir } from "@oh-my-pi/pi-utils";
+import {
+	directoryExists,
+	distrustProject,
+	getProjectDir,
+	normalizePathForComparison,
+	setProjectDir,
+} from "@oh-my-pi/pi-utils";
 import type { Args } from "./args";
 
 async function maybeAutoChdir(parsed: Args): Promise<void> {
-	if (parsed.allowHome || parsed.cwd) {
+	if (parsed.allowHome) {
 		return;
 	}
 
@@ -46,7 +52,9 @@ async function maybeAutoChdir(parsed: Args): Promise<void> {
 }
 
 export async function applyStartupCwd(parsed: Args): Promise<void> {
-	if (parsed.cwd) {
+	if (parsed.untrustedProject) distrustProject();
+	if (parsed.cwd !== undefined) {
+		if (parsed.cwd === "") throw new Error("--cwd requires a non-empty path.");
 		try {
 			setProjectDir(parsed.cwd);
 		} catch (error) {

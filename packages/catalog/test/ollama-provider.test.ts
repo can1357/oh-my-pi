@@ -43,6 +43,19 @@ describe("ollama local provider discovery", () => {
 		});
 	});
 
+	test("serves decision models as System One judges from the server root", async () => {
+		const { byId } = await discover(["nimble:latest", "llama-plain:latest"], model => ({
+			capabilities: model === "nimble:latest" ? ["decision"] : ["completion"],
+		}));
+		expect(byId.get("nimble:latest")).toMatchObject({
+			api: "ollama-systemone",
+			kind: "judge",
+			baseUrl: "http://127.0.0.1:11434",
+			input: ["text"],
+		});
+		expect(byId.get("llama-plain:latest")).toMatchObject({ api: "openai-responses", baseUrl: LOCAL_V1 });
+	});
+
 	test("derives the rules ladder for thinking models and skips non-reasoning models", async () => {
 		const { byId } = await discover(["gemma4:e4b", "llama-plain:latest"], model => ({
 			capabilities: model === "gemma4:e4b" ? ["completion", "tools", "thinking"] : ["completion", "tools"],

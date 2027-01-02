@@ -10,7 +10,7 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, isEnoent, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isEnoent, normalizeFrontmatterKeys, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 
 /** Provider id stamped on discovered managed skills (distinguishes them from authored). */
@@ -166,14 +166,23 @@ function nextProvenance(
 }
 
 /**
- * Serialize the `name`/`description` frontmatter block (plus provenance when
- * given) via the repo's YAML helper (round-trips through `parseFrontmatter`).
+ * Serialize managed skill fields via YAML, round-tripping through `parseFrontmatter`.
+ * Only on-disk enablement, visibility flags and managed provenance are carried forward.
  */
-export function toSkillFrontmatter(name: string, description: string, provenance?: ManagedSkillProvenance): string {
+export function toSkillFrontmatter(
+	name: string,
+	description: string,
+	provenance?: ManagedSkillProvenance,
+	prior?: Record<string, unknown>,
+): string {
+	const { enabled, hide, disableModelInvocation } = prior ? normalizeFrontmatterKeys(prior) : {};
 	const frontmatter = YAML.stringify(
 		{
 			name,
 			description: sanitizeManagedDescription(description),
+			...(typeof enabled === "boolean" ? { enabled } : {}),
+			...(typeof hide === "boolean" ? { hide } : {}),
+			...(typeof disableModelInvocation === "boolean" ? { "disable-model-invocation": disableModelInvocation } : {}),
 			...(provenance ? { [MANAGED_SKILL_PROVENANCE_KEY]: provenance } : {}),
 		},
 		null,
@@ -304,7 +313,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	if (description === undefined && strippedBody === undefined) {
 		throw new Error(`Updating managed skill "${name}" requires a description, a body, or both.`);
 	}
-	const render = (rawDescription: string, rawBody: string, prior: ManagedSkillProvenance | undefined): Buffer => {
+	const render = (rawDescription: string, rawBody: string, prior?: Record<string, unknown>): Buffer => {
 		const sanitizedDescription = sanitizeManagedDescription(rawDescription);
 		const body = rawBody.trim();
 		// Reject empty content: an all-whitespace/control description sanitizes to ""
@@ -316,8 +325,10 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		if (!body) {
 			throw new Error(`Managed skill "${name}" needs a non-empty body.`);
 		}
-		const provenance = nextProvenance(input.action, prior, input.origin, new Date().toISOString());
-		const content = Buffer.from(`${toSkillFrontmatter(name, sanitizedDescription, provenance)}\n${body}\n`, "utf8");
+		const stored = prior && readManagedSkillProvenance(prior);
+		const provenance = nextProvenance(input.action, stored, input.origin, new Date().toISOString());
+		const header = toSkillFrontmatter(name, sanitizedDescription, provenance, prior);
+		const content = Buffer.from(`${header}\n${body}\n`, "utf8");
 		// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
 		// not the UTF-16 code-unit length of the body alone.
 		if (content.byteLength > MAX_MANAGED_SKILL_BYTES) {
@@ -330,7 +341,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	// Fail an empty or oversized create/update before touching the filesystem; an
 	// update re-renders below once the stored skill (provenance and any field the
 	// call left out) is known.
-	if (description !== undefined && strippedBody !== undefined) render(description, strippedBody, undefined);
+	if (description !== undefined && strippedBody !== undefined) render(description, strippedBody);
 	return serializeSkillMutation(name, async () => {
 		await assertManagedRootSafe();
 		const dir = path.join(getManagedSkillsDir(), name);
@@ -352,7 +363,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			if (description === undefined || strippedBody === undefined) {
 				throw new Error(`Creating managed skill "${name}" requires both a description and a body.`);
 			}
-			const content = render(description, strippedBody, undefined);
+			const content = render(description, strippedBody);
 			await fs.mkdir(dir, { recursive: true });
 			// O_CREAT|O_EXCL ("wx"): atomic create that fails if the file already
 			// exists (closing the check-then-write race) and refuses a symlinked SKILL.md.
@@ -400,7 +411,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			const content = render(
 				description ?? (typeof storedDescription === "string" ? storedDescription : ""),
 				strippedBody ?? stored.body,
-				readManagedSkillProvenance(stored.frontmatter),
+				stored.frontmatter,
 			);
 			await handle.truncate(0);
 			// Positional writes: the read above advanced the handle's file position.

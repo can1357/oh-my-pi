@@ -21,7 +21,7 @@ import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, ptree, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
@@ -48,6 +48,7 @@ import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
+import { sessionWentQuiet } from "../utils/session-quiet";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
@@ -106,7 +107,9 @@ import {
 import { copyToClipboard } from "../../utils/clipboard";
 import { feedback } from "../view-model/chrome/status-notice";
 import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
+import type { BtwHistoryTurn } from "../../session/btw-history-model";
 import { openPath } from "../../utils/open";
+import { buildResumeArgv } from "../../utils/program-resume";
 import { resumeCommand } from "../../utils/resume-command";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import {
@@ -117,6 +120,7 @@ import {
 	formatModelShares,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -184,6 +188,17 @@ interface ForkTerminalDependencies {
 	resolveCliEntryCmd: typeof resolveCliEntryCmd;
 	getActiveProfile: typeof getActiveProfile;
 	argv: () => string[];
+	runTern: typeof runTern;
+}
+
+/** Runs the `tern` CLI; resolves with why it failed, undefined once it succeeded. */
+async function runTern(command: string[]): Promise<string | undefined> {
+	try {
+		const result = await ptree.exec(command, { timeout: TERN_FORK_TIMEOUT_MS, allowNonZero: true });
+		return result.ok ? undefined : result.stderr.trim() || `tern exited with status ${result.exitCode}`;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
 }
 
 /**
@@ -191,6 +206,7 @@ interface ForkTerminalDependencies {
  * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
  * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
  * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ * `--resume-prefix` names the parent's launcher wrapper, which the child does not run under.
  */
 const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--config": true,
@@ -199,6 +215,7 @@ const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--profile": true,
 	"--prompt-cache-key": true,
 	"--provider": true,
+	"--resume-prefix": true,
 	"--thinking": true,
 };
 
@@ -248,6 +265,7 @@ export class CommandController {
 			resolveCliEntryCmd,
 			getActiveProfile,
 			argv: () => process.argv.slice(2),
+			runTern,
 			...forkTerminalDependencies,
 		};
 	}
@@ -1813,6 +1831,39 @@ export class CommandController {
 	}
 
 	/**
+	 * Opens a /btw branch in a Tern block beside this one, as bare `/fork` does, leaving this session where it
+	 * is. Tern's own `fork` request copies the session as it stands, so this writes the branch and has Tern run
+	 * it. False outside Tern, or when that command would expose an API key given at startup.
+	 */
+	async openBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<boolean> {
+		const dependencies = this.#forkTerminalDependencies;
+		const environment = dependencies.environment();
+		const tern = resolveTernPane(environment);
+		const ternExe = environment.TERN_EXE?.trim();
+		if (!tern || !ternExe || hasForkApiKeyOverride(dependencies.argv())) return false;
+		const branch = await this.ctx.session.writeBtwBranch(leafId, turns);
+		const cwd = this.ctx.sessionManager.getCwd();
+		const launch = buildResumeArgv(branch.file, cwd, { launchArgs: dependencies.argv(), report: true });
+		const error = await dependencies.runTern([
+			ternExe,
+			"split",
+			String(tern.pane),
+			"right",
+			"--cwd",
+			cwd,
+			"--",
+			...launch,
+		]);
+		if (error === undefined) {
+			this.ctx.present(() => successLineView("Branched /btw into a new pane"));
+		} else {
+			logger.warn("Tern could not open the /btw branch", { error });
+			this.ctx.showError(`Tern could not open the /btw branch: ${error} · /resume ${branch.id} opens it here`);
+		}
+		return true;
+	}
+
+	/**
 	 * `/move` — relocate the current session to a different directory.
 	 *
 	 * With no `targetPath` (TUI only), opens an autocomplete overlay so the user
@@ -2302,13 +2353,7 @@ export class CommandController {
 		if (!request) return;
 		const session = this.ctx.session;
 		while (true) {
-			await session.waitForIdle();
-			// Input sent before the request reaches the session first, also while it is still dispatching.
-			await this.ctx.waitForSubmissionDispatches();
-			await session.waitForAdmittedSubmissions();
-			// Let a session switch commit or roll back before judging which conversation is live.
-			if (session.isSessionTransitioning) await session.waitForSessionTransition();
-			await session.waitForRunEnd();
+			const quiet = await sessionWentQuiet(this.ctx, session);
 			if (this.ctx.session !== session) return;
 			if (this.ctx.yieldCompaction !== request) {
 				// Dequeued (and maybe queued again): serve whatever request is pending now.
@@ -2316,19 +2361,7 @@ export class CommandController {
 				request = this.ctx.yieldCompaction;
 				continue;
 			}
-			// The run yielded only once nothing can continue it: no open run, retry, queued input, pending
-			// submission, or transition. Otherwise something is mid-flight; look again.
-			if (
-				!session.isStreaming &&
-				!session.isRetrying &&
-				!session.isSessionTransitioning &&
-				!session.hasAdmittedSubmission &&
-				!session.isRunActive &&
-				session.queuedMessageCount === 0 &&
-				!this.ctx.hasPendingSubmission()
-			) {
-				break;
-			}
+			if (quiet) break;
 			await Bun.sleep(10);
 		}
 		if (!continuesConversation(this.ctx.sessionManager, request)) {
@@ -2439,7 +2472,7 @@ export class CommandController {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
+				interruptKey: this.ctx.viewInterruptKey(),
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {
@@ -2466,7 +2499,7 @@ export class CommandController {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
 				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages();
+					this.ctx.rebuildChatFromMessages({ reuseRows: true });
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
@@ -2710,14 +2743,16 @@ function resolveAggregateStatus(limits: UsageLimit[]): AggregateDisplayStatus {
 	return "exhausted";
 }
 
-function formatAggregateAmount(limits: UsageLimit[]): string {
+function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
 	const fractions = limits
 		.map(limit => resolveUsedFraction(limit))
 		.filter((value): value is number => value !== undefined);
 	if (fractions.length === limits.length && fractions.length > 0) {
-		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free`;
+		const avgUsed = fractions.reduce((total, value) => total + value, 0) / limits.length;
+		// Clamped per account: one past its limit takes nothing from what the others have left.
+		const avgFree = fractions.reduce((total, value) => total + Math.max(0, 1 - value), 0) / limits.length;
+		if (avgFree === 0 && avgUsed > 1) return uiTheme.fg("error", `${formatNumber(avgUsed * 100)}% used`);
+		return `${formatNumber(avgFree * 100)}% free`;
 	}
 
 	const amounts = limits
@@ -2951,10 +2986,13 @@ export function renderUsageReports(
 			);
 		}
 
+		const creditAccountLines: string[] = [];
 		const resetAccountLines: string[] = [];
 		for (const report of providerReports) {
+			const credits = summarizeUsageCredits(report);
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
-			if (!resets || resets.bankedCount <= 0) continue;
+			const hasResets = resets !== undefined && resets.bankedCount > 0;
+			if (!credits && !hasResets) continue;
 			const identityLabel =
 				typeof report.metadata?.email === "string" && report.metadata.email
 					? report.metadata.email
@@ -2982,6 +3020,11 @@ export function renderUsageReports(
 						!!activeAccount &&
 						((!!activeAccount.accountId && activeAccount.accountId === report.metadata?.accountId) ||
 							(!!activeAccount.email && activeAccount.email === report.metadata?.email));
+			if (credits) {
+				const line = `    • ${label}: ${credits.text}${isActive ? " (active)" : ""}`;
+				creditAccountLines.push(uiTheme.fg(credits.tone ?? "dim", line));
+			}
+			if (!hasResets) continue;
 			const availability =
 				resets.redeemableCount === resets.bankedCount ? "" : ` · ${resets.redeemableCount} usable now`;
 			resetAccountLines.push(
@@ -3001,6 +3044,9 @@ export function renderUsageReports(
 				const reason = sanitizeText(resets.unavailableReason.replace(/[\r\n\t]+/g, " "));
 				resetAccountLines.push(`        unavailable: ${reason}`);
 			}
+		}
+		if (creditAccountLines.length > 0) {
+			lines.push(`  ${uiTheme.fg("accent", "Purchased credits")}`, ...creditAccountLines);
 		}
 		if (resetAccountLines.length > 0) {
 			lines.push(
@@ -3045,7 +3091,9 @@ export function renderUsageReports(
 				group,
 				sortedLimits,
 				sortedReports,
-				amountText: formatAggregateAmount(sortedLimits),
+				amountText:
+					(sortedLimits.length === 1 && formatAllowance(sortedLimits[0]!)) ||
+					formatAggregateAmount(sortedLimits, uiTheme),
 			};
 		});
 

@@ -283,6 +283,8 @@ pub struct ImageContent {
 	pub detail: Option<ImageContentDetail>,
 	pub url: Option<String>,
 	pub provider_file: Option<Map<String, Value>>,
+	/// Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store.
+	pub original: Option<String>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -308,6 +310,9 @@ impl Serialize for ImageContent {
 		if let Some(value) = &self.provider_file {
 			map.serialize_entry("providerFile", value)?;
 		}
+		if let Some(value) = &self.original {
+			map.serialize_entry("original", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"type" if self.r#type.is_some() => continue,
@@ -316,6 +321,7 @@ impl Serialize for ImageContent {
 				"detail" if self.detail.is_some() => continue,
 				"url" if self.url.is_some() => continue,
 				"providerFile" if self.provider_file.is_some() => continue,
+				"original" if self.original.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -334,6 +340,7 @@ impl<'de> Deserialize<'de> for ImageContent {
 			detail: take(&mut extra, "detail"),
 			url: take(&mut extra, "url"),
 			provider_file: take(&mut extra, "providerFile"),
+			original: take(&mut extra, "original"),
 			extra,
 		})
 	}
@@ -764,6 +771,8 @@ pub struct Usage {
 	pub aiu: Option<Map<String, Value>>,
 	/// The model reports AI credits and this call's billing frame never arrived.
 	pub aiu_missing: Option<bool>,
+	/// The provider omitted the cache-read count. Zero is not an observed miss.
+	pub cache_read_missing: Option<bool>,
 	/// The provider reported no token counts: they and `cost` are unknown, not zero.
 	pub tokens_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
@@ -818,6 +827,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.aiu_missing {
 			map.serialize_entry("aiuMissing", value)?;
 		}
+		if let Some(value) = &self.cache_read_missing {
+			map.serialize_entry("cacheReadMissing", value)?;
+		}
 		if let Some(value) = &self.tokens_missing {
 			map.serialize_entry("tokensMissing", value)?;
 		}
@@ -838,6 +850,7 @@ impl Serialize for Usage {
 				"credits" if self.credits.is_some() => continue,
 				"aiu" if self.aiu.is_some() => continue,
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
+				"cacheReadMissing" if self.cache_read_missing.is_some() => continue,
 				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				_ => {}
 			}
@@ -866,6 +879,7 @@ impl<'de> Deserialize<'de> for Usage {
 			credits: take(&mut extra, "credits"),
 			aiu: take(&mut extra, "aiu"),
 			aiu_missing: take(&mut extra, "aiuMissing"),
+			cache_read_missing: take(&mut extra, "cacheReadMissing"),
 			tokens_missing: take(&mut extra, "tokensMissing"),
 			extra,
 		})
@@ -2852,6 +2866,31 @@ impl CacheWarmingMode {
 	}
 }
 
+/// Sleep omp asks the OS to prevent while a turn runs; each mode includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SleepPreventionMode {
+	#[serde(rename = "off")]
+	Off,
+	#[serde(rename = "idle")]
+	Idle,
+	#[serde(rename = "display")]
+	Display,
+	#[serde(rename = "system")]
+	System,
+}
+
+impl SleepPreventionMode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Off => "off",
+			Self::Idle => "idle",
+			Self::Display => "display",
+			Self::System => "system",
+		}
+	}
+}
+
 /// `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageUpdates {
@@ -3073,6 +3112,17 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
+/// Automatic compaction positions, in percent (0-100) of the context window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionBoundaries {
+	/// Where automatic compaction runs.
+	#[serde(rename = "thresholdPercent")]
+	pub threshold_percent: f64,
+	/// Where omp starts preparing the summary in the background; null when it prepares none.
+	#[serde(rename = "speculationPercent", deserialize_with = "Deserialize::deserialize")]
+	pub speculation_percent: Option<f64>,
+}
+
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
@@ -3129,6 +3179,77 @@ pub struct GoalResult {
 	pub goal: Option<Goal>,
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub state: Option<GoalModeState>,
+}
+
+/// A loop bounded by a count of automatic iterations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopIterationsLimit {
+	pub initial: i64,
+	pub remaining: i64,
+}
+
+/// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopDurationLimit {
+	#[serde(rename = "durationMs")]
+	pub duration_ms: i64,
+	#[serde(rename = "deadlineMs")]
+	pub deadline_ms: i64,
+}
+
+/// A loop's budget, discriminated by `kind`: iterations left, or a deadline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopLimit {
+	/// A loop bounded by a count of automatic iterations.
+	Iterations(LoopIterationsLimit),
+	/// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+	Duration(LoopDurationLimit),
+}
+
+impl LoopLimit {
+	/// Decodes from JSON, dispatching on `kind`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("kind").and_then(Value::as_str) {
+			Some("iterations") => |value| serde_json::from_value(value).map(Self::Iterations),
+			Some("duration") => |value| serde_json::from_value(value).map(Self::Duration),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown LoopLimit kind {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for LoopLimit {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Iterations(member) => serialize_tagged(member, &[("kind", "iterations")], serializer),
+			Self::Duration(member) => serialize_tagged(member, &[("kind", "duration")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for LoopLimit {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+/// `--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopCondition {
+	pub command: String,
+	pub until: bool,
+}
+
+/// Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+	pub state: LoopStateState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<LoopLimit>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub condition: Option<LoopCondition>,
 }
 
 /// Where `/slow` lives: persisted config shared by every session, or this session's flex tier.
@@ -3245,7 +3366,7 @@ pub struct AdvisorModel {
 	pub id: String,
 }
 
-/// One configured advisor: its name, runtime status, and resolved model.
+/// One configured advisor: its name, runtime status, resolved model, and whether it is reviewing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorInfo {
 	pub name: String,
@@ -3253,6 +3374,17 @@ pub struct AdvisorInfo {
 	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<AdvisorModel>,
+	/// A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.
+	#[serde(default = "default_advisor_info_reviewing")]
+	pub reviewing: bool,
+}
+
+/// Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPresetsState {
+	pub names: Vec<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub active: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3307,6 +3439,9 @@ pub struct SessionState {
 	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
 	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
 	pub dictation_available: bool,
+	/// Configured sleep prevention for running turns (`power.sleepPrevention`), not whether the OS is being kept awake; `set_sleep_prevention` changes it. Absent from hosts that predate it.
+	#[serde(rename = "sleepPrevention", default, skip_serializing_if = "Option::is_none")]
+	pub sleep_prevention: Option<SleepPreventionMode>,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -3348,9 +3483,21 @@ pub struct SessionState {
 	pub dump_tools: Vec<ToolDescriptor>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
+	/// Saved model presets and the active one; `active` is `null` when none.
+	#[serde(rename = "modelPresets", default = "default_session_state_model_presets")]
+	pub model_presets: ModelPresetsState,
+	/// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
+	#[serde(rename = "compactionBoundaries", default = "default_session_state_compaction_boundaries")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
+	/// Loop mode; null when off. `/loop` switches it.
+	#[serde(default = "default_session_state_loop")]
+	pub r#loop: Option<LoopState>,
+	/// The user pause is on (`set_paused`): agents start no new model call or tool. What already started runs to its end.
+	#[serde(default = "default_session_state_paused")]
+	pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3684,6 +3831,197 @@ pub struct SessionStats {
 	pub context_usage: Option<ContextUsage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemFilter {
+	#[serde(rename = "open")]
+	Open,
+	#[serde(rename = "all")]
+	All,
+}
+
+impl ForgeItemFilter {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::All => "all",
+		}
+	}
+}
+
+/// `pr` on GitHub, `mr` on GitLab, `issue` on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemKind {
+	#[serde(rename = "pr")]
+	Pr,
+	#[serde(rename = "mr")]
+	Mr,
+	#[serde(rename = "issue")]
+	Issue,
+}
+
+impl ForgeItemKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pr => "pr",
+			Self::Mr => "mr",
+			Self::Issue => "issue",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemState {
+	#[serde(rename = "open")]
+	Open,
+	#[serde(rename = "closed")]
+	Closed,
+	#[serde(rename = "merged")]
+	Merged,
+}
+
+impl ForgeItemState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::Closed => "closed",
+			Self::Merged => "merged",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Forge {
+	#[serde(rename = "github")]
+	Github,
+	#[serde(rename = "gitlab")]
+	Gitlab,
+}
+
+impl Forge {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Github => "github",
+			Self::Gitlab => "gitlab",
+		}
+	}
+}
+
+/// One issue, pull request or merge request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeItem {
+	pub kind: ForgeItemKind,
+	pub number: i64,
+	pub title: String,
+	pub state: ForgeItemState,
+	#[serde(rename = "isDraft")]
+	pub is_draft: bool,
+	/// ISO 8601 time of the last update.
+	#[serde(rename = "updatedAt")]
+	pub updated_at: String,
+	/// Web page of the item.
+	pub url: String,
+	/// Login of the author; absent when the forge names none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub author: Option<String>,
+}
+
+/// Issues and pull (or merge) requests of the session's repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeItemList {
+	pub forge: Forge,
+	/// `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.
+	pub repo: String,
+	/// Newest update first.
+	pub items: Vec<ForgeItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextCategory {
+	#[serde(rename = "system-prompt")]
+	SystemPrompt,
+	#[serde(rename = "instruction-files")]
+	InstructionFiles,
+	#[serde(rename = "skills")]
+	Skills,
+	#[serde(rename = "built-in-tools")]
+	BuiltInTools,
+	#[serde(rename = "custom-tools")]
+	CustomTools,
+	#[serde(rename = "user-messages")]
+	UserMessages,
+	#[serde(rename = "assistant-messages")]
+	AssistantMessages,
+	#[serde(rename = "assistant-thinking")]
+	AssistantThinking,
+	#[serde(rename = "tool-calls")]
+	ToolCalls,
+	#[serde(rename = "tool-output")]
+	ToolOutput,
+}
+
+impl ContextCategory {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::SystemPrompt => "system-prompt",
+			Self::InstructionFiles => "instruction-files",
+			Self::Skills => "skills",
+			Self::BuiltInTools => "built-in-tools",
+			Self::CustomTools => "custom-tools",
+			Self::UserMessages => "user-messages",
+			Self::AssistantMessages => "assistant-messages",
+			Self::AssistantThinking => "assistant-thinking",
+			Self::ToolCalls => "tool-calls",
+			Self::ToolOutput => "tool-output",
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategoryUsage {
+	pub id: ContextCategory,
+	pub label: String,
+	pub tokens: i64,
+}
+
+/// Context usage by the categories of the `/context` panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategoryBreakdown {
+	#[serde(rename = "contextWindow")]
+	pub context_window: i64,
+	#[serde(rename = "usedTokens")]
+	pub used_tokens: i64,
+	/// Tokens kept free above the configured compaction threshold.
+	#[serde(rename = "autoCompactBufferTokens")]
+	pub auto_compact_buffer_tokens: i64,
+	/// What is left of the window after the used tokens and the buffer.
+	#[serde(rename = "freeTokens")]
+	pub free_tokens: i64,
+	/// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
+	pub categories: Vec<ContextCategoryUsage>,
+	/// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
+	#[serde(rename = "thresholdTokens", default, skip_serializing_if = "Option::is_none")]
+	pub threshold_tokens: Option<i64>,
+}
+
+/// A file in the session's `local://` folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalFile {
+	/// Path inside the session's `local://` folder, separated by `/`.
+	pub name: String,
+	/// Its `local://` address, encoded for `resolve_local_file`.
+	pub url: String,
+	/// Bytes.
+	pub size: i64,
+	/// Last change, in epoch milliseconds.
+	#[serde(rename = "mtimeMs")]
+	pub mtime_ms: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessagesPage {
 	pub messages: Vec<AgentMessage>,
@@ -3729,6 +4067,12 @@ pub struct SessionEntries {
 	pub entries: Vec<Map<String, Value>>,
 	#[serde(rename = "leafId", deserialize_with = "Deserialize::deserialize")]
 	pub leaf_id: Option<String>,
+	/// Older entries remain before this page; set only on paged reads.
+	#[serde(rename = "hasMore", default, skip_serializing_if = "Option::is_none")]
+	pub has_more: Option<bool>,
+	/// The page's only entry was too large for one response, so its content was cut.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub truncated: Option<bool>,
 }
 
 /// Raw session tree roots.
@@ -3760,6 +4104,9 @@ pub struct SubagentSnapshot {
 	/// Raw `AgentProgress` record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub progress: Option<Map<String, Value>>,
+	/// Latest positions from the subagent's progress frames; absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 }
@@ -4268,6 +4615,14 @@ pub struct AdvisorCostChangedEvent {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorYieldedEvent {}
 
+/// An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorReviewingChangedEvent {
+	/// The advisor's name, as listed in the session state's `advisors`.
+	pub name: String,
+	pub reviewing: bool,
+}
+
 /// The primary loop is parked at a turn boundary until its advisors catch up on review.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorCatchupStartEvent {
@@ -4295,6 +4650,12 @@ pub struct TodoReminderEvent {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoAutoClearEvent {}
+
+/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TodoUpdatedEvent {
+	pub phases: Vec<TodoPhase>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrcMessageEvent {
@@ -4374,6 +4735,8 @@ pub enum RpcAgentEvent {
 	ConfigWarningsChanged(ConfigWarningsChangedEvent),
 	AdvisorCostChanged(AdvisorCostChangedEvent),
 	AdvisorYielded(AdvisorYieldedEvent),
+	/// An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.
+	AdvisorReviewingChanged(AdvisorReviewingChangedEvent),
 	/// The primary loop is parked at a turn boundary until its advisors catch up on review.
 	AdvisorCatchupStart(AdvisorCatchupStartEvent),
 	/// The wait announced by the matching `advisor_catchup_start` ended.
@@ -4382,6 +4745,8 @@ pub enum RpcAgentEvent {
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
 	TodoAutoClear(TodoAutoClearEvent),
+	/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+	TodoUpdated(TodoUpdatedEvent),
 	IrcMessage(IrcMessageEvent),
 	Notice(NoticeEvent),
 	/// The effective thinking level changed.
@@ -4421,11 +4786,13 @@ impl RpcAgentEvent {
 			Some("config_warnings_changed") => |value| serde_json::from_value(value).map(Self::ConfigWarningsChanged),
 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
+			Some("advisor_reviewing_changed") => |value| serde_json::from_value(value).map(Self::AdvisorReviewingChanged),
 			Some("advisor_catchup_start") => |value| serde_json::from_value(value).map(Self::AdvisorCatchupStart),
 			Some("advisor_catchup_end") => |value| serde_json::from_value(value).map(Self::AdvisorCatchupEnd),
 			Some("ttsr_triggered") => |value| serde_json::from_value(value).map(Self::TtsrTriggered),
 			Some("todo_reminder") => |value| serde_json::from_value(value).map(Self::TodoReminder),
 			Some("todo_auto_clear") => |value| serde_json::from_value(value).map(Self::TodoAutoClear),
+			Some("todo_updated") => |value| serde_json::from_value(value).map(Self::TodoUpdated),
 			Some("irc_message") => |value| serde_json::from_value(value).map(Self::IrcMessage),
 			Some("notice") => |value| serde_json::from_value(value).map(Self::Notice),
 			Some("thinking_level_changed") => |value| serde_json::from_value(value).map(Self::ThinkingLevelChanged),
@@ -4467,11 +4834,13 @@ impl Serialize for RpcAgentEvent {
 			Self::ConfigWarningsChanged(member) => serialize_tagged(member, &[("type", "config_warnings_changed")], serializer),
 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
+			Self::AdvisorReviewingChanged(member) => serialize_tagged(member, &[("type", "advisor_reviewing_changed")], serializer),
 			Self::AdvisorCatchupStart(member) => serialize_tagged(member, &[("type", "advisor_catchup_start")], serializer),
 			Self::AdvisorCatchupEnd(member) => serialize_tagged(member, &[("type", "advisor_catchup_end")], serializer),
 			Self::TtsrTriggered(member) => serialize_tagged(member, &[("type", "ttsr_triggered")], serializer),
 			Self::TodoReminder(member) => serialize_tagged(member, &[("type", "todo_reminder")], serializer),
 			Self::TodoAutoClear(member) => serialize_tagged(member, &[("type", "todo_auto_clear")], serializer),
+			Self::TodoUpdated(member) => serialize_tagged(member, &[("type", "todo_updated")], serializer),
 			Self::IrcMessage(member) => serialize_tagged(member, &[("type", "irc_message")], serializer),
 			Self::Notice(member) => serialize_tagged(member, &[("type", "notice")], serializer),
 			Self::ThinkingLevelChanged(member) => serialize_tagged(member, &[("type", "thinking_level_changed")], serializer),
@@ -4630,6 +4999,9 @@ pub struct SubagentProgressPayload {
 	pub parent_tool_call_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub assignment: Option<String>,
+	/// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4752,6 +5124,14 @@ pub struct DictationTranscriptEvent {
 	pub text: String,
 }
 
+/// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationLevelsEvent {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+	pub level: f64,
+}
+
 /// Exactly one terminal frame per capture; text is the accumulated result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationEndEvent {
@@ -4783,6 +5163,19 @@ pub struct BtwRecordEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandOutputEvent {
 	pub text: String,
+}
+
+/// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopUpdatedEvent {
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub r#loop: Option<LoopState>,
+}
+
+/// The user pause went on or off; the new value of `paused` in the session state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PausedChangedEvent {
+	pub paused: bool,
 }
 
 /// A builtin slash command changed the session title.
@@ -5495,6 +5888,8 @@ pub enum RpcNotification {
 	DictationState(DictationStateEvent),
 	/// Full accumulated draft preview; replaces the previous preview for this capture.
 	DictationTranscript(DictationTranscriptEvent),
+	/// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+	DictationLevels(DictationLevelsEvent),
 	/// Exactly one terminal frame per capture; text is the accumulated result.
 	DictationEnd(DictationEndEvent),
 	/// Text appended to the running side question's latest answer.
@@ -5507,6 +5902,10 @@ pub enum RpcNotification {
 	SessionInfoUpdate(SessionInfoUpdateEvent),
 	/// A builtin slash command changed the model configuration.
 	ConfigUpdate(ConfigUpdateEvent),
+	/// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+	LoopUpdated(LoopUpdatedEvent),
+	/// The user pause went on or off; the new value of `paused` in the session state.
+	PausedChanged(PausedChangedEvent),
 	/// An event could not fit within the transport limits and was dropped.
 	RpcFrameError(RpcFrameErrorEvent),
 	/// A session event, discriminated by `type`; `set_event_filter` selects which are sent.
@@ -5534,14 +5933,17 @@ impl RpcNotification {
 			Some("live_end") => |value| serde_json::from_value(value).map(Self::LiveEnd),
 			Some("dictation_state") => |value| serde_json::from_value(value).map(Self::DictationState),
 			Some("dictation_transcript") => |value| serde_json::from_value(value).map(Self::DictationTranscript),
+			Some("dictation_levels") => |value| serde_json::from_value(value).map(Self::DictationLevels),
 			Some("dictation_end") => |value| serde_json::from_value(value).map(Self::DictationEnd),
 			Some("btw_delta") => |value| serde_json::from_value(value).map(Self::BtwDelta),
 			Some("btw_record") => |value| serde_json::from_value(value).map(Self::BtwRecord),
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
+			Some("loop_updated") => |value| serde_json::from_value(value).map(Self::LoopUpdated),
+			Some("paused_changed") => |value| serde_json::from_value(value).map(Self::PausedChanged),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5566,12 +5968,15 @@ impl Serialize for RpcNotification {
 			Self::LiveEnd(member) => serialize_tagged(member, &[("type", "live_end")], serializer),
 			Self::DictationState(member) => serialize_tagged(member, &[("type", "dictation_state")], serializer),
 			Self::DictationTranscript(member) => serialize_tagged(member, &[("type", "dictation_transcript")], serializer),
+			Self::DictationLevels(member) => serialize_tagged(member, &[("type", "dictation_levels")], serializer),
 			Self::DictationEnd(member) => serialize_tagged(member, &[("type", "dictation_end")], serializer),
 			Self::BtwDelta(member) => serialize_tagged(member, &[("type", "btw_delta")], serializer),
 			Self::BtwRecord(member) => serialize_tagged(member, &[("type", "btw_record")], serializer),
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
+			Self::LoopUpdated(member) => serialize_tagged(member, &[("type", "loop_updated")], serializer),
+			Self::PausedChanged(member) => serialize_tagged(member, &[("type", "paused_changed")], serializer),
 			Self::RpcFrameError(member) => serialize_tagged(member, &[("type", "rpc_frame_error")], serializer),
 			Self::RpcAgentEvent(member) => member.serialize(serializer),
 			Self::Unknown(value) => value.serialize(serializer),
@@ -5604,7 +6009,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "paused_changed" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_reviewing_changed" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5732,6 +6137,16 @@ pub struct SetSlowModeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPausedParams {
+	pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPausedResult {
+	pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalParams {
 	pub op: GoalOp,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5759,6 +6174,10 @@ pub struct GetAvailableCommandsResult {
 pub struct GetEntriesParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5982,6 +6401,16 @@ pub struct SetCacheWarmingResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionParams {
+	pub mode: SleepPreventionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionResult {
+	pub mode: SleepPreventionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetAutoRetryParams {
 	pub enabled: bool,
 }
@@ -5994,6 +6423,19 @@ pub struct BashParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetForgeItemsParams {
+	/// Search text in the forge's own syntax; blank lists without searching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Default `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub state: Option<ForgeItemFilter>,
+	/// Most items of each kind, 1 to 1000; default 50.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseParams {
 	#[serde(rename = "sessionIds")]
 	pub session_ids: Vec<String>,
@@ -6003,6 +6445,22 @@ pub struct GetSessionLeaseParams {
 pub struct GetSessionLeaseResult {
 	pub held: Vec<String>,
 	pub unknown: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetLocalFilesResult {
+	pub files: Vec<LocalFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileParams {
+	/// A `local://` address, or a file name as the user typed it.
+	pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileResult {
+	pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6439,6 +6897,27 @@ impl<'de> Deserialize<'de> for LitCompleted {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LoopStateState {
+	#[serde(rename = "waiting")]
+	Waiting,
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "paused")]
+	Paused,
+}
+
+impl LoopStateState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Waiting => "waiting",
+			Self::Running => "running",
+			Self::Paused => "paused",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LogoutAccountType {
 	#[serde(rename = "api_key")]
 	ApiKey,
@@ -6562,6 +7041,10 @@ fn default_queued_messages_state_live_steered() -> i64 {
 	serde_json::from_str("0").expect("valid wire default")
 }
 
+fn default_advisor_info_reviewing() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
 fn default_session_state_is_streaming() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
@@ -6662,8 +7145,24 @@ fn default_session_state_dump_tools() -> Vec<ToolDescriptor> {
 	serde_json::from_str("[]").expect("valid wire default")
 }
 
+fn default_session_state_model_presets() -> ModelPresetsState {
+	serde_json::from_str("{\"names\":[],\"active\":null}").expect("valid wire default")
+}
+
+fn default_session_state_compaction_boundaries() -> Option<CompactionBoundaries> {
+	serde_json::from_str("null").expect("valid wire default")
+}
+
 fn default_session_state_goal() -> Option<GoalModeState> {
 	serde_json::from_str("null").expect("valid wire default")
+}
+
+fn default_session_state_loop() -> Option<LoopState> {
+	serde_json::from_str("null").expect("valid wire default")
+}
+
+fn default_session_state_paused() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
 }
 
 fn default_token_usage_reasoning() -> i64 {
@@ -6979,6 +7478,22 @@ impl Command for SetSlowModeCommand {
 	}
 }
 
+/// Pause or resume every agent in the process (main, subagents, advisors), as `/pause` does; returns whether the pause is now on. Agents hold before their next model call or tool, and what already started runs to its end. Overtakes queued commands. Unrelated to `resume`, which continues an interrupted turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPausedCommand {
+	pub paused: bool,
+}
+
+impl Command for SetPausedCommand {
+	const NAME: &'static str = "set_paused";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetPausedResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.paused)
+	}
+}
+
 /// Read or change goal mode with the lifecycle of the interactive `/goal` command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalCommand {
@@ -7029,11 +7544,15 @@ impl Command for GetAvailableCommandsCommand {
 	}
 }
 
-/// Read the append-history; with `since`, only entries strictly after that durable entry id.
+/// Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetEntriesCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
 }
 
 impl Command for GetEntriesCommand {
@@ -7542,6 +8061,22 @@ impl Command for SetCacheWarmingCommand {
 	}
 }
 
+/// Override sleep prevention until omp exits, also for a turn in progress and after a session switch; returns the configured mode. Worker subagents can apply it after the reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSleepPreventionCommand {
+	pub mode: SleepPreventionMode,
+}
+
+impl Command for SetSleepPreventionCommand {
+	const NAME: &'static str = "set_sleep_prevention";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SleepPreventionMode;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetSleepPreventionResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.mode)
+	}
+}
+
 /// Enable or disable auto-retry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetAutoRetryCommand {
@@ -7621,6 +8156,44 @@ impl Command for GetSessionStatsCommand {
 	}
 }
 
+/// What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetContextBreakdownCommand {}
+
+impl Command for GetContextBreakdownCommand {
+	const NAME: &'static str = "get_context_breakdown";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ContextCategoryBreakdown;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ContextCategoryBreakdown>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetForgeItemsCommand {
+	/// Search text in the forge's own syntax; blank lists without searching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Default `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub state: Option<ForgeItemFilter>,
+	/// Most items of each kind, 1 to 1000; default 50.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for GetForgeItemsCommand {
+	const NAME: &'static str = "get_forge_items";
+	const TIMEOUT_MS: Option<u64> = Some(75000);
+	type Output = ForgeItemList;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ForgeItemList>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseCommand {
@@ -7635,6 +8208,37 @@ impl Command for GetSessionLeaseCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<GetSessionLeaseResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// The session's `local://` files, newest first, long outputs omp saved (`<N>.log`) included. Open one by passing its `url` to `resolve_local_file`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetLocalFilesCommand {}
+
+impl Command for GetLocalFilesCommand {
+	const NAME: &'static str = "get_local_files";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<LocalFile>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetLocalFilesResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.files)
+	}
+}
+
+/// The real path of one of the session's `local://` files. Call it when opening the file, not ahead of time. Fails when the target is missing, is not a regular file, or is outside the session's `local://` folder; never creates anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveLocalFileCommand {
+	/// A `local://` address, or a file name as the user typed it.
+	pub target: String,
+}
+
+impl Command for ResolveLocalFileCommand {
+	const NAME: &'static str = "resolve_local_file";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = String;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ResolveLocalFileResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.path)
 	}
 }
 

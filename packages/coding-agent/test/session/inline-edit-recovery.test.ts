@@ -4,6 +4,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { isRefusedTextToolCall } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { recoverInlineSloppyEdit } from "../../src/session/inline-edit-recovery";
 import { assistant } from "../helpers/session-dirs-3";
 
@@ -83,6 +84,14 @@ it("leaves a payload the model copied from a file it read as text, even past a f
 	expect(message.content).toEqual([{ type: "text", text: echo }]);
 	// The page itself, as the model would write it unprompted, is an edit.
 	expect(recoverInlineSloppyEdit(assistant([{ type: "text", text: `\`\`\`\n${page}\n\`\`\`` }]), noSource)).toBe(1);
+});
+
+it("reports a payload that may not run as a refused edit call without its input", () => {
+	const message = assistant([{ type: "text", text: "@@:open a.ts\n@@:find\nold\n@@:rep\nnew" }]);
+	expect(recoverInlineSloppyEdit(message, noSource, false)).toBe(1);
+	const call = message.content.find(block => block.type === "toolCall")!;
+	expect(isRefusedTextToolCall(call)).toBe(true);
+	expect(call.arguments).not.toHaveProperty("input");
 });
 
 it("lifts a stray payload terminated by *** End Patch from prose into an edit call", () => {

@@ -63,10 +63,13 @@ export const cfgSessionWorktreeScope = register({
 });
 
 // Power assertions: macOS IOKit, Linux login1/ScreenSaver, Windows execution state.
+export const SLEEP_PREVENTION_MODES = ["off", "idle", "display", "system"] as const;
+export type SleepPreventionMode = (typeof SLEEP_PREVENTION_MODES)[number];
+
 export const cfgPowerSleepPrevention = register({
 	id: "power.sleepPrevention",
 	type: "enum",
-	values: ["off", "idle", "display", "system"] as const,
+	values: SLEEP_PREVENTION_MODES,
 	default: "idle",
 	ui: {
 		tab: "interaction",
@@ -354,6 +357,19 @@ export const cfgThinkingProgressUpdates = register({
 		label: "Progress updates instead of summaries",
 		description:
 			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
+export const cfgThinkingTitles = register({
+	id: "thinkingTitles",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Thinking titles instead of summaries",
+		description:
+			"Show short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, rejected for HIPAA-enabled organizations)",
 	},
 });
 
@@ -1043,7 +1059,8 @@ export const cfgRetryFallbackRevertPolicy = register({
 			{
 				value: "cooldown-expiry",
 				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
+				description:
+					"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback",
 			},
 			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
 		],
@@ -1181,7 +1198,7 @@ export const cfgProvidersFireworksTier = register({
 		group: "Fireworks",
 		label: "Fireworks Tier",
 		description:
-			'Serving path for Fireworks requests. Priority sends `service_tier: "priority"` for higher reliability during peak traffic at a higher price; Standard omits it. Fast (`-fast`) models ignore this — Fast is its own serving path.',
+			'Serving path for Fireworks and Fireworks Nexus requests. Priority sends `service_tier: "priority"` for higher reliability during peak traffic at a higher price; Standard omits it. Fast (`-fast`), Ultrafast, Flex, and router models without a Priority lane ignore this.',
 		options: [
 			{ value: "standard", label: "Standard", description: "Default serving path (no service_tier)" },
 			{
@@ -1273,6 +1290,25 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 				label: "Smart",
 				description: "Mechanical + small-model classification of text-only stops",
 			},
+		],
+	},
+});
+
+export const cfgFeaturesYieldToAsk = register({
+	id: "features.yieldToAsk",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "interaction",
+		group: "Agent",
+		label: "Yield to Ask",
+		description:
+			"Detect when the assistant yields in prose asking for confirmation or a choice and open an interactive ask form before marking the turn complete.",
+		options: [
+			{ value: "auto", label: "Auto", description: "Enabled when a native judge is available (default)" },
+			{ value: "on", label: "On", description: "Always classify text-only stops in interactive TUI sessions" },
+			{ value: "off", label: "Off", description: "Disabled" },
 		],
 	},
 });

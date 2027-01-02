@@ -197,10 +197,8 @@ describe("InputController keybinding setup", () => {
 	);
 
 	it.each([
-		["b", "handlesBtwBranchKey", "", false, "composer"],
-		["b", "handlesBtwBranchKey", "build", false, "unhandled"],
-		["b", "hasActiveBtw", "", false, "unhandled"],
-		["b", "handlesBtwBranchKey", "", true, "unhandled"],
+		// Starts a message: branching is left to the `/btw` history.
+		["b", "canCopyBtw", "", false, "unhandled"],
 		["c", "canCopyBtw", "", false, "composer"],
 		["c", "canCopyBtw", "continue", false, "unhandled"],
 		["c", undefined, "", false, "unhandled"],
@@ -213,8 +211,29 @@ describe("InputController keybinding setup", () => {
 		if (focusInput) t.setFocused(fakeNode("input"));
 		new InputController(t.ctx).setupKeyHandlers();
 		expect(t.press(id)).toBe(stage);
-		const handled = t.fn.handleBtwBranchKey.mock.calls.length + t.fn.handleBtwCopyKey.mock.calls.length;
-		expect(handled).toBe(stage === "composer" ? 1 : 0);
+		expect(t.fn.handleBtwCopyKey).toHaveBeenCalledTimes(stage === "composer" ? 1 : 0);
+	});
+
+	it("gives Tab to an open aside only on an empty draft, and to file completion otherwise", async () => {
+		const { editor, fn, press } = wired();
+		const getSuggestions = vi.fn(async () => null);
+		editor.setAutocomplete({
+			getSuggestions,
+			applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+		});
+		const tabCompletes = async (): Promise<boolean> => {
+			getSuggestions.mockClear();
+			press("tab");
+			// The composer asks its provider one microtask after the key.
+			await Promise.resolve();
+			await Promise.resolve();
+			return getSuggestions.mock.calls.length > 0;
+		};
+		expect(await tabCompletes()).toBe(true);
+		fn.handleBtwTabKey.mockReturnValue(true);
+		expect(await tabCompletes()).toBe(false);
+		editor.setText("src/");
+		expect(await tabCompletes()).toBe(true);
 	});
 
 	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {

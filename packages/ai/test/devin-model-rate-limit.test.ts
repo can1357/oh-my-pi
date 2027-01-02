@@ -17,6 +17,8 @@ const PER_MODEL_LIMIT =
 const ACCOUNT_LIMIT =
 	"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
 const PER_MODEL_ERROR = AIError.markModelScopedLimit(new AIError.ValidationError(PER_MODEL_LIMIT));
+const WEEKLY_QUOTA_SPENT =
+	"Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
 
 /** A Devin usage report whose weekly quota window has `usedFraction` spent and resets in `resetInMs`. */
 function weeklyQuota(usedFraction: number, resetInMs: number): UsageReport {
@@ -34,6 +36,11 @@ function weeklyQuota(usedFraction: number, resetInMs: number): UsageReport {
 			},
 		],
 	};
+}
+
+/** `report` from a Pro, Max or Teams plan, whose quota windows leave the free SWE models unmetered. */
+function sweFreePlan(report: UsageReport): UsageReport {
+	return { ...report, metadata: { sweFree: true } };
 }
 
 describe("Devin model-specific rate limits", () => {
@@ -136,6 +143,38 @@ describe("Devin model-specific rate limits", () => {
 	it("still blocks the whole login for a cap not marked model-scoped", async () => {
 		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
 		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
+
+		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
+		expect(await health(OTHER_MODEL)).toBe("depleted");
+	});
+
+	it("keeps an overall cap account-wide on a plan whose quota leaves the free SWE models unmetered", async () => {
+		reports["login-a"] = sweFreePlan(weeklyQuota(0.01, 120 * HOUR_MS));
+		reports["login-b"] = sweFreePlan(weeklyQuota(0.01, 120 * HOUR_MS));
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
+
+		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
+		expect(await health(OTHER_MODEL)).toBe("depleted");
+	});
+
+	it("confines a spent quota to the metered models on a plan that leaves the free SWE models unmetered", async () => {
+		reports["login-a"] = sweFreePlan(weeklyQuota(1, 72 * HOUR_MS));
+		reports["login-b"] = sweFreePlan(weeklyQuota(1, 72 * HOUR_MS));
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+
+		expect(blocks("login-a")).toEqual([{ blockScope: "pool:metered", minutes: 72 * 60 }]);
+		expect(await health(LIMITED_MODEL)).toBe("depleted");
+		expect(await health(OTHER_MODEL)).not.toBe("depleted");
+		expect(await storage.keys.get(PROVIDER, "other-session", { modelId: OTHER_MODEL })).toMatch(/^login-[ab]$/);
+	});
+
+	it("keeps a spent quota account-wide on a plan that meters the free SWE models", async () => {
+		reports["login-a"] = weeklyQuota(1, 72 * HOUR_MS);
+		reports["login-b"] = weeklyQuota(1, 72 * HOUR_MS);
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
 
 		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
 		expect(await health(OTHER_MODEL)).toBe("depleted");

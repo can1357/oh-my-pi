@@ -83,7 +83,7 @@ class NativeHostPort {
  */
 function runExtensionWorker(script: string, port: number, manifest: object, id: string): () => void {
 	const hosts: NativeHostPort[] = [];
-	const event = { addListener() {}, removeListener() {} };
+	const event = { addListener() {}, removeListener() {}, hasListener: () => false };
 	// Only storage defaults and the runtime's identity/native link need real behavior; `inert` covers the rest.
 	const known = {
 		storage: {
@@ -156,7 +156,8 @@ describe("omp browser-relay install", () => {
 		const home = await fs.realpath(dir.path());
 		const config = path.join(home, "config");
 		const chrome = path.join(config, "google-chrome");
-		const bin = path.join(home, "bin");
+		// Behind a launcher in a "bin" folder, omp takes every running Chrome for this one and quits it.
+		const bin = path.join(home, "launcher");
 		const executable = path.join(bin, "google-chrome");
 		const extension = path.join(home, "extension");
 		const id = extensionIdForPath(extension);

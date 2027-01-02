@@ -540,6 +540,45 @@ describe("AsyncJobManager", () => {
 		await waitForJobEviction(manager, jobId);
 	});
 
+	test("keeps a consumed shell child's unspilled proc:// tail on full retention", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });
+			const jobId = manager.register("bash", "seq 1 300 &", async () => "exit 0", {
+				origin: "shellChild",
+				quietEligible: true,
+			});
+			await settle(manager);
+			const job = manager.getJob(jobId);
+			if (!job) throw new Error("expected job row");
+			job.resultTail = { streamId: 0, uri: `proc://${jobId}/streams/0`, from: 281, lines: ["281"] };
+			// Deliveries are suppressed for quiet children; consume via a snapshot, as `wait` does.
+			expect(manager.consumeJobResults([jobId])).toBe(1);
+
+			vi.advanceTimersByTime(25);
+			expect(manager.getJob(jobId)).toBeDefined();
+			vi.advanceTimersByTime(60_000);
+			expect(manager.getJob(jobId)).toBeUndefined();
+			await manager.dispose();
+		}));
+
+	test("evicts a consumed shell child once its tail is spilled to local://", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });
+			const jobId = manager.register("bash", "seq 1 300 &", async () => "exit 0", {
+				origin: "shellChild",
+				quietEligible: true,
+			});
+			await settle(manager);
+			const job = manager.getJob(jobId);
+			if (!job) throw new Error("expected job row");
+			job.resultTail = { streamId: 0, uri: "local://7.log", from: 281, lines: ["281"], spilled: true };
+
+			expect(manager.consumeJobResults([jobId])).toBe(1);
+			vi.advanceTimersByTime(25);
+			expect(manager.getJob(jobId)).toBeUndefined();
+			await manager.dispose();
+		}));
+
 	test("keeps an unconsumed dead-lettered row inspectable until a snapshot consumes it", () =>
 		withFakeTimers(async () => {
 			// No sink at all: the delivery dead-letters, so the result is never consumed.

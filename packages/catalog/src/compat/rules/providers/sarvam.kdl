@@ -1,0 +1,133 @@
+// Provider-wire compat for "sarvam": Sarvam Token Factory, an OpenAI-compatible
+// API at https://api.sarvam.ai/v2 serving Sarvam's own models and open-weight
+// models from India. Verified live 2026-12-15: reasoning traces come back on
+// `reasoning_content` (Qwen 3.8 streams them on `reasoning` instead), tool calls
+// stream on every chat model, assistant tool-call turns replay without their
+// reasoning, and usage reports cached prompt tokens.
+// Docs: https://docs.sarvam.ai/api/token-factory/chat-completions
+// Pricing (INR/Mtok, pre-tax): https://www.sarvam.ai/token-factory/pricing
+
+provider "sarvam" {
+	default-model "sarvam-105b"
+	env "SARVAM_API_KEY"
+	base-url "https://api.sarvam.ai/v2"
+	// The public `/v2/models` roster, filtered to serverless chat rows, is the
+	// whole catalog a key can call, so a successful fetch prunes retired rows.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Sarvam"
+
+	// Serverless chat catalog (pricing page and `/v2/models`, 2026-12-15).
+	// Prices are the INR rates converted at ₹94 per USD, the rate the pricing
+	// page uses for its USD view; Sarvam bills no cache writes. Sarvam 105B and
+	// DeepSeek V4.1 Flash 1017 (standard) and 1214 are at introductory rates
+	// through 31 Dec 2026.
+	// `/v2/models` publishes no output cap, so max-tokens is a 32,768-token
+	// default that every model accepts. Sarvam 105B gets 16,384: its
+	// tokenizer counts about 1.76x the chars/4 estimate, so a 32K reserve
+	// lets a large file read overflow its 128K window.
+	seed api="openai-completions" base-url="https://api.sarvam.ai/v2" bundle="always" precedence="seed" {
+		model "sarvam-105b" name="Sarvam 105B" {
+			reasoning #true
+			input "text"
+			cost input=0.10638298 output=0.26595745 cache-read=0.00265957 cache-write=0
+			limits context=128000 max-tokens=16384
+		}
+		model "glm5.3" name="GLM 5.3" {
+			reasoning #true
+			input "text"
+			cost input=1.34042553 output=4.14893617 cache-read=0.21276596 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "glm5.3-flash" name="GLM 5.3 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.14361702 output=0.4787234 cache-read=0.02659574 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "deepseekv4.1-flash-1017" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.14893617 output=0.58510638 cache-read=0.00265957 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "deepseekv4.1-flash-1017-interactive" name="DeepSeek V4.1 Flash 1017 Interactive" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.26595745 output=1.11702128 cache-read=0.00531915 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "deepseekv4.1-flash-1214" name="DeepSeek V4.1 Flash 1214" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.14893617 output=0.58510638 cache-read=0.00265957 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "qwen38-27b" name="Qwen 3.8 27B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.19148936 output=2.44680851 cache-read=0.05319149 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+		model "gemma4" name="Gemma 4 31B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.37234043 output=0.95744681 cache-read=0.10638298 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+	}
+
+	// Ladders and off switches below follow each model's `reasoning` block on
+	// `/v2/models` and the docs, verified live 2026-12-15 on Chat Completions.
+	// They are cascade rules rather than seed thinking so bare discovered rows
+	// get them too.
+
+	// Sarvam 105B: none/low/medium/high, server default low. Unclassified, so
+	// no lineage ladder applies; `none` turns reasoning off.
+	models "sarvam-105b" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "medium" "high"
+		reasoning-disable-mode "none-effort"
+	}
+	// GLM 5.3 and 5.3 Flash take low/high/max only (minimal, medium and xhigh
+	// return 400) and cannot turn reasoning off (`none` returns 400), so off
+	// sends the lowest tier. Server defaults: max (5.3) and high (5.3 Flash).
+	models "glm5.3" "glm5.3-flash" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #true
+	}
+	// The taxonomy overrides give the DeepSeek V4.1 Flash 1017 and 1214 ids the
+	// Flash lineage's low/high/max ladder; Sarvam adds the `none` off switch.
+	// 1214 verified live 2026-12-17 (`/v2/models` access standard, efforts
+	// none/low/high/max, default high).
+	models "deepseekv4.1-flash-1017" "deepseekv4.1-flash-1017-interactive" "deepseekv4.1-flash-1214" {
+		thinking-upgrade-neutral #true
+		reasoning-disable-mode "none-effort"
+	}
+	// Sarvam rejects Qwen's native `enable_thinking` (400 "Unsupported
+	// parameter"); Qwen 3.8 thinks by default and `reasoning_effort: "none"`
+	// turns it off. Other efforts are accepted but do not change the thinking,
+	// so the ladder is a single on tier.
+	class "qwen" {
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+	}
+	models "qwen38-27b" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "high"
+		thinking-default-level "high"
+	}
+	// Gemma 4 reasons only when an effort is set (docs: low/high/max); `none`
+	// keeps it off. `/v2/models` publishes no `reasoning` block for it, so the
+	// upgrade keeps reasoning on for a bare discovered row.
+	// Gemma 4 routes turns that share an `x-session-affinity` value together
+	// so they reuse cached prompt context; `prompt_cache_key` is not sent.
+	// Docs: chat-completions#session-affinity-for-multi-turn-conversations
+	models "gemma4" {
+		session-header "x-session-affinity"
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "max"
+		reasoning-disable-mode "none-effort"
+	}
+}

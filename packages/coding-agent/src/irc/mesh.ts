@@ -1,3 +1,4 @@
+import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { cfgTaskCrossInstance } from "../task/settings";
@@ -12,6 +13,8 @@ export function agentMesh(): MeshLink.AgentMesh | undefined {
 
 /** Join or leave the room as the interactive or RPC `session`'s cross-instance setting changes. */
 export function bindAgentMesh(projectDir: string, settings: Settings, session: AgentSession): () => void {
+	// Joining starts the daemon, which the test runner must never reach or spawn.
+	if (isBunTestRuntime()) return () => {};
 	const apply = (enabled: boolean) => {
 		if (enabled) {
 			if (!mesh) {

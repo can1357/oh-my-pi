@@ -1,27 +1,8 @@
 import { afterEach, beforeEach } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { cleanUpBrowser as disposeBrowsers, managedChromiumSession as headlessChromiumSession } from "./ucodingagen7";
 
-/** A session driving headless managed Chromium, whether or not omp's WebKit engine is installed on this machine. */
-export function headlessChromiumSession(cwd = process.cwd()): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-}
+export { disposeBrowsers, headlessChromiumSession };
 
 /** The `value` a browser action returned in its details. */
 export function valueOf<T = unknown>(result: { details?: unknown }): T {
@@ -41,12 +22,6 @@ export function browserHost(cwd?: string) {
 		call: async <T = unknown>(name: string, method: string, ...args: unknown[]) =>
 			valueOf<T>(await invoke({ action: "call", name, chain: [{ method, args }] })),
 	};
-}
-
-/** Kills every tab and VM context the browser tests left behind. */
-export async function disposeBrowsers(): Promise<void> {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
 }
 
 /** Serves `routes[pathname]` (or `routes["*"]`) as HTML on a free 127.0.0.1 port. */

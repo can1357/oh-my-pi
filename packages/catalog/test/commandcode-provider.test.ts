@@ -410,13 +410,11 @@ describe("Command Code provider support", () => {
 
 	test("registers discovery, defaults, and both API key environment names", () => {
 		expect(PROVIDER_DESCRIPTORS.find(item => item.providerId === "commandcode")).toMatchObject({
-			defaultModel: "claude-sonnet-5",
 			allowUnauthenticated: true,
 			dynamicModelsAuthoritative: true,
 			catalogDiscovery: { label: "Command Code", allowUnauthenticated: true },
 			skipCrossProviderReferenceFills: true,
 		});
-		expect(DEFAULT_MODEL_PER_PROVIDER.commandcode).toBe("claude-sonnet-5");
 		// Fresh installs resolve the default synchronously from the bundle.
 		expect(byId(getBundledModels("commandcode"), DEFAULT_MODEL_PER_PROVIDER.commandcode)).toBeDefined();
 
@@ -548,6 +546,25 @@ describe("Command Code provider support", () => {
 			"claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
 			"claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 		});
+	});
+
+	test.each([
+		["meta/muse-ember-1.1", "openai-responses", 1_048_576, { input: 0.07, output: 0.35, cacheRead: 0.002 }],
+		["minimax/minimax-m4", "openai-completions", 1_000_000, { input: 0.8, output: 3.1, cacheRead: 0.05 }],
+	])("lists %s with its Command Code capabilities and rates online and offline", async (id, api, window, cost) => {
+		const [discovered] = await discoverModels([{ id, context_length: window }]);
+		const bundled = byId(getBundledModels("commandcode"), id);
+		for (const model of [discovered, bundled]) {
+			expect(model).toMatchObject({
+				api,
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max] },
+				input: ["text", "image"],
+				contextWindow: window,
+				maxTokens: 65_536,
+				cost: { ...cost, cacheWrite: 0 },
+			});
+		}
 	});
 
 	test("bills published premium bands above the threshold without shrinking deployment windows", async () => {

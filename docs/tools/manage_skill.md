@@ -18,12 +18,12 @@
 
 ## Inputs
 
-| Field         | Type                               | Required | Description                                                                                                                                                                                                                      |
-| ------------- | ---------------------------------- | -------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `action`      | `"create" \| "update" \| "delete"` |      Yes | Managed-skill mutation.                                                                                                                                                                                                          |
-| `name`        | `string`                           |      Yes | Managed skill name; trimmed and lowercased before path resolution, then validated against `[a-z0-9][a-z0-9-]{0,63}`.                                                                                                             |
-| `description` | `string`                           |   Create | One-line description used for skill discovery. `update` needs `description`, `body`, or both; an omitted field keeps its stored value.                                                                                           |
-| `body`        | `string`                           |   Create | Markdown body for `SKILL.md`; replaces the whole stored body. Do not include frontmatter: leading frontmatter blocks are stripped and their values ignored.                                                                      |
+| Field         | Type                               | Required | Description                                                                                                                                                 |
+| ------------- | ---------------------------------- | -------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`      | `"create" \| "update" \| "delete"` |      Yes | Managed-skill mutation.                                                                                                                                     |
+| `name`        | `string`                           |      Yes | Managed skill name; trimmed and lowercased before path resolution, then validated against `[a-z0-9][a-z0-9-]{0,63}`.                                        |
+| `description` | `string`                           |   Create | One-line description used for skill discovery. `update` needs `description`, `body`, or both; an omitted field keeps its stored value.                      |
+| `body`        | `string`                           |   Create | Markdown body for `SKILL.md`; replaces the whole stored body. Do not include frontmatter: leading frontmatter blocks are stripped and their values ignored. |
 
 ## Outputs
 

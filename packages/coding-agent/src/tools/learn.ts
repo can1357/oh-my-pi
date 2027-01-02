@@ -3,7 +3,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
-import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
+import { isNameClaimedByAuthoredSkill, type Skill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -44,14 +44,26 @@ function textResult(text: string, details: Record<string, unknown>, isError?: tr
 	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
 }
 
-function isClaimedSkillName(name: string): boolean {
+function isClaimedSkillName(name: string, skills: readonly Skill[] | undefined): boolean {
 	let safeName: string;
 	try {
 		safeName = sanitizeSkillName(name);
 	} catch {
 		return false;
 	}
-	return isNameClaimedByAuthoredSkill(safeName);
+	return isNameClaimedByAuthoredSkill(safeName, skills);
+}
+
+/**
+ * The `skill` payload a call actually requests, or `undefined` for a lesson-only call.
+ *
+ * Strict tool schemas make `skill` required-nullable, and some models spell "absent" as an
+ * object of blank strings rather than `null`; any non-blank field still goes to skill validation.
+ */
+function requestedSkill(skill: LearnParams["skill"]): LearnParams["skill"] {
+	// `approval` sees unvalidated args, so only a string counts as blank.
+	const blank = (value: unknown) => typeof value === "string" && value.trim() === "";
+	return skill && !(blank(skill.name) && blank(skill.description) && blank(skill.body)) ? skill : undefined;
 }
 
 /**
@@ -63,7 +75,9 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	/** A global lesson reaches every project's recall, so it needs the same approval as a file write. */
 	readonly approval = (args: unknown) => {
 		const params = args as Partial<LearnParams>;
-		return params.skill || params.scope === "global" || cfgMemoryBackend.get(this.session.settings) === "local"
+		return requestedSkill(params.skill) ||
+			params.scope === "global" ||
+			cfgMemoryBackend.get(this.session.settings) === "local"
 			? "write"
 			: "read";
 	};
@@ -88,11 +102,11 @@ export class LearnTool implements AgentTool<LearnSchema> {
 
 	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
 		const memoryMessage = await this.#storeLesson(toolCallId, params);
-		const skill = params.skill;
+		const skill = requestedSkill(params.skill);
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
 		// A managed skill resolves below an authored one of the same name, so minting it would never surface.
-		if (skill.action === "create" && isClaimedSkillName(skill.name)) {
+		if (skill.action === "create" && isClaimedSkillName(skill.name, this.session.skills)) {
 			return textResult(
 				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
 				{ skill: null, shadowed: true },

@@ -1,0 +1,26 @@
+{
+  "name": "@stencil-hq/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.server.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "sideEffects": [
+    "*.css"
+  ],
+  "peerDependencies": {
+    "solid-js": "^1.9.14"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "browser": "./index.js",
+      "default": "./index.server.js"
+    },
+    "./styles.css": {
+      "types": "./styles.d.ts",
+      "default": "./styles.css"
+    }
+  }
+}

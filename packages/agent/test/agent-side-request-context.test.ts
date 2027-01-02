@@ -96,4 +96,19 @@ describe("Agent — buildSideRequestContext", () => {
 		expect(transformProviderContext).toHaveBeenCalledTimes(1);
 		expect(context.systemPrompt).toEqual(["transformed-system"]);
 	});
+
+	it("fits media to the model the request goes to when that is not the active one", async () => {
+		const fitted: string[] = [];
+		const transformProviderContext = (ctx: Context, model: Model): Context => {
+			fitted.push(model.id);
+			return ctx;
+		};
+		const target = createMockModel({ responses: [] });
+		const agent = makeAgent({ transformProviderContext }, cursorModel);
+
+		await agent.buildSideRequestContext(sideRequest);
+		await agent.buildSideRequestContext(sideRequest, undefined, undefined, target);
+
+		expect(fitted).toEqual([cursorModel.id, target.id]);
+	});
 });
