@@ -173,6 +173,8 @@ const MODE_CONFIG_ID = "mode";
 const MODEL_CONFIG_ID = "model";
 const THINKING_CONFIG_ID = "thinking";
 const THINKING_OFF = "off";
+/** ACP `thinking` option `_meta` key carrying `{ configured: "auto", resolved: <effort> }` while `auto` has a resolved effort; absent otherwise. */
+export const OMP_REASONING_META_KEY = "omp.sh/reasoning";
 const SESSION_PAGE_SIZE = 50;
 const SPEECH_MODELS_LIST_METHOD = "speech.models.list";
 /**
@@ -2851,15 +2853,20 @@ export class AcpAgent implements Agent {
 			});
 		}
 
+		const configuredThinking = session.model?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined;
+		const currentThinkingValue = this.#toThinkingConfigValue(configuredThinking);
+		const autoResolvedThinking =
+			currentThinkingValue === AUTO_THINKING ? session.autoResolvedThinkingLevel() : undefined;
 		configOptions.push({
 			id: THINKING_CONFIG_ID,
 			name: "Thinking",
 			category: "thought_level",
 			type: "select",
-			currentValue: this.#toThinkingConfigValue(
-				session.model?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
-			),
+			currentValue: currentThinkingValue,
 			options: this.#buildThinkingOptions(session),
+			...(autoResolvedThinking
+				? { _meta: { [OMP_REASONING_META_KEY]: { configured: AUTO_THINKING, resolved: autoResolvedThinking } } }
+				: {}),
 		});
 		return configOptions;
 	}
