@@ -10,7 +10,6 @@
  *
  * Terminal look: `omp.btw.aside` (`src/ui/styles/messages/btw-aside.ts`); Tern: `btw-aside.css`.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -59,8 +58,6 @@ export interface SideTurnMeta {
 	readonly handBack?: BtwAsideHandBack;
 	/** True while waiting the brief double-Enter direct-steer window before dispatching the side turn. */
 	readonly staging?: boolean;
-	/** The `btw → main` message queued for this turn, if any. */
-	readonly injected?: AgentMessage;
 	/** True when this turn ran in mid-turn auto-steer (`working`) mode rather than ask-first `/btw` mode. */
 	readonly autoSteer?: boolean;
 }
@@ -327,19 +324,6 @@ export function BtwToAgent(props: {
 	);
 }
 
-/** `btw → main` messages a side card shows, each with whether the transcript has that card or puts it back. */
-const asideCards = new WeakMap<object, () => boolean>();
-
-/** Records that `message` (a queued `btw → main` request) shows in a side card while `shown` holds. */
-export function showInAsideCard(message: object, shown: () => boolean): void {
-	asideCards.set(message, shown);
-}
-
-/** Whether a side card already shows `message`: main's transcript then draws nothing for it. */
-export function shownInAsideCard(message: object): boolean {
-	return asideCards.get(message)?.() ?? false;
-}
-
 /**
  * Auto-steer answer parts: prose without `<inject>` markup, plus a non-verbatim steer request when the
  * model extracted a narrower slice or added side-thread context (verbatim `<inject/>` steers omit the echo).
@@ -596,6 +580,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 								(props.host.canFollowUp?.() ?? true) &&
 								tool("reply", "corner-down-right", "Follow up in this thread"),
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							props.host.canBranch(record) && tool("branch", "branch", "Branch into chat"),
 							getBtwCopyText(record, first) !== undefined && tool("copy", "copy", "Copy answer"),
 						],
 						body: folded

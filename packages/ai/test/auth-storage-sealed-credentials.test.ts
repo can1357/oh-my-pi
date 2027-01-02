@@ -140,6 +140,25 @@ describe("sealed credential rows", () => {
 		expect(storedIdentityKey()).toBe(identityKey);
 	});
 
+	it("refuses new logins while the keyring is locked, but keeps a plaintext login's refreshed tokens", async () => {
+		const plain = open();
+		const [saved] = await plain.upsertAuthCredential(PROVIDER, login);
+		plain.close();
+		vi.spyOn(vault, "loadCredentialCipher").mockRejectedValue(new vault.CredentialVaultLockedError());
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+		try {
+			expect(() => store.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-new" })).toThrow(
+				vault.CredentialVaultLockedError,
+			);
+			expect(store.listAuthCredentials("perplexity")).toEqual([]);
+			store.updateAuthCredential(saved!.id, rotated);
+			expect(store.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([rotated]);
+		} finally {
+			store.close();
+		}
+	});
+
 	it("seals new rows, reads them back, and leaves earlier plaintext rows readable", async () => {
 		const plain = open();
 		await plain.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-plaintext" });

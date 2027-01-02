@@ -60,6 +60,18 @@ pub fn in_subshell(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 	vp.parent.is_some() && !is_nested_root(store, vp)
 }
 
+/// Whether the host's command `name` comes before `vp`'s functions and
+/// aliases of that name ([`Host::preempts_functions`](crate::bash::Host::preempts_functions)).
+/// Not in a nested shell or its subshells: the definitions there are its
+/// script's own, and the script cannot know the host's names.
+pub fn host_preempts(cx: &mut Cx<'_>, vp: &Vproc, name: &BStr) -> bool {
+	cx.host.preempts_functions(name)
+		&& vp
+			.image
+			.as_ref()
+			.is_none_or(|image| image.get(Key::Misc(MiscKey::NestedShell)).is_none())
+}
+
 /// Finish the command with `bytes` written to its `fd` and `status`.
 fn reply(vp: &mut Vproc, fd: i32, bytes: Vec<u8>, status: i32) -> Option<Flow> {
 	let s = st(vp);

@@ -1,11 +1,12 @@
-# Generate fixtures/{qwen2,minimax,llama4}.json from the reference HF tokenizers runtime
+# Generate fixtures/{qwen2,minimax,llama4,gemma4}.json from the reference HF tokenizers runtime
 # (add_special_tokens=False) over the pinned tokenizer.json sources that
-# tools/pack-hf.ts packs. Run pack-hf.ts first: it fetches the sources.
+# tools/pack-hf.ts and tools/pack-gemma4.ts pack. Run those first: they fetch the sources.
 #
-# Usage: uv run --with tokenizers tools/gen-hf-fixtures.py
+# Usage: uv run --with tokenizers tools/gen-hf-fixtures.py [family...]
 
 import json
 import random
+import sys
 from pathlib import Path
 
 import tokenizers
@@ -16,6 +17,7 @@ SOURCES = {
     "qwen2": "Qwen--Qwen2.5-7B-Instruct",
     "minimax": "MiniMaxAI--MiniMax-M1-80k",
     "llama4": "meta-models--Muse-Glimmer-30B",
+    "gemma4": "google--gemma-4-E4B-it",
 }
 
 
@@ -121,12 +123,12 @@ for _ in range(150):
     )
 
 
-def vocab_texts(vocab):
+def vocab_texts(vocab, byte_level):
     """Every 997th vocab entry that is valid UTF-8, as is and extended out of vocab."""
     texts = []
     for key, _ in sorted(vocab.items(), key=lambda kv: kv[1])[::997]:
         try:
-            text = bytes(INV[c] for c in key).decode("utf-8")
+            text = bytes(INV[c] for c in key).decode("utf-8") if byte_level else key
         except UnicodeDecodeError:
             continue
         texts += [text, text + "龘", "x" + text]
@@ -134,10 +136,12 @@ def vocab_texts(vocab):
 
 
 for name, source in SOURCES.items():
+    if sys.argv[1:] and name not in sys.argv[1:]:
+        continue
     path = ROOT / f"tools/cache/{source}.tokenizer.json"
     tok = Tokenizer.from_file(str(path))
     tj = json.loads(path.read_text())
-    texts = corpus + edge_cases + provider_probes + random_texts + vocab_texts(tj["model"]["vocab"])
+    texts = corpus + edge_cases + provider_probes + random_texts + vocab_texts(tj["model"]["vocab"], not tj["model"]["byte_fallback"])
     seen = set()
     cases = []
     for text in texts:
