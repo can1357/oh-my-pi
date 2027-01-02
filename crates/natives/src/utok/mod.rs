@@ -191,6 +191,8 @@ mod tests {
 	mod deepseek;
 	#[path = "fixture.rs"]
 	mod fixture;
+	#[path = "gemma4.rs"]
+	mod gemma4;
 	#[path = "glm.rs"]
 	mod glm;
 	#[path = "jev.rs"]
