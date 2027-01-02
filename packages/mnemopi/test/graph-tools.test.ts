@@ -101,7 +101,43 @@ describe("EpisodicGraph non-Latin participants", () => {
 		using db = openDatabase(":memory:");
 		const graph = new EpisodicGraph({ db });
 		expect(graph.extractGist("tôi đã sửa rồi, đi tiếp đi", "mem_vi").participants).toEqual([]);
-		expect(graph.extractGist("Chúng tôi gặp nhau ở Hà Nội.", "mem_hn").participants).toEqual(["Chúng", "Hà Nội"]);
+		expect(graph.extractGist("Chúng tôi gặp nhau ở Hà Nội.", "mem_hn").participants).toEqual(["Hà Nội", "Chúng"]);
+	});
+});
+
+describe("EpisodicGraph gist participants", () => {
+	it("keeps a name used mid-sentence when sentence openers would fill the cap (issue #16725)", () => {
+		using db = openDatabase(":memory:");
+		const graph = new EpisodicGraph({ db });
+		const gist = graph.extractGist(
+			"The build is green. It passed on CI. To verify, run tests. We shipped it. Got it. Alice reviewed the patch with Bob.",
+			"mem_openers",
+		);
+		expect(gist.participants).toContain("Bob");
+		graph.storeGist(gist, "mem_openers");
+		expect(graph.findGistsByParticipant("Bob")).toHaveLength(1);
+	});
+
+	it("openers after line-start markers do not crowd out a later name", () => {
+		using db = openDatabase(":memory:");
+		const graph = new EpisodicGraph({ db });
+		const gist = graph.extractGist(
+			"[role: user] The build\n- It passed\n## To verify\n> We shipped… Got it, Dana ok",
+			"mem_markers",
+		);
+		expect(gist.participants[0]).toBe("Dana");
+	});
+
+	it.each([
+		"Wait… The one I met was Bob.",
+		'He said "Stop." The one I met was Bob.',
+		"(Done.) The one I met was Bob.",
+	])("ranks a mid-sentence name before an opener in %s", text => {
+		using db = openDatabase(":memory:");
+		const { participants } = new EpisodicGraph({ db }).extractGist(text, "mem_closers");
+		expect(participants).toContain("Bob");
+		expect(participants).toContain("The");
+		expect(participants.indexOf("Bob")).toBeLessThan(participants.indexOf("The"));
 	});
 });
 
