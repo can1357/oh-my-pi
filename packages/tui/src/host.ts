@@ -41,6 +41,7 @@ import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
 import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
+import { nativeRendering, setNativeRendering } from "./native-rendering";
 import { type Accessor, type Reactive, signal } from "./reactive";
 
 /** Configuration of {@link startHost}. */
@@ -247,17 +248,9 @@ function tapFrames(driver: TerminalDriver, notify: (frame: PresentedFrame) => vo
 	return Object.create(driver, { present: { value: present } }) as TerminalDriver;
 }
 
-const nativeSurface = signal(false);
-
-/**
- * Whether a host in this process renders its surface natively (Tern) right
- * now (reactive): true from a native start until that host stops.
- */
-export const nativeRendering: Accessor<boolean> = () => nativeSurface();
-
 /** Test seam: flip {@link nativeRendering} without starting a native host. */
 export function setNativeRenderingForTest(native: boolean): void {
-	nativeSurface.set(native);
+	setNativeRendering(native);
 }
 
 /** The connection of the host rendering natively, when one is. */
@@ -269,7 +262,7 @@ let nativeConnection: TspConnection | undefined;
  * describe a newer kind (`button`, `buttons`) only where it is drawn.
  */
 export function nativeSupports(kind: string): boolean {
-	return nativeSurface() && (nativeConnection?.supports(kind) ?? true);
+	return nativeRendering() && (nativeConnection?.supports(kind) ?? true);
 }
 
 /**
@@ -277,7 +270,7 @@ export function nativeSupports(kind: string): boolean {
  * while a host renders terminal rows. For program features beyond rendering (queries, events).
  */
 export function nativeTspConnection(): TspConnection | undefined {
-	return nativeSurface() ? nativeConnection : undefined;
+	return nativeRendering() ? nativeConnection : undefined;
 }
 
 /**
@@ -286,7 +279,7 @@ export function nativeTspConnection(): TspConnection | undefined {
  * host renders terminal rows, and until the terminal's `hello` reply names it.
  */
 export function nativeFeature(name: string): boolean {
-	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+	return nativeRendering() && (nativeConnection?.hasFeature(name) ?? false);
 }
 
 /**
@@ -458,7 +451,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			} finally {
 				connection.close();
 				nativeConnection = undefined;
-				nativeSurface.set(false);
+				setNativeRendering(false);
 			}
 		};
 		haltRenderer = () => {
@@ -472,7 +465,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		};
 		open();
 		nativeConnection = connection;
-		nativeSurface.set(true);
+		setNativeRendering(true);
 		return {
 			native: true,
 			get hour12() {
