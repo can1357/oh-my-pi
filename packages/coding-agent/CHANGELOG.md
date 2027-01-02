@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed broken `docs/extensions.md` link in `examples/extensions/README.md` ([#25301](https://github.com/can1357/oh-my-pi/pull/25301) by [@kevin9327](https://github.com/kevin9327)).
 - Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
 - `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
