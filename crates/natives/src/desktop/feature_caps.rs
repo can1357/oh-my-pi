@@ -32,6 +32,8 @@ pub struct DesktopFeatureCapabilities {
 /// Window identity reviewed for a canvas basis or scoped observation.
 #[napi(object)]
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "desktop-helper", derive(serde::Serialize))]
+#[cfg_attr(feature = "desktop-helper", serde(rename_all = "camelCase"))]
 pub struct DesktopObservationOwner {
 	pub window_id: String,
 	pub pid:       u32,

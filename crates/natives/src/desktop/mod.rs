@@ -11,6 +11,8 @@ mod feed;
 mod frame;
 mod front_app;
 mod gesture;
+#[cfg(feature = "desktop-helper")]
+pub mod helper;
 mod input_settle;
 mod keys;
 #[cfg(target_os = "linux")]

@@ -6,6 +6,7 @@
 members = [
    "crates/ast",
    "crates/builtins",
+   "crates/desktop-helper",
    "crates/edit",
    "crates/iso",
    "crates/natives",
