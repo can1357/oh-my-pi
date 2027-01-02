@@ -11,6 +11,7 @@ import {
 } from "../eval/py/executor";
 import { defaultEvalSessionId } from "../eval/session-id";
 import type { ExtensionRunner } from "../extensibility/extensions";
+import type { HiddenExecution } from "../secrets/local-command";
 import type { ToolSession } from "../tools";
 import { outputMeta } from "../tools/output-meta";
 import type { PythonExecutionMessage } from "./messages";
@@ -31,8 +32,22 @@ export interface EvalRunnerHost {
 
 export interface PythonExecuteOptions {
 	excludeFromContext?: boolean;
+	/** Set when the code carries hidden values: what to record instead, and how to mask the output. */
+	hidden?: HiddenExecution;
 	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: PythonExecutionMessage) => void;
+}
+
+/**
+ * Masks output the way every run in `runs` would: a value any of them hid stays masked. Output is
+ * masked through each run in turn, and streamed text is held back until no run needs it.
+ */
+function unionMasking(runs: readonly HiddenExecution[]): Pick<HiddenExecution, "mask" | "holdback"> | undefined {
+	if (runs.length <= 1) return runs[0];
+	return {
+		mask: text => runs.reduce((out, run) => run.mask(out), text),
+		holdback: (text, from) => Math.min(...runs.map(run => run.holdback(text, from))),
+	};
 }
 
 /** Owns user-initiated Python execution and retained eval-kernel lifecycle. */
@@ -46,6 +61,11 @@ export class EvalRunner {
 	readonly #disposeStarted = Promise.withResolvers<void>();
 	#staleKernelReleaseQueued = false;
 	#pendingKernelRelease: Promise<void> | undefined;
+	/**
+	 * Masking of every hidden run whose values the retained kernel may still hold, in run order. A later run's
+	 * output can print a value an earlier run assigned, so all of them apply until the kernels are disposed.
+	 */
+	#retainedHidden: HiddenExecution[] = [];
 
 	constructor(host: EvalRunnerHost, options: { kernelOwnerId: string }) {
 		this.#host = host;
@@ -59,6 +79,10 @@ export class EvalRunner {
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
 		const excludeFromContext = options?.excludeFromContext === true;
+		const hidden = options?.hidden;
+		if (hidden) this.#retainedHidden.push(hidden);
+		const masking = unionMasking(this.#retainedHidden);
+		const recorded = hidden?.recorded ?? code;
 		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
 		const abortController = new AbortController();
@@ -73,8 +97,11 @@ export class EvalRunner {
 				});
 				this.assertExecutionAllowed();
 				if (hookResult?.result) {
-					this.recordPythonResult(code, hookResult.result, options);
-					return hookResult.result;
+					const supplied = masking
+						? { ...hookResult.result, output: masking.mask(hookResult.result.output) }
+						: hookResult.result;
+					this.recordPythonResult(recorded, supplied, options);
+					return supplied;
 				}
 			}
 			const result = await executePythonCommand(code, {
@@ -85,10 +112,12 @@ export class EvalRunner {
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
 				onChunk,
+				sanitizeOutput: masking?.mask,
+				sanitizeHoldback: masking?.holdback,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,
 			});
-			this.recordPythonResult(code, result, options);
+			this.recordPythonResult(recorded, result, options);
 			return result;
 		})();
 		return await this.trackExecution(execution, abortController);
@@ -236,6 +265,7 @@ export class EvalRunner {
 		const errors: unknown[] = [];
 		for (const result of results) if (result.status === "rejected") errors.push(result.reason);
 		if (errors.length > 0) throw new AggregateError(errors, "Failed to dispose one or more eval kernels");
+		this.#retainedHidden = [];
 	}
 
 	/** Resolves true once no eval work is active, or false as soon as disposal begins. */

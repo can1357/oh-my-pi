@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
+import { INPUT_MASK_CONTEXT_CHARS } from "../secrets/obfuscator";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
 import type { ToolSession } from "./registry";
@@ -32,6 +33,17 @@ export const ARTIFACT_DEFAULT_HEAD_BYTES = 3 * 1024 * 1024;
 // 3 MiB
 /** Upper bound on how far the rolling artifact tail may outgrow its budget between trims. */
 const ARTIFACT_TAIL_MAX_SLACK_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Raw input, in UTF-8 bytes, a masking sink may hold back while no cut point
+ * releases it. Past this the rest of the output is withheld: a value could
+ * otherwise be held without bound before the inline caps, the artifact and the
+ * preview see any of it.
+ */
+const INPUT_MASK_HOLD_BYTES = 64 * 1024;
+
+/** Stands in for the output withheld past {@link INPUT_MASK_HOLD_BYTES}. */
+const WITHHELD_NOTICE = "[output withheld: a hidden value could not be checked within the output hold limit]\n";
 
 const NL = "\n";
 
@@ -98,6 +110,15 @@ export interface OutputSinkOptions {
 	allocateArtifact?: ArtifactAllocator;
 	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
 	sanitizeOutput?: (text: string) => string;
+	/**
+	 * With `sanitizeOutput`: where the not-yet-masked input, which starts at
+	 * `from` in `text`, can be cut and masked now (a value still arriving stays
+	 * held). Text before `from` is already released raw input, given as context
+	 * (the last {@link INPUT_MASK_CONTEXT_CHARS} characters of it). The sink then
+	 * masks at its input, so no cap or window ever cuts an unmasked value. Input
+	 * still held past its budget is withheld, and a notice stands in for it.
+	 */
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
@@ -1013,7 +1034,19 @@ export class OutputSink {
 
 	/** Cleared when a claim comes back empty, so later chunks stop mirroring. */
 	#allocateArtifact?: ArtifactAllocator;
+	/** Masks finished text on the way out; unset when `#inputMask` already masked it on the way in. */
 	readonly #sanitizeOutput?: (text: string) => string;
+	readonly #inputMask?: { mask: (text: string) => string; holdback: (text: string, from: number) => number };
+	/** Input `#inputMask` is holding until it can be masked. */
+	#held = "";
+	/** UTF-8 bytes of `#held`, kept within {@link INPUT_MASK_HOLD_BYTES}. */
+	#heldBytes = 0;
+	/** Tail of the released raw input, so lookbehind still sees what preceded `#held`. */
+	#context = "";
+	/** Length of `#held` at the last scan that released nothing; 0 after a release. */
+	#fruitlessHeldLength = 0;
+	/** Set once held input passed {@link INPUT_MASK_HOLD_BYTES}: every later chunk is dropped. */
+	#withheld = false;
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
@@ -1047,6 +1080,7 @@ export class OutputSink {
 		const {
 			allocateArtifact,
 			sanitizeOutput,
+			sanitizeHoldback,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			tailBytes = Number.POSITIVE_INFINITY,
@@ -1058,7 +1092,11 @@ export class OutputSink {
 			artifactHeadBytes,
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
-		this.#sanitizeOutput = sanitizeOutput;
+		if (sanitizeOutput && sanitizeHoldback) {
+			this.#inputMask = { mask: sanitizeOutput, holdback: sanitizeHoldback };
+		} else {
+			this.#sanitizeOutput = sanitizeOutput;
+		}
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
 		this.#tailWindowBytes = Math.max(0, tailBytes);
@@ -1119,20 +1157,102 @@ export class OutputSink {
 	 * `emitInline: false` keeps that representation out of the live callback.
 	 */
 	push(chunk: string, options?: { inline?: string; emitInline?: boolean }): void {
-		if (this.#finalized) return;
+		if (this.#finalized || this.#withheld) return;
 		chunk = sanitizeWithOptionalSixelPassthrough(chunk, text => sanitizeText(this.#normalizeCarriageReturns(text)));
-		const inline = options?.inline;
-		const substituted = inline !== undefined;
-		const inlineChunk = inline === undefined ? chunk : sanitizeText(inline);
+		let inline = options?.inline === undefined ? undefined : sanitizeText(options.inline);
+		const input = this.#inputMask;
+		if (input) {
+			if (inline === undefined) {
+				this.#held += chunk;
+				this.#heldBytes += Buffer.byteLength(chunk, "utf-8");
+				const released = this.#releaseHeld(chunk);
+				if (released === undefined) {
+					this.#checkHold();
+					return;
+				}
+				chunk = released;
+			} else {
+				this.#flushHeld();
+				chunk = this.#maskReleased(chunk);
+				inline = input.mask(inline);
+			}
+		}
+		this.#accept(chunk, inline, options?.emitInline);
+		this.#checkHold();
+	}
 
-		this.#store(chunk, inlineChunk, substituted);
+	/** Masked text the hold releases now, or undefined when no cut point releases any of it. */
+	#releaseHeld(chunk: string): string | undefined {
+		// A scan costs the whole held text. After one that released nothing,
+		// text without whitespace (no new cut point) waits until it doubles.
+		if (this.#held.length < 2 * this.#fruitlessHeldLength && !/\s/.test(chunk)) return undefined;
+		const from = this.#context.length;
+		const end = this.#inputMask!.holdback(this.#context + this.#held, from) - from;
+		if (end === 0) {
+			this.#fruitlessHeldLength = this.#held.length;
+			return undefined;
+		}
+		this.#fruitlessHeldLength = 0;
+		const raw = this.#held.slice(0, end);
+		this.#heldBytes -= Buffer.byteLength(raw, "utf-8");
+		this.#held = this.#held.slice(end);
+		return this.#maskReleased(raw);
+	}
+
+	/**
+	 * Withholds the rest of the output once held input passes its budget: no cut
+	 * point inside it released any of it, and releasing it unchecked could split a
+	 * value. The notice stands in for the withheld output.
+	 */
+	#checkHold(): void {
+		if (this.#heldBytes <= INPUT_MASK_HOLD_BYTES) return;
+		this.#held = "";
+		this.#heldBytes = 0;
+		this.#fruitlessHeldLength = 0;
+		this.#withheld = true;
+		this.#accept(WITHHELD_NOTICE, undefined, undefined, true);
+	}
+
+	/** Mask and accept whatever input is still held; nothing more will complete it. */
+	#flushHeld(): void {
+		if (!this.#inputMask || !this.#held) return;
+		const held = this.#held;
+		this.#held = "";
+		this.#heldBytes = 0;
+		this.#fruitlessHeldLength = 0;
+		this.#accept(this.#maskReleased(held));
+	}
+
+	/** Mask `raw` as the continuation of the released input, and add it to the context. */
+	#maskReleased(raw: string): string {
+		const { mask } = this.#inputMask!;
+		const context = this.#context;
+		this.#context = (context + raw).slice(-INPUT_MASK_CONTEXT_CHARS);
+		if (!context) return mask(raw);
+		const before = mask(context);
+		const whole = mask(context + raw);
+		// Normally `before` is a prefix of `whole`. Where they differ, resume at the
+		// difference: that can repeat masked text but never emits unmasked input.
+		let at = 0;
+		while (at < before.length && before.charCodeAt(at) === whole.charCodeAt(at)) at++;
+		return whole.slice(at);
+	}
+
+	/**
+	 * Store one chunk ready to be retained and hand it to the live preview. `uncapped`
+	 * keeps the text whole past the per-line column cap (the withheld notice).
+	 */
+	#accept(chunk: string, inline?: string, emitInline?: boolean, uncapped = false): void {
+		const inlineChunk = inline ?? chunk;
+
+		this.#store(chunk, inlineChunk, inline !== undefined, uncapped);
 
 		// Throttled onChunk: coalesce chunks arriving inside the throttle window.
 		// A timer flushes quiet tails at the throttle boundary; dump() catches a
 		// final pending chunk when the process exits before that timer fires.
 		// Live preview gets the inline (pre-cap) chunk so the TUI never lags behind
 		// what reached the in-memory sink — the column cap is for the persisted LLM view.
-		if (this.#onChunk && options?.emitInline !== false && inlineChunk.length > 0) {
+		if (this.#onChunk && emitInline !== false && inlineChunk.length > 0) {
 			const now = Date.now();
 			if (now - this.#lastChunkTime >= this.#chunkThrottleMs) {
 				this.#emitPendingChunkWith(inlineChunk, now);
@@ -1144,7 +1264,7 @@ export class OutputSink {
 	}
 
 	/** Count, cap, mirror, and retain one sanitized chunk. */
-	#store(chunk: string, inlineChunk: string, substituted: boolean): void {
+	#store(chunk: string, inlineChunk: string, substituted: boolean, uncapped: boolean): void {
 		const rawBytes = Buffer.byteLength(chunk, "utf-8");
 		this.#totalBytes += rawBytes;
 		// Line the chunk starts on, as numbered in the artifact; 0 when the capped
@@ -1160,7 +1280,7 @@ export class OutputSink {
 		// Per-line column cap. State persists across chunks so a mid-line split
 		// still respects the budget. Operates on the inline chunk; the complete
 		// chunk is mirrored to the artifact before any cap is applied.
-		const capped = this.#maxColumns > 0 ? this.#applyColumnCap(inlineChunk, firstLine) : inlineChunk;
+		const capped = this.#maxColumns > 0 && !uncapped ? this.#applyColumnCap(inlineChunk, firstLine) : inlineChunk;
 		const cappedBytes = capped === inlineChunk ? inlineBytes : Buffer.byteLength(capped, "utf-8");
 		const cappedThisChunk = cappedBytes < inlineBytes;
 		if (substituted) this.#truncated = true;
@@ -1540,6 +1660,9 @@ export class OutputSink {
 	 * branch in `dump()` against stale totals.
 	 */
 	replace(text: string): void {
+		// The artifact still gets the end of the stream being replaced.
+		this.#flushHeld();
+		if (this.#inputMask) text = this.#inputMask.mask(text);
 		this.#clearPendingChunkTimer();
 		this.#currentLineBytes = 0;
 		this.#columnEllipsisAdded = false;
@@ -1548,8 +1671,10 @@ export class OutputSink {
 		// The artifact keeps the replaced stream, so later line numbers no longer match it.
 		this.#columnCutLinesUnmapped = true;
 		const capped = this.#maxColumns > 0 ? this.#applyColumnCap(text, 0) : text;
-		this.#buffer = capped;
-		this.#bufferBytes = Buffer.byteLength(capped, "utf-8");
+		// The withheld notice stays past the column cap, so the replaced output still says it was withheld.
+		const kept = this.#withheld ? capped + WITHHELD_NOTICE : capped;
+		this.#buffer = kept;
+		this.#bufferBytes = Buffer.byteLength(kept, "utf-8");
 		this.#tailUntrimmed = false;
 		this.#head = "";
 		this.#headBytes = 0;
@@ -1559,7 +1684,7 @@ export class OutputSink {
 		this.#totalBytes = Buffer.byteLength(text, "utf-8");
 		this.#totalLines = countNewlines(text);
 		this.#sawData = text.length > 0;
-		this.#truncated = false;
+		this.#truncated = this.#withheld;
 		this.#pendingChunk = "";
 		this.#pendingCarriageReturn = false;
 	}
@@ -1738,6 +1863,7 @@ export class OutputSink {
 			this.push(NL);
 		}
 		const noticeLine = notice ? `[${notice}]\n` : "";
+		this.#flushHeld();
 
 		// Flush any chunk still held back by the throttle so the live preview
 		// ends with the complete stream.
@@ -1826,6 +1952,7 @@ export class OutputSink {
 	 * leaked until a later unrelated read hits `EMFILE` (issue #6463).
 	 */
 	async dispose(): Promise<void> {
+		this.#flushHeld();
 		this.#clearPendingChunkTimer();
 		await this.#finalizeFile();
 	}

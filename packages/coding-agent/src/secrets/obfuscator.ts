@@ -166,6 +166,12 @@ export type JsonRecord = { [key: string]: JsonValue | undefined };
  */
 const STREAM_SPAN_WINDOW = 64;
 
+/**
+ * Released raw input a streamed mask keeps as lookbehind context, in UTF-16
+ * code units. A lookbehind that reads further back cannot be evaluated on a stream.
+ */
+export const INPUT_MASK_CONTEXT_CHARS = 4096;
+
 const WHITESPACE_RE = /\s/;
 
 /** The largest index in `floor..end` that starts a token (follows whitespace), else `floor`. */
@@ -200,6 +206,188 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 	for (const match of a) if (!inB.has(key(match))) first = Math.min(first ?? match.start, match.start);
 	for (const match of b) if (!inA.has(key(match))) first = Math.min(first ?? match.start, match.start);
 	return first;
+}
+
+/** Span a lookbehind, or part of one, reports when it cannot be bounded. */
+const UNBOUNDED_SPAN = Number.POSITIVE_INFINITY;
+
+const QUANTIFIER_RE = /[*+?]|\{(\d+)(?:(,)(\d*))?\}/y;
+
+/** End (exclusive) of the character class opened at `open`, or -1 when unterminated. */
+function classEnd(source: string, open: number): number {
+	let at = open + 1;
+	while (at < source.length && source[at] !== "]") at += source[at] === "\\" ? 2 : 1;
+	return at < source.length ? at + 1 : -1;
+}
+
+/** Index of the `)` closing the group opened at `open`, or -1 when unterminated. */
+function groupClose(source: string, open: number): number {
+	let depth = 0;
+	for (let at = open; at < source.length; at++) {
+		const char = source[at];
+		if (char === "\\") at++;
+		else if (char === "[") {
+			const end = classEnd(source, at);
+			if (end < 0) return -1;
+			at = end - 1;
+		} else if (char === "(") depth++;
+		else if (char === ")" && --depth === 0) return at;
+	}
+	return -1;
+}
+
+/**
+ * Most UTF-16 code units a regex fragment consumes, as the engine counts them. A
+ * `u`-flag pattern reads code points, so `.`, a class and `\D \W \S` take up to two
+ * units; a braced escape takes the units of its code point, and an escaped surrogate
+ * pair is one code point. An assertion counts one unit for the character it may read.
+ * Backreferences, nested lookarounds, unbounded quantifiers and syntax not read here
+ * give {@link UNBOUNDED_SPAN}.
+ */
+function fragmentSpan(source: string, unicode: boolean): number {
+	let at = 0;
+	const bail = (): number => {
+		at = source.length;
+		return UNBOUNDED_SPAN;
+	};
+	const disjunction = (): number => {
+		let widest = sequence();
+		while (source[at] === "|") {
+			at++;
+			widest = Math.max(widest, sequence());
+		}
+		return widest;
+	};
+	const sequence = (): number => {
+		let total = 0;
+		while (at < source.length && source[at] !== "|" && source[at] !== ")") total += quantified();
+		return total;
+	};
+	const quantified = (): number => {
+		const span = atom();
+		QUANTIFIER_RE.lastIndex = at;
+		const quantifier = QUANTIFIER_RE.exec(source);
+		if (quantifier === null) return span;
+		at = QUANTIFIER_RE.lastIndex;
+		if (source[at] === "?") at++;
+		const [token, low, comma, high] = quantifier;
+		let count: number;
+		if (token === "?") count = 1;
+		else if (token === "*" || token === "+") count = UNBOUNDED_SPAN;
+		else if (comma === undefined) count = Number(low);
+		else count = high === "" ? UNBOUNDED_SPAN : Number(high);
+		return span === 0 || count === 0 ? 0 : span * count;
+	};
+	const group = (): number => {
+		at++;
+		if (source[at] === "?") {
+			if (source[at + 1] === ":") at += 2;
+			else if (source[at + 1] === "<" && source[at + 2] !== "=" && source[at + 2] !== "!") {
+				const close = source.indexOf(">", at);
+				if (close < 0) return bail();
+				at = close + 1;
+			} else return bail();
+		}
+		const span = disjunction();
+		if (source[at] !== ")") return bail();
+		at++;
+		return span;
+	};
+	const escape = (): number => {
+		const next = source[at + 1];
+		if (next === undefined) return bail();
+		if (next === "b" || next === "B") {
+			at += 2;
+			return 1;
+		}
+		if (/[1-9k]/.test(next)) return bail();
+		if (next === "D" || next === "W" || next === "S") {
+			at += 2;
+			return unicode ? 2 : 1;
+		}
+		if (next === "x" && /^[0-9a-fA-F]{2}/.test(source.slice(at + 2, at + 4))) {
+			at += 4;
+			return 1;
+		}
+		if (next === "u" && /^[0-9a-fA-F]{4}/.test(source.slice(at + 2, at + 6))) {
+			at += 6;
+			// Under `u` a high-surrogate escape and the low one after it are one code point, one atom.
+			if (
+				unicode &&
+				/^[dD][89abAB]/.test(source.slice(at - 4, at)) &&
+				/^\\u[dD][c-fC-F]/.test(source.slice(at, at + 6))
+			) {
+				at += 6;
+				return 2;
+			}
+			return 1;
+		}
+		if (next === "u" && unicode && /^\{[0-9a-fA-F]+\}/.test(source.slice(at + 2))) {
+			const close = source.indexOf("}", at);
+			const codePoint = Number.parseInt(source.slice(at + 3, close), 16);
+			at = close + 1;
+			return codePoint > 0xffff ? 2 : 1;
+		}
+		if (next === "c" && /^[A-Za-z]/.test(source.slice(at + 2, at + 3))) {
+			at += 3;
+			return 1;
+		}
+		if ((next === "p" || next === "P") && unicode && source[at + 2] === "{") {
+			const close = source.indexOf("}", at);
+			if (close < 0) return bail();
+			at = close + 1;
+			return 2;
+		}
+		at += 2;
+		return 1;
+	};
+	const atom = (): number => {
+		const char = source[at]!;
+		if (char === "(") return group();
+		if (char === "[") {
+			const end = classEnd(source, at);
+			if (end < 0) return bail();
+			at = end;
+			return unicode ? 2 : 1;
+		}
+		if (char === "\\") return escape();
+		if (char === "*" || char === "+" || char === "?") return bail();
+		if (char === "^" || char === "$") {
+			at++;
+			return 1;
+		}
+		if (char === ".") {
+			at++;
+			return unicode ? 2 : 1;
+		}
+		const codePoint = source.codePointAt(at)!;
+		at += codePoint > 0xffff ? 2 : 1;
+		return codePoint > 0xffff ? 2 : 1;
+	};
+	const widest = disjunction();
+	return at < source.length ? UNBOUNDED_SPAN : widest;
+}
+
+/**
+ * The widest span of any lookbehind in `source`: how many units before its
+ * position it reads. {@link UNBOUNDED_SPAN} when one cannot be bounded.
+ */
+function regexLookbehindSpan(source: string, unicode: boolean): number {
+	let widest = 0;
+	for (let at = 0; at < source.length; at++) {
+		const char = source[at];
+		if (char === "\\") at++;
+		else if (char === "[") {
+			const end = classEnd(source, at);
+			if (end < 0) return UNBOUNDED_SPAN;
+			at = end - 1;
+		} else if (char === "(" && (source.startsWith("(?<=", at) || source.startsWith("(?<!", at))) {
+			const close = groupClose(source, at);
+			if (close < 0) return UNBOUNDED_SPAN;
+			widest = Math.max(widest, fragmentSpan(source.slice(at + 4, close), unicode));
+		}
+	}
+	return widest;
 }
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
@@ -956,6 +1144,35 @@ export class SecretObfuscator {
 			regex.lastIndex = 0;
 		}
 		return matches;
+	}
+
+	/**
+	 * How many units before its position the widest regex lookbehind reads: the
+	 * context a streamed mask must keep. {@link UNBOUNDED_SPAN} when a lookbehind
+	 * cannot be bounded or a `v`-flag pattern is configured.
+	 */
+	lookbehindSpan(): number {
+		let widest = 0;
+		for (const { regex } of this.#regexEntries) {
+			widest = Math.max(
+				widest,
+				regex.unicodeSets ? UNBOUNDED_SPAN : regexLookbehindSpan(regex.source, isUnicode(regex)),
+			);
+		}
+		return widest;
+	}
+
+	/**
+	 * The text each replace-mode regex entry matches in `text`. A replace-mode match
+	 * leaves only a one-way marker, so output from a command that ran with `text` cannot
+	 * be checked for these values without the context they matched in.
+	 */
+	replaceRegexMatchValues(text: string): string[] {
+		const values: string[] = [];
+		for (const match of this.#regexMatches(text)) {
+			if (this.#regexEntries[match.entry]!.mode === "replace") values.push(text.slice(match.start, match.end));
+		}
+		return values;
 	}
 
 	/**

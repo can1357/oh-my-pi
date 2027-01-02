@@ -95,6 +95,10 @@ export interface KernelExecutorBaseOptions {
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output and errors before previews or spill files expose them. */
+	sanitizeOutput?: (text: string) => string;
+	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
 	claimKernelRestartNotice?: () => boolean;
 }
@@ -570,6 +574,8 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
+		sanitizeHoldback: options?.sanitizeHoldback,
 		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -704,6 +710,7 @@ export async function executeWithKernelBase<
 			});
 		}
 		const error = toError(err);
+		if (options?.sanitizeOutput) error.message = options.sanitizeOutput(error.message);
 		logger.error(`${errorLogLabel} execution failed`, { error: error.message });
 		// The notice was claimed for this cell; a thrown error drops streamed output, so carry it here.
 		if (restartNotice) error.message = `${restartNotice}\n${error.message}`;
