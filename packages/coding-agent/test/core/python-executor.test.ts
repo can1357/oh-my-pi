@@ -1,8 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executePythonWithKernel, type PythonExecutorOptions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { KernelExecuteOptions, KernelExecuteResult } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { spillTo } from "../helpers/spill";
@@ -83,5 +86,43 @@ describe("executePythonWithKernel", () => {
 		expect(result.artifactId).toBe("0");
 		expect(result.output).toContain("TAIL");
 		expect(await Bun.file(artifactPath).text()).toBe(largeOutput);
+	});
+
+	it("returns output above the process limit intact when below the session limit", async () => {
+		const output = `${Array.from({ length: 1_000 }, (_, i) => `row ${i}: ${"a".repeat(60)}`).join("\n")}\n`;
+		const expectedBytes = Buffer.byteLength(output, "utf-8");
+		const allocateArtifact = vi.fn(async () => ({ id: "0", path: "/unused" }));
+
+		const result = await runCell({}, output, {
+			settings: Settings.isolated({ "tools.artifactSpillThreshold": 100 }),
+			allocateArtifact,
+		});
+
+		expect(result.truncated).toBe(false);
+		expect(result.artifactId).toBeUndefined();
+		expect(allocateArtifact).not.toHaveBeenCalled();
+		expect(result.output).toBe(output);
+		expect(result.totalBytes).toBe(expectedBytes);
+		expect(result.outputBytes).toBe(expectedBytes);
+	});
+
+	it("truncates output below the process limit when above a lowered session limit and saves a full log", async () => {
+		const output = `${Array.from({ length: 450 }, (_, i) => `row ${i}: ${"a".repeat(60)}`).join("\n")}\n`;
+		using tempDir = TempDir.createSync("python-executor-session-limit-");
+		const artifactPath = path.join(tempDir.path(), "0.python.txt");
+
+		const result = await runCell({}, output, {
+			settings: Settings.isolated({ "tools.artifactSpillThreshold": 10 }),
+			allocateArtifact: spillTo(artifactPath, "0"),
+		});
+
+		expect(result.truncated).toBe(true);
+		expect(result.output.length).toBeLessThan(output.length);
+		expect(result.outputBytes).toBeLessThan(result.totalBytes);
+		expect(result.artifactId).toBe("0");
+		const notice = formatOutputNotice(outputMeta().truncationFromSummary(result, { direction: "tail" }).get());
+		expect(notice).toContain("(10.0KB limit)");
+		expect(notice).toContain("Read local://0.log for full output");
+		expect(await Bun.file(artifactPath).text()).toBe(output);
 	});
 });

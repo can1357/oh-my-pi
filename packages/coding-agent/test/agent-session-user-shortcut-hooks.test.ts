@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import * as pythonExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
 const baseResult = {
@@ -136,5 +139,30 @@ describe("AgentSession user shortcut hooks", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(result.output.trim()).toBe("123");
+	});
+
+	it("saves a full output artifact when user shortcut output exceeds a lowered session limit", async () => {
+		using tempDir = TempDir.createSync("python-shortcut-artifacts-");
+		const sessionManager = SessionManager.create(harness.cwd, path.join(tempDir.path(), "sessions"));
+		const { session } = harness.create({
+			settings: { "tools.artifactSpillThreshold": 10 },
+			sessionManager,
+		});
+		const rowCount = 450;
+		const fullOutput = `${Array.from({ length: rowCount }, (_, i) => `row ${i}: ${"a".repeat(60)}`).join("\n")}\n`;
+
+		const result = await session.executePython(`for i in range(${rowCount}): print(f"row {i}: " + "a" * 60)`);
+
+		expect(result.exitCode).toBe(0);
+		expect(result.truncated).toBe(true);
+		expect(result.outputBytes).toBeLessThan(result.totalBytes);
+		expect(result.artifactId).toBeDefined();
+		const artifactPath = await sessionManager.getArtifactPath(result.artifactId!);
+		expect(artifactPath).not.toBeNull();
+		expect(await Bun.file(artifactPath!).text()).toBe(fullOutput);
+		const recorded = session.messages.at(-1);
+		expect(recorded).toMatchObject({ role: "pythonExecution", truncated: true });
+		if (recorded?.role !== "pythonExecution") throw new Error("Expected recorded pythonExecution message");
+		expect(recorded.meta?.truncation?.artifactId).toBe(result.artifactId);
 	});
 });

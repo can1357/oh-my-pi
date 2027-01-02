@@ -94,7 +94,11 @@ export interface PythonExecutorOptions {
 	 * session's settings). Skips automatic runtime discovery when set.
 	 */
 	interpreter?: string;
-	/** The calling session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
+	/**
+	 * The calling session's settings (`eval.envPassthrough.*`, shell env, and output
+	 * truncation/artifact limits). Takes precedence over `toolSession.settings`;
+	 * falls back to process settings when both are absent.
+	 */
 	settings?: Settings;
 	/** Restart the kernel before executing */
 	reset?: boolean;
