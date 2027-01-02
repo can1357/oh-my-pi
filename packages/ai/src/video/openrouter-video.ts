@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { mergeHeaders } from "../providers/anthropic-headers";
 import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
@@ -34,8 +35,9 @@ const videoJobSchema = type({
 	"polling_url?": "string",
 	"generation_id?": "string",
 	"unsigned_urls?": "string[]",
-	"error?": "string",
-	"usage?": "object",
+	// OpenAI-compatible jobs, including LiteLLM's, send null or a structured error.
+	"error?": type("string | null").or({ "message?": "string", "code?": "string" }),
+	"usage?": "object | null",
 });
 
 function videoBaseUrl(model: Model<Api>): string {
@@ -119,13 +121,14 @@ async function decodeJob(response: Response, model: Model<Api>): Promise<VideoJo
 		);
 	}
 	const usage = decodeUsage(parsed.usage);
+	const error = typeof parsed.error === "string" ? parsed.error : (parsed.error?.message ?? parsed.error?.code);
 	return {
 		id: parsed.id,
 		status: parsed.status,
 		...(parsed.polling_url !== undefined && { pollingUrl: parsed.polling_url }),
 		...(parsed.generation_id !== undefined && { generationId: parsed.generation_id }),
 		...(parsed.unsigned_urls !== undefined && { contentUrls: parsed.unsigned_urls }),
-		...(parsed.error !== undefined && { error: parsed.error }),
+		...(error !== undefined && { error }),
 		...(usage !== undefined && { usage }),
 	};
 }
@@ -134,7 +137,7 @@ async function authenticatedFetch(
 	model: Model<Api>,
 	path: string,
 	options: VideoOptions,
-	init?: Omit<RequestInit, "signal">,
+	init?: Omit<RequestInit, "signal" | "headers"> & { headers?: Record<string, string> },
 ): Promise<Response> {
 	const fetchImpl = options.fetch ?? fetch;
 	return withAuth(
@@ -142,12 +145,13 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: {
-					...(await mediaRequestHeaders(model, options.sessionId, options.signal)),
-					Authorization: `Bearer ${key}`,
-					Accept: "application/json",
-					...init?.headers,
-				},
+				headers: mergeHeaders(
+					// A configured Authorization (any case) replaces the bearer.
+					{ Authorization: `Bearer ${key}` },
+					await mediaRequestHeaders(model, options.sessionId, options.signal),
+					{ Accept: "application/json" },
+					init?.headers,
+				),
 				signal: options.signal,
 			});
 			if (!response.ok) {

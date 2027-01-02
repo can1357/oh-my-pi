@@ -3,6 +3,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { mergeHeaders } from "../providers/anthropic-headers";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
@@ -96,9 +97,19 @@ export async function transcribeOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			// A configured Authorization (any case) replaces the bearer. The empty
+			// Content-Type folds every configured casing into one key to delete, so
+			// fetch sets the multipart boundary itself.
+			const headers = mergeHeaders(
+				{ Authorization: `Bearer ${key}` },
+				model.headers,
+				await model.resolveHeaders?.(options.signal),
+				{ Accept: "application/json", "Content-Type": "" },
+			);
+			delete headers["Content-Type"];
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				headers,
 				body: form,
 				signal: options.signal,
 			});

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type Gateway, startGateway } from "./helpers/tai7";
 
@@ -176,5 +177,23 @@ describe("auth-gateway POST /v1/embeddings", () => {
 		} finally {
 			dispose();
 		}
+	});
+});
+
+describe("embedding request headers", () => {
+	it("sends one Authorization and one Content-Type when the model configures them in lowercase", async () => {
+		let sent = new Headers();
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			sent = new Headers(init?.headers);
+			return Response.json({ ...FLOAT_ANSWER, model: "text-embedding-3-small" });
+		};
+		const model: Model<Api> = {
+			...embeddingModel("openai", "text-embedding-3-small"),
+			headers: { authorization: "Bearer configured", "content-type": "application/json" },
+		};
+		await embed(model, { input: "hello", encodingFormat: "float" }, { apiKey: "k", fetch: fetchImpl });
+
+		expect(sent.get("authorization")).toBe("Bearer configured");
+		expect(sent.get("content-type")).toBe("application/json");
 	});
 });
