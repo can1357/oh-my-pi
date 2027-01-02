@@ -1,6 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test, vi } from "bun:test";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { KeyId } from "../../../../src/config/keybindings/key-id";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
@@ -105,6 +107,103 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(shown().items!.find(item => item.id === target.id)?.label).toBe("Renamed");
 	action("Resume");
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
+});
+
+/**
+ * What Tern shows for deleting with `app.session.delete` bound to `keys`: the list's Delete action, and the
+ * keycaps beside each "delete" hint on the rename card.
+ */
+async function nativeDelete(keys: KeyId[]): Promise<{ action: TspPickerAction | undefined; renameHints: unknown[][] }> {
+	const previous = getKeybindings();
+	setKeybindings(KeybindingsManager.inMemory({ "app.session.delete": keys }));
+	try {
+		await using ui = await nativeShell();
+		ui.shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"sessions",
+					<SessionSelector
+						sessions={sessions()}
+						onDelete={async () => true}
+						onRename={async (_session, title) => title}
+						onSelect={noop}
+						onCancel={noop}
+					/>,
+				),
+			{ focus: sessionSelectorFocus },
+		);
+		const shown: TspPickerProps = ui.node("picker").p;
+		const action = shown.actions!.find(action => action.id === "delete");
+		ui.type("\x1bOQ");
+		const renameHints = ui
+			.children(ui.node("row", "hints"))
+			.map(hint => ui.children(hint))
+			.filter(parts => (parts.at(-1)!.p.spans as { t: string }[])[0]!.t === "delete")
+			.map(parts => parts.slice(0, -1).map(part => part.p.keys));
+		return { action, renameHints };
+	} finally {
+		setKeybindings(previous);
+	}
+}
+
+test("native Delete is gone when app.session.delete is disabled, and stays without a keycap on Backspace alone", async () => {
+	expect((await nativeDelete([])).action).toBeUndefined();
+	expect((await nativeDelete(["backspace"])).action).toEqual({ id: "delete", label: "Delete" });
+});
+
+test("native Delete with Backspace as its only key asks first, then deletes just the selected session", async () => {
+	const previous = getKeybindings();
+	setKeybindings(KeybindingsManager.inMemory({ "app.session.delete": ["backspace"] }));
+	try {
+		await using ui = await nativeShell();
+		const deleted: string[] = [];
+		const onDelete = async (session: SessionSelectorEntry): Promise<boolean> => {
+			deleted.push(session.path);
+			return true;
+		};
+		ui.shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"sessions",
+					<SessionSelector sessions={sessions()} onDelete={onDelete} onSelect={noop} onCancel={noop} />,
+				),
+			{ focus: sessionSelectorFocus },
+		);
+		const shown = (): TspPickerProps => ui.node("picker").p;
+		const act = (id: string): void => ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: id });
+		const clickDelete = (): void => act(shown().actions!.find(action => action.label === "Delete")!.id);
+		const before = shown().items!.map(item => item.id);
+		const target = shown().items!.find(item => item.label === "Beta")!;
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: target.id });
+
+		clickDelete();
+		expect(shown().confirm).toBeTruthy();
+		act("cancel");
+		await Promise.resolve();
+		expect(shown().confirm).toBeFalsy();
+		expect(deleted).toEqual([]);
+		expect(shown().items!.map(item => item.id)).toEqual(before);
+
+		clickDelete();
+		const confirm = shown().confirm!;
+		expect(deleted).toEqual([]);
+		act(confirm.act);
+		await Promise.resolve();
+		expect(deleted).toEqual([target.id]);
+		expect(shown().items!.map(item => item.id)).toEqual(before.filter(id => id !== target.id));
+	} finally {
+		setKeybindings(previous);
+	}
+});
+
+test("native Delete shows a key that deletes, not a query edit spelled with its modifiers in another order", async () => {
+	const { action } = await nativeDelete(["alt+super+backspace", "delete"]);
+	expect(action?.keys).toEqual(["delete"]);
+});
+
+test("Tern's rename card hints at delete only beside a key that deletes there", async () => {
+	expect((await nativeDelete(["backspace", "delete"])).renameHints).toEqual([[["delete"]]]);
+	expect((await nativeDelete(["backspace"])).renameHints).toEqual([]);
 });
 
 test("native Show forks draws a folded family as a tree with nesting, and Fold forks goes back to cards", async () => {

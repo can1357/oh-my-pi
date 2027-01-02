@@ -138,7 +138,7 @@ describe("session picker in the terminal", () => {
 			return true;
 		});
 		try {
-			term.press("backspace");
+			term.press("delete");
 			expect(screen().some(row => row.includes("Delete session?"))).toBe(true);
 			expect(screen().some(row => row.includes("❯ Yes"))).toBe(true);
 			term.press("down");
@@ -147,7 +147,7 @@ describe("session picker in the terminal", () => {
 			expect(deleted).toEqual([]);
 			expect(screen().some(row => row.includes("❯ Parity session"))).toBe(true);
 
-			term.press("backspace");
+			term.press("delete");
 			term.press("enter");
 			await Promise.resolve();
 			expect(deleted).toEqual([complete.path]);
