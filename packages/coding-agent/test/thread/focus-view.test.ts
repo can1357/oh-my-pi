@@ -355,6 +355,25 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(remote.requests.last?.endedAt).toBeDefined();
 	});
 
+	it("drops the mirrored live request when the worker's stream ends, before the reply finishes", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+
+		await probe.beginRequest("W1");
+		await waitFor(() => remote.requests.live?.frames === 1);
+		const trace = remote.requests.live!;
+
+		// Leave the reply pending, as it would be during text tool call consent.
+		await probe.endTrace("W1");
+		await waitFor(() => remote.requests.live === undefined);
+		expect(remote.requests.last).toBe(trace);
+		expect(trace.endedAt).toBeDefined();
+		expect(trace.restart()).toBe(false);
+
+		await probe.endRequest("W1");
+	});
+
 	it("mirrors the worker's raw SSE capture into the viewer's source only while subscribed", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});
