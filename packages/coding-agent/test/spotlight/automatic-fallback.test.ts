@@ -34,7 +34,7 @@ describe("automatic Spotlight compaction without a ranking", () => {
 		vi.spyOn(spotlightAccess, "spotlightSessionAccess").mockReturnValue("granted");
 		// A key per server, so a refusal or pause never reaches another test.
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", `fallback-${server.port}`);
-		const ends: { action: string; aborted: boolean }[] = [];
+		const ends: { action: string; aborted: boolean; errorMessage?: string }[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_end") ends.push(event);
 		});
@@ -54,6 +54,15 @@ describe("automatic Spotlight compaction without a ranking", () => {
 		// Shake alone would leave the result: it lies inside that method's protected recent tokens.
 		expect(JSON.stringify(run.mock.calls[0]!.context.messages).length).toBeLessThan(5_000);
 		expect(run.ends.map(end => end.action)).toEqual(["spotlight"]);
+	});
+
+	it("names shake in the warning when a trim by local scores leaves the context too large", async () => {
+		await using run = start(() => new Response(null, { status: 429 }), THRESHOLD);
+
+		// The new prompt alone is over the threshold, so freeing the old result is not enough.
+		await run.session.prompt("next task ".repeat(4_000));
+
+		expect(run.ends[0]!.errorMessage).toMatch(/^Auto-shake reclaimed ~\d+ tokens/);
 	});
 
 	it("trims a cold resume by local scores and labels it as a shake", async () => {

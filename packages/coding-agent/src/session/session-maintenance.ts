@@ -8877,7 +8877,8 @@ export class SessionMaintenance {
 				query: action === "spotlight" ? followupQuery : undefined,
 			});
 			// The ranking failed and the trim used local scores, so the pass ends as a shake.
-			if (result.usedSpotlight === false) emitAuto = this.#autoCompactionEmitter("shake", idleTrigger);
+			const usedMethod = result.usedSpotlight === false ? "shake" : action;
+			if (usedMethod !== action) emitAuto = this.#autoCompactionEmitter(usedMethod, idleTrigger);
 			let { tokensFreed } = result;
 			reclaimed = countShakenItems(result) > 0;
 			signal.throwIfAborted();
@@ -8939,7 +8940,7 @@ export class SessionMaintenance {
 				(reason === "idle" && !reclaimed) ||
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
-				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
+				const label = usedMethod === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// An idle pass that would free too little moves on quietly: leaving the history alone is the right outcome.
 				const savesTooLittle = reason === "idle";
 				if (savesTooLittle) {
