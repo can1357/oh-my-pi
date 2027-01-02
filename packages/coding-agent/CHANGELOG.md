@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Live voice sessions now hold delegated results, progress and agent updates while you speak, judged from partial transcripts as they arrive, and send them in order once your turn has ended (15 s at most), so the voice answers you instead of reading a result over you. Updates also wait until the voice has stopped speaking. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once. Route switches now also send a held answer as an update and drop control results of the old media, with or without the hold ([#22382](https://github.com/can1357/oh-my-pi/pull/22382) by [@svnscha](https://github.com/svnscha))
+
 ### Fixed
 
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
