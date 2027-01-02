@@ -14,6 +14,7 @@
 - Fixed Linux `find({ role })` matching nothing, and `ax()` showing no roles, in apps that use AccessKit, such as the Godot editor and Slint apps ([#24724](https://github.com/can1357/oh-my-pi/pull/24724) by [@will-bogusz](https://github.com/will-bogusz))
 - A shell nested in `Shell.run` (`bash x.sh`, `sh -c …`) runs its own function or alias when one has the name of a host command from `commands` ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
 - Embedded `awk` no longer slows down sharply when a script assigns many fields of one line ([#25091](https://github.com/can1357/oh-my-pi/issues/25091), [#25357](https://github.com/can1357/oh-my-pi/pull/25357) by [@reincarnationet-hue](https://github.com/reincarnationet-hue)).
+- Git guard refusals in linked worktrees of bare repositories now explain how to start a private worktree from a non-bare clone ([#22657](https://github.com/can1357/oh-my-pi/pull/22657) by [@Bensonluo](https://github.com/Bensonluo)).
 
 ## [19.9.2] - 2027-01-01
 

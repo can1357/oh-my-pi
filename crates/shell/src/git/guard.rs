@@ -63,7 +63,13 @@ const DISCARDED_REF: &str = "refs/omp/discarded";
 const OWN_WORKTREE: &str = "In a worktree of your own (git worktree add <path> [<branch>]) it \
                             runs, and uncommitted changes it would discard are saved first.";
 
-fn own_checkout_hint(ovnfs: Option<&str>) -> Cow<'static, str> {
+const BARE_WORKTREE: &str = "Another worktree of the same bare repository is also guarded. For a \
+                             private linked worktree, first make sure this worktree's HEAD commit \
+                             is available in a non-bare clone. In that clone, run git worktree \
+                             add -b <new-branch> <path> <start-point> using that commit as \
+                             <start-point>. Uncommitted edits stay here.";
+
+fn own_checkout_hint(ovnfs: Option<&str>, place: &Place) -> Cow<'static, str> {
 	match ovnfs.map(str::trim).filter(|command| !command.is_empty()) {
 		Some(command) => {
 			// The hint is pasted into shell commands: the command is always
@@ -80,6 +86,7 @@ fn own_checkout_hint(ovnfs: Option<&str>) -> Cow<'static, str> {
 				 or another revision."
 			))
 		},
+		None if matches!(place, Place::BareLinked(_)) => Cow::Borrowed(BARE_WORKTREE),
 		None => Cow::Borrowed(OWN_WORKTREE),
 	}
 }
@@ -145,8 +152,10 @@ impl Review {
 		};
 		match Place::of(&site) {
 			Place::Private(repo) => in_private(&repo, sub, verdict, &site),
-			place => in_shared(&place, sub, verdict, &site.dir)
-				.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(ovnfs))),
+			place => in_shared(&place, sub, verdict, &site.dir).map_or(Decision::Run, |refusal| {
+				let hint = own_checkout_hint(ovnfs, &place);
+				Decision::Refuse(refusal.message(Some(&hint)))
+			}),
 		}
 	}
 }
@@ -181,6 +190,8 @@ enum Place {
 	Outside,
 	/// A checkout other sessions may be using.
 	Shared(GitRepo),
+	/// A shared worktree where adding another to this repository cannot help.
+	BareLinked(GitRepo),
 	/// A checkout that belongs to one line of work.
 	Private(GitRepo),
 }
@@ -191,38 +202,43 @@ impl Place {
 			return Self::Redirected;
 		}
 		match GitRepo::discover(&site.dir) {
-			Ok(Some(repo)) if is_private(&repo) => Self::Private(repo),
-			Ok(Some(repo)) => Self::Shared(repo),
+			Ok(Some(repo)) => Self::checkout(repo),
 			Ok(None) => Self::Outside,
 			Err(_) => Self::Unreadable,
 		}
 	}
-}
 
-/// Whether `repo`'s checkout belongs to one line of work: an ovnfs checkout, a
-/// worktree linked to a repository that has a main checkout of its own, or a
-/// submodule inside either. Other checkouts may be shared, including every
-/// worktree of a bare repository, where one of them is where a person works.
-fn is_private(repo: &GitRepo) -> bool {
-	if repo.config_has_local("ovnfs.checkout").unwrap_or(false) {
-		return true;
+	/// Submodules inherit privacy, but only a linked worktree itself gets
+	/// advice about its common repository.
+	fn checkout(repo: GitRepo) -> Self {
+		if repo.config_has_local("ovnfs.checkout").unwrap_or(false) {
+			return Self::Private(repo);
+		}
+		if repo.is_linked_worktree() {
+			return match repo.is_common_repo_bare() {
+				Ok(false) => Self::Private(repo),
+				Ok(true) => Self::BareLinked(repo),
+				Err(_) => Self::Shared(repo),
+			};
+		}
+		// A submodule's `.git` is a file pointing into its superproject's.
+		let info = repo.info();
+		if info.git_entry_path.is_file()
+			&& let Some(parent) = info.repo_root.parent()
+			&& let Ok(Some(superproject)) = GitRepo::discover(parent)
+			&& matches!(Self::checkout(superproject), Self::Private(_))
+		{
+			return Self::Private(repo);
+		}
+		Self::Shared(repo)
 	}
-	let info = repo.info();
-	if repo.is_linked_worktree() {
-		return matches!(repo.is_common_repo_bare(), Ok(false));
-	}
-	// A submodule's `.git` is a file pointing into its superproject's.
-	info.git_entry_path.is_file()
-		&& info.repo_root.parent().is_some_and(|parent| {
-			matches!(GitRepo::discover(parent), Ok(Some(superproject)) if is_private(&superproject))
-		})
 }
 
 /// Why `verdict`, run in `dir`, is refused in a checkout other sessions may be
 /// using, if it is.
 fn in_shared(place: &Place, sub: Sub, verdict: Verdict, dir: &Path) -> Option<Refusal> {
 	let repo = match place {
-		Place::Shared(repo) => Some(repo),
+		Place::Shared(repo) | Place::BareLinked(repo) => Some(repo),
 		// The repository found from the directory is not the one git changes.
 		Place::Redirected => return Some(Refusal::Redirected(sub)),
 		Place::Unreadable | Place::Outside | Place::Private(_) => None,
@@ -1447,14 +1463,14 @@ enum Refusal {
 }
 
 impl Refusal {
-	fn message(&self, ovnfs: Option<&str>) -> String {
+	fn message(&self, hint: Option<&str>) -> String {
+		let hint = hint.unwrap_or_default();
 		match self {
 			Self::Stash => format!(
 				"git stash is blocked by workspace policy — do not work around it.\nOther sessions \
 				 may be using this checkout (it is not a private checkout): stash takes their \
 				 uncommitted changes out of the working tree along with yours. git stash list, git \
-				 stash show, and git stash create run here.\n{}\n",
-				own_checkout_hint(ovnfs)
+				 stash show, and git stash create run here.\n{hint}\n",
 			),
 			Self::Destructive(sub) => format!(
 				"git {} is blocked: this form (--hard / --force / --discard-changes, or a whole-tree \
@@ -1462,16 +1478,14 @@ impl Refusal {
 				 sessions may be using this checkout (it is not a private checkout) — being \
 				 mid-conflict does not make it safe.\nResolve conflicts with targeted forms instead: \
 				 git checkout/restore --ours|--theirs <path>. Unstage with git reset <path> or git \
-				 restore --staged <path>.\n{}\n",
-				sub.name(),
-				own_checkout_hint(ovnfs)
+				 restore --staged <path>.\n{hint}\n",
+				sub.name()
 			),
 			Self::CommitMove => format!(
 				"git reset to another commit is blocked: it moves the branch checked out here, and \
 				 other sessions may be using this checkout (it is not a private checkout).\nUnstaging \
 				 is allowed — drop the commit argument: git reset [-q] [--] <path> (or bare git reset \
-				 to unstage everything), or git restore --staged <path>.\n{}\n",
-				own_checkout_hint(ovnfs)
+				 to unstage everything), or git restore --staged <path>.\n{hint}\n",
 			),
 			Self::BranchMove(sub) => format!(
 				"git {} to another branch or commit is blocked by workspace policy — do not work \
@@ -1481,9 +1495,8 @@ impl Refusal {
 				 current branch or working around this with plumbing (commit-tree, read-tree, branch \
 				 -f). While resolving conflicts, git checkout -- <path> and git restore <path> still \
 				 run; put -- before a path that shares its name with a branch. Inspect other \
-				 revisions read-only with git show <rev>:<path> / git diff / git log.\n{}\n",
-				sub.name(),
-				own_checkout_hint(ovnfs)
+				 revisions read-only with git show <rev>:<path> / git diff / git log.\n{hint}\n",
+				sub.name()
 			),
 			Self::OutsideConflict(sub) => format!(
 				"git {} is blocked by workspace policy — do not work around it.\nOther sessions may \
@@ -1492,9 +1505,8 @@ impl Refusal {
 				 merge/rebase conflict is being resolved, and the repository is not in \
 				 one.\nUnstaging is always allowed: git reset [<path>] / git restore --staged <path>. \
 				 To undo working-tree edits here, edit forward; inspect history read-only with git \
-				 diff/log/show.\n{}\n",
-				sub.name(),
-				own_checkout_hint(ovnfs)
+				 diff/log/show.\n{hint}\n",
+				sub.name()
 			),
 			Self::Redirected(sub) => format!(
 				"git {} is blocked: the guard judges the checkout found from the working directory, \
@@ -1519,23 +1531,20 @@ impl Refusal {
 				format!(
 					"git {} is blocked by workspace policy — do not work around it.\nOther sessions \
 					 may be using this checkout (it is not a private checkout); it moves HEAD and \
-					 rewrites the working tree under them.{resume}\n{}\n",
-					sub.name(),
-					own_checkout_hint(ovnfs)
+					 rewrites the working tree under them.{resume}\n{hint}\n",
+					sub.name()
 				)
 			},
 			Self::CommitAmend => format!(
 				"git commit --amend is blocked by workspace policy — do not work around it.\nOther \
 				 sessions may be using this checkout (it is not a private checkout); amending \
 				 rewrites HEAD under them. Make a new commit instead (prefer eval's commit.draft() in \
-				 a shared checkout), or amend in a separate checkout.\n{}\n",
-				own_checkout_hint(ovnfs)
+				 a shared checkout), or amend in a separate checkout.\n{hint}\n",
 			),
 			Self::Clean => format!(
 				"git clean is blocked by workspace policy — do not work around it.\nOther sessions \
 				 may be using this checkout (it is not a private checkout); clean deletes untracked \
-				 files they may rely on. Preview with git clean -n / --dry-run.\n{}\n",
-				own_checkout_hint(ovnfs)
+				 files they may rely on. Preview with git clean -n / --dry-run.\n{hint}\n",
 			),
 			Self::ForeignStash { op, entry, subject, here } => {
 				let saver = match subject.as_deref().map(saved_on) {
@@ -1601,14 +1610,14 @@ mod tests {
 
 	#[test]
 	fn ovnfs_hint_keeps_the_command_one_literal_shell_word() {
-		let hint = own_checkout_hint(Some("C:/Program Files/$HOME/it's/ovnfs.exe"));
+		let hint = own_checkout_hint(Some("C:/Program Files/$HOME/it's/ovnfs.exe"), &Place::Outside);
 		assert!(
 			hint.contains(r"('C:/Program Files/$HOME/it'\''s/ovnfs.exe' new --name <name>)"),
 			"{hint}"
 		);
 		// A leading `NAME=value` word is an environment assignment, not the
 		// command.
-		let hint = own_checkout_hint(Some("ovnfs=dev"));
+		let hint = own_checkout_hint(Some("ovnfs=dev"), &Place::Outside);
 		assert!(hint.contains("('ovnfs=dev' new --name <name>)"), "{hint}");
 	}
 	#[test]
@@ -2056,13 +2065,13 @@ mod tests {
 		std::fs::write(repo.join("tracked.txt"), "theirs\n").expect("edit main");
 		std::fs::write(clone.join("tracked.txt"), "theirs\n").expect("edit clone");
 		for (checkout, command, hint) in [
-			(&repo, "cd \"$EMPTY\"; git reset -q --keep topic", "git worktree add"),
+			(&repo, "cd \"$EMPTY\"; git reset -q --keep topic", "git worktree add <path>"),
 			(
 				&repo,
 				"PI_GIT_GUARD_OVNFS=/opt/ovnfs git checkout tracked.txt",
 				"'/opt/ovnfs' new --name <name>",
 			),
-			(&clone, "git checkout tracked.txt", "git worktree add"),
+			(&clone, "git checkout tracked.txt", "git worktree add <path>"),
 		] {
 			let (code, output) = guarded(checkout, command).await;
 			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
@@ -2215,6 +2224,58 @@ mod tests {
 			(read(&worktree), read(&worktree.join("lib"))),
 			("tracked\n".to_owned(), "mine\n".to_owned())
 		);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn bare_worktree_refusals_point_to_a_private_worktree_at_the_original_tip() {
+		let (_temp, repo) = fixture();
+		let parent = repo.parent().expect("fixture parent");
+		let bare = parent.join("store.git");
+		let task = parent.join("task");
+		git(parent, &["clone", "-q", "--bare", "repo", "store.git"]);
+		git(&bare, &["worktree", "add", "-q", "-b", "task", "../task"]);
+		git(&bare, &["worktree", "add", "-q", "-b", "other", "../other"]);
+		git(&bare, &["config", "user.name", "Test"]);
+		git(&bare, &["config", "user.email", "test@example.com"]);
+		git(&task, &["commit", "--no-gpg-sign", "--allow-empty", "-qm", "task tip"]);
+		let tip = git(&task, &["rev-parse", "HEAD"]);
+		std::fs::write(task.join("tracked.txt"), "mine\n").expect("edit");
+
+		let (code, output) = guarded(&task, "git reset task").await;
+		assert_eq!(code, Some(0), "{output}");
+		for command in [
+			"git switch -c next",
+			"git -C ../other switch -c next",
+			"git stash",
+			"git reset --hard",
+			"git reset main",
+			"git restore tracked.txt",
+			"git merge main",
+			"git commit --amend --no-edit",
+			"git clean -f",
+		] {
+			let (code, output) = guarded(&task, command).await;
+			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
+			assert!(output.contains("same bare repository"), "{command}: {output}");
+			assert!(output.contains("non-bare clone"), "{command}: {output}");
+			assert!(
+				output.contains("git worktree add -b <new-branch> <path> <start-point>"),
+				"{output}"
+			);
+			assert!(!output.contains("git worktree add <path>"), "{output}");
+		}
+
+		git(parent, &["clone", "-q", "store.git", "clone"]);
+		let clone = parent.join("clone");
+		assert_ne!(git(&clone, &["rev-parse", "HEAD"]), tip);
+		git(&clone, &["worktree", "add", "-q", "-b", "fresh", "../private", tip.trim()]);
+		let private = parent.join("private");
+		let (code, output) = guarded(&private, "git switch -c next").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(git(&private, &["rev-parse", "HEAD"]), tip);
+		assert_eq!(read(&private), "tracked\n");
+		assert_eq!(read(&task), "mine\n");
 	}
 
 	/// Every worktree of a bare repository is linked, and one of them is where
