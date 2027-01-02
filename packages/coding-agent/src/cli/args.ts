@@ -299,9 +299,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
 	}
-	// A --no-tools session loads no extensions; an explicit one would be silently ignored.
-	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
-		throw new CliUsageError("--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension");
+	// A --no-tools session loads no extensions so explicit sources or authorization would be silently ignored.
+	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0 || result.allowRestrictedExtensionTools)) {
+		throw new CliUsageError(
+			"--no-tools cannot be combined with --extension, -e, --hook, --trusted-extension, or --allow-restricted-extension-tools",
+		);
 	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");

@@ -198,9 +198,9 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 export interface IsolatedRunOptions {
 	/**
 	 * Base run options handed to the subagent subprocess. This helper sets
-	 * `worktree`, clears prepared/path extension preloads and custom-tool paths
-	 * (isolated runs re-discover inside the worktree), and forwards everything
-	 * else unchanged.
+	 * `worktree`, clears path/custom-tool preloads, and preserves prepared
+	 * extension factories only for restricted children authorized to use them.
+	 * Other options are forwarded unchanged.
 	 */
 	baseOptions: ExecutorOptions;
 	/** Context returned by {@link prepareIsolationContext}. */
@@ -606,7 +606,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			worktree: isolationDir,
 			launchReservation: reservation,
 			preloadedExtensionPaths: undefined,
-			preloadedPreparedExtensions: undefined,
+			// Restricted sessions cannot discover workspace extensions. Only the
+			// owner's opt-in authorizes inheriting and rebinding trusted sources.
+			preloadedPreparedExtensions:
+				opts.baseOptions.restrictToolNames && opts.baseOptions.allowRestrictedExtensionTools
+					? opts.baseOptions.preloadedPreparedExtensions
+					: undefined,
 			preloadedCustomToolPaths: undefined,
 			onCleanupDeferred: completion => {
 				deferredCleanup = completion;

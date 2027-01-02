@@ -858,8 +858,9 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
-		// The opt-in belongs to a restricted parent; plan mode restricting an
-		// unrestricted parent's child does not admit extension tools.
+		// Plan children may replace their read only tools but not activate other ones.
+		toolActivationCeiling: policy.planMode ? [...(policy.effectiveAgent.tools ?? []), "yield"] : undefined,
+		// Host authorization is inherited even when only the child is restricted.
 		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,
 		signal: request.signal,

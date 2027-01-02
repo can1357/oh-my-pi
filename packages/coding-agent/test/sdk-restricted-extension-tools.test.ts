@@ -203,4 +203,16 @@ describe("restricted sessions and extension tools (#20291)", () => {
 			{ kind: "sub", id: tanId, name: "sub", depth: 0, parentId: "Main" },
 		]);
 	});
+
+	it.each([false, true])("retains unrestricted host authorization independently of admission: %s", async enabled => {
+		const session = await open({
+			toolNames: ["read"],
+			allowRestrictedExtensionTools: enabled,
+			preloadedPreparedExtensions: prepared(toolsExtension),
+		});
+		expect(session.restrictToolNames).toBe(false);
+		expect(session.allowRestrictedExtensionTools).toBe(enabled);
+		expect(session.getAllToolNames()).toContain("probe_x");
+		expect(await readOutput(session)).toBe("extension read");
+	});
 });

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--allow-restricted-extension-tools` lets plan-mode subagents use parent extension tools within their read-only tool list while the parent remains unrestricted ([#25329](https://github.com/can1357/oh-my-pi/pull/25329) by [@shemishtamesh](https://github.com/shemishtamesh)).
+
+### Changed
+
+- SDK `allowRestrictedExtensionTools` is now retained on unrestricted parents for restricted descendants; authorized restricted worktree children rebind parent extensions in their own working directory ([#25329](https://github.com/can1357/oh-my-pi/pull/25329) by [@shemishtamesh](https://github.com/shemishtamesh)).
 ### Fixed
 
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.

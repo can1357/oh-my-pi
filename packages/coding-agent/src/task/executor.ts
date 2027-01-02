@@ -82,6 +82,7 @@ import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeBackgroundExtensions, initializeExtensions } from "../modes/runtime-init";
+import { createToolActivationFilter } from "./tool-activation";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
@@ -637,6 +638,8 @@ export interface ExecutorOptions {
 	restrictToolNames?: boolean;
 	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
 	allowRestrictedExtensionTools?: boolean;
+	/** Hard name ceiling for extension activation in plan-mode children, including after revival. */
+	toolActivationCeiling?: string[];
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
@@ -5240,6 +5243,7 @@ interface WarmReviveCapture {
 	parentArtifactManager: ArtifactManagerApi | undefined;
 	/** Todos are parent-owned and stripped from subagents, except under prewalk (its todo gate needs them). */
 	keepTodo: boolean;
+	toolActivationCeiling?: string[];
 	wake: IrcWakeTurnMonitorOptions;
 	/** Exact agent name the live `task.agentAccountPools` entry is looked up by on revive. */
 	agentName: string;
@@ -5469,7 +5473,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			await initializeExtensions(revived, {
 				reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
 				reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
-				filterActiveTools: withoutParentOwnedTools,
+				filterActiveTools: createToolActivationFilter(capture.toolActivationCeiling, withoutParentOwnedTools),
 			});
 			await replayRevivedAgentStart(revived);
 		} finally {
@@ -6430,6 +6434,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					settings: captureSubagentSettings(settings, subagentSettings),
 					parentArtifactManager: options.parentArtifactManager,
 					keepTodo: prewalk !== undefined,
+					toolActivationCeiling: options.toolActivationCeiling,
 					wake: wakeOptions,
 					agentName: agent.name,
 					pendingCacheCandidate: undefined,
@@ -6504,6 +6509,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Marks a workpool worker for its whole life, so a revival keeps its `yield` shape.
 				workPoolYieldItems: options.workPoolYieldItems && [...options.workPoolYieldItems],
 				restrictToolNames: restrictToolNames || undefined,
+				toolActivationCeiling: options.toolActivationCeiling,
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
@@ -6531,7 +6537,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// then pin the parked, disposed session for the life of the process.
 			await awaitAbortable(
 				initializeBackgroundExtensions(session, {
-					filterActiveTools: toolNames => toolNames.filter(name => !isParentOwnedTool(name)),
+					filterActiveTools: createToolActivationFilter(options.toolActivationCeiling, toolNames =>
+						toolNames.filter(name => !isParentOwnedTool(name)),
+					),
 				}),
 			);
 

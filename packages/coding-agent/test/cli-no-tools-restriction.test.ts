@@ -6,6 +6,7 @@ import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -34,6 +35,7 @@ function fixtureTool(name: string, extra: Partial<CustomTool> = {}): CustomTool 
 const extensionTool: ExtensionFactory = pi => {
 	pi.registerTool({
 		name: "ext_tool",
+		loadMode: "essential",
 		label: "ext_tool",
 		description: "Extension fixture tool.",
 		parameters: type({}),
@@ -94,8 +96,57 @@ describe("--no-tools", () => {
 		for (const absent of ["manage_skill", "long-term memory", "report_issue"]) expect(prompt).not.toContain(absent);
 	});
 
+	it.each([false, true])(
+		"passes operator extension authorization without restricting the parent: %s",
+		async enabled => {
+			const settings = Settings.isolated();
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+			const sessionManager = SessionManager.inMemory(tempDir.path());
+			const args = parseArgs(enabled ? ["--allow-restricted-extension-tools"] : []);
+			const options = await buildSessionOptions(args, [], sessionManager, modelRegistry, settings);
+			const { session: parent } = await createAgentSession({
+				...options,
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				sessionManager,
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				skipPythonPreflight: true,
+				enableMCP: false,
+				enableLsp: false,
+				extensions: [extensionTool],
+			});
+			try {
+				await initializeExtensions(parent, { reportSendError: () => {}, reportRuntimeError: () => {} });
+				expect(parent.allowRestrictedExtensionTools).toBe(enabled);
+				expect(parent.restrictToolNames).toBe(false);
+				expect(parent.getActiveToolNames()).toContain("ext_tool");
+				expect(parent.getToolByName("ext_tool")).toBeDefined();
+				expect(parent.getToolByName("task")).toBeDefined();
+			} finally {
+				await parent.dispose();
+			}
+		},
+	);
+
 	it("rejects explicit extensions, which a --no-tools session would not load", () => {
 		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
 		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
+	});
+
+	it.each([
+		["--no-tools", "--allow-restricted-extension-tools"],
+		["--allow-restricted-extension-tools", "--no-tools"],
+	])("rejects ignored extension authorization: %s %s", (first, second) => {
+		expect(() => parseArgs([first, second])).toThrow(
+			/--no-tools cannot be combined with.*--allow-restricted-extension-tools/,
+		);
 	});
 });

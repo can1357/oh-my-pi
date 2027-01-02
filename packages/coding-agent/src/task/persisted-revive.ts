@@ -18,6 +18,7 @@ import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
+import { createToolActivationFilter } from "./tool-activation";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
@@ -633,6 +634,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	await initializeExtensions(session, {
 		reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
 		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+		filterActiveTools: createToolActivationFilter(init.toolActivationCeiling),
 	});
 	await replayRevivedAgentStart(session);
 	// Cold revives must drive registry status themselves — createAgentSession

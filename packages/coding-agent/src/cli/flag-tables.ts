@@ -101,6 +101,8 @@ const BOOLEAN_FIELDS = {
 	"--no-pty": "noPty",
 	"--no-judge": "noJudge",
 	"--no-spotlight": "noSpotlight",
+	/** Allow restricted child sessions to use extension tools from trusted extensions bound to the parent. */
+	"--allow-restricted-extension-tools": "allowRestrictedExtensionTools",
 	"--offline": "offline",
 	"--hide-thinking": "hideThinking",
 	"--advisor": "advisor",
