@@ -2109,6 +2109,21 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The segments run one by one; `$_` must still be the previous one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_chain_keeps_the_last_argument() {
+	let root = unique_temp_dir("last-argument");
+	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
+	let dir = root.join("made").to_string_lossy().replace('\\', "/");
+	let long = format!("printf '{}'", "hello\\n".repeat(200));
+	let command = format!("mkdir -p '{dir}' && cd $_ && {long} ; echo \"$PWD\"");
+	let (result, output) =
+		run_command_capture(&command, None, Some(minimizer), CancelToken::default()).await;
+	let _ = std::fs::remove_dir_all(&root);
+	assert!(result.minimized.is_some(), "the chain must run in segments");
+	assert!(output.ends_with("made\n"), "{output}");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn segmented_chain_exceeding_aggregate_capture_cap_stays_raw() {

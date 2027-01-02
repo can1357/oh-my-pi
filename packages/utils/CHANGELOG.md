@@ -2,11 +2,28 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `ShellConfig.prefix` is now a `ShellPrefix` that says how the wrapper takes the command; build the command line with `applyShellPrefix()` ([#25343](https://github.com/can1357/oh-my-pi/issues/25343)).
+
 ### Added
 
 - URL schemes can now use `selectorStart` to keep a prefix such as `show/HEAD:` out of read selector parsing ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+
+### Fixed
+
+- Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
+
+## [19.9.1] - 2026-12-30
+
+### Added
+
 - ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+
+### Fixed
+
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 

@@ -300,6 +300,37 @@ async fn functions_and_aliases_never_stand_in_for_session_commands() {
 	assert_eq!(output, "redefined\nalias\n");
 }
 
+/// A nested shell runs its script's own function or alias of an installed
+/// name, in its subshells and pipelines too, and `type` reports it: the script
+/// was written for bash and cannot know the name. `command` and a name the
+/// script does not define still reach the session command, and the calling
+/// shell keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_shells_run_their_own_functions_and_aliases() {
+	let root = tempfile::tempdir().expect("tempdir");
+	std::fs::write(
+		root.path().join("x.sh"),
+		"debug() { echo \"fn $*\"; }\ndebug one\n(debug two)\ndebug three | cat\necho \"$(debug \
+		 four)\"\ntype -t debug\ncommand debug five\nprobe six\n",
+	)
+	.expect("write script");
+	std::fs::write(root.path().join("x.zsh"), "alias debug='echo zsh-alias'\ndebug eight\n")
+		.expect("write zsh script");
+	let log = Log::default();
+	let (result, output) = run(
+		&Shell::new(None),
+		"bash x.sh; sh x.sh; bash -O expand_aliases -c $'alias debug=\"echo alias\"\\ndebug seven'; \
+		 zsh x.zsh; debug nine",
+		Some(echoing(&["debug", "probe"], &log)),
+		Some(root.path()),
+		Some(10_000),
+	)
+	.await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	let script = "fn one\nfn two\nfn three\nfn four\nfunction\ndebug|five|\nprobe|six|\n";
+	assert_eq!(output, format!("{script}{script}alias seven\nzsh-alias eight\ndebug|nine|\n"));
+}
+
 /// Functions, subshells, background jobs and the tools that run command lines
 /// in subshells of the caller all reach the command.
 #[tokio::test(flavor = "multi_thread")]

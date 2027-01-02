@@ -114,8 +114,9 @@ export function splitInternalUrlSel(
 	const spec = specOf(url.scheme);
 	if (spec?.selectors !== "lines") return { path: rawPath };
 	// With no `/path` after the authority, a trailing `:N` is the port
-	// (ssh://host:2222), not a read selector.
-	if (spec.portAuthority && !url.rest.includes("/")) return { path: rawPath };
+	// (ssh://host:2222), not a read selector. An empty authority
+	// (ssh://:raw) has no port to preserve, so a selector may follow it.
+	if (spec.portAuthority && !url.rest.includes("/") && !url.rest.startsWith(":")) return { path: rawPath };
 
 	const suffix = url.rest.slice(spec.selectorStart?.(url.rest));
 	const prefixLength = rawPath.length - suffix.length;
