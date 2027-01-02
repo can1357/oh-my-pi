@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Registered Python `eval` tool calls now opt out of Bun's per-request HTTP idle timeout after authentication, body parsing, and session lookup ([#24824](https://github.com/can1357/oh-my-pi/pull/24824) by [@eggpeat](https://github.com/eggpeat)).
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents

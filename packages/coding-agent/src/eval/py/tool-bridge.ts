@@ -123,7 +123,7 @@ async function startServer(): Promise<BridgeServer> {
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(req) {
+		async fetch(req, srv) {
 			const url = new URL(req.url);
 			if (req.method !== "POST" || url.pathname !== "/v1/tool") {
 				return new Response("Not Found", { status: 404 });
@@ -157,6 +157,8 @@ async function startServer(): Promise<BridgeServer> {
 					{ status: 200 },
 				);
 			}
+			// Active calls block until the host tool settles (bounded by tool/cell signals, not Bun's HTTP idle timer).
+			srv.timeout(req, 0);
 
 			try {
 				const value = await callSessionToolPromptOnAbort(name, body.args, entry);
