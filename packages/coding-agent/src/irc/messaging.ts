@@ -2,6 +2,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
+import { parsePeerAddress } from "./mesh-protocol";
 import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
@@ -100,9 +101,14 @@ export async function executeSend(
 		const recipient = registry.get(to);
 		const unavailable =
 			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
+		// A recipient in another omp instance is never in this registry, so its receipt error is the
+		// authority: local absence alone must not claim it is not running.
+		const peer = params.remote ? parsePeerAddress(to) : undefined;
+		const reason =
+			unavailable && (!peer || peer.pid === process.pid) ? "is not running" : "could not receive the message";
 		text =
 			receipt.outcome === "failed"
-				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
+				? `Failed: ${to} ${reason}. ${receipt.error ?? ""}`.trimEnd()
 				: receipt.outcome === "revived"
 					? `Queued for ${to} (was parked; revived).`
 					: `Delivered to ${to}.`;
