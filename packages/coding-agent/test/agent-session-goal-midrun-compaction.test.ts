@@ -250,6 +250,52 @@ describe("AgentSession mid-run threshold compaction", () => {
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
 	});
 
+	// Mode rules are never persisted, so the history a compaction rebuilds lacks them (#24610).
+	it.each([
+		[
+			"plan",
+			"Plan mode active.",
+			(session: AgentSession) => session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" }),
+		],
+		["vibe", "Vibe mode ON.", (session: AgentSession) => session.setVibeModeState({ enabled: true })],
+	] as const)("keeps %s-mode rules in the request that follows a compaction", async (_mode, rules, enter) => {
+		const { session, observedContexts, nextContext } = createHarness();
+		enter(session);
+		const compactSpy = mockCompaction();
+
+		await session.prompt("work on the release");
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(nextContext()).toContain(SUMMARY);
+		for (const context of observedContexts.slice(0, 2)) {
+			expect(context.filter(message => message.includes(rules))).toHaveLength(1);
+		}
+	});
+
+	// A queued follow-up starts its turn without assembling a prompt, which would bring the rules along.
+	it("sends plan-mode rules ahead of a follow-up that comes after a compaction", async () => {
+		const { session, observedContexts } = createHarness({
+			"compaction.thresholdTokens": 100_000,
+			"compaction.keepRecentTokens": 1,
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		mockCompaction();
+		await session.prompt("plan the release");
+		await session.compact();
+		await session.followUp("one more thing");
+		await session.waitForIdle();
+
+		// The stored history must keep the order that was sent, or the next request diverges from the cached prefix.
+		const sent = observedContexts.find(messages => messages.some(message => message.includes("one more thing")))!;
+		const stored = session.messages.map(message => JSON.stringify(message));
+		for (const messages of [sent, stored]) {
+			const order = messages.flatMap(
+				message => [SUMMARY, "Plan mode active.", "one more thing"].find(text => message.includes(text)) ?? [],
+			);
+			expect(order.slice(0, 3)).toEqual([SUMMARY, "Plan mode active.", "one more thing"]);
+		}
+	});
+
 	it.each([
 		["server", false],
 		["estimate", true],
