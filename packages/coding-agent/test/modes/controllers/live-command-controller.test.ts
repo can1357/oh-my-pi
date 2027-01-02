@@ -87,11 +87,10 @@ const VIEWER = { id: "viewer-a", label: "Laptop" };
 
 /**
  * A host with a microphone in a pane with the remote `viewers`; the terminal refuses an offer, as it does one
- * to a viewer that left. `used()` is what calls asked for: viewers for an offer, native peers with `hostAudio`.
+ * to a viewer that left. `used()` is what calls asked for: viewers for an offer, and starts on the host.
  */
 function pane(viewers: RemoteAudioState) {
 	const asked: string[] = [];
-	const hostAudio: LiveTransportOptions["hostAudio"][] = [];
 	vi.spyOn(remoteAudioEndpoints, "state").mockImplementation(() => viewers);
 	vi.spyOn(remoteAudioEndpoints, "offer").mockImplementation(async (_call, endpoint) => {
 		asked.push(endpoint);
@@ -101,16 +100,10 @@ function pane(viewers: RemoteAudioState) {
 		inputs: [{ id: "mic-1", name: "Host Microphone", isDefault: true }],
 		outputs: [{ id: "spk-1", name: "Host Speakers", isDefault: true }],
 	});
-	// bun types a class export's spy implementation as `never`; a plain constructible function suffices.
-	const transport = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
-		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
-	};
-	transport.mockImplementation(function (options: LiveTransportOptions) {
-		hostAudio.push(options.hostAudio);
-		return { connect: async () => {}, setMuted: async () => {}, send: async () => {}, close: async () => {} };
-	});
+	// An offer is refused before a transport exists, so only a start on the host connects one.
+	const connect = vi.spyOn(liveTransport.LiveTransport.prototype, "connect").mockResolvedValue();
 	return {
-		used: () => ({ asked, hostAudio }),
+		used: () => ({ asked, hostStarts: connect.mock.calls.length }),
 		show: (next: RemoteAudioState) => {
 			viewers = next;
 		},
@@ -286,7 +279,7 @@ describe("LiveCommandController", () => {
 			closing.resolve();
 			await typed;
 
-			expect(viewer.used()).toEqual({ asked: [viewer.id], hostAudio: [] });
+			expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
 			expect(ctx.showError).toHaveBeenLastCalledWith("no such audio endpoint", expect.anything());
 		} finally {
 			await controller.stop();
@@ -304,7 +297,7 @@ describe("LiveCommandController", () => {
 		try {
 			await controller.handleCommand();
 
-			expect(viewer.used()).toEqual({ asked: [viewer.id], hostAudio: [] });
+			expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
 			expect(ctx.showError).toHaveBeenLastCalledWith("no such audio endpoint", expect.anything());
 		} finally {
 			await controller.stop();
@@ -321,7 +314,7 @@ describe("LiveCommandController", () => {
 		try {
 			await controller.handleCommand();
 
-			expect(host.used()).toEqual({ asked: [], hostAudio: [expect.anything()] });
+			expect(host.used()).toEqual({ asked: [], hostStarts: 1 });
 			expect(ctx.showError).not.toHaveBeenCalled();
 		} finally {
 			await controller.stop();
@@ -487,7 +480,7 @@ describe("`/live` held by an input hook", () => {
 		hook.release();
 		await sent;
 
-		expect(viewer.used()).toEqual({ asked: [viewer.id], hostAudio: [] });
+		expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
 		expect(showError).toHaveBeenCalledWith("no such audio endpoint", expect.anything());
 	});
 });
@@ -512,7 +505,7 @@ describe("`/live` queued during a compaction", () => {
 		compacting.mockReturnValue(false);
 		await h.mode.flushCompactionQueue();
 
-		expect(viewer.used()).toEqual({ asked: [viewer.id], hostAudio: [] });
+		expect(viewer.used()).toEqual({ asked: [viewer.id], hostStarts: 0 });
 		expect(showError).toHaveBeenCalledWith("no such audio endpoint", expect.anything());
 	});
 });
