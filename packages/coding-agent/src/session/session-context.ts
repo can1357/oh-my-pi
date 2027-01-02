@@ -63,6 +63,12 @@ const LEGACY_SNAPCOMPACT_TRUNCATED_CHARS_GUARD = 1_000_000;
 const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided after a newer compaction]";
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
 
+function isNotesRollover(entry: SessionEntry): boolean {
+	return (
+		entry.type === "compaction" && isRecord(entry.details) && entry.details.kind === "experimental-context-rollover"
+	);
+}
+
 function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	return (
 		isUserRequestEntry(entry) ||
@@ -84,6 +90,18 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	return (
 		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
 	);
+}
+
+/** Whether a notes rollover happened since the running request or the latest reset. Only another rollover replays what the user said. */
+export function rolledOverRunningRequest(path: readonly SessionEntry[]): boolean {
+	let rolledOver = false;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (entry.type === "reset_boundary") break;
+		if (isRolloverRequestEntry(entry) && !isRolloverInterjection(entry)) return rolledOver;
+		rolledOver ||= isNotesRollover(entry);
+	}
+	return rolledOver;
 }
 
 /**
@@ -890,12 +908,7 @@ export function buildBranchContext(
 		// payload already carries that prefix; replaying it would send it twice.
 		// An interjection that does not fit drops every older one with it, so a
 		// cancellation is never omitted while an earlier permission remains.
-		if (
-			!options?.transcript &&
-			!replaced &&
-			isRecord(compaction.details) &&
-			compaction.details.kind === "experimental-context-rollover"
-		) {
+		if (!options?.transcript && !replaced && isNotesRollover(compaction)) {
 			const interjections: SessionEntry[] = [];
 			let request: SessionEntry | undefined;
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {

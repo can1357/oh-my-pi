@@ -142,6 +142,20 @@ export const cfgCompactionExperimentalContextManagement = register({
 	},
 });
 
+export const cfgCompactionNotesRollover = register({
+	id: "compaction.notesRollover",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Roll Over To Notes",
+		description:
+			"With notes-backed context windows on, start a new window at the threshold. Off keeps the notebook but runs the compaction methods instead",
+		condition: "notesBackedContext",
+	},
+});
+
 export const cfgCompactionMidTurnEnabled = register({
 	id: "compaction.midTurnEnabled",
 	type: "boolean",
@@ -482,6 +496,7 @@ export const cfgCompactionSpotlightTargetTokens = register({
 export const cfgCompaction = combine({
 	enabled: cfgCompactionEnabled,
 	experimentalContextManagement: cfgCompactionExperimentalContextManagement,
+	notesRollover: cfgCompactionNotesRollover,
 	methodOrder: cfgCompactionMethodOrder,
 	thresholdPercent: cfgCompactionThresholdPercent,
 	thresholdTokens: cfgCompactionThresholdTokens,

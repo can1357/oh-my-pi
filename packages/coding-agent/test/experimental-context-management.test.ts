@@ -479,6 +479,69 @@ describe("experimental context management", () => {
 		);
 	});
 
+	it("honors new_context over the model-switch pass a queued steer owes when notes rollover is off", async () => {
+		const other = getBundledModel("anthropic", "claude-opus-4-5")!;
+		let calls = 0;
+		let observedContext = "";
+		const { session, manager } = setup({
+			messages: history(8_000),
+			overrides: {
+				"compaction.notesRollover": false,
+				"compaction.idleMethodOrder": ["snapcompact"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.keepRecentTokens": 512,
+			},
+			convertToLlm,
+			streamFn: async (_model, context) => {
+				if (++calls === 1) {
+					await session.setModel(other);
+					await session.steer("Do not deploy.");
+					expect(session.getPendingColdCompaction()).toMatchObject({
+						method: "snapcompact",
+						reason: "model-switch",
+					});
+					return response(
+						[{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }],
+						"toolUse",
+					);
+				}
+				observedContext = JSON.stringify(context.messages);
+				return response([{ type: "text", text: "Rollover acknowledged." }], "stop");
+			},
+		});
+		await session.prompt("Ship the audit; keep the interface stable.");
+		await session.waitForIdle();
+		expect(calls).toBe(2);
+		expect(boundaries(manager).map(entry => entry.details)).toEqual([
+			{ kind: "experimental-context-rollover", version: 1 },
+		]);
+		for (const text of ["Ship the audit", "Do not deploy."]) expect(observedContext).toContain(text);
+		// The rollover settled the switch: the next submission owes no second pass.
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+	});
+
+	it("honors new_context when notes rollover is off and no compaction method is configured", async () => {
+		let calls = 0;
+		const { session, manager } = setup({
+			overrides: {
+				"compaction.notesRollover": false,
+				"compaction.methodOrder": [],
+				"compaction.keepRecentTokens": 512,
+			},
+			convertToLlm,
+			streamFn: () =>
+				++calls === 1
+					? response([{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }], "toolUse")
+					: response([{ type: "text", text: "Rollover acknowledged." }], "stop"),
+		});
+		await session.prompt("Ship the audit; keep the interface stable.");
+		await session.waitForIdle();
+		expect(calls).toBe(2);
+		expect(boundaries(manager).map(entry => entry.details)).toEqual([
+			{ kind: "experimental-context-rollover", version: 1 },
+		]);
+	});
+
 	it("retains a user-invoked skill prompt across rollover instead of an older ordinary request", async () => {
 		const seed = [
 			user("plain earlier request"),
