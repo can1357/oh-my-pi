@@ -442,6 +442,7 @@ export interface TurnRecoveryHost {
 		options?: {
 			autoContinue?: boolean;
 			triggerContextTokens?: number;
+			rejectedTokens?: number;
 			suppressContinuation?: boolean;
 			suppressHandoff?: boolean;
 			phase?: CodexCompactionContext["phase"];
@@ -1125,6 +1126,7 @@ export class TurnRecovery {
 		options: {
 			autoContinue: boolean;
 			triggerContextTokens?: number;
+			rejectedTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
 		},
@@ -2094,6 +2096,7 @@ export class TurnRecovery {
 		options: {
 			autoContinue: boolean;
 			triggerContextTokens?: number;
+			rejectedTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
 		},
@@ -2103,6 +2106,7 @@ export class TurnRecovery {
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
 			triggerContextTokens: options.triggerContextTokens,
+			rejectedTokens: options.rejectedTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 			suppressContinuation: options.suppressContinuation,

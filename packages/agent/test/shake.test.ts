@@ -374,6 +374,26 @@ describe("planProgressiveShake", () => {
 		);
 	});
 
+	test("trims the recent tool output before an old answer", () => {
+		const entries = [
+			assistantText("The pump driver stays as it is, and nothing ships without a dry run. ".repeat(80)),
+			{ role: "user" as const, content: "Yes.", timestamp: Date.now() },
+			createAssistantMessage([{ type: "toolCall", id: "recent", name: "bash", arguments: { command: "run" } }]),
+			toolResult("bash", multilineOutput("recent", 300), { toolCallId: "recent" }),
+			assistantText("The dry run passed."),
+		].map(messageEntry);
+		const total = entries.reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
+		const recent = tokenizer.countMessage(entries[3].message);
+
+		const plan = planProgressiveShake(
+			entries,
+			tokenizer,
+			cfg({ protectTokens: recent, targetTokens: total - Math.floor(recent / 3) }),
+		);
+
+		expect(plan.items.map(item => item.region.entry)).toEqual([entries[3]]);
+	});
+
 	test.each([
 		["a token budget", cfg({ targetTokens: 100 })],
 		["no token budget", cfg()],
