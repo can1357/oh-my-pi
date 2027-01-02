@@ -1,7 +1,7 @@
 /**
  * Automatic session-title settings: which generator names a session, how its
- * card icon shows, and what refreshes it: a todo replan, or the judge finding
- * it stale after a run of operator prompts since it last changed.
+ * card icon shows, and what refreshes it: a todo replan, or a run of operator
+ * prompts since the title was last checked whose judge finds it stale.
  */
 import { register } from "../config/registry";
 
@@ -62,7 +62,8 @@ export const cfgTitleRefreshOnReplan = register({
 		tab: "tasks",
 		group: "Modes",
 		label: "Refresh Title on Replan",
-		description: "Refresh generated session titles after todo init replans unless the title was set by the user",
+		description:
+			"On a todo replan, keep a generated session title the drift judge still finds fitting; untitled sessions still name themselves",
 	},
 });
 
