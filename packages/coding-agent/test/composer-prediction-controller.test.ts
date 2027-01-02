@@ -16,6 +16,7 @@ import { ComposerPredictionController } from "@oh-my-pi/pi-coding-agent/modes/co
 import {
 	parseComposerPrediction,
 	parseComposerPredictions,
+	renderComposerPredictionPrompt,
 } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -24,6 +25,17 @@ import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+
+describe("renderComposerPredictionPrompt", () => {
+	it("adds the quiz rule only to composer predictions, not /precise", () => {
+		const prediction = renderComposerPredictionPrompt(false);
+		const precise = renderComposerPredictionPrompt(false, { precise: true });
+
+		expect(prediction).toContain("quiz, exam, or practice questions");
+		expect(precise).not.toContain("quiz, exam, or practice questions");
+		expect(precise).toContain("reply exactly NO_PREDICTION");
+	});
+});
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {

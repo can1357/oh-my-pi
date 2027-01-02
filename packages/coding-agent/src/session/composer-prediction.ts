@@ -35,10 +35,11 @@ export interface ComposerPredictionCapSession {
 }
 
 /** Render the static composer-prediction side-turn prompt. */
-export function renderComposerPredictionPrompt(alternatives = false): string {
+export function renderComposerPredictionPrompt(alternatives = false, options: { precise?: boolean } = {}): string {
 	return prompt.render(composerPredictionPrompt, {
 		skip: COMPOSER_PREDICTION_SKIP_REPLY,
 		choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
+		quizRule: !options.precise,
 	});
 }
 
