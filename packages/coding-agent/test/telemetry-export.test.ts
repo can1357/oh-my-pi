@@ -84,9 +84,14 @@ it.each([
 	expect(isTelemetryExportEnabled()).toBe(false);
 });
 
-async function runProbe(relativePath: string, env: Record<string, string | undefined>, capture = false) {
+async function runProbe(
+	relativePath: string,
+	env: Record<string, string | undefined>,
+	capture = false,
+	args: string[] = [],
+) {
 	const probe = fileURLToPath(new URL(relativePath, import.meta.url));
-	const proc = Bun.spawn([process.execPath, probe], {
+	const proc = Bun.spawn([process.execPath, probe, ...args], {
 		env,
 		stdin: "ignore",
 		stdout: capture ? "pipe" : "ignore",
@@ -112,6 +117,22 @@ it("exports traces, logs, metrics and merged resource attributes", async () => {
 it("exits promptly when the collector accepts logs but never responds", async () => {
 	expect((await runProbe("./fixtures/otel-shutdown-probe.ts", { ...process.env })).code).toBe(0);
 }, 15_000);
+
+describe("OTLP metric identity", () => {
+	it("exports a generated service.instance.id and keeps the spawn agent id off metric series", async () => {
+		expect(await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["default"])).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
+	}, 20_000);
+
+	it("lets OTEL_RESOURCE_ATTRIBUTES pin service.instance.id over the generated one", async () => {
+		expect(await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["pinned"])).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
+	}, 20_000);
+});
 
 describe("estimateProviderCost", () => {
 	// A Codex subscription request: OTel labels the provider `openai`, and the
