@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
 import { neuralwattUsageProvider } from "@oh-my-pi/pi-ai/usage/neuralwatt";
-import { captureFetch, expectBearerProbe, loginAttempt } from "./helpers/uai9";
+import { captureFetch, expectBearerProbe, loginWith } from "./helpers/uai9";
 
 const QUOTA_URL = "https://api.neuralwatt.com/v1/quota";
 const params = { provider: "neuralwatt", credential: { type: "api_key", apiKey: "nw-key" } } as const;
@@ -14,14 +14,65 @@ function usage(respond: () => Response) {
 }
 
 describe("neuralwatt", () => {
-	it("opens the key page and validates a login key against the authenticated quota endpoint", async () => {
-		const { login, requests, auth } = loginAttempt("neuralwatt", " nw-key ", () => Response.json({}));
-		expect(await login()).toBe("nw-key");
-		expect(auth.map(info => info.url)).toEqual(["https://portal.neuralwatt.com/dashboard/keys"]);
-		expectBearerProbe(requests, QUOTA_URL, "nw-key");
+	it.each(["browser callback", "pasted address", "pasted code"])(
+		"swaps an approval for an API key: %s",
+		async route => {
+			let authUrl = new URL("https://unset.invalid");
+			let page: Promise<Response> | undefined;
+			const { fetch, requests } = captureFetch(() =>
+				Response.json({ access_token: "sk-minted", token_type: "Bearer" }),
+			);
+			const approved = () => {
+				const { redirect_uri, state } = Object.fromEntries(authUrl.searchParams);
+				return `${redirect_uri}?code=one-time&state=${state}`;
+			};
+			const key = await loginWith("neuralwatt", {
+				onAuth: info => {
+					authUrl = new URL(info.url);
+					if (route === "browser callback") page = globalThis.fetch(approved());
+				},
+				onManualCodeInput: () => {
+					if (route === "browser callback") return Promise.withResolvers<string>().promise;
+					return Promise.resolve(route === "pasted code" ? "one-time" : approved());
+				},
+				fetch,
+			});
+			if (page) expect((await page).status).toBe(200);
+			expect(key).toBe("sk-minted");
 
-		const rejected = loginAttempt("neuralwatt", "bad", () => new Response("no", { status: 401 }));
-		await expect(rejected.login()).rejects.toThrow("401");
+			const asked = Object.fromEntries(authUrl.searchParams);
+			expect(authUrl.origin + authUrl.pathname).toBe("https://portal.neuralwatt.com/oauth/authorize");
+			// The portal accepts only this address, on any port, and only S256.
+			expect(asked.redirect_uri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/oauth\/neuralwatt\/callback$/);
+			expect(asked).toMatchObject({
+				response_type: "code",
+				client_id: "omp",
+				scope: "apikey:create",
+				code_challenge_method: "S256",
+			});
+
+			expect(requests.map(request => request.url)).toEqual(["https://portal.neuralwatt.com/oauth/token"]);
+			const sent = Object.fromEntries(new URLSearchParams(String(requests[0]?.body)));
+			expect(sent).toMatchObject({
+				grant_type: "authorization_code",
+				client_id: "omp",
+				code: "one-time",
+				redirect_uri: asked.redirect_uri,
+			});
+			const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sent.code_verifier));
+			expect(asked.code_challenge).toBe(Buffer.from(digest).toString("base64url"));
+		},
+	);
+
+	it("still accepts a pasted API key, checked against the authenticated quota endpoint", async () => {
+		const paste = (key: string, status: number) => {
+			const { fetch, requests } = captureFetch(() => Response.json({}, { status }));
+			return { requests, key: loginWith("neuralwatt", { onAuth() {}, onManualCodeInput: async () => key, fetch }) };
+		};
+		const accepted = paste("sk-pasted", 200);
+		expect(await accepted.key).toBe("sk-pasted");
+		expectBearerProbe(accepted.requests, QUOTA_URL, "sk-pasted");
+		await expect(paste("sk-revoked", 401).key).rejects.toThrow("401");
 	});
 
 	it("reports energy and credits separately, deriving daily use from the remainder", async () => {

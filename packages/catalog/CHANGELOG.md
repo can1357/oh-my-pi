@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/login neuralwatt` now signs in through the browser and creates the API key for you. Pasting a key still works ([#24965](https://github.com/can1357/oh-my-pi/pull/24965) by [@thmtz](https://github.com/thmtz)).
+
 ### Added
 
 - Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways
