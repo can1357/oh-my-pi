@@ -27,6 +27,7 @@ import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHAR
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
+import { initializeBackgroundExtensions } from "../runtime-init";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -390,6 +391,8 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
+						// Before the owner's wire tools are adopted: extensions may still change the clone's tools here.
+						await untilAborted(signal, initializeBackgroundExtensions(clone));
 						if (ownerWire) clone.adoptWireTools(ownerWire);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Grok 5 reasoning-effort support with `minimal` through `max` levels, mapping `minimal` to `low` and `xhigh` to `high` across xAI, Stencil Cloud, and compatible gateways
+
+### Fixed
+
+- DeepSeek requests near the context limit no longer fail with a 400: output fitting now reserves the 400-token completion surcharge DeepSeek adds to `max_tokens` ([#24912](https://github.com/can1357/oh-my-pi/pull/24912) by [@joevin-xu](https://github.com/joevin-xu)).
+- Kimi K3.2 Flash on Amazon Bedrock now appears in `/model`, with its `low` to `max` thinking levels, instead of being skipped as a model that failed to build ([#25383](https://github.com/can1357/oh-my-pi/issues/25383)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
