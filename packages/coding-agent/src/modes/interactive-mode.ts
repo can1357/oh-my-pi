@@ -6977,6 +6977,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (this.#isShuttingDown) return;
+		// `/restart` never returns to the handler that reports commands, and teardown clears the record.
+		holdAcceptedRun()();
 		this.#beginClose();
 		try {
 			await this.#teardown({ reason: postmortem.Reason.EXIT });

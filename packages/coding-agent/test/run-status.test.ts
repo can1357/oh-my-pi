@@ -3,6 +3,7 @@ import {
 	disposeProgramStatus,
 	holdBlockedStatus,
 	initProgramStatus,
+	prepareCommandReport,
 	promptZonesEnabled,
 	resendProgramStatus,
 	setProgramStatusEnabled,
@@ -244,6 +245,19 @@ describe("run status OSC 7501 reporting", () => {
 			status("working"),
 			status("done"),
 		]);
+	});
+
+	it("covers a command with working then the status as it was, unless the run reported meanwhile", () => {
+		setRunStatus({ state: "done" });
+		writes.length = 0;
+		prepareCommandReport()();
+		expect(writes).toEqual([status("working"), status("done")]);
+
+		const reportCommand = prepareCommandReport();
+		setRunStatus({ state: "error", msg: "rate limited" });
+		writes.length = 0;
+		reportCommand();
+		expect(writes).toEqual([]);
 	});
 
 	it("reports the newest open wait over the run's own transitions, then the run's current status", () => {

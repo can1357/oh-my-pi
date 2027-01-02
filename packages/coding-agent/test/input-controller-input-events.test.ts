@@ -14,8 +14,16 @@ import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import {
+	disposeProgramStatus,
+	initProgramStatus,
+	setProgramStatusEnabled,
+	setRunStatus,
+} from "@oh-my-pi/pi-coding-agent/utils/run-status";
+import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInputContext, draftParts, type Gate, gate } from "./helpers/tcodingagen16";
+import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const ENTER = "enter";
 const FOLLOW_UP = "ctrl+enter";
@@ -490,6 +498,40 @@ describe("interactive native input ingress", () => {
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
 		});
+	});
+
+	it("reports a command it runs itself, but not one that queued a turn, nor a prompt", async () => {
+		vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
+		const terminal = captureTerminalWrites();
+		try {
+			initProgramStatus();
+			setProgramStatusEnabled(true);
+			setRunStatus({ state: "idle" });
+			const h = await createHarness(() => {});
+			h.ctx.handleResetContextCommand = vi.fn(async () => {});
+			let queued = false;
+			Object.defineProperty(h.session, "hasPostPromptWork", { get: () => queued });
+			Object.defineProperty(h.ctx, "viewSession", {
+				value: { retry: async () => (queued = true) },
+				configurable: true,
+			});
+			const states = () =>
+				terminal.writes.splice(0).flatMap(write => /\]7501;state=([a-z]+)/.exec(write)?.[1] ?? []);
+			states();
+
+			h.editor.setText("/clear");
+			await h.pressSubmit(ENTER);
+			expect(states()).toEqual(["working", "idle"]);
+
+			h.editor.setText("/retry");
+			await h.pressSubmit(ENTER);
+			h.editor.setText("fix the bug");
+			await h.pressSubmit(ENTER);
+			expect([queued, states()]).toEqual([true, []]);
+		} finally {
+			disposeProgramStatus();
+			terminal.restore();
+		}
 	});
 
 	it.each(["/clear", "/export"])(

@@ -85,6 +85,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- In Tern, sending `/restart`, `/model`, `/clear` or another built-in command to a session from the voice assistant, an add-on or `tern agents ask` no longer leaves it shown as working and refusing further messages ([#24697](https://github.com/can1357/oh-my-pi/pull/24697) by [@camjac251](https://github.com/camjac251)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
