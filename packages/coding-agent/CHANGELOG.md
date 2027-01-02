@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Magic edits now reject named pipes and other non-regular files before reading them or contacting the apply model ([#25136](https://github.com/can1357/oh-my-pi/pull/25136) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents

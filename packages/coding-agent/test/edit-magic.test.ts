@@ -663,6 +663,83 @@ describe("edit tool in magic mode", () => {
 		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
 		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.4, 10);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a writer-less FIFO in a killable subprocess before reading or calling the apply model",
+		async () => {
+			const cwd = await dirWith({});
+			const fifo = path.join(cwd, "input.fifo");
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			let completions = 0;
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch() {
+					completions += 1;
+					return new Response("unexpected apply call", { status: 400 });
+				},
+			});
+			try {
+				const model = {
+					...APPLY_MODEL,
+					api: "openai-completions",
+					identity: { class: "unknown" },
+					baseUrl: `${server.url.origin}/v1`,
+				};
+				const script = `
+					import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+					import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+					const settings = Settings.isolated({ "edit.mode": "magic" });
+					settings.setModelRole("smol", "llama.cpp/apply-model");
+					const tool = new EditTool({
+						cwd: ${JSON.stringify(cwd)},
+						hasUI: false,
+						enableLsp: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						getArtifactsDir: () => null,
+						getSessionId: () => null,
+						getPlanModeState: () => undefined,
+						settings,
+						modelRegistry: {
+							getAvailable: () => [${JSON.stringify(model)}],
+							getApiKey: async () => "test-key",
+							resolver: () => async () => "test-key",
+						},
+					});
+					try {
+						await tool.execute("fifo-edit", { input: "# input.fifo\\n- Update the file." });
+						console.log("RESOLVED");
+					} catch (error) {
+						console.log(error instanceof Error ? error.message : String(error));
+						process.exitCode = 1;
+					}
+				`;
+				const child = Bun.spawn({
+					cmd: [process.execPath, "--eval", script],
+					cwd: path.resolve(import.meta.dir, ".."),
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+					// A regressed FIFO read blocks in the kernel, so SIGKILL prevents hanging the test runner.
+					timeout: 10_000,
+					killSignal: "SIGKILL",
+				});
+				const [code, stdout, stderr] = await Promise.all([
+					child.exited,
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+				]);
+				expect(child.signalCode).toBeNull();
+				expect(code).toBe(1);
+				expect(`${stdout}${stderr}`).toContain("Cannot edit 'input.fifo': it is a FIFO, not a regular file.");
+				expect(completions).toBe(0);
+			} finally {
+				server.stop(true);
+			}
+		},
+		30_000,
+	);
 });
 
 describe("call intake", () => {
