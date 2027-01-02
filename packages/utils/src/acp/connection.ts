@@ -67,7 +67,10 @@ export interface Client {
 	waitForTerminalExit?(params: { sessionId: string; terminalId: string }): MaybePromise<WaitForTerminalExitResponse>;
 	killTerminal?(params: { sessionId: string; terminalId: string }): MaybePromise<TerminalActionResponse | void>;
 	releaseTerminal?(params: { sessionId: string; terminalId: string }): MaybePromise<TerminalActionResponse | void>;
-	unstable_createElicitation?(params: CreateElicitationRequest): MaybePromise<CreateElicitationResponse>;
+	unstable_createElicitation?(
+		params: CreateElicitationRequest,
+		options?: { signal?: AbortSignal },
+	): MaybePromise<CreateElicitationResponse>;
 	unstable_completeElicitation?(params: CompleteElicitationNotification): MaybePromise<void>;
 	extMethod?(method: string, params: Record<string, unknown>): MaybePromise<Record<string, unknown>>;
 	extNotification?(method: string, params: Record<string, unknown>): MaybePromise<void>;
@@ -128,6 +131,17 @@ export class AgentSideConnection {
 	/** Creates an interactive elicitation on the client. */
 	unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
 		return this.#connection.request("elicitation/create", params);
+	}
+	/**
+	 * Requests an interactive elicitation and returns a handle that can cancel
+	 * the pending wire request (`$/cancel_request`) when the caller times out or
+	 * its abort signal fires.
+	 */
+	unstable_createElicitationWithCancel(params: CreateElicitationRequest): {
+		promise: Promise<CreateElicitationResponse>;
+		cancel(): void;
+	} {
+		return this.#connection.requestCancellable<CreateElicitationResponse>("elicitation/create", params);
 	}
 	/** Notifies a client that URL elicitation completed. */
 	unstable_completeElicitation(params: CompleteElicitationNotification): Promise<void> {
@@ -350,7 +364,8 @@ async function dispatchClient(
 				params as { sessionId: string; terminalId: string },
 			);
 		case "elicitation/create":
-			return invokeRequired(client, client.unstable_createElicitation, method, params as CreateElicitationRequest);
+			if (!client.unstable_createElicitation) throw RequestError.methodNotFound(method);
+			return client.unstable_createElicitation(params as CreateElicitationRequest, { signal });
 		case "elicitation/complete":
 			return invokeRequired(
 				client,

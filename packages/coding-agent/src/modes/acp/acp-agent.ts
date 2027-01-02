@@ -595,15 +595,12 @@ function buildAcpSpeechModelsCatalog(): Record<string, unknown> {
  * Bridge an ExtensionUIContext form to ACP `unstable_createElicitation`.
  *
  * `dialogOptions.signal` short-circuits the elicitation if it is already
- * aborted and races the in-flight request against the abort event. The SDK
- * exposes no `cancel_elicitation` surface for form-mode elicitations
- * (`unstable_completeElicitation` is URL-mode only), so the ACP request itself
- * keeps running on the client side until the user dismisses it — but
- * resolving the local promise unblocks the caller (matches the RPC mode
- * pattern in `requestRpcEditor`). The abort listener is removed once the
- * elicitation settles so that callers which reuse the same signal across many
- * elicitations don't accumulate listeners and trip Node's `MaxListeners`
- * warning.
+ * aborted and races the in-flight request against the abort event. The ACP
+ * request is cancelled on timeout or abort with `$/cancel_request`, which
+ * tells the client to close the open form instead of leaving stale UI. The
+ * abort listener is removed once the elicitation settles so that callers which
+ * reuse the same signal across many elicitations don't accumulate listeners
+ * and trip Node's `MaxListeners` warning.
  *
  * `dialogOptions.timeout` mirrors `RpcExtensionUIContext.#createDialogPromise`:
  * when the timer fires before the client responds, `onTimeout` is invoked and
@@ -632,6 +629,7 @@ async function elicitFormFromAcpClient(
 	const { promise, resolve, reject } = Promise.withResolvers<CreateElicitationResponse | undefined>();
 	let settled = false;
 	let timeoutId: NodeJS.Timeout | undefined;
+	let cancelRequest: (() => void) | undefined;
 	const settle = (done: () => void) => {
 		if (settled) return;
 		settled = true;
@@ -640,7 +638,11 @@ async function elicitFormFromAcpClient(
 		done();
 	};
 	const finish = (value: CreateElicitationResponse | undefined) => settle(() => resolve(value));
-	const onAbort = () => finish(undefined);
+	const cancel = () => {
+		cancelRequest?.();
+		finish(undefined);
+	};
+	const onAbort = cancel;
 	signal?.addEventListener("abort", onAbort, { once: true });
 	if (dialogOptions?.timeout !== undefined) {
 		timeoutId = setTimeout(() => {
@@ -652,7 +654,7 @@ async function elicitFormFromAcpClient(
 				// pending — settle it via `finish` below regardless.
 				logger.warn("ACP elicitation onTimeout threw", { acpSessionId: sessionId, method, error });
 			}
-			finish(undefined);
+			cancel();
 		}, dialogOptions.timeout);
 		// A long pending timeout alone shouldn't keep the event loop alive when
 		// the rest of the agent has shut down — matches `job-manager.ts` /
@@ -660,24 +662,24 @@ async function elicitFormFromAcpClient(
 		// loop alive on the happy path.
 		timeoutId.unref();
 	}
-	connection
-		.unstable_createElicitation({
-			mode: "form",
-			sessionId,
-			message,
-			requestedSchema: {
-				type: "object",
-				properties,
-				required,
-			},
-		})
-		.then(finish, error => {
-			// Caller may already have moved on via abort/timeout; suppress noise.
-			if (settled) return;
-			logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
-			const reason = error instanceof Error ? error.message : String(error);
-			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
-		});
+	const request = connection.unstable_createElicitationWithCancel({
+		mode: "form",
+		sessionId,
+		message,
+		requestedSchema: {
+			type: "object",
+			properties,
+			required,
+		},
+	});
+	cancelRequest = request.cancel;
+	request.promise.then(finish, error => {
+		// Caller may already have moved on via abort/timeout; suppress noise.
+		if (settled) return;
+		logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
+		const reason = error instanceof Error ? error.message : String(error);
+		settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
+	});
 	const response = await promise;
 	if (!response) return undefined;
 	if (isAcceptedElicitation(response) && response.content) return response.content;

@@ -14,6 +14,8 @@
 
 ### Added
 
+- Added cancellable ACP elicitation requests and an abort signal for client form handlers ([#24992](https://github.com/can1357/oh-my-pi/issues/24992), [#25096](https://github.com/can1357/oh-my-pi/pull/25096) by [@koeria](https://github.com/koeria)).
+
 - ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 
