@@ -81,6 +81,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- Cancelling a composer prediction no longer risks an unhandled `AbortError` killing the session: routine prediction cancel and timeout reasons are now marked as expected cleanup ([#22541](https://github.com/can1357/oh-my-pi/issues/22541), [#22935](https://github.com/can1357/oh-my-pi/pull/22935) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

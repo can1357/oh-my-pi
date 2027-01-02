@@ -21,6 +21,7 @@ import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-cod
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
@@ -293,6 +294,20 @@ describe("ComposerPredictionController", () => {
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
+	it("does not fire early for a timeout above the setTimeout limit", async () => {
+		// 2^31 ms: past setTimeout's range, where a single timer would overflow and fire ~1 ms.
+		const { controller, turns } = harness({ predictionTimeoutMs: 2_147_483_648 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+
+		await Bun.sleep(50);
+		expect(signal.aborted).toBe(false);
+
+		controller.cancel();
+		expect(signal.aborted).toBe(true);
+		expect((signal.reason as DOMException).name).toBe("AbortError");
+	});
+
 	it("journals the request's usage on the branch it was made from, even when the reply is discarded", async () => {
 		const { controller, reply, usageEntries, firstLeafId, advance } = harness();
 		controller.request();
@@ -391,6 +406,30 @@ describe("ComposerPredictionController", () => {
 		expect(controller.choices).toBeUndefined();
 		await reply(2, "latest prediction");
 		expect(controller.choices).toEqual(["latest prediction"]);
+	});
+
+	it("marks cancel and deadline abort reasons as expected cleanup (#22541)", async () => {
+		// A provider side turn rejects with signal.reason when its signal aborts; that
+		// derivative rejection must be marked so losing its consumer race is not fatal.
+		const cancelled = harness();
+		cancelled.controller.request();
+		const cancelSignal = cancelled.turns[0]!.options.signal!;
+		cancelled.controller.cancel();
+		expect(cancelSignal.aborted).toBe(true);
+		expect((cancelSignal.reason as DOMException).name).toBe("AbortError");
+		expect(postmortem.isExpectedCleanupError(cancelSignal.reason)).toBe(true);
+		await cancelled.fail(0, cancelSignal.reason);
+		expect(cancelled.controller.choices).toBeUndefined();
+
+		const timedOut = harness({ deadlineMs: 20 });
+		timedOut.controller.request();
+		const timeoutSignal = timedOut.turns[0]!.options.signal!;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		timeoutSignal.addEventListener("abort", () => resolve(), { once: true });
+		await promise;
+		expect((timeoutSignal.reason as DOMException).name).toBe("TimeoutError");
+		expect(postmortem.isExpectedCleanupError(timeoutSignal.reason)).toBe(true);
+		await timedOut.fail(0, timeoutSignal.reason);
 	});
 });
 
@@ -689,7 +728,8 @@ describe("ComposerPredictionController metrics", () => {
 		const superseded = harness({ meterProvider });
 		superseded.controller.request();
 		superseded.controller.request();
-		await superseded.fail(0, new DOMException("aborted", "AbortError"));
+		const supersededSignal = superseded.turns[0]!.options.signal!;
+		await superseded.fail(0, supersededSignal.reason);
 
 		const timedOut = harness({ deadlineMs: 5, meterProvider });
 		timedOut.controller.request();
