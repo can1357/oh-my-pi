@@ -197,10 +197,8 @@ describe("InputController keybinding setup", () => {
 	);
 
 	it.each([
-		["b", "handlesBtwBranchKey", "", false, "composer"],
-		["b", "handlesBtwBranchKey", "build", false, "unhandled"],
-		["b", "hasActiveBtw", "", false, "unhandled"],
-		["b", "handlesBtwBranchKey", "", true, "unhandled"],
+		// Starts a message: branching is left to the `/btw` history.
+		["b", "canCopyBtw", "", false, "unhandled"],
 		["c", "canCopyBtw", "", false, "composer"],
 		["c", "canCopyBtw", "continue", false, "unhandled"],
 		["c", undefined, "", false, "unhandled"],
@@ -213,8 +211,7 @@ describe("InputController keybinding setup", () => {
 		if (focusInput) t.setFocused(fakeNode("input"));
 		new InputController(t.ctx).setupKeyHandlers();
 		expect(t.press(id)).toBe(stage);
-		const handled = t.fn.handleBtwBranchKey.mock.calls.length + t.fn.handleBtwCopyKey.mock.calls.length;
-		expect(handled).toBe(stage === "composer" ? 1 : 0);
+		expect(t.fn.handleBtwCopyKey).toHaveBeenCalledTimes(stage === "composer" ? 1 : 0);
 	});
 
 	it("gives Tab to an open aside only on an empty draft, and to file completion otherwise", async () => {
