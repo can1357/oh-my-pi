@@ -598,6 +598,7 @@ function streamDispatch<TApi extends Api>(
 		model,
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
+	const waitForTerminalDrain = limited || (requestOptions as StreamOptions).waitForTerminalDrain === true;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
@@ -607,14 +608,14 @@ function streamDispatch<TApi extends Api>(
 		return hooks.stream(prepared.model, context, {
 			...prepared.options,
 			apiKey: prepared.options.apiKey || getEnvApiKey(prepared.model.provider),
-			waitForTerminalDrain: limited,
+			waitForTerminalDrain,
 		});
 	}
 
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain });
 	}
 
 	if (model.provider === "gitlab-duo") {
@@ -625,7 +626,7 @@ function streamDispatch<TApi extends Api>(
 		return streamGitLabDuo(model, context, {
 			...(requestOptions as SimpleStreamOptions),
 			apiKey,
-			waitForTerminalDrain: limited,
+			waitForTerminalDrain,
 		});
 	}
 
@@ -678,7 +679,7 @@ function streamDispatch<TApi extends Api>(
 			return streamAnthropic(providerModel as Model<"anthropic-messages">, context, {
 				...anthropicOptions,
 				isOAuth: anthropicOptions.isOAuth ?? providerModel.isOAuth,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain,
 			});
 		}
 
@@ -686,7 +687,7 @@ function streamDispatch<TApi extends Api>(
 		case "openai-completions":
 			return streamOpenAICompletions(providerModel as Model<"openai-completions">, context, {
 				...(providerOptions as OpenAICompletionsOptions),
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain,
 			});
 
 		case "openai-responses":
@@ -1207,7 +1208,10 @@ function streamSimpleRoute<TApi extends Api>(
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
 		return withProviderInFlightLimit(model, context, requestOptions, limited =>
-			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
+			customApiProvider.streamSimple(model, context, {
+				...requestOptions,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
+			}),
 		);
 	}
 
@@ -1242,7 +1246,7 @@ function streamSimpleRoute<TApi extends Api>(
 			streamGitLabDuo(model, context, {
 				...requestOptions,
 				apiKey,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
 			}),
 		);
 	}
@@ -1275,7 +1279,7 @@ function streamSimpleRoute<TApi extends Api>(
 				...kimiOptions,
 				apiKey,
 				format: kimiOptions?.kimiApiFormat,
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || kimiOptions?.waitForTerminalDrain === true,
 			}),
 		);
 	}
@@ -1288,7 +1292,7 @@ function streamSimpleRoute<TApi extends Api>(
 				...requestOptions,
 				apiKey,
 				format: requestOptions.syntheticApiFormat ?? "openai",
-				waitForTerminalDrain: limited,
+				waitForTerminalDrain: limited || requestOptions.waitForTerminalDrain === true,
 			}),
 		);
 	}
@@ -1649,7 +1653,10 @@ function mapOptionsForApi<TApi extends Api>(
 	const options = normalizeMandatoryReasoningOptions(model, rawOptions);
 	const reasoningSummary = options?.hideThinkingSummary ? null : options?.reasoningSummary;
 	const simpleProviderOptions = getProviderDefinition(model.provider)?.mapSimpleOptions?.(options ?? {});
-	const base = {
+	// Exhaustive over `StreamOptions`: adding a field to `StreamOptions` is a compile error until forwarded here.
+	const streamBase = {
+		textToolCalls: options?.textToolCalls,
+		textCallLacksIntent: options?.textCallLacksIntent,
 		temperature: options?.temperature,
 		topP: options?.topP,
 		topK: options?.topK,
@@ -1664,56 +1671,72 @@ function mapOptionsForApi<TApi extends Api>(
 			options?.cacheReplay && isOpenAIResponsesPromptCacheSurface(model)
 				? 16
 				: (options?.maxTokens ?? model.maxTokens ?? undefined),
+		estimatedPromptTokens: options?.estimatedPromptTokens,
 		signal: options?.signal,
 		maxHttpAttempts: options?.maxHttpAttempts,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
 		cacheRetention: options?.cacheRetention,
+		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+		dumpRefusals: options?.dumpRefusals,
+		anthropicCompaction: options?.anthropicCompaction,
+		userProfileId: options?.userProfileId,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
 		metadata: options?.metadata,
+		providerOptions: options?.providerOptions,
+		include: options?.include,
+		loopGuard: options?.loopGuard,
 		taskBudget: options?.taskBudget,
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+		promptCache: options?.promptCache,
+		statefulResponses: options?.statefulResponses,
+		storeResponses: options?.storeResponses,
+		streamFunctionCallArguments: options?.streamFunctionCallArguments,
+		codexAccessPrograms: options?.codexAccessPrograms,
+		forceReasoningOff: options?.forceReasoningOff,
 		cacheAffinitySessionId: options?.cacheAffinitySessionId,
-		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
-		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
-		codexSseMaxAttempts: options?.codexSseMaxAttempts,
 		providerSessionState: options?.providerSessionState,
+		thinkingCapabilityDbPath: options?.thinkingCapabilityDbPath,
 		parentSessionId: options?.parentSessionId,
 		cursorRole: options?.cursorRole,
 		parentProviderSessionState: options?.parentProviderSessionState,
-		statefulResponses: options?.statefulResponses,
+		forkEffortControls: options?.forkEffortControls,
 		minimizeEffort: options?.minimizeEffort,
 		liveSteering: options?.liveSteering,
+		codexCompaction: options?.codexCompaction,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		waitForTerminalDrain: options?.waitForTerminalDrain,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
+		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
+		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
 		onProviderRetry: options?.onProviderRetry,
 		onProviderLatch: options?.onProviderLatch,
 		stallSignal: options?.stallSignal,
-		execHandlers: options?.execHandlers,
-		fetch: options?.fetch,
-		fallbacks: options?.fallbacks,
-		acceptEmptyResponse: options?.acceptEmptyResponse,
+		codexSseMaxAttempts: options?.codexSseMaxAttempts,
+		providerRetryWait: options?.providerRetryWait,
 		onDiscardedAttempt: options?.onDiscardedAttempt,
-		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
-		omitDemotedReasoning: options?.omitDemotedReasoning,
-		dumpRefusals: options?.dumpRefusals,
-		textToolCalls: options?.textToolCalls,
-		textCallLacksIntent: options?.textCallLacksIntent,
-		anthropicCompaction: options?.anthropicCompaction,
+		acceptEmptyResponse: options?.acceptEmptyResponse,
+		fetch: options?.fetch,
+		cwd: options?.cwd,
+		oneOff: options?.oneOff,
+		execHandlers: options?.execHandlers,
+		fallbackCreditRedemption: options?.fallbackCreditRedemption,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
-		streamFunctionCallArguments: options?.streamFunctionCallArguments,
-		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
-		...simpleProviderOptions,
-	};
+		fallbacks: options?.fallbacks,
+	} satisfies StreamOptions &
+		Pick<SimpleStreamOptions, "fallbacks"> &
+		Record<keyof StreamOptions | "fallbacks", unknown>;
+	const base = simpleProviderOptions ? { ...streamBase, ...simpleProviderOptions } : streamBase;
 
 	switch (model.api) {
 		case "anthropic-messages": {

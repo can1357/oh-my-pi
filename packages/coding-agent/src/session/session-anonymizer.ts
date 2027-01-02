@@ -445,6 +445,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"providerMetadata",
 		"toolCallAbortMessages",
 		"fallbackCreditHandle",
+		"fallbackCreditRedactionTokens",
 		"annotations",
 		"logprobs",
 		"retainedFiles",

@@ -108,7 +108,9 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	appendRawHttpRequestDumpForRefusal,
+	collectAssistantFallbackCreditTokens,
 	finalizeErrorMessage,
+	maskFallbackCreditTokens,
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import {
@@ -2816,6 +2818,12 @@ const streamAnthropicOnce = (
 									const explanation = stopDetails.explanation?.trim();
 									const label = stopDetails.category ? `Refusal (${stopDetails.category})` : "Refusal";
 									output.errorMessage = explanation ? `${label}: ${explanation}` : label;
+									if (usingFallbackCredit && frozenRedemption) {
+										output.fallbackCreditRedactionTokens = [
+											...(frozenRedemption.fallbackCreditRedactionTokens ?? []),
+											frozenRedemption.token,
+										];
+									}
 									// Refusal turns are never written to the session, so the frozen body stays in memory.
 									if (stopDetails.fallback_credit_token) {
 										output.fallbackCreditHandle = {
@@ -2826,6 +2834,7 @@ const streamAnthropicOnce = (
 											betaHeader: sentBetaHeader,
 											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
 											refusedContent: output.content ? structuredClone(output.content) : undefined,
+											fallbackCreditRedactionTokens: output.fallbackCreditRedactionTokens,
 											demotedReasoningBlocks,
 										};
 									}
@@ -2898,8 +2907,12 @@ const streamAnthropicOnce = (
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
 					}
 					const streamFailure = localAbortReason ?? streamError;
-					const streamFailureMessage =
+					const rawStreamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
+					const streamFailureMessage =
+						usingFallbackCredit && frozenRedemption?.token
+							? maskFallbackCreditTokens(rawStreamFailureMessage, new Set([frozenRedemption.token]))
+							: rawStreamFailureMessage;
 					// Every rung below replays only a request that streamed no content yet
 					// (replay-unsafe content implies a started block).
 					const beforeContent = firstTokenTime === undefined;
@@ -3298,6 +3311,8 @@ const streamAnthropicOnce = (
 			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
 				output.refusalTimeline = pendingRefusal.timeline;
 				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+			} else if (output.stopDetails?.type === "refusal") {
+				result.message = maskFallbackCreditTokens(result.message, collectAssistantFallbackCreditTokens(output));
 			}
 			applyFinalizeResult(output, result);
 			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);

@@ -9,7 +9,12 @@
  */
 import { basename } from "node:path";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
-import { rawHttpRequestDumpPath } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import {
+	collectAssistantFallbackCreditTokens,
+	maskFallbackCreditTokens,
+	maskFallbackCreditTokensInValue,
+	rawHttpRequestDumpPath,
+} from "@oh-my-pi/pi-ai/utils/http-inspector";
 import type { SessionEntry } from "./session-entries";
 
 export const PROVIDER_REFUSAL_CUSTOM_TYPE = "provider_refusal";
@@ -45,14 +50,18 @@ export interface ProviderRefusalData {
  */
 export function providerRefusalData(message: AssistantMessage): ProviderRefusalData {
 	const details = message.stopDetails;
+	const tokens = collectAssistantFallbackCreditTokens(message);
+	const explanation = details?.explanation ? maskFallbackCreditTokens(details.explanation, tokens) : undefined;
+	const errorMessage =
+		message.errorMessage !== undefined ? maskFallbackCreditTokens(message.errorMessage, tokens) : undefined;
 	return {
 		api: message.api,
 		provider: message.provider,
 		model: message.model,
 		stopType: details?.type ?? message.stopReason,
 		category: details?.category ?? undefined,
-		explanation: details?.explanation ?? undefined,
-		errorMessage: message.errorMessage,
+		explanation,
+		errorMessage,
 		requestId: message.requestId,
 		responseId: message.responseId,
 		demotedReasoningBlocks: message.demotedReasoningBlocks,
@@ -60,7 +69,7 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
 		timestamp: message.timestamp,
 		duration: message.duration,
 		ttft: message.ttft,
-		content: message.content,
+		content: maskFallbackCreditTokensInValue(message.content, tokens),
 	};
 }
 
@@ -95,9 +104,18 @@ export function refusalReportFileName(refusal: Pick<AssistantMessage, "requestId
 	return `refusal-${id.replace(/[^\w.-]/g, "_")}.txt`;
 }
 
+/** Mask issued or quoted fallback-credit tokens in raw SSE frames captured for a refused turn. */
+export function maskRefusalSseFrames(frames: string, message: AssistantMessage): string {
+	return maskFallbackCreditTokens(frames, collectAssistantFallbackCreditTokens(message));
+}
+
 /** Support attachment for one refused response: provider IDs and observed event metadata, never frame payloads. */
 export function formatRefusalReport(message: AssistantMessage): string {
 	const details = message.stopDetails;
+	const tokens = collectAssistantFallbackCreditTokens(message);
+	const explanation = details?.explanation
+		? maskFallbackCreditTokens(details.explanation, tokens).replace(/\s+/g, " ").trim()
+		: undefined;
 	const stop = details?.category ? `${details.type} (${details.category})` : (details?.type ?? message.stopReason);
 	const dump = rawHttpRequestDumpPath(message.errorMessage ?? "");
 	const timing = refusalTiming(message);
@@ -108,7 +126,7 @@ export function formatRefusalReport(message: AssistantMessage): string {
 		`client call start (UTC): ${new Date(message.timestamp).toISOString()}`,
 		`model: ${message.provider}/${message.model} (${message.api})`,
 		`stop: ${stop}`,
-		...(details?.explanation ? [`explanation: ${details.explanation.replace(/\s+/g, " ").trim()}`] : []),
+		...(explanation ? [`explanation: ${explanation}`] : []),
 		...(timing ? [`client timing: ${timing}`] : []),
 		`streamed: ${summarizeRefusedContent(message.content)}`,
 		`usage: ${summarizeRefusalUsage(message.usage)}`,

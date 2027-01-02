@@ -177,6 +177,37 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		for (const secret of ["request-secret", "goog-secret", "cookie-secret"]) expect(dump.raw).not.toContain(secret);
 	});
 
+	it("redacts fallback credit tokens in the request snapshot without changing the outgoing body", async () => {
+		const token = "test-token";
+		const body = {
+			model: "debug-model",
+			fallback_credit_token: token,
+			messages: [{ role: "user", content: `The request quoted ${token}` }],
+		};
+		let outgoingBody: unknown;
+		const response = await post(
+			async (_input, init) => {
+				outgoingBody = init?.body;
+				return new Response("ok");
+			},
+			"https://provider.test/v1/messages",
+			{
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			},
+		);
+		await response.text();
+
+		expect(JSON.parse(String(outgoingBody))).toEqual(body);
+		const dump = await latestDump();
+		expect(dump.request.body).toEqual({
+			model: "debug-model",
+			fallback_credit_token: "[redacted]",
+			messages: [{ role: "user", content: "The request quoted [redacted]" }],
+		});
+		expect(dump.raw).not.toContain(token);
+	});
+
 	it("redacts credential headers given as a record, as socket transports pass them", async () => {
 		const session = await createRequestDebugSession({
 			protocol: "websocket",
