@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
@@ -88,7 +89,8 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members their wave
- * still holds (see {@link AsyncJob.deliveryGroup}).
+ * still holds (see {@link AsyncJob.deliveryGroup}), and `/tan` jobs (`request` set), whose completion
+ * reaches the owner through its own tangent delivery rather than a `wait` report.
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	const now = Date.now();
@@ -96,6 +98,7 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.getAllJobs({ ownerId })
 		.filter(
 			job =>
+				job.request === undefined &&
 				(job.status === "completed" ||
 					job.status === "failed" ||
 					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
@@ -213,6 +216,18 @@ interface TrackedJobLike {
 }
 
 export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live = false): JobSnapshot[] {
+	return readJobs(session, jobs, live).map(job => job.snapshot);
+}
+
+/**
+ * Snapshots, each with the images of a result not handed over yet: apart, as snapshots are persisted, but from
+ * one read, as a worker's job row can change or expire between two.
+ */
+function readJobs(
+	session: ToolSession,
+	jobs: TrackedJobLike[],
+	live: boolean,
+): { snapshot: JobSnapshot; images: ImageContent[] }[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
@@ -268,7 +283,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 		const running = current ? stillRunning(current) : latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		const step = shellStep(current?.process?.trace?.());
-		return {
+		const snapshot: JobSnapshot = {
 			id: latest.id,
 			type: latest.type,
 			status: running ? "running" : (latest.status as JobSnapshot["status"]),
@@ -298,6 +313,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
+		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
 	});
 }
 
@@ -356,6 +372,16 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	if (parts.length === 0) return "";
 	if (options.duration) parts.unshift(formatDuration(job.durationMs));
 	return ` — ${parts.join(" · ")}`;
+}
+
+/**
+ * ` — agent://<agentId>` for a running task row whose job id is not its agent's
+ * id, such as a workpool batch (`<agentId>-b<turn>`): `agent://<jobId>` reaches
+ * no agent, and {@link runningAgentsOutsideJobs} leaves out agents a job covers.
+ */
+export function runningTaskAgentSuffix(job: Pick<JobSnapshot, "id" | "type" | "status" | "agentUrlId">): string {
+	if (job.type !== "task" || job.status !== "running" || !job.agentUrlId || job.agentUrlId === job.id) return "";
+	return ` — agent://${job.agentUrlId}`;
 }
 
 /** Ids of `ownerId`'s jobs that have already settled — a call's entry state. */
@@ -472,13 +498,14 @@ export function buildJobResult(
 		return true;
 	});
 	const now = Date.now();
-	const jobResults = snapshotJobs(session, uniqueJobs).filter(
-		(snapshot, index) =>
+	const reads = readJobs(session, uniqueJobs, false).filter(
+		({ snapshot }, index) =>
 			snapshot.status === "running" ||
 			!options.holdOpenWaves ||
 			uniqueJobs[index]!.deliveryGroup === undefined ||
 			!waveHeld(manager.getJob(snapshot.id) ?? uniqueJobs[index]!, now),
 	);
+	const jobResults = reads.map(job => job.snapshot);
 	// The process tree, not the output capture that follows it, decides whether a killed job is still running.
 	const savingOutput = new Set<string>();
 	if (op === "cancel") {
@@ -620,7 +647,7 @@ export function buildJobResult(
 						suffix += job?.outputs ? "; last output time unavailable" : "; no output since launch";
 				}
 			}
-			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${suffix}`);
+			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${runningTaskAgentSuffix(j)}${suffix}`);
 			if (tail?.block) lines.push(tail.block);
 			if (tail?.quietText) lines.push(tail.quietText);
 			if (tail?.alsoNew) lines.push(tail.alsoNew);
@@ -650,7 +677,11 @@ export function buildJobResult(
 		...(agents.length ? { agents } : {}),
 	};
 	return {
-		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
+		// This report replaces the jobs' own deliveries, so it carries their images too.
+		content: [
+			{ type: "text", text: lines.join("\n").trimEnd() },
+			...reads.flatMap(job => (completed.includes(job.snapshot) ? job.images : [])),
+		],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace

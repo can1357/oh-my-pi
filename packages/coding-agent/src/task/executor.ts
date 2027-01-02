@@ -81,7 +81,7 @@ import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
-import { initializeExtensions } from "../modes/runtime-init";
+import { initializeBackgroundExtensions, initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
@@ -113,6 +113,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -125,10 +126,10 @@ import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
 	capEffortCeilingAtParent,
-	clampThinkingLevelToCeiling,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
+	resolveThinkingLevelForModelWithinCeiling,
 	type TaskEffort,
 	type ThinkingLevelCeiling,
 } from "../thinking/levels";
@@ -759,6 +760,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** `instanceKey` of the top-level session the agent ends with (`AgentRef.ownerKey`). */
+	ownerKey?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
@@ -2088,6 +2091,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2175,6 +2179,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
 		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		const model = activeSession?.model;
+		if (activeSession && model && formatModelStringWithRouting(model) === progress.resolvedModelIdentity) {
+			compactionBoundaries = activeSession.compactionBoundaries;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2187,6 +2196,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
@@ -5993,9 +6003,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				options.effort !== undefined && !perCallLevel
 					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
+			const resolveSpawnLevel = (level: ConfiguredThinkingLevel | undefined) =>
+				resolveThinkingLevelForModelWithinCeiling(model, level, modelEffortCeiling) ?? level;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
+					? resolveSpawnLevel(resolvedThinkingLevel)
 					: resolvedThinkingLevel;
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
@@ -6008,11 +6020,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > explicit `:level`
 			// suffix on the resolved model pattern > agent-definition default (e.g. task's `auto`) >
-			// pattern-derived level. The session clamps whichever wins to `spawnEffortCeiling`.
-			const effectiveThinkingLevel =
+			// pattern-derived level. Whichever concrete level wins is clamped to `spawnEffortCeiling`;
+			// `auto` keeps its provisional and per-turn picks capped inside the session.
+			const selectedThinkingLevel =
 				parentThinking === ThinkingLevel.Off
 					? ThinkingLevel.Off
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
+			const effectiveThinkingLevel =
+				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6246,6 +6261,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					ownerKey: options.ownerKey,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
@@ -6513,21 +6529,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// No closure in this block may capture `session`: JSC gives every closure in a
 			// block one shared scope object, so the lifecycle reviver built above would
 			// then pin the parked, disposed session for the life of the process.
-			const pendingExtensionMessages: Array<Promise<unknown>> = [];
 			await awaitAbortable(
-				initializeExtensions(session, {
-					reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-					reportRuntimeError: err =>
-						logger.error("Extension error", { path: err.extensionPath, error: err.error }),
-					trackExtensionSend: task => {
-						pendingExtensionMessages.push(task.catch(() => {}));
-					},
+				initializeBackgroundExtensions(session, {
 					filterActiveTools: toolNames => toolNames.filter(name => !isParentOwnedTool(name)),
 				}),
 			);
-			while (pendingExtensionMessages.length > 0) {
-				await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
-			}
 
 			unsubscribe = attachDrivingMonitor(monitor, session);
 

@@ -32,6 +32,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { TanResultDetails } from "../session/transcript/messages";
+import { asyncJobId } from "../session/transcript/tool-execution";
 import { structuredReport, structuredSummary } from "../task/report-summary";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
@@ -147,14 +148,6 @@ const ENVELOPE_NEXT = String.raw`(?=<(?:output|preview|handed-off-jobs|merge-sum
 function envelope(text: string, tags: readonly string[]): { tag?: string; lines: string[] } {
 	const block = new RegExp(String.raw`<(${tags.join("|")})\b[^>]*>([\s\S]*)\n?</\1>\s*${ENVELOPE_NEXT}`).exec(text);
 	return block?.[2]?.trim() ? { tag: block[1], lines: block[2].split("\n") } : { lines: [] };
-}
-
-/** The background job a tool card's result started, if any (`details.async.jobId`). */
-function cardJobId(details: unknown): string | undefined {
-	if (typeof details !== "object" || details === null || !("async" in details)) return undefined;
-	const async = details.async;
-	if (typeof async !== "object" || async === null || !("jobId" in async)) return undefined;
-	return typeof async.jobId === "string" ? async.jobId : undefined;
 }
 
 /** Matches in transcript order, even when an older card's result arrives after a newer one's. */
@@ -615,7 +608,7 @@ export class FleetThreads<Block> implements FleetView {
 		// A partial or final result can add, replace or retract the agents/job this same card lists.
 		effect(() => {
 			const details = result()?.details;
-			const job = cardJobId(details);
+			const job = asyncJobId(details);
 			let changed = false;
 			if (job !== previousJob) {
 				if (previousJob !== undefined) this.#jobCards.remove(previousJob, index);

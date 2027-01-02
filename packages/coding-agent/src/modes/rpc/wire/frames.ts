@@ -80,6 +80,10 @@ export const frameDefs = {
 		"parentToolCallId?": "string",
 		"assignment?": "string",
 		progress: doc(JSON_OBJECT, "Raw `AgentProgress` record."),
+		"compactionBoundaries?": doc(
+			"CompactionBoundaries | null",
+			"Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.",
+		),
 		"sessionFile?": "string",
 		"detached?": "boolean",
 	},
@@ -146,6 +150,10 @@ export const frameDefs = {
 	LoopUpdatedEvent: doc(
 		{ type: "'loop_updated'", loop: "LoopState | null" },
 		"Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).",
+	),
+	PausedChangedEvent: doc(
+		{ type: "'paused_changed'", paused: "boolean" },
+		"The user pause went on or off; the new value of `paused` in the session state.",
 	),
 	SessionInfoUpdateEvent: doc(
 		{ type: "'session_info_update'", "title?": "string", sessionId: "string" },

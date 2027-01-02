@@ -268,6 +268,15 @@ export interface CloseSessionRequest extends Meta {
 }
 /** Close-session response. */
 export interface CloseSessionResponse extends Meta {}
+/** Set-title request. */
+export interface SetSessionTitleRequest extends Meta {
+	sessionId: SessionId;
+	title: string;
+}
+/** Title as persisted by the agent. */
+export interface SetSessionTitleResponse extends Meta {
+	title: string;
+}
 /** Session-list request. */
 export interface ListSessionsRequest extends Meta {
 	cwd?: string | null;
@@ -460,6 +469,7 @@ export interface Agent {
 	resumeSession?(params: ResumeSessionRequest): MaybePromise<ResumeSessionResponse>;
 	unstable_forkSession?(params: ForkSessionRequest): MaybePromise<ForkSessionResponse>;
 	closeSession?(params: CloseSessionRequest): MaybePromise<CloseSessionResponse | void>;
+	setSessionTitle?(params: SetSessionTitleRequest): MaybePromise<SetSessionTitleResponse>;
 	setSessionMode?(params: SetSessionModeRequest): MaybePromise<SetSessionModeResponse | void>;
 	setSessionConfigOption?(params: SetSessionConfigOptionRequest): MaybePromise<SetSessionConfigOptionResponse>;
 	extMethod?(method: string, params: Record<string, unknown>): MaybePromise<Record<string, unknown>>;

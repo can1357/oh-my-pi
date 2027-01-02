@@ -347,6 +347,56 @@ describe("createTerminalDriver terminal quirks", () => {
 		});
 	});
 
+	it("settles Warp over ConPTY without borrowing the alternate screen unless borrowing is forced", async () => {
+		vi.useFakeTimers();
+		try {
+			let queries = 0;
+			let replays = 0;
+			const { driver, input, output } = await setup(
+				{ id: "warp", conpty: true },
+				{},
+				{ PI_TUI_RESIZE_SCROLLBACK: "preserve" },
+				(driver, input) => {
+					driver.onReplay(() => replays++);
+					input.resize(100, 24);
+					input.queryCursor = async () => {
+						queries++;
+						return { row: 0, col: 0 };
+					};
+				},
+			);
+			const startQueries = queries;
+			expect(driver.replaysOnResize?.()).toBe(true);
+			driver.present({ history: { id: 1, rows: ["transcript"] }, viewport: ["live"], cursor: null });
+			input.resize(80, 24);
+			driver.present({ viewport: ["live"], cursor: null });
+			input.resize(80, 22);
+			vi.advanceTimersByTime(100);
+			await Promise.resolve();
+			expect(replays).toBe(1);
+			driver.present({ history: { id: 2, rows: ["transcript"], kind: "replay" }, viewport: ["live"], cursor: null });
+			input.resize(80, 24);
+			driver.present({ viewport: ["live"], cursor: null });
+			const bytes = output();
+			expect(bytes).not.toContain("\x1b[?1049h");
+			expect(bytes).not.toContain(ALT_LEAVE);
+			expect(bytes).toContain("\x1b[3J");
+			expect(queries).toBe(startQueries);
+			await driver.stop();
+
+			const forced = await setup({ id: "warp", conpty: true }, {}, { PI_TUI_RESIZE_IN_PLACE: "0" }, (_, input) => {
+				input.resize(100, 24);
+			});
+			forced.driver.present({ history: { id: 1, rows: ["transcript"] }, viewport: ["live"], cursor: null });
+			forced.input.resize(80, 24);
+			forced.driver.present({ viewport: ["live"], cursor: null });
+			expect(forced.output()).toContain("\x1b[?1049h");
+			await forced.driver.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("hands the terminal back once when it goes away, and reports why", async () => {
 		const { driver, input, output } = await setup();
 

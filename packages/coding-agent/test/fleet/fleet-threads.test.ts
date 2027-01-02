@@ -29,6 +29,7 @@ import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import { FLEET_RECEIPT_MESSAGE_TYPE, type FleetView, type Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/styles";
+import { bashPresenter } from "../../src/ui/tools/bash";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
 import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
@@ -387,6 +388,39 @@ describe("wait cards", () => {
 			outputModified: () => run.wrote,
 		};
 	}
+
+	it("keeps a bash card mounted across other jobs' updates but switches back when its log goes away", () => {
+		const ship = job("ship-prod", "completed", {
+			process: shipProcess({ log: "rollout verified\n", open: false }),
+			endTime: 6_000,
+		});
+		const jobs = jobManager([ship]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = new ToolCall({
+			id: "ship",
+			name: "bash",
+			presenter: bashPresenter,
+			args: { command: ship.process!.command },
+			shellVisualization: false,
+		});
+		try {
+			card.setRenderContext({ fleet: threads });
+			card.updateResult(
+				{ content: [{ type: "text", text: "done" }], details: { async: { jobId: ship.id, state: "completed" } } },
+				false,
+			);
+			const output = () => byRole(card.view()?.body, "omp.tool.bash.output")[0]!;
+			const log = output();
+			expect(propsOf(log).text).toBe("rollout verified");
+			jobs.set([ship, job("build", "running")]);
+			expect(output()).toBe(log);
+			jobs.set([]);
+			expect(propsOf(output()).text).toBe("done");
+		} finally {
+			card.dispose();
+			threads.dispose();
+		}
+	});
 
 	/** What a single-job wait card's console shows: the source it names and its output. */
 	function consoleOf(card: ToolCall) {

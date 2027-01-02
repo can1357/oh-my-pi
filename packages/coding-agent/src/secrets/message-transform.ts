@@ -14,6 +14,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
+import { kSeal, type SealableDetail } from "./sealed-details";
 
 /**
  * Restore keyed placeholders in argument values for the executing tool only.
@@ -464,20 +465,21 @@ export function redactToolResult(
 	return obfuscator.batch(() => {
 		const sharedRegexSecretValues = new SecretValueSet();
 		const projectionKey = obfuscator.projectionKey;
-		let needsRedaction = false;
-		const collect = (text: string): string => {
-			if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) needsRedaction = true;
+		let contentDirty = false;
+		const collectContent = (text: string): string => {
+			if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) contentDirty = true;
 			return text;
 		};
 		const content = result.content;
 		const metadata = result.providerMetadata;
-		for (const block of content) mapToolResultBlock(block, collect);
+		for (const block of content) mapToolResultBlock(block, collectContent);
 		const reused =
-			known !== undefined && known.details === result.details && known.projection === projectionKey
+			known !== undefined && known.details === result.details && known.projection === obfuscator.projectionKey
 				? known
 				: undefined;
 		let detailsValues: readonly string[];
 		let detailsDirty = false;
+		let cleanNodes: Set<object> | undefined;
 		// Live updates and hook results can be mutated in place. Only the
 		// synchronous delivery report above is safe to reuse by identity.
 		if (reused) {
@@ -486,17 +488,24 @@ export function redactToolResult(
 			for (const value of detailsValues) sharedRegexSecretValues.add(value);
 		} else {
 			const collected = sharedRegexSecretValues.size === 0 ? sharedRegexSecretValues : new SecretValueSet();
-			mapToolResultDetails(result.details, text => {
-				if (obfuscator.collectTextForObfuscation(text, collected)) detailsDirty = true;
-				return text;
-			});
+			detailsDirty = collectToolResultDetails(
+				result.details,
+				text => obfuscator.collectTextForObfuscation(text, collected),
+				node => (cleanNodes ??= new Set()).add(node),
+				projectionKey,
+			);
 			detailsValues = [...collected];
 			if (collected !== sharedRegexSecretValues) {
 				for (const value of detailsValues) sharedRegexSecretValues.add(value);
 			}
 		}
-		needsRedaction ||= detailsDirty;
-		if (metadata) mapToolResultMetadata(metadata, collect);
+		let metadataDirty = false;
+		if (metadata) {
+			mapToolResultMetadata(metadata, text => {
+				if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) metadataDirty = true;
+				return text;
+			});
+		}
 		const learned = (): ToolDetailsRedaction | undefined =>
 			projectionKey === obfuscator.projectionKey
 				? {
@@ -509,25 +518,44 @@ export function redactToolResult(
 				: undefined;
 		// All strings (including detail keys) were clean under one registry, so
 		// a second tree walk with the empty shared set cannot change any field.
-		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return { result, details: learned() };
+		if (!contentDirty && !detailsDirty && !metadataDirty && projectionKey === obfuscator.projectionKey)
+			return { result, details: learned() };
 		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
-		let mappedContent: typeof content | undefined;
-		for (let index = 0; index < content.length; index++) {
-			const block = content[index];
-			const mapped = mapToolResultBlock(block, redact);
-			if (mapped === block) continue;
-			mappedContent ??= content.slice();
-			mappedContent[index] = mapped;
-		}
+		const mapContent = (): typeof content | undefined => {
+			let mapped: typeof content | undefined;
+			for (let index = 0; index < content.length; index++) {
+				const block = content[index];
+				const next = mapToolResultBlock(block, redact);
+				if (next === block) continue;
+				mapped ??= content.slice();
+				mapped[index] = next;
+			}
+			return mapped;
+		};
+		const skippedContent = !contentDirty && projectionKey === obfuscator.projectionKey && content.length > 0;
+		let mappedContent = skippedContent ? undefined : mapContent();
+		const skippedMetadata = Boolean(metadata) && !metadataDirty && projectionKey === obfuscator.projectionKey;
+		let providerMetadata = metadata && (skippedMetadata ? metadata : mapToolResultMetadata(metadata, redact));
 		// Redaction is a function of the text, the shared values and the
-		// registry: details known fixed under these values stay as they are,
-		// unless something minted since they were learned.
+		// registry: clean details (no literals, regex values or `$$` candidates)
+		// and details known fixed under these values stay as they are, unless
+		// something minted since Pass 1.
 		const keepDetails =
 			projectionKey === obfuscator.projectionKey &&
-			((!detailsDirty && sharedRegexSecretValues.size === 0) ||
-				reused?.fixedUnder === sharedRegexSecretValues.contentKey);
-		const details = keepDetails ? result.details : mapToolResultDetails(result.details, redact);
-		const providerMetadata = metadata && mapToolResultMetadata(metadata, redact);
+			(!detailsDirty || reused?.fixedUnder === sharedRegexSecretValues.contentKey);
+		const prunedDetails = !keepDetails && !reused && projectionKey === obfuscator.projectionKey;
+		const isClean = (node: SealableDetail): boolean =>
+			node[kSeal]?.cleanUnder === projectionKey || cleanNodes?.has(node) === true;
+		let details = keepDetails
+			? result.details
+			: mapToolResultDetails(result.details, redact, prunedDetails ? isClean : undefined);
+		// A lazy key resolution or mint mid-Pass-2 invalidates earlier clean skips.
+		if (projectionKey !== obfuscator.projectionKey) {
+			if (skippedContent) mappedContent = mapContent();
+			if (skippedMetadata && metadata) providerMetadata = mapToolResultMetadata(metadata, redact);
+			if (prunedDetails || (keepDetails && result.details !== null && result.details !== undefined))
+				details = mapToolResultDetails(result.details, redact);
+		}
 		const detailsReport = details === result.details ? learned() : undefined;
 		if (!mappedContent && details === result.details && providerMetadata === metadata)
 			return { result, details: detailsReport };
@@ -563,11 +591,63 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 	return block;
 }
 
+function isDetailRecord(value: object): value is Record<string, unknown> {
+	return isRecord(value) && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer) && !(value instanceof Blob);
+}
+
+function isBinaryDetail(record: Record<string, unknown>, key: string): boolean {
+	return (
+		(key === "data" && (record.type === "image" || record.type === "audio")) ||
+		(key === "blob" && typeof record.mimeType === "string")
+	);
+}
+
+/**
+ * Remember only verified clean containers: a getter can return a different object during redaction.
+ * A sealed record that scanned clean under `projection` holds nothing to collect and is not walked again.
+ */
+function collectToolResultDetails(
+	value: unknown,
+	collect: (text: string) => boolean,
+	markClean: (node: object) => void,
+	projection: object,
+): boolean {
+	if (typeof value === "string") return collect(value);
+	if (value === null || typeof value !== "object") return false;
+	const { [kSeal]: seal }: SealableDetail = value;
+	if (seal?.cleanUnder === projection) return false;
+	let dirty = false;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++)
+			if (collectToolResultDetails(value[i], collect, markClean, projection)) dirty = true;
+	} else if (value instanceof Headers) {
+		for (const [, header] of value) if (collect(header)) dirty = true;
+	} else if (isDetailRecord(value)) {
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			if (collect(key)) dirty = true;
+			const child = value[key];
+			if (typeof child !== "string" && (child === null || typeof child !== "object")) continue;
+			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean, projection))
+				dirty = true;
+		}
+	}
+	if (dirty) return true;
+	if (seal) seal.cleanUnder = projection;
+	else markClean(value);
+	return false;
+}
+
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
-function mapToolResultDetails(value: unknown, transform: (text: string) => string): unknown {
+function mapToolResultDetails(
+	value: unknown,
+	transform: (text: string) => string,
+	isClean?: (node: object) => boolean,
+): unknown {
 	if (typeof value === "string") return transform(value);
 	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform));
+	if (isClean?.(value)) return value;
+	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, isClean));
 	if (value instanceof Headers) {
 		let mapped: Headers | undefined;
 		for (const [name, header] of value) {
@@ -578,18 +658,14 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		}
 		return mapped ?? value;
 	}
-	if (!isRecord(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Blob)
-		return value;
+	if (!isDetailRecord(value)) return value;
 	let mapped: Record<string, unknown> | undefined;
 	for (const key in value) {
 		if (!Object.hasOwn(value, key)) continue;
 		const mappedKey = transform(key);
 		const child = value[key];
 		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
-		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
-			(key === "blob" && typeof value.mimeType === "string");
-		const next = binaryField ? child : mapToolResultDetails(child, transform);
+		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, isClean);
 		if (mappedKey === key && next === child) continue;
 		mapped ??= { ...value };
 		if (mappedKey !== key) delete mapped[key];

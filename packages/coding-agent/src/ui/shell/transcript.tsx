@@ -484,14 +484,32 @@ export class Transcript {
 		// Content built on demand (a reply's figures once it stops streaming) registers its holds now,
 		// not when the next frame paints the block.
 		untrack(() => buildTree(block.node));
+		const hasPending = () => holds.pending().some(pending => pending());
+		let initial = true;
+		let queued = false;
+		const recheck = (): void => {
+			try {
+				if (block.node.disposed || hasPending()) return;
+				// Releasing the last hold may expose content with holds of its own.
+				buildTree(block.node);
+				if (!hasPending()) settleBlock(block);
+			} finally {
+				queued = false;
+			}
+		};
 		runWithOwner(holds.owner, () =>
 			effect(() => {
-				if (holds.pending().some(pending => pending())) return;
-				// The change that released the last hold may bring content with holds of its own (a side answer's figures).
-				untrack(() => buildTree(block.node));
-				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
+				if (hasPending()) return;
+				if (initial) {
+					untrack(() => settleBlock(block));
+				} else if (!queued) {
+					// Mounting or disposing children can change the holds during a child read.
+					queued = true;
+					queueMicrotask(recheck);
+				}
 			}),
 		);
+		initial = false;
 	}
 
 	/** Whether `block` has rows in terminal scrollback. */
@@ -628,7 +646,13 @@ export class Transcript {
 				const nodes = native();
 				if (nodes !== fallen) {
 					fallen = nodes;
-					for (const node of nodes) this.#fallback(node);
+					const final = untrack(() => isSettled(entry.node));
+					for (const node of nodes) {
+						this.#fallback(node);
+						// A row a final block draws anew (a read's notice after compaction) is final too: Tern
+						// evicts nothing from an unsettled row on.
+						if (final) settle(node);
+					}
 				}
 				return nodes;
 			},

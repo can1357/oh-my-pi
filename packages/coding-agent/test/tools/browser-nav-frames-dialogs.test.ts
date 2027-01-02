@@ -22,6 +22,7 @@ import {
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumHost } from "../helpers/Ucodingagen3";
+import { htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -94,9 +95,9 @@ const server = Bun.serve({
 			);
 		}
 		if (pathname === "/frames-by-url") {
-			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
+			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret&html`;
 			return new Response(
-				`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
+				`<token></token><iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
 				{ headers },
 			);
 		}
@@ -222,7 +223,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		await rejectionOf(tab.call("screenshot", { silent: true }));
 		await tab.call("goto", url("green"));
 		const { pixels } = await decodePng(
-			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
+			await Bun.file(await tab.call<string>("screenshot", { format: "png", silent: true })).bytes(),
 		);
 		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
 	}, 30_000);
@@ -231,11 +232,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 		const name = `stale-${crypto.randomUUID()}`;
 		try {
-			await acquireTab(name, browser, { url: url("one"), timeoutMs: 20_000 });
+			const target = htmlUrl('<!doctype html><div id="f" style="width:160px;height:80px;background:green"></div>');
+			await acquireTab(name, browser, { url: target, timeoutMs: 20_000 });
 			const notices: string[] = [];
 			const { returnValue } = await runInTab(name, {
 				// omp waits for a frame in its isolated world; there, none ever comes.
-				code: `const poll = () => tab.screenshot({ selector: "#f", silent: true, ifChanged: true });
+				code: `const poll = () => tab.screenshot({ selector: "#f", format: "png", silent: true, ifChanged: true });
 await poll();
 const realm = page.mainFrame().isolatedRealm();
 await realm.evaluate(() => { globalThis.draw = requestAnimationFrame; globalThis.requestAnimationFrame = () => 0; });
@@ -427,16 +429,32 @@ return { width, height, path, changedAfter: (await poll()).changed };`,
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
 	}, 30_000);
 
-	test("lists the page's child frames when tab.frame() finds none", async () => {
+	test("picks a frame by part of its URL, and lists the frames when the part fits several or none", async () => {
 		const tab = await open("frames-by-url");
-		// Part of a frame's URL is still no frame name or exact URL.
-		const refusal = await tab.run<string>(
-			`try { await tab.frame("localhost"); } catch (error) { return error.message; }`,
-		);
-		expect(refusal).toContain(`name "card", ${baseUrl}/card`);
-		expect(refusal).toContain(`localhost:${server.port}/card`);
-		expect(refusal).toContain("about:blank");
-		expect(refusal).not.toContain("s3cret");
+		const same = `${baseUrl}/card?same`;
+		const cross = `http://localhost:${server.port}/card?token=s3cret&html`;
+		const frameAt = (query: string) =>
+			tab.run<string>(`
+			try { return await (await tab.frame(${JSON.stringify(query)})).evaluate(() => location.href); }
+			catch (error) { return error.message; }
+		`);
+		expect(await frameAt("localhost")).toBe(cross);
+		expect(await frameAt("*localhost*/card*")).toBe(cross);
+		// `token` is also a CSS selector, finding an element that holds no frame.
+		expect(await frameAt("token")).toBe(cross);
+		expect(await frameAt("html")).toBe(cross);
+		// The frame named "card" wins over the URLs that contain "card".
+		expect(await frameAt("card")).toBe(same);
+		const cards = [`name "card", ${baseUrl}/card`, `localhost:${server.port}/card`];
+		const ambiguous = await frameAt("/card");
+		for (const card of cards) expect(ambiguous).toContain(card);
+		expect(ambiguous).not.toContain("about:blank");
+		// `*` is also a CSS selector, matching the page's root element; as a glob it fits every child frame.
+		for (const query of ["checkout", "*"]) {
+			const refusal = await frameAt(query);
+			for (const card of [...cards, "about:blank"]) expect(refusal).toContain(card);
+			expect(refusal).not.toContain("s3cret");
+		}
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

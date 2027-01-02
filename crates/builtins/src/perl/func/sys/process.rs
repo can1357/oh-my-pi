@@ -196,7 +196,9 @@ pub(super) fn call(interp: &mut Interp<'_>, b: Builtin, call: &Call, cx: Cx) -> 
 			let str = interp.stringify(&val)?;
 			backticks(interp, str, cx)
 		},
-		B::Fork => Ok(fail(interp, libc::ENOSYS)),
+		// perl's own diagnostic where the platform cannot fork (`$Config{d_fork}`). Returning undef instead
+		// makes `if (!$pid)` run the child's branch in the parent.
+		B::Fork => Err(interp.die_msg("The fork function is unimplemented")),
 		B::Wait => wait(interp, -1, 0),
 		B::Waitpid => wait(interp, value(0).to_i64() as i32, value(1).to_i64() as i32),
 		B::Kill => kill(interp, &vals),

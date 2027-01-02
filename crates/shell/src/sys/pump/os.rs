@@ -138,10 +138,16 @@ impl Timer {
 #[cfg(unix)]
 mod imp {
 	use std::{
+		ffi::CString,
 		fs,
 		io::{self, Read, Write},
-		os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+		os::{
+			fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+			unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+		},
+		path::{Path, PathBuf},
 		ptr,
+		sync::atomic::{AtomicU32, Ordering},
 		task::{Context, Poll, Waker},
 		time::{Duration, Instant},
 	};
@@ -244,17 +250,68 @@ mod imp {
 	}
 
 	/// The children's side of a feed's pipe, and the way back out of it.
+	///
+	/// Children hold duplicates of `read` and wait in it, so it cannot be made
+	/// non-blocking itself. The shell reads through an open file description of
+	/// its own, which takes a path to the pipe: Linux has `/proc/self/fd/N`;
+	/// elsewhere (`/dev/fd/N` only duplicates the descriptor) the pipe is a
+	/// FIFO.
 	pub struct Channel {
 		read:   fs::File,
-		/// Our own reader, once needed. Children hold duplicates of `read` and
-		/// wait in it, so it cannot be made non-blocking itself.
+		/// Our own reader, once needed.
 		reader: Option<fs::File>,
+		path:   PathBuf,
+		/// `path` is a FIFO of ours, to remove.
+		fifo:   bool,
 	}
 
 	impl Channel {
 		pub fn new() -> io::Result<(OsPipe, Self)> {
-			let (pipe, read) = pipe(true)?;
-			Ok((pipe, Self { read, reader: None }))
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			if Path::new("/proc/self/fd").is_dir() {
+				let (pipe, read) = pipe(true)?;
+				let path = format!("/proc/self/fd/{}", read.as_raw_fd()).into();
+				return Ok((pipe, Self { read, reader: None, path, fifo: false }));
+			}
+			Self::fifo(&std::env::temp_dir()).or_else(|_| {
+				// Nowhere to put one: the children keep what is in the pipe.
+				let (pipe, read) = pipe(true)?;
+				Ok((pipe, Self { read, reader: None, path: PathBuf::new(), fifo: false }))
+			})
+		}
+
+		/// A channel over a new FIFO in `dir`.
+		pub(in crate::sys::pump) fn fifo(dir: &Path) -> io::Result<(OsPipe, Self)> {
+			static SEQ: AtomicU32 = AtomicU32::new(0);
+			let path = loop {
+				let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+				let path = dir.join(format!("omp-feed-{}-{seq}", std::process::id()));
+				let name = CString::new(path.as_os_str().as_bytes())?;
+				// SAFETY: `name` is NUL-terminated.
+				if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0 {
+					break path;
+				}
+				let e = io::Error::last_os_error();
+				// Else left by a killed process that had our id.
+				if e.kind() != io::ErrorKind::AlreadyExists {
+					return Err(e);
+				}
+			};
+			let opened = open(&path, fs::OpenOptions::new().read(true)).and_then(|read| {
+				// Opened without waiting for a writer, but children wait in it.
+				// SAFETY: clears the status flags of our open descriptor.
+				if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+					return Err(io::Error::last_os_error());
+				}
+				Ok((open_writer(&path)?, read))
+			});
+			match opened {
+				Ok((pipe, read)) => Ok((pipe, Self { read, reader: None, path, fifo: true })),
+				Err(e) => {
+					let _ = fs::remove_file(&path);
+					Err(e)
+				},
+			}
 		}
 
 		/// A duplicate of the children's end.
@@ -263,13 +320,13 @@ mod imp {
 		}
 
 		/// Take back all that no child has read from the pipe; nothing where
-		/// the shell cannot have a reader of its own ([`reopen`]). Never
-		/// pending: our reads do not wait.
+		/// the shell cannot have a reader of its own. Never pending: our reads
+		/// do not wait.
 		pub fn recall(&mut self, _pipe: Option<&OsPipe>, _waker: &Waker) -> Poll<Vec<u8>> {
 			let mut back = Vec::new();
 			while let Ok(n @ 1..) = waiting(&self.read) {
 				if self.reader.is_none() {
-					self.reader = reopen(&self.read, fs::OpenOptions::new().read(true)).ok();
+					self.reader = open(&self.path, fs::OpenOptions::new().read(true)).ok();
 				}
 				let Some(mut reader) = self.reader.as_ref() else {
 					break;
@@ -317,10 +374,7 @@ mod imp {
 
 		/// A new write end, once the pipe's own is closed.
 		pub fn writer(&self) -> Option<OsPipe> {
-			reopen(&self.read, fs::OpenOptions::new().write(true))
-				.and_then(|file| UnixEnd::new(OwnedFd::from(file)))
-				.map(OsPipe)
-				.ok()
+			open_writer(&self.path).ok()
 		}
 
 		/// Close the write end `pipe`, the only one, and return what no child
@@ -335,21 +389,22 @@ mod imp {
 		}
 	}
 
-	/// The pipe `read` is an end of, opened anew: a non-blocking open file
-	/// description of our own.
-	#[cfg(any(target_os = "linux", target_os = "android"))]
-	fn reopen(read: &fs::File, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
-		use std::os::unix::fs::OpenOptionsExt;
-
-		options
-			.custom_flags(libc::O_NONBLOCK)
-			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+	impl Drop for Channel {
+		fn drop(&mut self) {
+			if self.fifo {
+				let _ = fs::remove_file(&self.path);
+			}
+		}
 	}
 
-	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
-	#[cfg(not(any(target_os = "linux", target_os = "android")))]
-	fn reopen(_read: &fs::File, _options: &mut fs::OpenOptions) -> io::Result<fs::File> {
-		Err(io::ErrorKind::Unsupported.into())
+	/// Open the pipe at `path` without waiting for its other side.
+	fn open(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		options.custom_flags(libc::O_NONBLOCK).open(path)
+	}
+
+	fn open_writer(path: &Path) -> io::Result<OsPipe> {
+		let file = open(path, fs::OpenOptions::new().write(true))?;
+		UnixEnd::new(OwnedFd::from(file)).map(OsPipe)
 	}
 
 	/// Run `op` on the non-blocking `fd`; on `WouldBlock` register the

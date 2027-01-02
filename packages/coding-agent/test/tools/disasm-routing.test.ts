@@ -71,6 +71,13 @@ function spyOnAcquire() {
 	});
 }
 
+it("sends a view of an executable named like a PDF to the disassembler route, not the PDF reader", async () => {
+	const elf = new Uint8Array(64);
+	elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+	await fixture("program.pdf", elf);
+	await expect(read("program.pdf:imports")).rejects.toThrow("set disassembler.backend to auto, ida, ghidra, or binja");
+});
+
 describe("read routing of a SQLite-format disassembler database", () => {
 	it("sends x.bndb:overview to the disassembler route, not the SQLite reader", async () => {
 		const file = await fixture("x.bndb");
