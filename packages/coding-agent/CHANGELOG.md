@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- In Tern, agent updates take less UI thread time in sessions that have run many subagents
+
 ### Fixed
 
-- `git://show` now reads files and directories named like selectors, such as `raw`, `1`, and `img`, at the repository root ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+- Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.
+- `archive` searches block omp for less time when you have thousands of session titles and recaps.
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).
 - `$_` in `bash` is now the last argument of the previous command, so `mkdir -p dir && cd $_` enters the new directory instead of going home ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
@@ -16,6 +21,7 @@
 - `lsp` code actions include a linter's fixes (Ruff, ESLint, Biome) when the file also has a language server ([#25360](https://github.com/can1357/oh-my-pi/pull/25360) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - In `eval`, `commit` names the branch a commit went to. After a switch it named the branch of the draft ([#25363](https://github.com/can1357/oh-my-pi/pull/25363) by [@alphastorm](https://github.com/alphastorm)).
+- `git://show` now reads files and directories named like selectors, such as `raw`, `1`, and `img`, at the repository root ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
 ### Added
 
