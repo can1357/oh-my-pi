@@ -20,7 +20,7 @@ import { actionKey } from "../../../src/ui/keys/hints";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { type BtwHistoryRecord, BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -45,6 +45,7 @@ import {
 	setNative,
 } from "../../helpers/btw-ui";
 import { useSessionHarness } from "../../helpers/agent-session-8";
+import { waitFor } from "../../helpers/t-coding-agen-34";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -84,13 +85,16 @@ function held() {
 	return { pending, turn: vi.fn((_args: TurnArgs) => pending.promise) as Turn };
 }
 
+type FakeEvent = { type: string; message?: unknown; messages?: unknown[] };
 type FakeSession = Session & {
 	queuedMessages: unknown[];
-	emit(event: { type: string; message?: unknown }): void;
+	emit(event: FakeEvent): void;
+	emitRunState(state: "running" | "idle"): void;
 };
 
 function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
-	const listeners = new Set<(event: { type: string; message?: unknown }) => void>();
+	const listeners = new Set<(event: FakeEvent) => void>();
+	const runListeners = new Set<(state: "running" | "idle") => void>();
 	const queuedMessages: unknown[] = [];
 	const session = Object.assign(
 		{
@@ -98,12 +102,19 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 			isStreaming: false,
 			messages: [] as Message[],
 			runEphemeralTurn,
-			subscribe(listener: (event: { type: string; message?: unknown }) => void) {
+			subscribe(listener: (event: FakeEvent) => void) {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
 			},
-			emit(event: { type: string; message?: unknown }) {
+			emit(event: FakeEvent) {
 				for (const listener of Array.from(listeners)) listener(event);
+			},
+			subscribeRunState(listener: (state: "running" | "idle") => void) {
+				runListeners.add(listener);
+				return () => runListeners.delete(listener);
+			},
+			emitRunState(state: "running" | "idle") {
+				for (const listener of Array.from(runListeners)) listener(state);
 			},
 			queuedMessages,
 			isQueuedMessage: (message: unknown) => queuedMessages.includes(message),
@@ -186,6 +197,8 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			// Main never holds the entry a subagent's question was asked at.
+			getEntry: (id: string) => (id === "worker-leaf" ? undefined : { id }),
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
@@ -213,6 +226,17 @@ async function drain(): Promise<void> {
 	await Promise.resolve();
 	await Promise.resolve();
 }
+
+/** An answered topic of main. */
+const TOPIC: BtwHistoryRecord = {
+	id: "topic",
+	leafId: "leaf-1",
+	question: "Question?",
+	answer: "Because.",
+	status: "complete",
+	createdAt: 1,
+	updatedAt: 1,
+};
 
 interface AskOptions {
 	turn?: Turn;
@@ -638,17 +662,134 @@ describe("BtwController", () => {
 		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
 	});
 
-	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {
+	it("branches the selected topic with b in the history, which makes way for it", async () => {
+		const { ctx, controller } = await ask({ images: [screenshot] });
+		await controller.start("");
+		historySheet(ctx.shell).press("b");
+		await vi.waitFor(() => expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1));
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [
+			expect.objectContaining({ question: "Question?", answer: "Answer", images: [screenshot] }),
+		]);
+		expect(ctx.shell.overlays.open()).toBe(false);
+	});
+
+	it("in Tern branches a completed answer from its note's menu and button", async () => {
 		const { ctx, controller } = await ask({ native: true });
 		const branch = vi.spyOn(controller, "handleBranch");
-		expect(controller.handlesBranchKey()).toBe(false);
 		const note = noteIn(ctx.shell);
 		expect(note.menu).toContain("btw-branch");
+		expect(note.clicks("btw-branch")).toEqual(["omp.btw.aside.tool"]);
 		note.press("btw-branch");
 		const result = branch.mock.results[0];
 		if (result?.type !== "return") throw new Error("expected the branch operation to return a promise");
 		expect(await result.value).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
+	});
+
+	it("in Tern branches a topic with its follow-ups, and one saved by an earlier run", async () => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()));
+			setNative(ctx.shell, true);
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const leafId = manager.appendMessage({ role: "user", content: "First", timestamp: 1_000 });
+			manager.appendMessage(assistantMessage("Reply", { timestamp: 3_000 }));
+			await manager.ensureOnDisk();
+			const saved = {
+				question: "Saved?",
+				answer: "Yes.",
+				status: "complete",
+				createdAt: 500,
+				updatedAt: 500,
+			} as const;
+			const followUps = [{ ...saved, question: "Sure?" }];
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			await store.upsert({ ...saved, id: "saved", leafId, followUps });
+
+			await controller.placeNotes();
+			noteIn(ctx.shell).press("btw-branch");
+			await vi.waitFor(() => expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1));
+			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, [
+				expect.objectContaining({ question: "Saved?", answer: "Yes." }),
+				expect.objectContaining({ question: "Sure?", answer: "Yes." }),
+			]);
+		});
+	});
+
+	it("branches once the running turn settles, unless asked again first", async () => {
+		const turnEnd = Promise.withResolvers<void>();
+		const state = { busy: true };
+		const session = fakeSession(answering(), {
+			waitForIdle: () => turnEnd.promise,
+			waitForAdmittedSubmissions: async () => {},
+			waitForRunEnd: async () => {},
+			queuedMessageCount: 0,
+		});
+		Object.defineProperty(session, "isBusyForSnapshot", { get: () => state.busy });
+		const { ctx, controller } = await ask({ session });
+		Object.assign(ctx, { waitForSubmissionDispatches: async () => {}, hasPendingSubmission: () => false });
+
+		const calledOff = controller.handleBranch(TOPIC);
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
+		const queued = controller.handleBranch(TOPIC);
+		await drain();
+		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+
+		state.busy = false;
+		turnEnd.resolve();
+		expect(await queued).toBe(true);
+		expect(await calledOff).toBe(false);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
+	});
+
+	it("includes a follow-up asked while the branch waits, once it is answered", async () => {
+		await withManager(async manager => {
+			const state = { busy: true };
+			const followUp = Promise.withResolvers<TurnResult>();
+			const turn = answering();
+			const waitForIdle = vi.fn(async () => {});
+			const session = fakeSession(turn, {
+				waitForIdle,
+				waitForAdmittedSubmissions: async () => {},
+				waitForRunEnd: async () => {},
+				queuedMessageCount: 0,
+			});
+			Object.defineProperty(session, "isBusyForSnapshot", { get: () => state.busy });
+			const ctx = Object.assign(makeCtx(session), {
+				waitForSubmissionDispatches: async () => {},
+				hasPendingSubmission: () => false,
+			});
+			ctx.sessionManager = manager;
+			const leafId = manager.appendMessage({ role: "user", content: "Main task", timestamp: 1 });
+			await manager.ensureOnDisk();
+			const controller = track(new BtwController(ctx));
+			await controller.start("Question?");
+			await drain();
+			await controller.flush();
+			const [topic] = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
+
+			const branching = controller.handleBranch(topic!);
+			turn.mockImplementation(() => followUp.promise);
+			expect(await controller.startFollowUp(topic!.id, "And then?")).toBe(true);
+			state.busy = false;
+			const checks = waitForIdle.mock.calls.length;
+			await vi.waitFor(() => expect(waitForIdle.mock.calls.length).toBeGreaterThan(checks + 1));
+			expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+
+			followUp.resolve(reply("Later answer"));
+			expect(await branching).toBe(true);
+			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(leafId, [
+				expect.objectContaining({ question: "Question?" }),
+				expect.objectContaining({ question: "And then?", answer: "Later answer" }),
+			]);
+		});
+	});
+
+	it("branches where the question was asked after the main session moved on", async () => {
+		const { ctx, controller } = await ask();
+		ctx.setTestLeafId("leaf-2");
+		expect(await controller.handleBranch(TOPIC)).toBe(true);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith("leaf-1", [expect.objectContaining({ question: "Question?" })]);
 	});
 
 	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
@@ -703,56 +844,23 @@ describe("BtwController", () => {
 		expect(ctx.showError).toHaveBeenCalled();
 	});
 
-	/** Answer states in which branch and copy are refused; each returns the asked fixture. */
+	it.each<[string, Partial<BtwHistoryRecord>]>([
+		["is still answering", { status: "running" }],
+		["has no answer", { answer: "   " }],
+		["was asked before the first message", { leafId: null }],
+		["was asked at a message this chat lacks", { leafId: "worker-leaf" }],
+	])("refuses to branch a topic that %s", async (_label, state) => {
+		const { ctx, controller } = await ask();
+		expect(await controller.handleBranch({ ...TOPIC, ...state })).toBe(false);
+		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
+	});
+
+	/** Answer states in which copying is refused; each returns the asked fixture. */
 	const refused = {
 		running: () => ask({ turn: hanging() }),
 		empty: () => ask({ turn: answering("   ") }),
 		errored: () => ask({ turn: failing() }),
-		cancelled: async () => {
-			const fixture = await ask({ turn: hanging() });
-			expect(fixture.controller.handleEscape()).toBe(true);
-			return fixture;
-		},
-		"without an originating leaf": async () => {
-			const ctx = makeCtx(fakeSession(answering()));
-			ctx.setTestLeafId(null);
-			const controller = track(new BtwController(ctx));
-			await controller.start("Question?");
-			await drain();
-			return { ctx, controller };
-		},
-		"after the session leaf moved": async () => {
-			const fixture = await ask();
-			expect(fixture.controller.canBranch()).toBe(true);
-			fixture.ctx.setTestLeafId("leaf-2");
-			return fixture;
-		},
-		// A resumed/branched session keeps the entry id, so only the session id gates the promotion.
-		"after the loaded session changed under the same leaf id": async () => {
-			const fixture = await ask();
-			expect(fixture.controller.canBranch()).toBe(true);
-			fixture.ctx.setTestSessionId("session-2");
-			return fixture;
-		},
-		"while the main turn streams": () => ask({ session: fakeSession(answering(), { isStreaming: true }) }),
 	};
-
-	it.each<[keyof typeof refused, boolean | undefined]>([
-		["running", false],
-		["empty", false],
-		["errored", undefined],
-		["cancelled", undefined],
-		["without an originating leaf", true],
-		["after the session leaf moved", undefined],
-		["after the loaded session changed under the same leaf id", true],
-		["while the main turn streams", true],
-	])("refuses branch when %s", async (state, branchKey) => {
-		const { ctx, controller } = await refused[state]();
-		expect(controller.canBranch()).toBe(false);
-		if (branchKey !== undefined) expect(controller.handlesBranchKey()).toBe(branchKey);
-		expect(await controller.handleBranch()).toBe(false);
-		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
-	});
 
 	it.each(["running", "empty", "errored"] as const)("does not copy a %s answer", async state => {
 		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
@@ -773,9 +881,7 @@ describe("BtwController", () => {
 		expect(focusedTurn).toHaveBeenCalledTimes(1);
 		expect(mainTurn).not.toHaveBeenCalled();
 		expect(controller.canCopy()).toBe(true);
-		expect(controller.canBranch()).toBe(false);
-		expect(controller.handlesBranchKey()).toBe(false);
-		expect(await controller.handleBranch()).toBe(false);
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
 		expect(ctx.handleBtwBranch).not.toHaveBeenCalled();
 	});
 
@@ -838,12 +944,173 @@ describe("BtwController", () => {
 		expect(inlineText(ctx.shell, 120)).toContain("Streaming worker answer");
 		expect(controller.canCopy()).toBe(true);
 		expect(controller.canFollowUp()).toBe(false);
-		expect(controller.canBranch()).toBe(false);
 		ctx.focusedAgentId = "Worker";
 		expect(controller.canFollowUp()).toBe(true);
 	});
 
-	it("keeps a branch in flight visible, refusing to dismiss it or branch again", async () => {
+	describe("with a question running in several sessions", () => {
+		/** Main and two subagents sharing one artifacts directory, each with its own held turn. */
+		function crew(manager: SessionManager, native: boolean) {
+			const artifacts = manager.getArtifactsDir()!;
+			const main = held();
+			const ctx = makeCtx(fakeSession(main.turn));
+			ctx.sessionManager = manager;
+			if (native) setNative(ctx.shell, true);
+			const controller = track(new BtwController(ctx));
+			const agent = (id: string) => {
+				const { pending, turn } = held();
+				const session = fakeSession(turn, {
+					sessionManager: {
+						getLeafId: () => null,
+						getBranch: () => [],
+						getSessionId: () => `${id}-session`,
+						getArtifactsDir: () => artifacts,
+						getCwd: () => os.tmpdir(),
+						ensureOnDisk: async () => {},
+					},
+				});
+				return { id, pending, turn, session };
+			};
+			/** Focuses `target` (main without one), whose transcript replaces the one on screen. */
+			const view = async (target?: { id: string; session: Session }) => {
+				Object.assign(ctx, { focusedAgentId: target?.id, viewSession: target?.session ?? ctx.session });
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+			};
+			const stored = async (scope?: string) =>
+				(await BtwHistoryStore.open(artifacts, scope)).getRecords().map(({ question, answer, status }) => ({
+					question,
+					answer,
+					status,
+				}));
+			return { ctx, controller, main, a: agent("Alpha"), b: agent("Beta"), view, stored };
+		}
+
+		for (const native of [false, true]) {
+			it(`answers each in its own view and history (${native ? "Tern" : "terminal"})`, async () => {
+				await withManager(async manager => {
+					const { ctx, controller, main, a, b, view, stored } = crew(manager, native);
+					const shown = () =>
+						native
+							? notesIn(ctx.shell)
+									.map(note => note.text())
+									.join("\n")
+							: inlineText(ctx.shell);
+					expect(await controller.start("Main question?")).toBe(true);
+					await view(a);
+					expect(await controller.start("Alpha question?")).toBe(true);
+					await view(b);
+					expect(await controller.start("Beta question?")).toBe(true);
+					const signals = [main, a, b].map(({ turn }) => turn.mock.calls[0]![0].signal!);
+					expect(signals.map(signal => signal.aborted)).toEqual([false, false, false]);
+					// One at a time within a session still.
+					expect(await controller.start("Beta again?")).toBe(false);
+
+					// Streams and finishes out of view.
+					a.turn.mock.calls[0]![0].onTextDelta?.("Alpha partial");
+					expect(shown()).not.toContain("Alpha partial");
+					await view(a);
+					expect(shown()).toContain("Alpha partial");
+					expect(shown()).not.toContain("Beta question?");
+					await view(b);
+					a.pending.resolve(reply("Alpha answer"));
+					await drain();
+					expect(ctx.showStatus).toHaveBeenCalledWith("/btw answer ready in Alpha", expect.anything());
+					expect(shown()).not.toContain("Alpha answer");
+
+					await view(a);
+					expect(shown()).toContain("Alpha answer");
+					b.pending.resolve(reply("Beta answer"));
+					main.pending.resolve(reply("Main answer"));
+					await drain();
+					await view();
+					expect(shown()).toContain("Main answer");
+					await controller.flush();
+					const saved = (name: string) => [
+						{ question: `${name} question?`, answer: `${name} answer`, status: "complete" as const },
+					];
+					expect(await stored()).toEqual(saved("Main"));
+					expect(await stored("Alpha-session")).toEqual(saved("Alpha"));
+					expect(await stored("Beta-session")).toEqual(saved("Beta"));
+				});
+			});
+		}
+
+		it("cancels only the viewed session's question, and all of them when main's session ends", async () => {
+			await withManager(async manager => {
+				const { controller, main, a, b, view, stored } = crew(manager, false);
+				await controller.start("Main question?");
+				await view(a);
+				await controller.start("Alpha question?");
+				await view(b);
+				await controller.start("Beta question?");
+				await view(a);
+				expect(controller.handleEscape()).toBe(true);
+				const aborted = () => [main, a, b].map(({ turn }) => turn.mock.calls[0]![0].signal!.aborted);
+				expect(aborted()).toEqual([false, true, false]);
+
+				const move = vi.fn(async () => true);
+				expect(await controller.withSessionMove(move)).toBe(false);
+				expect(move).not.toHaveBeenCalled();
+
+				await controller.dispose();
+				expect(aborted()).toEqual([true, true, true]);
+				expect((await stored("Beta-session")).map(record => record.status)).toEqual(["cancelled"]);
+			});
+		});
+
+		it("follows up on a sheet docked again in its own view's history", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, a, b, view } = crew(manager, false);
+				await view(a);
+				await controller.start("Alpha question?");
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				await view(b);
+				await controller.start("Beta question?");
+				await view(a);
+				expect(controller.handleFollowUp()).toBe(true);
+				await waitFor(() => ctx.shell.overlays.open());
+				b.turn.mock.calls[0]![0].onTextDelta?.("Beta partial");
+				const sheet = historySheet(ctx.shell).text(120);
+				expect(sheet).toContain("Alpha question?");
+				expect(sheet).not.toContain("Beta");
+				// Beta still answers: stop it while its history file exists.
+				await controller.dispose();
+			});
+		});
+
+		it("folds an agent's answers only when that agent finishes a turn", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, a, view } = crew(manager, true);
+				await view(a);
+				await controller.start("Alpha question?");
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				controller.noteMainTurnEnd({ hasToolCalls: false, hasText: true });
+				controller.endWorkingSpan("finished");
+				expect(noteIn(ctx.shell).text()).toContain("Alpha answer");
+				await controller.flush();
+			});
+		});
+
+		it("does not dock a dismissed answer again when its view returns", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, a, b, view } = crew(manager, false);
+				await view(a);
+				await controller.start("Alpha question?");
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				expect(controller.handleEscape()).toBe(true);
+				await view(b);
+				await view(a);
+				expect(ctx.shell.dock.slot("btw").occupied()).toBe(false);
+				await controller.flush();
+			});
+		});
+	});
+
+	it("refuses to branch again or dismiss the answer while a branch is in flight", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const { ctx, controller } = await ask();
@@ -851,70 +1118,16 @@ describe("BtwController", () => {
 			started.resolve();
 			await release.promise;
 		});
-		const first = controller.handleBranch();
+		const first = controller.handleBranch(TOPIC);
 		await started.promise;
 
-		expect(controller.canBranch()).toBe(false);
-		expect(controller.handlesBranchKey()).toBe(true);
-		expect(await controller.handleBranch()).toBe(false);
-		expect(inlineText(ctx.shell, 120)).toContain("Branching to chat");
+		expect(await controller.handleBranch(TOPIC)).toBe(false);
 		expect(controller.handleEscape()).toBe(true);
 		expect(ctx.shell.dock.slot("btw").occupied()).toBe(true);
 
 		release.resolve();
 		expect(await first).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
-	});
-
-	it("sends the question's images and branches the sanitized reply without native replay metadata", async () => {
-		const message = assistantMessage(
-			[
-				{
-					type: "thinking",
-					thinking: "Keep this reasoning.",
-					thinkingSignature: "native-signature",
-					itemId: "rs_1",
-				},
-				{ type: "redactedThinking", data: "encrypted-ephemeral-thinking" },
-				{ type: "text", text: "raw repeated repeated repeated" },
-				{ type: "text", text: "raw duplicate tail" },
-			],
-			{
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				model: "gpt-5-codex",
-				providerPayload: {
-					type: "openaiResponsesHistory",
-					provider: "openai-codex",
-					dt: true,
-					items: [{ type: "reasoning", encrypted_content: "raw-ephemeral-output" }],
-				},
-			},
-		);
-		const turn: Turn = vi.fn(async () => ({
-			replyText: "sanitized",
-			assistantMessage: message,
-			messages: [message],
-		}));
-		const { ctx, controller } = await ask({ turn, images: [screenshot] });
-		expect(turn.mock.calls[0]?.[0].promptImages).toEqual([screenshot]);
-
-		expect(controller.canBranch()).toBe(true);
-		expect(await controller.handleBranch()).toBe(true);
-		expect(ctx.handleBtwBranch).toHaveBeenCalledWith(
-			"Question?",
-			{
-				...message,
-				content: [
-					{ type: "thinking", thinking: "Keep this reasoning." },
-					{ type: "text", text: "sanitized" },
-				],
-				providerPayload: undefined,
-			},
-			"leaf-1",
-			"session-1",
-			[screenshot],
-		);
 	});
 
 	it("copies the sanitized visible reply text after a complete non-empty reply", async () => {
@@ -945,18 +1158,6 @@ describe("BtwController", () => {
 		expect(await copying).toBe(true);
 		expect(copy).toHaveBeenCalledTimes(1);
 		expect(inlineText(ctx.shell, 100)).not.toContain("Copied");
-	});
-
-	it("clears stored branch state on escape and dispose", async () => {
-		for (const clear of [
-			(controller: BtwController) => expect(controller.handleEscape()).toBe(true),
-			(controller: BtwController) => void controller.dispose(),
-		]) {
-			const { controller } = await ask();
-			expect(controller.canBranch()).toBe(true);
-			clear(controller);
-			expect(controller.canBranch()).toBe(false);
-		}
 	});
 
 	it("keeps closed answers across resume without changing the main journal or model context", async () => {
@@ -1224,6 +1425,121 @@ describe("BtwController while working", () => {
 		expect(noteIn(ctx.shell).text()).toContain("Weighing options.");
 		pending.resolve(reply("Fine."));
 		await drain();
+	});
+
+	describe("with a subagent on screen", () => {
+		/** Main and a working subagent, both with asides answered by turns the test settles in order. */
+		function pair(artifacts?: string) {
+			const agent = (extra: object = {}) => {
+				const turns: PromiseWithResolvers<TurnResult>[] = [];
+				const secondTurn = Promise.withResolvers<void>();
+				const turn = vi.fn((_args: SpanTurnArgs) => {
+					const next = Promise.withResolvers<TurnResult>();
+					turns.push(next);
+					if (turns.length === 2) secondTurn.resolve();
+					return next.promise;
+				});
+				const prompt = mainPrompt();
+				const session = fakeSession(turn as unknown as Turn, {
+					prompt,
+					isStreaming: true,
+					runStartedAt: 1,
+					...extra,
+				});
+				return { turns, secondTurn: secondTurn.promise, turn, prompt, session };
+			};
+			const main = agent();
+			const worker = agent({
+				sessionManager: {
+					getLeafId: () => null,
+					getBranch: () => [],
+					getSessionId: () => "worker-session",
+					getArtifactsDir: () => artifacts,
+					getCwd: () => os.tmpdir(),
+					ensureOnDisk: async () => {},
+				},
+			});
+			const ctx = makeCtx(main.session);
+			const composer = fakeComposer();
+			Object.assign(ctx, { composer });
+			const controller = track(new BtwController(ctx));
+			const showWorker = () => focus(ctx, worker.session);
+			const showMain = () => Object.assign(ctx, { focusedAgentId: undefined, viewSession: main.session });
+			/** The worker's run ends with a last reply that stopped for `stopReason`. */
+			const endRun = (stopReason: string) => {
+				worker.session.emit({ type: "agent_end", messages: [{ ...assistantMessage("Last"), stopReason }] });
+				worker.session.emitRunState("idle");
+			};
+			return { ctx, controller, composer, main, worker, showWorker, showMain, endRun };
+		}
+
+		it("answers from the subagent and steers it, never main, also once main is back on screen", async () => {
+			const { controller, main, worker, showWorker, showMain } = pair();
+			showWorker();
+			expect(await controller.askWhileWorking(said("also check the footer"))).toBe(true);
+			showMain();
+			expect(await controller.askWhileWorking(said("main question"))).toBe(true);
+			expect(worker.turn).toHaveBeenCalledTimes(1);
+			expect(main.turn).toHaveBeenCalledTimes(1);
+
+			worker.turns[0]!.resolve(reply("<inject>Check the footer.</inject> On it."));
+			await until(() => worker.prompt.mock.calls.length === 1);
+			expect(worker.prompt.mock.calls[0]![0]).toBe("Check the footer.");
+			main.turns[0]!.resolve(reply("Going well."));
+			await controller.flush();
+			await drain();
+			expect(main.prompt).not.toHaveBeenCalled();
+		});
+
+		it("sends what is undecided to the subagent when its run finishes, leaving main's aside running", async () => {
+			const { controller, main, worker, showWorker, showMain, endRun } = pair();
+			expect(await controller.askWhileWorking(said("main question"))).toBe(true);
+			showWorker();
+			await controller.askWhileWorking(said("first"));
+			await controller.askWhileWorking(said("second"));
+			showMain();
+			endRun("stop");
+			await until(() => worker.prompt.mock.calls.length === 2);
+			expect(worker.prompt.mock.calls.map(([text]) => text)).toEqual(["first", "second"]);
+			expect(worker.turn.mock.calls[0]![0].signal!.aborted).toBe(true);
+			expect(main.turn.mock.calls[0]![0].signal!.aborted).toBe(false);
+			expect(main.prompt).not.toHaveBeenCalled();
+		});
+
+		it("leaves undecided messages unsent on their cards when its run is stopped, and the user's draft alone", async () => {
+			const { ctx, controller, composer, worker, showWorker, showMain, endRun } = pair();
+			showWorker();
+			await controller.askWhileWorking(said("check the footer"));
+			showMain();
+			composer.setRichText(["for main"]);
+			endRun("aborted");
+			await drain();
+			expect(worker.prompt).not.toHaveBeenCalled();
+			expect(composer.text()).toBe("for main");
+			expect(cardText(ctx, "check the footer")).toContain("Not sent");
+		});
+
+		it("answers a queued main aside in main's own history while a subagent is on screen", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, showWorker } = pair(manager.getArtifactsDir()!);
+				ctx.sessionManager = manager;
+				await controller.askWhileWorking(said("first"));
+				await controller.askWhileWorking(said("second"));
+				showWorker();
+				await controller.start("");
+				main.turns[0]!.resolve(reply("First answer"));
+				await main.secondTurn;
+				main.turns[1]!.resolve(reply("Second answer"));
+				await drain();
+				await controller.flush();
+				expect(main.prompt).not.toHaveBeenCalled();
+				const artifacts = manager.getArtifactsDir()!;
+				const [record] = (await BtwHistoryStore.open(artifacts)).getRecords();
+				expect(record).toMatchObject({ question: "first", answer: "First answer" });
+				expect(record!.followUps).toMatchObject([{ question: "second", answer: "Second answer" }]);
+				expect((await BtwHistoryStore.open(artifacts, "worker-session")).getRecords()).toEqual([]);
+			});
+		});
 	});
 
 	it("carries the run's earlier side turns whole, lookups included, at the tail of the next one's context", async () => {
@@ -1510,7 +1826,7 @@ describe("BtwController while working", () => {
 		await drain();
 		await drain();
 		const card = nodeText(firstCard()!.node);
-		expect(card).toContain("Back in the editor");
+		expect(card).toContain("Not sent");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
 	});
@@ -1579,7 +1895,7 @@ describe("BtwController while working", () => {
 		await drain();
 		await drain();
 		const card = nodeText(firstCard()!.node);
-		expect(card).toContain("Back in the editor");
+		expect(card).toContain("Not sent");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
 	});
@@ -1613,7 +1929,7 @@ describe("BtwController while working", () => {
 		await drain();
 		await drain();
 		const card = nodeText(spanCard()!.node);
-		expect(card).toContain("Back in the editor");
+		expect(card).toContain("Not sent");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(spanCard()!.node)).toBe(true);
 	});
@@ -2349,7 +2665,7 @@ describe("BtwController while working", () => {
 		pending.resolve(reply("Done."));
 	});
 
-	it("gives a run's messages back and drops its card when main moves to another session mid-run", async () => {
+	it("drops a run's card and says its message was not sent when main moves to another session mid-run", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
 		const prompt = mainPrompt();
 		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
@@ -2363,12 +2679,13 @@ describe("BtwController while working", () => {
 		(ctx as unknown as { setTestSessionId(id: string): void }).setTestSessionId("session-2");
 		await controller.dispose();
 
-		expect(composer.text()).toBe("rename the module");
+		expect(composer.text()).toBe("");
+		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("your message not sent"), expect.anything());
 		expect(prompt).not.toHaveBeenCalled();
 		expect(transcriptCards(ctx, "rename the module")).toHaveLength(0);
 	});
 
-	it("when main is stopped, puts an undecided turn's message and the queue back in the editor instead of sending them", async () => {
+	it("when main is stopped, leaves an undecided turn's message and the queue unsent on their cards, not in the editor", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
 		const prompt = mainPrompt();
 		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
@@ -2386,7 +2703,9 @@ describe("BtwController while working", () => {
 		await controller.flush();
 		await drain();
 		expect(prompt).not.toHaveBeenCalled();
-		expect(composer.text()).toBe("also add new arrivals\n\nand make it blue");
+		expect(composer.text()).toBe("");
+		for (const text of ["also add new arrivals", "and make it blue"])
+			expect(cardText(ctx, text)).toContain("Not sent");
 	});
 
 	it("when main finishes while the first turn is still starting, sends each message exactly once, in order", async () => {
@@ -2424,7 +2743,31 @@ describe("BtwController while working", () => {
 		expect(turn.mock.calls[1]![0].history).toEqual([]);
 	});
 
-	it("puts a message main refused back in the editor", async () => {
+	it("keeps a message still in the double-Enter window on its card, unsent, when main is stopped", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		const stage = controller.stageAside(said("use blue"))!;
+		controller.endWorkingSpan("stopped");
+		expect(await stage.runEnded).toBe("stopped");
+		expect(cardText(ctx, "use blue")).toContain("Not sent");
+		expect(turn).not.toHaveBeenCalled();
+	});
+
+	it("says a subagent's message in the double-Enter window was not sent when main's session moves", async () => {
+		const ctx = makeCtx(fakeSession(answering()));
+		focus(ctx, focusedSession(answering()));
+		const controller = track(new BtwController(ctx));
+		const stage = controller.stageAside(said("use blue"))!;
+		ctx.setTestSessionId("session-2");
+		await controller.dispose();
+		expect(await stage.runEnded).toBe("stopped");
+		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("your message not sent"), expect.anything());
+		expect(transcriptCards(ctx, "use blue")).toHaveLength(0);
+	});
+
+	it("keeps a message main refused on its card, unsent", async () => {
 		const turn = vi.fn(async (_args: SpanTurnArgs) => {
 			throw new Error("overloaded");
 		});
@@ -2438,7 +2781,8 @@ describe("BtwController while working", () => {
 		const controller = track(new BtwController(ctx));
 
 		expect(await controller.askWhileWorking(said("use blue"))).toBe(true);
-		await until(() => composer.text() === "use blue");
+		await until(() => cardText(ctx, "use blue").includes("Not sent"));
+		expect(composer.text()).toBe("");
 		expect(prompt).toHaveBeenCalledTimes(1);
 	});
 
@@ -2592,7 +2936,7 @@ describe("BtwController inject", () => {
 		const branch = Promise.withResolvers<void>();
 		const { ctx, controller, session } = await steer();
 		ctx.handleBtwBranch = vi.fn(() => branch.promise);
-		const branching = controller.handleBranch();
+		const branching = controller.handleBranch(TOPIC);
 		expect(controller.canInject()).toBe(false);
 		expect(controller.handleInject()).toBe(false);
 		branch.resolve();
@@ -2729,11 +3073,11 @@ describe("BtwController inject", () => {
 		const first = await injecting();
 		expect(session.prompt).not.toHaveBeenCalled();
 		// A branch now would race the pending send.
-		expect(first.canBranch()).toBe(false);
+		expect(await first.handleBranch(TOPIC)).toBe(false);
 		load.resolve();
 		await drain();
 		expect(session.prompt).toHaveBeenCalledTimes(1);
-		expect(first.canBranch()).toBe(true);
+		expect(await first.handleBranch(TOPIC)).toBe(true);
 
 		// `/new` or a session switch disposes the controller while the extensions still load.
 		const second = await injecting();
@@ -2741,7 +3085,7 @@ describe("BtwController inject", () => {
 		// The cancelled send no longer blocks branching in the session loaded next.
 		await second.start(question);
 		await drain();
-		expect(second.canBranch()).toBe(true);
+		expect(await second.handleBranch(TOPIC)).toBe(true);
 		load.resolve();
 		await drain();
 		expect(session.prompt).toHaveBeenCalledTimes(1);

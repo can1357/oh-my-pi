@@ -3,13 +3,13 @@ import type { RawSseEvent } from "../types";
 import { sanitizeOpenAIResponsesAssistantHistoryItemsForReplay } from "../utils";
 import { toWebSocketUrl } from "../utils/websocket";
 import { hasOpenAIResponsesGenerationEvidence, readOpenAIResponsesRequestRejection } from "./openai-request-error";
-import type {
-	ResponseCreateParamsBase,
-	ResponseInput,
-	ResponseOutputItem,
-	ResponseStreamEvent,
-} from "./openai-responses-wire";
-import { buildResponsesDeltaInput, isOpenAIResponsesStalePreviousResponseError } from "./openai-shared";
+import type { ResponseCreateParamsBase, ResponseOutputItem, ResponseStreamEvent } from "./openai-responses-wire";
+import {
+	buildResponsesDeltaInput,
+	type ResponsesAppendBaseline,
+	SentResponsesRequest,
+} from "./openai-responses-baseline";
+import { isOpenAIResponsesStalePreviousResponseError } from "./openai-shared";
 import { ResponsesWebSocketConnection, ResponsesWebSocketTransportError } from "./responses-websocket-connection";
 import type { OpenAICursorRole, OpenAIWireTransport } from "./openai-wire-prefix";
 
@@ -29,9 +29,7 @@ export interface ResponsesTransportScope {
 export class StandardResponsesWebSocketSession {
 	readonly connection: ResponsesWebSocketConnection;
 	#completed = false;
-	#lastResponseId?: string;
-	#lastRequest?: ResponseCreateParamsBase;
-	#lastResponseItems?: ResponseInput;
+	#baseline?: ResponsesAppendBaseline;
 
 	constructor(
 		url: string,
@@ -52,12 +50,6 @@ export class StandardResponsesWebSocketSession {
 
 	get reusable(): boolean {
 		return this.#completed && this.connection.isHealthyForReuse();
-	}
-
-	#clearBaseline(): void {
-		this.#lastResponseId = undefined;
-		this.#lastRequest = undefined;
-		this.#lastResponseItems = undefined;
 	}
 
 	async *events(
@@ -81,14 +73,12 @@ export class StandardResponsesWebSocketSession {
 		delete request.stream;
 		delete request.stream_options;
 		delete request.background;
-		const delta =
-			options.chain && this.#lastResponseId
-				? buildResponsesDeltaInput(this.#lastRequest, this.#lastResponseItems, request)
-				: null;
+		const baseline = options.chain ? this.#baseline : undefined;
+		this.#baseline = undefined;
+		const delta = buildResponsesDeltaInput(baseline, request);
 		let wireRequest =
-			delta !== null ? { ...request, previous_response_id: this.#lastResponseId, input: delta } : request;
+			baseline && delta ? { ...request, previous_response_id: baseline.responseId, input: delta } : request;
 		let chained = delta !== null;
-		this.#clearBaseline();
 		for (;;) {
 			let exchangeEnded = false;
 			let staleRetry = false;
@@ -149,10 +139,11 @@ export class StandardResponsesWebSocketSession {
 									cloneJsonTree(items as unknown as Array<Record<string, unknown>>),
 									{ supportsImageDetailOriginal: options.supportsImageDetailOriginal },
 								);
-								if (replayable && replayable.length === items.length) {
-									this.#lastResponseId = response.id;
-									this.#lastRequest = cloneJsonTree(request);
-									this.#lastResponseItems = replayable;
+								if (replayable && replayable.length === items.length && Array.isArray(request.input)) {
+									this.#baseline = new SentResponsesRequest(request, request.input).complete(
+										response.id,
+										replayable,
+									);
 								}
 							}
 						}
@@ -182,7 +173,7 @@ export class StandardResponsesWebSocketSession {
 
 	close(): void {
 		this.#completed = false;
-		this.#clearBaseline();
+		this.#baseline = undefined;
 		this.connection.close("released");
 	}
 }
