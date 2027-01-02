@@ -7,7 +7,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { daemonClient } from "../../src/daemon/client";
 import { DaemonMutex, type MutexDaemon, mutexModule } from "../../src/daemon/modules/mutex";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { delivered, LocalModuleDaemon } from "../fixtures/local-module-daemon";
@@ -115,11 +114,11 @@ describe("hint single-flight through the daemon", () => {
 
 	afterEach(async () => {
 		await harness.dispose();
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	it("asks the model once per hint when two processes condense the same hints at once", async () => {
 		// Up before either child dials, so neither goes ahead without it.
-		harness.track((await daemonClient()).welcome.daemon.pid);
+		await harness.client();
 		const storePath = path.join(harness.dir, "hints.db");
 		const callsPath = path.join(harness.dir, "calls.txt");
 		const fixture = path.join(import.meta.dir, "..", "fixtures", "hint-single-flight.ts");

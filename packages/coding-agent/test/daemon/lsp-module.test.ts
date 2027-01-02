@@ -125,12 +125,14 @@ beforeEach(async () => {
 	cwd = await fs.realpath(harness.dir);
 });
 
+// dispose() may take IsolatedDaemon.DISPOSE_TIMEOUT_MS; shutdownAll() gives each client 5 s for its
+// shutdown request and 1 s for each of its two exit waits.
 afterEach(async () => {
 	await shutdownAll();
 	vi.restoreAllMocks();
 	for (const session of sessions.splice(0)) session.close();
 	await harness.dispose();
-});
+}, IsolatedDaemon.DISPOSE_TIMEOUT_MS + 7_000);
 
 async function daemon(): Promise<DaemonClient> {
 	const client = await daemonClient();

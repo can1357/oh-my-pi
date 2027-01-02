@@ -95,7 +95,7 @@ describe("daemon infer module", () => {
 	afterEach(async () => {
 		for (const tunnel of tunnels.splice(0)) tunnel.close();
 		await daemon.dispose();
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	/** Start the daemon and open an infer unit; `attach()` opens one more tunnel to it. */
 	async function openInfer(key: string, params: InferParams, policy?: Partial<UnitPolicy>) {

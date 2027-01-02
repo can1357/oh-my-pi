@@ -206,43 +206,47 @@ describe("bash proc:// and other handler-written URLs", () => {
 		expect(await listingError(id)).toContain("No streams kept:");
 	});
 
-	it("omits ambiguous job and service IDs from proc:// shell traversal", async () => {
-		cfgLaunchEnabled.override(session.settings, true);
-		const daemon = await IsolatedDaemon.create();
-		try {
-			const collision = manager.register("bash", "colliding job", async () => "traversal-needle", {
-				id: "collision",
-			});
-			const job = manager.register("bash", "unique job", async () => "traversal-needle", { id: "unique-job" });
-			const service = "unique-service";
-			await manager.waitForAll();
-			for (const name of [collision, service]) {
-				const started = await startService(session, {
-					name,
-					command: "printf 'traversal-needle\\n'; sleep 30",
-					pty: false,
-					ready: { log: "traversal-needle" },
+	it(
+		"omits ambiguous job and service IDs from proc:// shell traversal",
+		async () => {
+			cfgLaunchEnabled.override(session.settings, true);
+			const daemon = await IsolatedDaemon.create();
+			try {
+				const collision = manager.register("bash", "colliding job", async () => "traversal-needle", {
+					id: "collision",
 				});
-				daemon.track(...started.daemon.pids);
+				const job = manager.register("bash", "unique job", async () => "traversal-needle", { id: "unique-job" });
+				const service = "unique-service";
+				await manager.waitForAll();
+				for (const name of [collision, service]) {
+					const started = await startService(session, {
+						name,
+						command: "printf 'traversal-needle\\n'; sleep 30",
+						pty: false,
+						ready: { log: "traversal-needle" },
+					});
+					daemon.track(...started.daemon.pids);
+				}
+
+				const filesystem = new InternalUrlFilesystem({ context: { session, cwd: tempDir }, tier: "read" });
+				await expect(filesystem.readPrefix(`proc://${collision}`, 64)).rejects.toThrow("is ambiguous");
+
+				const found = await run("rg -H traversal-needle proc://");
+				expect(found.text.trim().split("\n").sort()).toEqual([
+					`proc://${job}:traversal-needle`,
+					`proc://${service}:traversal-needle`,
+				]);
+				expect(found.isError).toBeUndefined();
+
+				const listed = await run("ls -1 proc://");
+				expect(listed.text.trim().split("\n").sort()).toEqual([job, service]);
+				expect(listed.isError).toBeUndefined();
+			} finally {
+				await daemon.dispose();
 			}
-
-			const filesystem = new InternalUrlFilesystem({ context: { session, cwd: tempDir }, tier: "read" });
-			await expect(filesystem.readPrefix(`proc://${collision}`, 64)).rejects.toThrow("is ambiguous");
-
-			const found = await run("rg -H traversal-needle proc://");
-			expect(found.text.trim().split("\n").sort()).toEqual([
-				`proc://${job}:traversal-needle`,
-				`proc://${service}:traversal-needle`,
-			]);
-			expect(found.isError).toBeUndefined();
-
-			const listed = await run("ls -1 proc://");
-			expect(listed.text.trim().split("\n").sort()).toEqual([job, service]);
-			expect(listed.isError).toBeUndefined();
-		} finally {
-			await daemon.dispose();
-		}
-	});
+		},
+		IsolatedDaemon.DISPOSING_TEST_TIMEOUT_MS,
+	);
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
 		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });

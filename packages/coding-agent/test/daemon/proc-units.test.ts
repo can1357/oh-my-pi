@@ -15,7 +15,7 @@ let daemon: TestDaemon | undefined;
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, TestDaemon.DISPOSE_TIMEOUT_MS);
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();
