@@ -23,7 +23,10 @@ export class AbortError extends Error {
  * abort or early exit — never on natural EOF.
  */
 export async function* abortableSource<T>(stream: ReadableStream<T>, signal?: AbortSignal): AsyncGenerator<T> {
-	if (signal?.aborted) throw new AbortError(signal);
+	if (signal?.aborted) {
+		void stream.cancel(signal.reason).catch(() => {});
+		throw new AbortError(signal);
+	}
 	const reader = stream.getReader();
 	let onAbort: (() => void) | undefined;
 	if (signal) {
