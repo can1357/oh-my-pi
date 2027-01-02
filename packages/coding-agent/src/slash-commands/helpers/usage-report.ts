@@ -23,15 +23,19 @@ import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
 
 /**
- * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
- * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
+ * Usage reports for a user who asked for them (`/usage`, ACP `_omp/usage`). Cached reports are dropped first
+ * when polling is off, or with `fresh` (the dashboard's Refresh), so the read reaches the endpoint.
  */
-export async function requestUsageReports(session: {
-	settings: Settings;
-	modelRegistry: { authStorage: AuthStorage };
-	fetchUsageReports(): Promise<UsageReport[] | null>;
-}): Promise<UsageReport[] | null> {
-	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
+export async function requestUsageReports(
+	session: {
+		settings: Settings;
+		modelRegistry: { authStorage: AuthStorage };
+		fetchUsageReports(): Promise<UsageReport[] | null>;
+	},
+	options?: { fresh?: boolean },
+): Promise<UsageReport[] | null> {
+	if (options?.fresh || usageRefreshIntervalMs(session.settings) === null)
+		await session.modelRegistry.authStorage.usage.invalidate();
 	return session.fetchUsageReports();
 }
 

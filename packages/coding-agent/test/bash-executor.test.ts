@@ -36,6 +36,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
@@ -179,6 +180,55 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
+	describe.skipIf(!unix)("shell prefix variables", () => {
+		const names = ["PI_SHELL_PREFIX", "CLAUDE_CODE_SHELL_PREFIX"] as const;
+		const saved = names.map(name => Bun.env[name]);
+		let wrapper: string;
+		let log: string;
+
+		beforeEach(() => {
+			for (const name of names) delete Bun.env[name];
+			__resetShellConfigCacheForTests();
+			log = path.join(tempDir, "wrapper.log");
+			wrapper = path.join(tempDir, "wrapper.sh");
+		});
+
+		afterEach(() => {
+			names.forEach((name, index) => {
+				const value = saved[index];
+				if (value === undefined) delete Bun.env[name];
+				else Bun.env[name] = value;
+			});
+			__resetShellConfigCacheForTests();
+		});
+
+		function writeWrapper(exec: string): void {
+			fs.writeFileSync(wrapper, `#!/bin/sh\nprintf '%s:%s' "$#" "$1" > ${shellQuote(log)}\nexec ${exec}\n`, {
+				mode: 0o755,
+			});
+		}
+
+		it.each([
+			["a compound command", `printf "%s|" alpha beta gamma; echo done`, "alpha|beta|gamma|done"],
+			["quotes, backslashes and newlines", `printf '%s\\n' 'it'\\''s' "a\\\\b"\necho "$((1 + 1))"`, "it's\na\\b\n2"],
+		])("CLAUDE_CODE_SHELL_PREFIX passes %s as one argument", async (_label, command, output) => {
+			writeWrapper(`/bin/sh -c "$1"`);
+			Bun.env.CLAUDE_CODE_SHELL_PREFIX = wrapper;
+			const result = await run(command);
+			expect(result.output.trim()).toBe(output);
+			expect(fs.readFileSync(log, "utf8")).toBe(`1:${command}`);
+		});
+
+		it("PI_SHELL_PREFIX wins and passes the command's words", async () => {
+			writeWrapper(`"$@"`);
+			Bun.env.PI_SHELL_PREFIX = wrapper;
+			Bun.env.CLAUDE_CODE_SHELL_PREFIX = "/nonexistent/claude-wrapper";
+			const result = await run(`printf "%s|" alpha beta`);
+			expect(result.output.trim()).toBe("alpha|beta|");
+			expect(fs.readFileSync(log, "utf8")).toBe("4:printf");
+		});
+	});
+
 	it("does not resend a snapshot newer than the polled revision", async () => {
 		const release = path.join(tempDir, "release");
 		const nativeVersion = piNatives.RunTrace.prototype.version;
@@ -204,6 +254,32 @@ describe("executeBash", () => {
 		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
 		expect(frames.at(-1)).toBe(result.trace);
 		expect(result.trace?.status).toBe(0);
+	});
+
+	it("drops a live update that lands after the run settled", async () => {
+		const release = path.join(tempDir, "release");
+		const nativeSnapshotSince = piNatives.RunTrace.prototype.snapshotSince;
+		const settled = Promise.withResolvers<void>();
+		const poll = vi.spyOn(piNatives.RunTrace.prototype, "snapshotSince").mockImplementation(async function (
+			this: piNatives.RunTrace,
+			since,
+		) {
+			const update = await nativeSnapshotSince.call(this, since);
+			// The run ends only once this update is in flight.
+			fs.writeFileSync(release, "");
+			await settled.promise;
+			return update;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		settled.resolve();
+		expect(poll).toHaveBeenCalledTimes(1);
+		// The executor awaited this promise first, so it has handled the update once this resumes.
+		await poll.mock.results[0]!.value;
+		expect(result.trace?.status).toBe(0);
+		expect(frames).toEqual([result.trace!]);
 	});
 
 	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
