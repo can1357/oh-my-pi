@@ -8,6 +8,7 @@
  * - omp://<file>.md - Reads a specific documentation file
  */
 import * as path from "node:path";
+import { prompt, VERSION } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath, resolveContainedPathSync } from "../discovery/contained-path";
 import ompDoc from "../prompts/internal-urls/omp.md" with { type: "text" };
 import { getDocFilenames, getDocsDiskRoot, getEmbeddedDoc } from "./docs-index";
@@ -53,7 +54,7 @@ export class OmpProtocolHandler implements ProtocolHandler {
 
 	/** Always advertised: harness docs are embedded in every build. */
 	promptDoc(): string {
-		return ompDoc.trim();
+		return prompt.render(ompDoc, { version: VERSION }).trim();
 	}
 
 	async resolve(url: InternalUrl): Promise<InternalResource> {

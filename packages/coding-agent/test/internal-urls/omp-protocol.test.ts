@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { InternalUrlRouter, OmpProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getDocsDiskRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
+import { VERSION } from "@oh-my-pi/pi-utils";
 
 describe("OmpProtocolHandler", () => {
 	it("treats omp://docs as the documentation root", async () => {
@@ -46,5 +47,12 @@ describe("OmpProtocolHandler", () => {
 
 		// Render paths must survive a model-authored traversal URL.
 		expect(router.locateSync("omp://../AGENTS.md")).toBeUndefined();
+	});
+
+	it("renders the running version tag into the prompt source link", () => {
+		const doc = new OmpProtocolHandler().promptDoc();
+
+		expect(doc).toContain(`https://github.com/can1357/oh-my-pi/tree/v${VERSION}`);
+		expect(doc).not.toContain("{{version}}");
 	});
 });
