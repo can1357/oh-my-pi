@@ -348,7 +348,8 @@ defineRolePainter("card", "omp.overlay.linkBrowser", (node, cx): Block => {
 		rows.push(bar ? `${padTo(truncate(line, contentWidth), contentWidth)}${bar[i]}` : truncate(line, width));
 	}
 	rows.push(truncate(` ${hint}`, width), rule);
-	return { rows, hits };
+	// Drawn over the transcript, which would show through right of a short row.
+	return { rows: rows.map(row => padTo(row, width)), hits };
 });
 
 /** The pointer: the wheel scrolls three rows, a click on a label picks its link. */
