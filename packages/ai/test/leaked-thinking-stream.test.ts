@@ -430,6 +430,51 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
+	it("keeps leaked thinking out of a reasoning block still open before a tool call", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
+		const { result } = await run(s =>
+			s
+				.emit("thinking_start", 0)
+				.tool(1, call)
+				.emit("text_delta", 2, "<think>leaked</think>Answer.")
+				.emit("thinking_end", 0, "", { thinkingSignature: "sig-0" })
+				.done(),
+		);
+
+		expect(thinks(result).map(block => [block.thinking, block.thinkingSignature])).toEqual([
+			["", "sig-0"],
+			["leaked", undefined],
+		]);
+	});
+
+	it("streams a reasoning block that ends after later blocks at its source position", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
+		const { events, result } = await run(s =>
+			s
+				.emit("thinking_start", 0)
+				.emit("thinking_start", 1)
+				.tool(2, call)
+				.emit("thinking_end", 0, "", { thinkingSignature: "sig-0" })
+				.emit("thinking_end", 1, "late", { thinkingSignature: "sig-1" })
+				.done(),
+		);
+
+		expect(thinks(result).map(block => [block.thinking, block.thinkingSignature])).toEqual([
+			["", "sig-0"],
+			["late", "sig-1"],
+		]);
+		expect(result.content.map(block => block.type)).toEqual(["thinking", "thinking", "toolCall"]);
+		expect(events.flatMap(event => ("contentIndex" in event ? [[event.type, event.contentIndex]] : []))).toEqual([
+			["thinking_start", 0],
+			["thinking_start", 1],
+			["toolcall_start", 2],
+			["toolcall_end", 2],
+			["thinking_end", 0],
+			["thinking_delta", 1],
+			["thinking_end", 1],
+		]);
+	});
+
 	it("projects a signature-only thinking block that streamed no deltas before its tool call", async () => {
 		// OpenRouter's Responses translation of Gemini thought signatures: a text-less reasoning item carries
 		// only a signature, right before the function call it signs.
@@ -838,6 +883,55 @@ describe("leaked thinking healing through stream()", () => {
 			["thinking", "Let me think. 2 plus 2.\n"],
 			["text", "\n\nThe answer is 4."],
 		]);
+	});
+
+	// Issue #24933: DSML hosts are healed in the Responses provider and again in stream(). Command Code
+	// finishes the encrypted reasoning item only after the reply's text.
+	it.each<[string, Record<string, unknown>, string]>([
+		["encrypted-only", { encrypted_content: "opaque" }, ""],
+		["plaintext", { content: [{ type: "reasoning_text", text: "Say it." }] }, "Say it."],
+	])("keeps one reply when %s reasoning finishes after the text", async (_name, final, thinking) => {
+		const model = buildModel({
+			id: "deepseek/deepseek-v4.1-flash",
+			name: "DeepSeek V4.1 Flash",
+			api: "openai-responses",
+			provider: "commandcode",
+			baseUrl: "https://api.commandcode.ai/provider/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 8_192,
+		});
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [], ...final };
+		const reply = { type: "message", id: "msg_1", role: "assistant", status: "completed" };
+		const content = [{ type: "output_text", text: "hello world", annotations: [] }];
+		const fetch: FetchImpl = async () =>
+			sseResponse([
+				{ type: "response.created", response: { id: "resp_1" } },
+				{
+					type: "response.output_item.added",
+					output_index: 0,
+					item: { type: "reasoning", id: "rs_1", summary: [] },
+				},
+				{ type: "response.output_item.added", output_index: 1, item: { ...reply, content: [] } },
+				{ type: "response.output_text.delta", output_index: 1, item_id: "msg_1", delta: "hello world" },
+				{ type: "response.output_item.done", output_index: 0, item: reasoning },
+				{ type: "response.output_item.done", output_index: 1, item: { ...reply, content } },
+				{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
+			]);
+
+		const events = stream(model, context, { apiKey: "test", fetch });
+		let shown = "";
+		for await (const event of events) if (event.type === "text_delta") shown += event.delta;
+		const result = await events.result();
+
+		expect(shown).toBe("hello world");
+		expect(blocks(result)).toEqual([
+			["thinking", thinking],
+			["text", "hello world"],
+		]);
+		expect(thinks(result)[0]?.thinkingSignature).toBe(JSON.stringify(reasoning));
 	});
 
 	it.each<[string, Partial<Model<"anthropic-messages">>, [string, string?][]]>([
