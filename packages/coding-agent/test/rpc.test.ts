@@ -9,6 +9,25 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 import { e2eApiKey } from "./utilities";
 
+/**
+ * Remove one fixture's temp home. The daemon the child started is isolated
+ * inside it (`OMP_DAEMON_DIR`) and exits about `OMP_DAEMON_IDLE_GRACE_MS`
+ * after the child's connection closes, so a briefly-still-running daemon can
+ * race the removal: retry that window, then let the failure surface.
+ */
+async function removeSessionDir(sessionDir: string): Promise<void> {
+	const deadline = Date.now() + 2_000;
+	for (;;) {
+		try {
+			fs.rmSync(sessionDir, { recursive: true, force: true });
+			return;
+		} catch (error) {
+			if (Date.now() >= deadline) throw error;
+			await Bun.sleep(50);
+		}
+	}
+}
+
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	let client: RpcClient;
 	let sessionDir: string;
@@ -132,6 +151,10 @@ describe.each([
 				XDG_DATA_HOME: path.join(sessionDir, "data"),
 				XDG_CACHE_HOME: path.join(sessionDir, "cache"),
 				PI_CODING_AGENT_DIR: sessionDir,
+				// The child's daemon lives inside this temp home and exits about 1ms after it
+				// idles, so it is never the user's shared daemon and cannot outlive the fixture.
+				OMP_DAEMON_DIR: path.join(sessionDir, "daemon"),
+				OMP_DAEMON_IDLE_GRACE_MS: "1",
 				[key]: "test-key",
 			},
 			provider,
@@ -141,9 +164,7 @@ describe.each([
 
 	afterEach(async () => {
 		await client.stop();
-		if (sessionDir && fs.existsSync(sessionDir)) {
-			removeSyncWithRetries(sessionDir);
-		}
+		await removeSessionDir(sessionDir);
 	});
 
 	test(`reports fastModeSupported ${supported} and ${supported ? "turns Fast on" : "refuses to turn Fast on"}`, async () => {
@@ -179,6 +200,10 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 				XDG_DATA_HOME: path.join(sessionDir, "data"),
 				XDG_CACHE_HOME: path.join(sessionDir, "cache"),
 				PI_CODING_AGENT_DIR: sessionDir,
+				// The child's daemon lives inside this temp home and exits about 1ms after it
+				// idles, so it is never the user's shared daemon and cannot outlive the fixture.
+				OMP_DAEMON_DIR: path.join(sessionDir, "daemon"),
+				OMP_DAEMON_IDLE_GRACE_MS: "1",
 				FIREWORKS_API_KEY: "test-fireworks-key",
 			},
 			provider: "fireworks",
@@ -188,9 +213,7 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 
 	afterEach(async () => {
 		await client.stop();
-		if (sessionDir && fs.existsSync(sessionDir)) {
-			removeSyncWithRetries(sessionDir);
-		}
+		await removeSessionDir(sessionDir);
 	});
 
 	test("rejects enable but disable preserves Fireworks priority activity", async () => {
