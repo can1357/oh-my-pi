@@ -1,7 +1,7 @@
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
@@ -193,6 +193,19 @@ export function backgroundJobToolContext(
 }
 
 /**
+ * What one tool command aborts with: the run's `signal`, or `jobSignal` (default `signal`) for a
+ * command a background job runs, plus the command's own `request.signal` (its job stopped, a
+ * `timeout`, the shell abandoning it).
+ */
+export function toolCommandStopSignal(
+	request: ShellCommandRequest,
+	signal: AbortSignal | undefined,
+	jobSignal: AbortSignal | undefined = signal,
+): AbortSignal | undefined {
+	return ptree.combineSignals(request.backgroundJob ? jobSignal : signal, request.signal);
+}
+
+/**
  * Per-run handler: resolves the live tool, parses argv with runToolCli, validates,
  * approves, executes, encodes image blocks as kitty graphics on stdout, and reports
  * each dispatch in order. An `mcp-<base>` MCP command first maps its subcommand
@@ -207,13 +220,15 @@ export function createToolCommandHandler(options: {
 	session: ToolSession;
 	toolCallId: string;
 	signal?: AbortSignal;
+	/** What a background job's commands abort with instead of `signal` ({@link toolCommandStopSignal}). */
+	jobSignal?: AbortSignal;
 	context?: AgentToolContext;
 	/** A dispatch finished (help or execute), in invocation order. */
 	onDispatch?: (dispatch: ToolCommandDispatch, index: number) => void;
 	/** A running dispatch reported partial details. */
 	onProgress?: (dispatch: ToolCommandDispatch, index: number) => void;
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
-	const { session, toolCallId, signal, onDispatch, onProgress } = options;
+	const { session, toolCallId, signal, jobSignal, onDispatch, onProgress } = options;
 	const base = options.context ?? session.getToolContext?.();
 	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
@@ -224,6 +239,7 @@ export function createToolCommandHandler(options: {
 		dispatchState: ToolCommandState,
 		request: ShellCommandRequest,
 		index: number,
+		stop: AbortSignal | undefined,
 	): Promise<ShellCommandResult> {
 		const name = request.name;
 		const invocationId = `${toolCallId}:cmd:${index}`;
@@ -238,7 +254,7 @@ export function createToolCommandHandler(options: {
 				return { name, description: tool.description, schema: toolWireSchema(tool) };
 			},
 			async call(_name, args) {
-				throwIfAborted(signal);
+				throwIfAborted(stop);
 				const what = await applyShellCwd(args, tool, request.cwd, session.cwd);
 				if (what !== undefined) {
 					return {
@@ -252,7 +268,7 @@ export function createToolCommandHandler(options: {
 					tool.name,
 					args,
 					invocationId,
-					signal,
+					stop,
 					onProgress
 						? partial => {
 								if (partial.details) onProgress(partial.details, index);
@@ -261,25 +277,26 @@ export function createToolCommandHandler(options: {
 					context,
 				);
 				dispatch = outcome.dispatch;
-				throwIfAborted(signal);
+				throwIfAborted(stop);
 				return renderToolResult(outcome.result);
 			},
 		};
 
 		let result: ShellCommandResult;
 		try {
-			result = await runToolCli(request, host, signal);
+			result = await runToolCli(request, host, stop);
 		} catch (error) {
 			onDispatch?.({ ...(dispatch ?? fallback), exitCode: 1 }, index);
 			throw error;
 		}
 		onDispatch?.({ ...(dispatch ?? fallback), exitCode: result.exitCode }, index);
-		throwIfAborted(signal);
+		throwIfAborted(stop);
 		return result;
 	}
 
 	return async request => {
-		throwIfAborted(signal);
+		const stop = toolCommandStopSignal(request, signal, jobSignal);
+		throwIfAborted(stop);
 		const index = invocations++;
 		const name = request.name;
 
@@ -288,7 +305,8 @@ export function createToolCommandHandler(options: {
 			? specialToolCommands(session).find(tool => tool.name === name)
 			: undefined;
 		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
-		if (state && tool) return runTool(tool, special ? specialCommandState(state, special) : state, request, index);
+		if (state && tool)
+			return runTool(tool, special ? specialCommandState(state, special) : state, request, index, stop);
 
 		const command = state ? mountedMCPCommands(state).find(candidate => candidate.name === name) : undefined;
 		if (!state || !command) {
@@ -300,6 +318,6 @@ export function createToolCommandHandler(options: {
 			onDispatch?.({ tool: name, mode: "help", exitCode: resolution.result.exitCode }, index);
 			return resolution.result;
 		}
-		return runTool(resolution.tool, state, { ...request, name: resolution.path, argv: resolution.argv }, index);
+		return runTool(resolution.tool, state, { ...request, name: resolution.path, argv: resolution.argv }, index, stop);
 	};
 }

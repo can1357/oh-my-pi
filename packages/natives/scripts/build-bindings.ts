@@ -55,6 +55,20 @@ if (process.platform === "win32" && (!Bun.which("cmake") || !Bun.which("ninja"))
 	}
 }
 
+// Local Cargo builds are not hermetic: cc, cmake and ninja are host tools.
+// wasmtime-c-api-impl invokes `cmake` by name even though it only installs
+// headers. Sandboxed CI can have those tools in the standard system dirs
+// without exposing every one on PATH, so append the same fallback dirs the
+// Bazel crate annotation uses; the caller's PATH stays ahead.
+if (process.platform !== "win32") {
+	const hostToolDirs = ["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin", "/run/current-system/sw/bin"];
+	const pathEntries = (process.env.PATH ?? "").split(path.delimiter);
+	const missingDirs = hostToolDirs.filter(dir => !pathEntries.includes(dir));
+	if (missingDirs.length > 0) {
+		process.env.PATH = [process.env.PATH ?? "", ...missingDirs].filter(Boolean).join(path.delimiter);
+	}
+}
+
 const repoRoot = path.join(import.meta.dir, "../../..");
 const rustDir = path.join(repoRoot, "crates/natives");
 const nativeDir = path.join(import.meta.dir, "../native");

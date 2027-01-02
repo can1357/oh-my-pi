@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+- A shell session command request now includes `signal`, aborted when that command is cancelled, so one stopped job does not leave its tool running or stop a sibling ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+
+### Fixed
+
+- A shell command that finishes successfully no longer reports that it was cancelled ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 ### Changed
 
 - Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).

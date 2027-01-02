@@ -63,7 +63,14 @@ async function defaultMount(call: MountCall): Promise<MCPServerSummary> {
 }
 
 function request(argv: string[], stdin = ""): ShellCommandRequest {
-	return { name: "o2ctl", argv: ["mcp", ...argv], cwd: SHELL_CWD, stdin };
+	return {
+		name: "o2ctl",
+		argv: ["mcp", ...argv],
+		cwd: SHELL_CWD,
+		stdin,
+		backgroundJob: false,
+		signal: new AbortController().signal,
+	};
 }
 
 describe("o2ctl mcp mount", () => {

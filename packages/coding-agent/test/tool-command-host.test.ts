@@ -71,7 +71,7 @@ function commandSession(
 }
 
 function request(name: string, argv: string[]): ShellCommandRequest {
-	return { name, argv, cwd: os.tmpdir(), stdin: "" };
+	return { name, argv, cwd: os.tmpdir(), stdin: "", backgroundJob: false, signal: new AbortController().signal };
 }
 
 /** MCP tool `<tool> --flag <v>` of `server`: prints `<tool>:<v>` and records `{ tool, flag }`. */
@@ -441,7 +441,14 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 	])("%s", async (_name, argv, cwd, exitCode) => {
 		const executed: unknown[] = [];
 		const handler = createToolCommandHandler({ session: commandSession([pathTool(executed)]), toolCallId: "call" });
-		const reply = await handler({ name: "look", argv, cwd, stdin: "" });
+		const reply = await handler({
+			name: "look",
+			argv,
+			cwd,
+			stdin: "",
+			backgroundJob: false,
+			signal: new AbortController().signal,
+		});
 		expect(reply.exitCode).toBe(exitCode);
 		expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
 		if (exitCode !== 0) expect(reply.stderr).toContain("--path");
