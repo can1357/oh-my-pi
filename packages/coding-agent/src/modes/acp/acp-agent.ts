@@ -466,11 +466,7 @@ type ManagedSessionRecord = {
 	publishedTitle: string | null | undefined;
 	/** Last `usage_update` payload emitted for this ACP session (deduplicated across events). */
 	lastUsageUpdate: { size: number; used: number; cost: number | undefined } | undefined;
-	/** Monotonic sequence counter for `usage_update` samples. */
-	usageUpdateSeq: number;
-	/** Highest `usage_update` sequence already committed or queued onto the wire. */
-	lastEmittedUsageSeq: number;
-	/** Serializes `usage_update` wire delivery per ACP session. */
+	/** Serializes `usage_update` sampling and wire delivery per ACP session. */
 	usageUpdateChain: Promise<void>;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
@@ -1204,7 +1200,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, { emitUsage: true });
 		return response;
 	}
 
@@ -2286,8 +2282,6 @@ export class AcpAgent implements Agent {
 			lifetimeUnsubscribe: undefined,
 			publishedTitle: undefined,
 			lastUsageUpdate: undefined,
-			usageUpdateSeq: 0,
-			lastEmittedUsageSeq: 0,
 			usageUpdateChain: Promise.resolve(),
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
@@ -2317,7 +2311,7 @@ export class AcpAgent implements Agent {
 					tokensBefore: event.result?.tokensBefore,
 				},
 			};
-			if (event.result !== undefined && record.lifetimeUpdatesReady && !record.closedError) {
+			if (!event.aborted && !event.skipped && record.lifetimeUpdatesReady && !record.closedError) {
 				this.#trackLifetimeDelivery(record, "usage_update", this.#emitUsageUpdate(record));
 			}
 		} else if (event.type === "auto_retry_start") {
@@ -3259,7 +3253,7 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	#scheduleBootstrapUpdates(sessionId: string): void {
+	#scheduleBootstrapUpdates(sessionId: string, options?: { emitUsage?: boolean }): void {
 		// Defer first notifications until the response has reached the client.
 		// Zed's agent-client-protocol reader dispatches responses and
 		// notifications to different async tasks; sending the first
@@ -3282,7 +3276,6 @@ export class AcpAgent implements Agent {
 		if (opened?.publishedTitle !== undefined) opened.publishedTitle = null;
 		if (opened) {
 			opened.lastUsageUpdate = undefined;
-			opened.lastEmittedUsageSeq = ++opened.usageUpdateSeq;
 		}
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
@@ -3301,13 +3294,13 @@ export class AcpAgent implements Agent {
 				});
 			}
 			// The client may already be gone (it closed right after `session/new`): a failed write is not a crash.
-			void this.#emitBootstrapUpdates(sessionId, record).catch(error => {
+			void this.#emitBootstrapUpdates(sessionId, record, options?.emitUsage === true).catch(error => {
 				logger.warn("Failed to emit ACP bootstrap updates", { error: String(error) });
 			});
 		}, ACP_BOOTSTRAP_RACE_GUARD_MS);
 	}
 
-	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord): Promise<void> {
+	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord, emitUsage = false): Promise<void> {
 		if (this.#sessions.get(sessionId) !== record) {
 			return;
 		}
@@ -3337,6 +3330,9 @@ export class AcpAgent implements Agent {
 			},
 		});
 		this.#publishTitle(record);
+		if (emitUsage) {
+			await this.#emitUsageUpdate(record);
+		}
 	}
 
 	/** Send the session's title if this client has not seen it. `null` clears a title it was sent earlier. */
@@ -3366,38 +3362,38 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Sample context usage synchronously, resolve session-tree cost, drop stale
-	 * out-of-order resolutions, suppress unchanged `(used, size, cost)` frames,
-	 * and serialize wire delivery per ACP session.
+	 * Serialize usage sampling and wire delivery per ACP session. Waiting for
+	 * in-flight message persistence before reading context usage and session-tree
+	 * cost keeps `used` and `cost` paired to the latest persisted reply while
+	 * suppressing unchanged `(used, size, cost)` frames.
 	 */
 	async #emitUsageUpdate(record: ManagedSessionRecord, promptTurn?: PromptTurnState): Promise<void> {
 		const canDeliver = () =>
 			promptTurn ? this.#canDeliver(record, promptTurn) : record.lifetimeUpdatesReady && !record.closedError;
 		if (!canDeliver()) return;
 
-		const contextUsage = record.session.getContextUsage();
-		if (!contextUsage) return;
-
-		const seq = ++record.usageUpdateSeq;
-		const size = contextUsage.contextWindow;
-		const used = contextUsage.tokens ?? 0;
-		const rawCost = await this.#sessionTreeCost(record);
-		const cost = rawCost > 0 ? rawCost : undefined;
-
-		if (!canDeliver() || seq < record.lastEmittedUsageSeq) return;
-
 		const send = record.usageUpdateChain
 			.catch(() => {})
 			.then(async () => {
-				if (!canDeliver() || seq < record.lastEmittedUsageSeq) return;
+				if (!canDeliver()) return;
+				await record.session.settleInFlightMessagePersistence?.();
+				if (!canDeliver()) return;
+
+				const contextUsage = record.session.getContextUsage();
+				if (!contextUsage) return;
+
+				const size = contextUsage.contextWindow;
+				const used = contextUsage.tokens ?? 0;
+				const rawCost = await this.#sessionTreeCost(record);
+				const cost = rawCost > 0 ? rawCost : undefined;
+				if (!canDeliver()) return;
+
 				const prev = record.lastUsageUpdate;
 				if (prev && prev.size === size && prev.used === used && prev.cost === cost) {
-					record.lastEmittedUsageSeq = seq;
 					return;
 				}
-				const prevSeq = record.lastEmittedUsageSeq;
-				record.lastEmittedUsageSeq = seq;
-				record.lastUsageUpdate = { size, used, cost };
+				const snapshot = { size, used, cost };
+				record.lastUsageUpdate = snapshot;
 				try {
 					await this.#connection.sessionUpdate({
 						sessionId: record.protocolSessionId,
@@ -3409,9 +3405,8 @@ export class AcpAgent implements Agent {
 						},
 					});
 				} catch (error) {
-					if (record.lastEmittedUsageSeq === seq) {
+					if (record.lastUsageUpdate === snapshot) {
 						record.lastUsageUpdate = prev;
-						record.lastEmittedUsageSeq = prevSeq;
 					}
 					throw error;
 				}

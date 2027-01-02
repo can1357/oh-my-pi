@@ -6,6 +6,10 @@
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
 
+### Added
+
+- ACP sessions now emit live `usage_update` notifications after each persisted assistant reply mid-turn, after compaction (including automatic shake and spotlight passes), after session switches/branching/tree navigation, and on session load/reload, deduplicating unchanged `(used, size, cost)` frames ([#25116](https://github.com/can1357/oh-my-pi/issues/25116)).
+
 ### Fixed
 
 - Typing and rendering stay smoother with secret redaction on while a bash command with a busy loop runs: live updates no longer check the whole trace for secrets each time.

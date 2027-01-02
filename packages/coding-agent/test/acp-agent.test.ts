@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
@@ -2369,30 +2369,35 @@ describe("ACP agent", () => {
 		);
 	});
 
-	it("drops stale out-of-order usage_update resolutions (#25116)", async () => {
+	it("serializes back-to-back usage_update calls and emits current state in order (#25116)", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const finish = holdPromptStreaming(session);
-		const firstCost = Promise.withResolvers<void>();
+		const firstHydrate = Promise.withResolvers<void>();
 		let callCount = 0;
 		const hydrateSpy = spyOn(session, "hydratePersistedSubagents").mockImplementation(async () => {
 			callCount += 1;
-			if (callCount === 1) await firstCost.promise;
+			if (callCount === 1) await firstHydrate.promise;
 		});
 		try {
-			const pending = promptText(harness, sessionId, "race");
+			const pending = promptText(harness, sessionId, "serialize");
 			await waitFor(() => session.isStreaming);
 
 			session.getContextUsage = () => ({ contextWindow: 1000, tokens: 100 });
-			session.emit({ type: "message_end", message: makeAssistantMessage("old") });
+			session.sessionManager.appendMessage(costing(0.1));
+			session.emit({ type: "message_end", message: makeAssistantMessage("first") });
 			await waitFor(() => callCount === 1);
 
+			// While the first call is still blocked inside usageUpdateChain, advance state and trigger a second call.
 			session.getContextUsage = () => ({ contextWindow: 1000, tokens: 250 });
-			session.sessionManager.appendMessage(costing(0.4));
-			session.emit({ type: "message_end", message: makeAssistantMessage("new") });
-			await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
-
-			firstCost.resolve();
+			session.sessionManager.appendMessage(costing(0.3));
+			session.emit({ type: "message_end", message: makeAssistantMessage("second") });
 			await Bun.sleep(10);
+			// Second call stays queued behind the first until the first finishes.
+			expect(callCount).toBe(1);
+			expect(updatesOf(harness, "usage_update", sessionId)).toEqual([]);
+
+			firstHydrate.resolve();
+			await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 2);
 			finish();
 			await pending;
 		} finally {
@@ -2400,22 +2405,118 @@ describe("ACP agent", () => {
 		}
 
 		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([
+			expect.objectContaining({ size: 1000, used: 100, cost: { amount: 0.4, currency: "USD" } }),
 			expect.objectContaining({ size: 1000, used: 250, cost: { amount: 0.4, currency: "USD" } }),
 		]);
 	});
 
-	it("emits usage_update on auto_compaction_end only when result is present (#25116)", async () => {
+	it("waits for message persistence in a real multi-tool-call AgentSession (#25116)", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "acp-real-usage-"));
+		const cwd = path.join(dir, "cwd");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		const modelRegistry = {
+			getApiKey: async () => "test-key",
+			awaitBackgroundRefresh: async () => {},
+			getAvailable: () => [mock.model],
+			getAll: () => [mock.model],
+			find: () => mock.model,
+			isUsingOAuth: () => false,
+			getError: () => undefined,
+			authStorage: { keys: { keyless: () => true, source: () => undefined } },
+		} as unknown as ModelRegistry;
+		const mock = createMockModel({
+			contextWindow: 128_000,
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "call-1", name: "echo_step", arguments: { step: 1 } }],
+					usage: {
+						input: 10_000,
+						output: 100,
+						cost: { input: 0.1, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.11 },
+					},
+				},
+				{
+					content: [{ type: "toolCall", id: "call-2", name: "echo_step", arguments: { step: 2 } }],
+					usage: {
+						input: 20_000,
+						output: 100,
+						cost: { input: 0.2, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.21 },
+					},
+				},
+				{
+					content: [{ type: "toolCall", id: "call-3", name: "echo_step", arguments: { step: 3 } }],
+					usage: {
+						input: 30_000,
+						output: 100,
+						cost: { input: 0.3, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.31 },
+					},
+				},
+				{
+					content: ["all done"],
+					usage: {
+						input: 40_000,
+						output: 100,
+						cost: { input: 0.4, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.41 },
+					},
+				},
+			],
+		});
+		const echoTool: AgentTool = {
+			name: "echo_step",
+			label: "Echo Step",
+			description: "Returns the step number",
+			parameters: type({ step: "number" }),
+			async execute(_id, params) {
+				const step = (params as { step: number }).step;
+				return { content: [{ type: "text", text: `step-${step}-ok` }], details: { step } };
+			},
+		};
+		const sessionManager = SessionManager.create(cwd, path.join(dir, "sessions"));
+		const realAgent = new Agent({
+			initialState: { systemPrompt: ["Test"], model: mock.model, tools: [echoTool], messages: [] },
+			streamFn: mock.stream,
+		});
+		const session = new LiveAgentSession({
+			agent: realAgent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		const updates: SessionNotification[] = [];
+		const agent = new AcpAgent(
+			{
+				signal: new AbortController().signal,
+				sessionUpdate: async (notification: SessionNotification) => {
+					updates.push(notification);
+				},
+				extNotification: async () => {},
+			} as unknown as AgentSideConnection,
+			async () => ({ session, setToolUIContext: undefined }),
+		);
+		try {
+			const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+			await agent.prompt({ sessionId, prompt: [{ type: "text", text: "run 3 steps" }] });
+			const usageFrames = updates
+				.filter(n => n.sessionId === sessionId && n.update.sessionUpdate === "usage_update")
+				.map(n => n.update as UpdateOf<"usage_update">);
+			expect(usageFrames).toHaveLength(4);
+			expect(usageFrames.map(f => f.used)).toEqual([10_000, 20_000, 30_000, 40_000]);
+			expect(usageFrames.map(f => f.size)).toEqual([128_000, 128_000, 128_000, 128_000]);
+			expect(usageFrames[0]?.cost?.amount).toBeCloseTo(0.11, 6);
+			expect(usageFrames[1]?.cost?.amount).toBeCloseTo(0.32, 6);
+			expect(usageFrames[2]?.cost?.amount).toBeCloseTo(0.63, 6);
+			expect(usageFrames[3]?.cost?.amount).toBeCloseTo(1.04, 6);
+		} finally {
+			await session.dispose();
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("emits usage_update on auto_compaction_end unless aborted or skipped (#25116)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
 		vi.useRealTimers();
 		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 80 });
 
-		session.emit({
-			type: "auto_compaction_end",
-			action: "context-full",
-			result: undefined,
-			aborted: false,
-			willRetry: true,
-		});
 		session.emit({
 			type: "auto_compaction_end",
 			action: "context-full",
@@ -2434,6 +2535,21 @@ describe("ACP agent", () => {
 		await Bun.sleep(10);
 		expect(updatesOf(harness, "usage_update", sessionId)).toEqual([]);
 
+		// Automatic shake/spotlight passes succeed with result: undefined, aborted: false, skipped: false.
+		session.emit({
+			type: "auto_compaction_end",
+			action: "shake",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+			skipped: false,
+		});
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
+		expect(updatesOf(harness, "usage_update", sessionId)[0]).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 80 }),
+		);
+
+		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 45 });
 		session.emit({
 			type: "auto_compaction_end",
 			action: "context-full",
@@ -2441,9 +2557,9 @@ describe("ACP agent", () => {
 			aborted: false,
 			willRetry: false,
 		});
-		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 1);
-		expect(updatesOf(harness, "usage_update", sessionId)[0]).toEqual(
-			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 80 }),
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 2);
+		expect(updatesOf(harness, "usage_update", sessionId)[1]).toEqual(
+			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 45 }),
 		);
 	});
 
@@ -2552,7 +2668,7 @@ describe("ACP agent", () => {
 		);
 	});
 
-	it("resets usage_update deduplication when loadSession reloads an already-open session (#25116)", async () => {
+	it("emits usage_update on loadSession reload without requiring a second prompt (#25116)", async () => {
 		const { harness, sessionId, session } = await openSession();
 		session.getContextUsage = () => ({ contextWindow: 1000, tokens: 300 });
 		await promptText(harness, sessionId, "initial");
@@ -2562,10 +2678,10 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "repeat");
 		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(1);
 
-		// Reloading the open session clears lastUsageUpdate so identical usage re-emits.
+		// Reloading the open session clears lastUsageUpdate and emits a fresh usage_update
+		// during bootstrap without requiring another prompt.
 		await loadSession(harness, sessionId);
-		await promptText(harness, sessionId, "after reload");
-		expect(updatesOf(harness, "usage_update", sessionId)).toHaveLength(2);
+		await waitFor(() => updatesOf(harness, "usage_update", sessionId).length === 2);
 		expect(updatesOf(harness, "usage_update", sessionId).at(-1)).toEqual(
 			expect.objectContaining({ sessionUpdate: "usage_update", size: 1000, used: 300 }),
 		);
