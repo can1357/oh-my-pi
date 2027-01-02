@@ -511,17 +511,26 @@ trait ArgumentReader {
 }
 
 struct WhitespaceDelimitedArgumentReader {
-	rd:      InputSource,
-	pending: Vec<u8>,
+	rd:          InputSource,
+	pending:     Vec<u8>,
+	whole_lines: bool,
 }
 
 impl WhitespaceDelimitedArgumentReader {
-	fn new(rd: impl Read + Send + 'static) -> Self {
-		Self { rd: InputSource::Reader(Box::new(rd)), pending: vec![] }
+	fn new(rd: impl Read + Send + 'static, whole_lines: bool) -> Self {
+		Self { rd: InputSource::Reader(Box::new(rd)), pending: vec![], whole_lines }
 	}
 
-	fn stdin() -> Self {
-		Self { rd: InputSource::Stdin, pending: vec![] }
+	fn stdin(whole_lines: bool) -> Self {
+		Self { rd: InputSource::Stdin, pending: vec![], whole_lines }
+	}
+
+	fn unmatched_quote(quote: u8) -> io::Error {
+		let kind = if quote == b'\'' { "single" } else { "double" };
+		io::Error::new(
+			io::ErrorKind::InvalidInput,
+			format!("unmatched {kind} quote; by default quotes are special to xargs unless you use the -0 option"),
+		)
 	}
 }
 
@@ -529,6 +538,7 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 	fn next(&mut self, host: &mut Host) -> io::Result<Option<Argument>> {
 		let mut result = vec![];
 		let mut terminated_by_newline = false;
+		let mut skip_leading_space = self.whole_lines;
 
 		let mut pending = vec![];
 		std::mem::swap(&mut pending, &mut self.pending);
@@ -554,15 +564,9 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 
 				if bytes_read == 0 {
 					if let Some(Escape::Quote(q)) = &escape {
-						return Err(io::Error::new(
-							io::ErrorKind::InvalidInput,
-							format!(
-								"unmatched {} quote; by default quotes are special to xargs unless you use the -0 option",
-								if *q == b'\'' { "single" } else { "double" }
-							),
-						));
+						return Err(Self::unmatched_quote(*q));
 					}
-					if result.is_empty() && i == 0 {
+					if result.is_empty() && (self.whole_lines || i == 0) {
 						return Ok(None);
 					}
 					pending.clear();
@@ -573,7 +577,17 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 				i = 0;
 			}
 
-			match (&escape, pending[i]) {
+			let byte = pending[i];
+			if skip_leading_space {
+				if matches!(byte, b'\t'..=b'\r' | b' ') {
+					i += 1;
+					continue;
+				}
+				skip_leading_space = false;
+			}
+
+			match (&escape, byte) {
+				(Some(Escape::Quote(quote)), b'\n') if self.whole_lines => return Err(Self::unmatched_quote(*quote)),
 				(Some(Escape::Quote(quote)), c) if c == *quote => escape = None,
 				(Some(Escape::Quote(_)), c) => result.push(c),
 				(Some(Escape::Slash), c) => {
@@ -582,8 +596,8 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 				},
 				(None, c @ (b'"' | b'\'')) => escape = Some(Escape::Quote(c)),
 				(None, b'\\') => escape = Some(Escape::Slash),
-				(None, c) if c.is_ascii_whitespace() => {
-					if !result.is_empty() {
+				(None, c) if c == b'\n' || (!self.whole_lines && c.is_ascii_whitespace()) => {
+					if self.whole_lines || !result.is_empty() {
 						terminated_by_newline = c == b'\n';
 						break;
 					}
@@ -896,9 +910,7 @@ fn normalize_options<'a>(
 		},
 		(Some(delimiter), false) => Some(delimiter),
 		(None, true) => Some(b'\0'),
-		// If `replace` and no delimiter specified, each line of stdin turns into a line of stdout,
-		// so the input should be split at newlines only.
-		(None, false) => replace.as_ref().map(|_| b'\n'),
+		(None, false) => None,
 	};
 
 	(max_args, max_lines, replace, delimiter)
@@ -1016,9 +1028,8 @@ fn app() -> clap::Command {
 				.num_args(1)
 				.value_name("R")
 				.help(
-					"Replace R in initial arguments with names read from standard input; also, the \
-					 input is split at newlines only
-                    (mutually exclusive with -L and -n)",
+					"Replace R in initial arguments with each input line (mutually exclusive with -L and -n). \
+					 Without -d or -0, unescaped newlines separate items and unquoted, unescaped leading blanks are ignored.",
 				)
 				.overrides_with(options::REPLACE)
 				.value_parser(clap::value_parser!(String)),
@@ -1089,6 +1100,7 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	builder_options.interactive = options.interactive;
 	builder_options.verbose = options.verbose;
 
+	let whole_lines = replace.is_some();
 	let args: Box<dyn ArgumentReader> = match (&options.arg_file, delimiter) {
 		(Some(path), Some(delimiter)) => {
 			let file = host.fs().open(host.resolve(path))
@@ -1098,10 +1110,10 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 		(Some(path), None) => {
 			let file = host.fs().open(host.resolve(path))
 				.map_err(|e| format!("Failed to open {path}: {e}"))?;
-			Box::new(WhitespaceDelimitedArgumentReader::new(file))
+			Box::new(WhitespaceDelimitedArgumentReader::new(file, whole_lines))
 		},
 		(None, Some(delimiter)) => Box::new(ByteDelimitedArgumentReader::stdin(delimiter)),
-		(None, None) => Box::new(WhitespaceDelimitedArgumentReader::stdin()),
+		(None, None) => Box::new(WhitespaceDelimitedArgumentReader::stdin(whole_lines)),
 	};
 
 	let result = process_input(
@@ -1410,16 +1422,19 @@ mod tests {
 
 	#[test]
 	fn test_whitespace_delimited_reader() {
-		let mut reader = WhitespaceDelimitedArgumentReader::new(ChunkReader::new(vec![
-			Chunk::Data(b"abc "),
-			Chunk::Data(b" def"),
-			Chunk::Data(b"\nghi\t\tj"),
-			Chunk::Data(b"kl\n"),
-			Chunk::Data(b"mn"),
-			Chunk::Error(io::ErrorKind::Interrupted),
-			Chunk::Data(b"\\\t\\ o 'ab"),
-			Chunk::Data(b" \"' \"xy' z\""),
-		]));
+		let mut reader = WhitespaceDelimitedArgumentReader::new(
+			ChunkReader::new(vec![
+				Chunk::Data(b"abc "),
+				Chunk::Data(b" def"),
+				Chunk::Data(b"\nghi\t\tj"),
+				Chunk::Data(b"kl\n"),
+				Chunk::Data(b"mn"),
+				Chunk::Error(io::ErrorKind::Interrupted),
+				Chunk::Data(b"\\\t\\ o 'ab"),
+				Chunk::Data(b" \"' \"xy' z\""),
+			]),
+			false,
+		);
 		let (mut host, _) = Host::for_test("xargs", "", ".");
 
 		assert_eq!(reader.next(&mut host).unwrap().unwrap(), make_arg_soft("abc"));
@@ -1593,6 +1608,26 @@ mod tests {
 			run_simple(&["-I", "{}", "echo", "hello", "{}", "!"], "world\n").await;
 		assert_eq!(code, 0);
 		assert_eq!(out, "hello world !\n");
+	}
+
+	#[tokio::test]
+	async fn replace_parses_one_argument_per_input_line() {
+		let (code, out, err) = run_simple(
+			&["-I", "{}", "echo", "[{}]"],
+			"  feature-a\n \t\n\t\"  a b\" c\\ d  \n  a\\\nb\r\n\"\"\n  last",
+		)
+		.await;
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(0, "[feature-a]\n[  a b c d  ]\n[a\nb\r]\n[]\n[last]\n", ""),
+		);
+	}
+
+	#[tokio::test]
+	async fn replace_rejects_an_unmatched_quote_at_end_of_line() {
+		let (code, out, err) = run_simple(&["-I", "{}", "echo", "[{}]"], "done\nit's\ncan't\n").await;
+		assert_eq!((code, out.as_str()), (1, "[done]\n"));
+		assert!(err.contains("unmatched single quote"), "{err:?}");
 	}
 
 	#[tokio::test]
