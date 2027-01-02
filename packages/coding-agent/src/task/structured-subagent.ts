@@ -272,8 +272,6 @@ export class StructuredSubagentError extends Error {
 	}
 }
 
-const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search"] as const;
-
 /** Stands in for the assignment while the template is formatted; `format()` leaves it untouched. */
 const ASSIGNMENT_SLOT = "\u0000assignment\u0000";
 
@@ -330,12 +328,18 @@ function resolveSchema(
 	return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
 }
 
+/** Plan mode replaces the agent's grants, retaining only an explicit ast_grep grant. */
+export function planModeAgentTools(agent: AgentDefinition): string[] {
+	const tools = ["read", "grep", "glob", "web_search"];
+	if (agent.tools?.includes("ast_grep")) tools.push("ast_grep");
+	return tools;
+}
+
 function createPlanModeAgent(agent: AgentDefinition): AgentDefinition {
-	const tools = [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => tool === "ast_grep")];
 	return {
 		...agent,
 		systemPrompt: `${planModeSubagentPrompt}\n\n${agent.systemPrompt}`,
-		tools,
+		tools: planModeAgentTools(agent),
 		spawns: undefined,
 		prewalk: undefined,
 	};

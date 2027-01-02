@@ -65,11 +65,8 @@ interface SessionWithJudgeSlots extends ToolSession {
  * rather than a prompted small model or a native route that rejected the account.
  * Gates tool creation and the `find` hints in sibling tool prompts.
  */
-export function isFindEnabled(session: ToolSession): boolean {
-	return judgeGateOpen(
-		cfgFindEnabled.get(session.settings),
-		session.settings,
-		session.modelRegistry,
+export function isFindEnabled(session: Pick<ToolSession, "settings" | "modelRegistry" | "getActiveModel">): boolean {
+	return judgeGateOpen(cfgFindEnabled.get(session.settings), session.settings, session.modelRegistry, () =>
 		session.getActiveModel?.(),
 	);
 }

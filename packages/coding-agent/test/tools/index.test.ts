@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
+import { cfgLspEnabled } from "@oh-my-pi/pi-coding-agent/lsp/settings";
 import { createTools, resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
@@ -102,6 +104,36 @@ describe("createTools", () => {
 		],
 	])("%s", async (_name, overrides, settings, requested, expected) => {
 		expect(await toolNames(overrides, settings, requested)).toEqual(expected);
+	});
+
+	it("keeps the host LSP switch fixed per plan while lsp.enabled stays live", async () => {
+		const session = createTestSession({ enableLsp: true }, { "lsp.enabled": true });
+		const enabled = await resolveBuiltinToolPlan(session, ["lsp"]);
+		session.enableLsp = false;
+		expect(enabled.names).toEqual(["lsp"]);
+		expect(enabled.isAllowed("lsp")).toBe(true);
+
+		const disabled = await resolveBuiltinToolPlan(session, ["lsp"]);
+		session.enableLsp = true;
+		expect(disabled.names).toEqual([]);
+		expect(disabled.isAllowed("lsp")).toBe(false);
+
+		cfgLspEnabled.override(session.settings, false);
+		expect(enabled.isAllowed("lsp")).toBe(false);
+	});
+
+	it("keeps edit and its bash fallback consistent with each plan when edit.mode changes", async () => {
+		const session = createTestSession({ restrictToolNames: true }, { "edit.mode": "replace", "bash.enabled": false });
+		const requested = ["edit", "bash"];
+		const editable = await resolveBuiltinToolPlan(session, requested);
+		cfgEditMode.override(session.settings, "none");
+		expect(editable.names).toEqual(["edit"]);
+		expect(requested.filter(name => editable.isAllowed(name))).toEqual(editable.names);
+
+		const fallback = await resolveBuiltinToolPlan(session, requested);
+		cfgEditMode.override(session.settings, "replace");
+		expect(fallback.names).toEqual(["bash"]);
+		expect(requested.filter(name => fallback.isAllowed(name))).toEqual(fallback.names);
 	});
 
 	it.each([true, false])("settles auto-find before publishing tools or hints (enabled=%s)", async enabled => {

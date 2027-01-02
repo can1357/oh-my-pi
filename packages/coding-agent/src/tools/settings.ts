@@ -1,9 +1,10 @@
 import { judgeQuestions } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { combine, register } from "../config/registry";
+import { combine, register, type ScopeLike } from "../config/registry";
+import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
-import { cfgEditMode } from "../edit/settings";
+import { cfgEditMode, type EditModeSetting } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
 import { cfgLspEnabled } from "../lsp/settings";
@@ -1555,6 +1556,38 @@ export const cfgDevAutoqaConsent = register({
 	values: ["unset", "granted", "denied"] as const,
 	default: "unset" as const,
 });
+
+/** Settings gates shared by tool registration and the grants shown in the task description. */
+export function settingsAllowTool(scope: ScopeLike, name: string, editMode?: EditModeSetting): boolean {
+	if (name === "lsp") return cfgLspEnabled.get(scope);
+	if (name === "edit" || name === "bash") {
+		// Without an edit tool, bash is the remaining way to modify existing files.
+		const editDisabled = (editMode ?? cfgEditMode.get(scope)) === "none";
+		return name === "edit" ? !editDisabled : editDisabled || cfgBashEnabled.get(scope);
+	}
+	if (name === "debug") return cfgDebugEnabled.get(scope);
+	if (name === "todo") return cfgTodoEnabled.get(scope);
+	if (name === "glob") return cfgGlobEnabled.get(scope);
+	if (name === "grep") return cfgGrepEnabled.get(scope);
+	if (name === "github") return cfgGithubEnabled.get(scope);
+	if (name === "gitlab") return cfgGitlabEnabled.get(scope);
+	if (name === "ast_grep") return cfgAstGrepEnabled.get(scope);
+	if (name === "ast_edit") return cfgAstEditEnabled.get(scope);
+	if (name === "web_search") return cfgWebSearchEnabled.get(scope);
+	if (name === "security_scan") return cfgSecurityEnabled.get(scope);
+	if (name === "ask") return cfgAskEnabled.get(scope);
+	if (name === "context_notes" || name === "new_context") return cfgCompactionExperimentalContextManagement.get(scope);
+	if (name === "checkpoint" || name === "rewind") return cfgCheckpointEnabled.get(scope);
+	if (name === "retain" || name === "recall" || name === "reflect") {
+		return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(scope));
+	}
+	if (name === "memory_edit") return cfgMemoryBackend.get(scope) === "mnemopi";
+	if (name === "manage_skill") return cfgAutolearnEnabled.get(scope);
+	if (name === "learn") {
+		return cfgAutolearnEnabled.get(scope) && ["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(scope));
+	}
+	return true;
+}
 
 /** Settings read by `resolveBuiltinToolPlan` (`tools/index.ts`); a live session reconciles its built-ins when any changes. */
 export const cfgBuiltinToolGates = combine({

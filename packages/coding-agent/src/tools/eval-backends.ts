@@ -9,7 +9,7 @@ export interface EvalBackendsAllowance {
 }
 
 /** Active eval backend allowance (`eval.py` / `eval.js`; `PI_PY` / `PI_JS` override). */
-export function resolveEvalBackends(session: ToolSession): EvalBackendsAllowance {
+export function resolveEvalBackends(session: Pick<ToolSession, "settings">): EvalBackendsAllowance {
 	return {
 		python: cfgEvalPy.get(session.settings),
 		js: cfgEvalJs.get(session.settings),
@@ -17,7 +17,7 @@ export function resolveEvalBackends(session: ToolSession): EvalBackendsAllowance
 }
 
 /** Advertise settings-allowed runtimes unless a definitive probe found Python unavailable. */
-export function resolveAdvertisedEvalBackends(session: ToolSession): EvalBackendsAllowance {
+export function resolveAdvertisedEvalBackends(session: Pick<ToolSession, "cwd" | "settings">): EvalBackendsAllowance {
 	const allowed = resolveEvalBackends(session);
 	if (!allowed.python) return allowed;
 	const availability = getCachedPythonKernelAvailability(

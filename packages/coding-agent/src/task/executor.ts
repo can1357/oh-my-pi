@@ -134,7 +134,7 @@ import {
 	type ThinkingLevelCeiling,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { ContextFileEntry, ToolSession } from "../tools";
+import type { ContextFileEntry } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
@@ -5698,7 +5698,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		toolNames = toolNames.filter(name => name !== "task");
 	}
 	if (toolNames?.includes("exec")) {
-		const backends = resolveEvalBackends({ settings } as ToolSession);
+		const backends = resolveEvalBackends({ settings });
 		const expanded = toolNames.filter(name => name !== "exec");
 		if (backends.python || backends.js) expanded.push("eval");
 		expanded.push("bash");
