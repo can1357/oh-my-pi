@@ -19,7 +19,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createInteractiveModeContext, renderTranscript } from "../helpers/interactive-mode-context";
 import { transcriptText } from "../helpers/mode-terminal";
-import { useModeHarness } from "../helpers/tcodingagen19";
+import { createModeHarness } from "../helpers/tcodingagen19";
 
 const DELAYED_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "delayed-tool-mcp.ts");
 
@@ -27,13 +27,14 @@ beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
 describe("PR 5: MCP connecting banners, spinners, and wizard health checks", () => {
-	const h = useModeHarness({ eventBus: true });
-
 	it("emits disconnected/failed on abort and missing/auth-failed reconnect, clearing mcp-status banner", async () => {
 		using dir = TempDir.createSync("@omp-mcp-pr5-");
 		const manager = new MCPManager(dir.path());
 		const events: McpConnectionStatusEvent[] = [];
 		const unsub = manager.addConnectionStatusListener(event => events.push(event));
+		// Scoped to this case: the harness session's real lease-retry interval would land on another case's
+		// fake clock and break its timer count.
+		const h = await createModeHarness({ eventBus: true });
 		try {
 			// 1. Aborted connectServers emits disconnected instead of leaving pending status.
 			const connectPromise = manager.connectServers(
@@ -93,8 +94,12 @@ describe("PR 5: MCP connecting banners, spinners, and wizard health checks", () 
 			expect(transcriptText(h.mode.shell)).not.toContain("Connecting to MCP servers");
 			expect(transcriptText(h.mode.shell)).not.toContain("Still connecting");
 		} finally {
-			unsub();
-			await manager.disconnectAll();
+			try {
+				unsub();
+				await manager.disconnectAll();
+			} finally {
+				await h.dispose();
+			}
 		}
 	});
 
