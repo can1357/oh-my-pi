@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The setup wizard no longer keeps repainting while it waits for input after the opening animation ([#24821](https://github.com/can1357/oh-my-pi/pull/24821) by [@wraithen0](https://github.com/wraithen0)).
+
 ### Fixed
 
 - Plan mode and `/vibe` stay in force when the context is compacted while the agent works; it no longer forgets that it is only planning and starts implementing ([#24610](https://github.com/can1357/oh-my-pi/issues/24610)).

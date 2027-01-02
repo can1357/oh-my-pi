@@ -69,8 +69,8 @@ export interface SetupWizardProps {
 	readonly host: SetupHost;
 	readonly scenes: readonly SetupScene[];
 	readonly version: string;
-	/** Clock (ms): phases and animations read it. */
-	readonly now: Accessor<number>;
+	/** Read the clock, waking the reader at the supplied deadline. */
+	readonly now: (deadline?: number) => number;
 	/** Terminal rows (the wizard fills the screen). */
 	readonly rows: Accessor<number>;
 	/**
@@ -118,16 +118,22 @@ export class SetupWizardModel {
 	readonly phase = computed((): Phase => {
 		if (this.done()) return { kind: "done" };
 		const outro = this.outroAt();
-		if (outro !== undefined)
-			return this.#props.now() - outro >= OUTRO_MS ? { kind: "done" } : { kind: "outro", at: outro };
-		const end = this.splashEnd();
-		if (end === undefined && this.#props.now() - this.start < SPLASH_MS) return { kind: "splash" };
+		if (outro !== undefined) {
+			const end = outro + OUTRO_MS;
+			return this.#props.now(end) >= end ? { kind: "done" } : { kind: "outro", at: outro };
+		}
+		const end = this.start + SPLASH_MS;
+		if (this.splashEnd() === undefined && this.#props.now(end) < end) return { kind: "splash" };
 		return { kind: "scene", index: this.index() };
 	});
 
-	/** When the dissolve into the first scene started. */
-	dissolveFrom(): number {
-		return this.splashEnd() ?? this.start + SPLASH_MS;
+	/** Drop the painter's clock subscription as soon as the first scene is fully visible. */
+	dissolve(): SceneFrameTerm["dissolve"] {
+		if (!this.animate || this.index() !== 0) return null;
+		const from = this.splashEnd() ?? this.start + SPLASH_MS;
+		const end = from + DISSOLVE_MS;
+		if (this.#props.now(end) >= end) return null;
+		return { from, ms: DISSOLVE_MS, splashStart: this.start };
 	}
 
 	skipSplash(): void {
@@ -283,7 +289,7 @@ function SceneFrame(props: {
 			subtitle: current.subtitle || undefined,
 			step: model.scenes.length > 1 ? `${stepPrefix} ${model.index() + 1} of ${model.scenes.length}` : "",
 			footer: props.footer(),
-			dissolve: { from: model.dissolveFrom(), ms: model.animate ? DISSOLVE_MS : 0, splashStart: model.start },
+			dissolve: model.dissolve(),
 		};
 	};
 	return (
