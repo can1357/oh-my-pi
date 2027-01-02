@@ -742,12 +742,7 @@ export interface SessionMaintenanceHost {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: {
-			autoContinue: boolean;
-			triggerContextTokens?: number;
-			excludeMediaMethods?: boolean;
-			suppressContinuation?: boolean;
-		},
+		options: RecoveryCompactionOptions,
 	): Promise<CompactionCheckResult>;
 	parseRetryAfterMsFromError(errorMessage: string): number | undefined;
 	setModelTemporary(
@@ -867,6 +862,13 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
+interface RecoveryCompactionOptions {
+	autoContinue: boolean;
+	triggerContextTokens?: number;
+	excludeMediaMethods?: boolean;
+	suppressContinuation?: boolean;
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
@@ -876,6 +878,8 @@ export class SessionMaintenance {
 	#watchingForIdleCompaction = false;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
+	/** Holds idle deliveries across all recovery methods and any failed-turn rollback. */
+	#recoveryCompactionCleanup: Promise<void> | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -2870,13 +2874,28 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active idle or manual compaction's history-replacement barrier, if any.
+	 * The active manual, idle, or recovery compaction's history-replacement barrier, if any.
 	 * Idle turn starters wait for it before reading the agent's messages; the
 	 * common path adds no await. Manual compaction resolves it after reconnecting
 	 * the persistence subscription.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup ?? this.#recoveryCompactionCleanup;
+	}
+
+	async #runRecoveryCompaction(
+		reason: "overflow" | "incomplete",
+		message: AssistantMessage,
+		options: RecoveryCompactionOptions,
+	): Promise<CompactionCheckResult> {
+		const cleanup = Promise.withResolvers<void>();
+		this.#recoveryCompactionCleanup = cleanup.promise;
+		try {
+			return await this.#host.runRecoveryCompactionWithRollback(reason, message, options);
+		} finally {
+			if (this.#recoveryCompactionCleanup === cleanup.promise) this.#recoveryCompactionCleanup = undefined;
+			cleanup.resolve();
+		}
 	}
 
 	/**
@@ -4634,7 +4653,7 @@ export class SessionMaintenance {
 			// No promotion target available fall through to compaction
 			if (compactionAvailable) {
 				if (providerRequiresCompaction) this.#providerCompactRecoveryAttempts++;
-				const compactionResult = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
+				const compactionResult = await this.#runRecoveryCompaction("overflow", assistantMessage, {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
 					suppressContinuation: providerRequiresCompaction,
@@ -4930,7 +4949,7 @@ export class SessionMaintenance {
 					methods: resolveCompactionMethodOrder(incompleteCompactionSettings.methodOrder),
 					attempt: this.#incompleteRecoveryAttempts,
 				});
-				return await this.#host.runRecoveryCompactionWithRollback("incomplete", assistantMessage, {
+				return await this.#runRecoveryCompaction("incomplete", assistantMessage, {
 					autoContinue,
 					triggerContextTokens: calculateContextTokens(assistantMessage.usage),
 				});
