@@ -375,7 +375,9 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 	// ("Referenced reasoning item … was not found or has expired"), so Muse's compat forbids synthetic reasoning;
 	// targets that still require one get it id-less. Claude doesn't require synthetic items: unsigned own-turn
 	// thinking and foreign Bedrock thinking must not be reconstructed as reasoning. Compaction drops thinking.
+	// Meta also rejects `content` on any reasoning item, so Muse Ember and Wonder replay only encrypted items.
 	const MUSE = "meta/muse-spark-1.3";
+	const EMBER = "meta/muse-ember-1.1";
 	const FOREIGN_CALL = "tooluse_1PyTNHRXRnPxuFbunJ5ham";
 	const DEEPSEEK = "deepseek/deepseek-v4-pro";
 	const PLACEHOLDER = expect.stringMatching(/\S/);
@@ -393,6 +395,10 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 		{ id: MUSE, turn: "need to run echo 1", replayed: [] },
 		{ id: MUSE, turn: "compacted", replayed: [] },
 		{ id: MUSE, turn: "foreign", replayed: [] },
+		{ id: EMBER, turn: "need to run echo 1", replayed: [] },
+		{ id: EMBER, turn: "compacted", replayed: [] },
+		{ id: EMBER, turn: "foreign", replayed: [] },
+		{ id: "meta/muse-wonder", turn: "compacted", replayed: [] },
 		{ id: "moonshotai/kimi-k2.5", turn: "foreign", replayed: [] },
 		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: [] },
 		{ id: "anthropic/claude-sonnet-4", turn: "foreign", replayed: [] },
@@ -421,5 +427,27 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 			output: "1\n",
 		});
 		if (reasoning.length > 0) expect(items.indexOf(reasoning[0]!)).toBeLessThan(callIndex);
+	});
+
+	it("replays Muse Ember's encrypted reasoning without adding content to it or to turns that lack it", () => {
+		const encrypted = { type: "reasoning", id: "rs_ember", summary: [], encrypted_content: "ember-blob" };
+		const ember = { api: "openrouter" as const, provider: "openrouter", model: EMBER };
+		const call = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: { command: "echo 1" } });
+		const withoutReasoning = toolLoopHistory({ ...ember, content: [call("call_bare")] });
+		const withEncrypted = toolLoopHistory({
+			...ember,
+			content: [
+				{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(encrypted) },
+				call("call_encrypted"),
+			],
+		});
+		const history = { messages: [...withoutReasoning.messages, ...withEncrypted.messages] };
+		const model = pseudoModel({ id: EMBER, reasoning: true }) as unknown as Model<"openai-responses">;
+		const items = buildParams(model, history, { reasoning: "high" }, undefined).params.input as unknown as Body[];
+
+		const reasoning = items.filter(item => item.type === "reasoning");
+		expect(reasoning).toHaveLength(1);
+		expect(reasoning[0]).toMatchObject({ encrypted_content: "ember-blob" });
+		expect(reasoning[0]).not.toHaveProperty("content");
 	});
 });

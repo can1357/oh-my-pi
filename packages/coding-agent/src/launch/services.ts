@@ -5,6 +5,7 @@ import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { applyShellPrefix } from "@oh-my-pi/pi-utils/procmgr";
 import { compileNotifyPattern } from "../async/notify";
 import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
@@ -454,7 +455,7 @@ export async function startService(
 	const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
 	const proc: ProcSpec = {
 		...shellProcessCommand({
-			command: `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`,
+			command: applyShellPrefix(shell.prefix, params.command),
 			source,
 			cwd: urlCwd,
 		}),
