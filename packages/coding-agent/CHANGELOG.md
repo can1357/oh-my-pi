@@ -100,6 +100,7 @@
 
 ### Fixed
 
+- Long turns no longer read their prompt cache as expired seconds after the reply lands: the cache warmer, the inferred entry of a reopened or switched session, and the cold-resume idle-timeout fallback now anchor the entry's lifetime and the idle clock to the reply's settle time instead of the request's send time ([#23276](https://github.com/can1357/oh-my-pi/pull/23276) by [@koeria](https://github.com/koeria))
 - Prompt-cache warming now weighs refreshes and compaction at the price of the speed you were actually served, and keeps the billed Fast mode cost when a refresh is cancelled ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Subagents start faster when an extension only registers a stream handler for a provider: the model catalog is no longer rebuilt for each one ([#24398](https://github.com/can1357/oh-my-pi/pull/24398) by [@iliaal](https://github.com/iliaal)).
 - Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).
