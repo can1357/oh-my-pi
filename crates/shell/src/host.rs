@@ -1484,6 +1484,10 @@ impl ExtProc for Observed {
 		Poll::Ready(status)
 	}
 
+	fn pgid(&self) -> Option<u32> {
+		self.child.pgid()
+	}
+
 	fn signal(&mut self, sig: Signal) -> io::Result<()> {
 		self.child.signal(sig)
 	}
