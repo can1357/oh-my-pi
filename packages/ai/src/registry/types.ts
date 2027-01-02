@@ -77,6 +77,8 @@ export interface ProviderDefinition {
 	readonly prepareModel?: ProviderModelPreparer;
 	/** Provider-owned request shaping applied before generic API dispatch. */
 	readonly prepareRequest?: ProviderRequestPreparer;
+	/** Provider-owned request shaping for embeddings only; chat's `prepareRequest` never runs there. */
+	readonly prepareEmbeddingRequest?: ProviderRequestPreparer;
 	/** Provider-owned projection from the generic simple-stream option bag. */
 	readonly mapSimpleOptions?: ProviderSimpleOptionsMapper;
 	/** Provider-owned authentication and endpoint setup for model discovery. */

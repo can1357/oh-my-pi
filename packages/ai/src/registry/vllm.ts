@@ -1,6 +1,7 @@
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import type { ProviderTransport } from "./build";
 import { DEFAULT_API_KEY } from "./oauth/vllm";
+import type { ProviderRequestPreparer } from "./types";
 
 /**
  * vLLM login stores `{ token, baseUrl }` as JSON, so both model discovery and requests must
@@ -26,20 +27,24 @@ export function parseVllmCredential(
 	return envelope.token !== undefined || envelope.baseUrl !== undefined ? envelope : undefined;
 }
 
+/** Chat and embeddings both decode the saved login here: the stored endpoint and the stored key. */
+const prepareVllmRequest: ProviderRequestPreparer = (model, options) => {
+	if (!options.apiKey) return { model, options };
+	// Bare legacy marker: no-auth, never a bearer even if isKeyless handling was bypassed.
+	if (options.apiKey === DEFAULT_API_KEY) return { model, options: { ...options, apiKey: NO_AUTH_SENTINEL } };
+	const credential = parseVllmCredential(options.apiKey);
+	if (!credential) return { model, options };
+	return {
+		model: credential.baseUrl ? { ...model, baseUrl: credential.baseUrl } : model,
+		options: { ...options, apiKey: credential.token === DEFAULT_API_KEY ? NO_AUTH_SENTINEL : credential.token },
+	};
+};
+
 export const vllmTransport: ProviderTransport = {
 	// The empty-key placeholder is the no-auth marker, in the JSON login form or the bare form stored before it.
 	isKeylessApiKey: apiKey => (parseVllmCredential(apiKey)?.token ?? apiKey) === DEFAULT_API_KEY,
-	prepareRequest: (model, options) => {
-		if (!options.apiKey) return { model, options };
-		// Bare legacy marker: no-auth, never a bearer even if isKeyless handling was bypassed.
-		if (options.apiKey === DEFAULT_API_KEY) return { model, options: { ...options, apiKey: NO_AUTH_SENTINEL } };
-		const credential = parseVllmCredential(options.apiKey);
-		if (!credential) return { model, options };
-		return {
-			model: credential.baseUrl ? { ...model, baseUrl: credential.baseUrl } : model,
-			options: { ...options, apiKey: credential.token === DEFAULT_API_KEY ? NO_AUTH_SENTINEL : credential.token },
-		};
-	},
+	prepareRequest: prepareVllmRequest,
+	prepareEmbeddingRequest: prepareVllmRequest,
 	prepareModelDiscovery: config => {
 		if (!config.apiKey) return config;
 		if (config.apiKey === DEFAULT_API_KEY) return { ...config, apiKey: undefined };
