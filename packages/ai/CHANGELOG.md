@@ -45,6 +45,10 @@
 - `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
 - Speech results identify the actual audio container when it differs from the requested one.
 
+### Fixed
+
+- Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
