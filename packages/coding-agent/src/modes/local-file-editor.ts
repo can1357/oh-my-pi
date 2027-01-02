@@ -2,7 +2,13 @@ import * as fs from "node:fs/promises";
 import { disambiguateDisplayLabels, shortenPath } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
 import { errorMessage, formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
-import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
+import {
+	encodeLocalPath,
+	InternalUrlRouter,
+	type LocalFileEntry,
+	type LocalProtocolOptions,
+	listLocalFiles,
+} from "../internal-urls";
 import { getEditorCommand, openEditorOnPath } from "../utils/external-editor";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import type { InteractiveModeContext } from "./types";
@@ -12,14 +18,6 @@ const PICKER_TITLE = "Open local:// file in external editor";
 /** Error text safe for the UI: strips ANSI/C0 bytes and tabs, shortens home paths. */
 function showErrorMessage(error: unknown): string {
 	return shortenPath(replaceTabs(sanitizeText(errorMessage(error))));
-}
-
-/** Encode a filesystem name as `local://` path segments. `/` stays a separator; `%`, `#`, `?` are encoded once. */
-export function encodeLocalPath(name: string): string {
-	return name
-		.split("/")
-		.map(segment => encodeURIComponent(segment))
-		.join("/");
 }
 
 async function locateAndValidateTarget(
@@ -59,8 +57,7 @@ export async function revalidateLocalEditorEntry(
 	entry: LocalFileEntry,
 	options: LocalProtocolOptions,
 ): Promise<{ url: string; path: string }> {
-	const url = `local://${encodeLocalPath(entry.name)}`;
-	return locateAndValidateTarget(url, entry.url, options);
+	return locateAndValidateTarget(entry.url, `local://${entry.name}`, options);
 }
 
 async function pickLocalFile(
@@ -81,7 +78,7 @@ async function pickLocalFile(
 	// Sanitize labels so filenames with ANSI/C0 escapes or tabs cannot corrupt the picker,
 	// while mapping the user's choice back by index to the exact file entry.
 	const displayLabels = disambiguateDisplayLabels(
-		files.map(file => replaceTabs(sanitizeText(file.url))),
+		files.map(file => replaceTabs(sanitizeText(`local://${file.name}`))),
 		[],
 	);
 	const choice = await ctx.showHookSelector(
@@ -119,9 +116,8 @@ export async function openLocalFileInEditor(ctx: InteractiveModeContext, target?
 		const picked = await pickLocalFile(ctx, options);
 		if (!picked) return;
 		try {
-			// The listing is stale once the picker returns. Re-resolve the filesystem name
-			// (not the display URL, which would decode `%` twice) so a symlink swapped in
-			// while the picker was open cannot escape the local root.
+			// The listing is stale once the picker returns. Re-resolve the file so a symlink
+			// swapped in while the picker was open cannot escape the local root.
 			chosen = await revalidateLocalEditorEntry(picked, options);
 		} catch (error) {
 			ctx.showError(showErrorMessage(error));

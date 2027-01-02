@@ -40,9 +40,11 @@ const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcre
 // Prepaid-balance exhaustion: Cursor ERROR_USAGE_PRICING_REQUIRED (code 44,
 // surfaced as 429) "Your prepaid balance is used up: Add funds or enable auto
 // top-up …". Account-local until topped up, so rotate to a sibling. The `\b`
-// after the code keeps USAGE_PRICING_REQUIRED_CHANGEABLE out.
+// after the code keeps USAGE_PRICING_REQUIRED_CHANGEABLE out. OpenCode Go's
+// HTTP 402 is the same state: "Your OpenCode Go limit is used up. Use balance
+// is on, but the workspace balance is empty."
 const PREPAID_BALANCE_EXHAUSTED_PATTERN =
-	/\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b/i;
+	/\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b|\bOpenCode Go limit is used up\b[^\n]*\bbalance is empty\b/i;
 // Account billing ceilings: Anthropic "monthly spend limit" (#4787) and Google
 // "Your project has exceeded its monthly spending cap" (#13090). The `\b` after
 // `cap` keeps "spending capacity" — a throttle, not a billing ceiling — out.
