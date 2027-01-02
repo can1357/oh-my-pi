@@ -22,6 +22,7 @@ import {
 	type PromptScheduler,
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
+import { CredentialVaultLockedError } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
@@ -406,8 +407,8 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 		if (!store.encrypted) ctx.showWarning("Saved in agent.db (OS keychain unavailable).");
 		ctx.showStatus(`Saved @s:${id}`);
-	} catch {
-		ctx.showWarning("Could not access saved secrets.");
+	} catch (error) {
+		ctx.showWarning(error instanceof CredentialVaultLockedError ? error.message : "Could not access saved secrets.");
 	}
 }
 

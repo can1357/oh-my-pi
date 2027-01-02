@@ -336,11 +336,13 @@ export function createTerminalDriver(
 				(isHerdrDesktopTerminal(env) &&
 					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
 					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
+		// Avoid borrowing the alternate screen when tmux rebuilds under sync output (leaving the borrow
+		// schedules a redraw that cuts the synchronized replay short) or when directly attached Warp
+		// runs over ConPTY (it still needs the settled rebuild, and an alt toggle re-reports its size).
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
-			resizeScrollback === "rebuild" &&
-			terminal.capabilities.synchronizedOutput &&
-			tmux(),
+			((resizeScrollback === "rebuild" && terminal.capabilities.synchronizedOutput && tmux()) ||
+				(warp() && hostOwnsGrid())),
 		renewsSynchronizedOutput: tmux,
 		growsBeforeResize: tmux,
 		resizeScrollback,
