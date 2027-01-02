@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -114,6 +115,28 @@ describe("createAgentSession cwd after /move", () => {
 			}
 		},
 	);
+
+	it("keeps a session whole when dispose times out on a project move, so dispose can run again", async () => {
+		const session = await kit.start();
+		const registered = () => AgentRegistry.global().get(MAIN_AGENT_ID)?.session === session;
+		expect(registered()).toBe(true);
+		session.holdProjectMoveInput();
+		vi.useFakeTimers();
+		try {
+			const timedOut = expect(session.dispose()).rejects.toThrow("Timed out waiting for a project move");
+			vi.advanceTimersByTime(60_000);
+			await timedOut;
+		} finally {
+			vi.useRealTimers();
+			session.releaseProjectMoveInput();
+		}
+		expect(session.isDisposed).toBe(false);
+		expect(registered()).toBe(true);
+
+		await session.dispose();
+		expect(session.isDisposed).toBe(true);
+		expect(registered()).toBe(false);
+	});
 
 	it("runs tools from the moved session directory", async () => {
 		fs.mkdirSync(cwdA);
