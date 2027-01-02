@@ -34,6 +34,7 @@ import {
 	effectiveReserveTokens,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
+	MANUAL_SHAKE_CONFIG,
 	NativeCompactionError,
 	planProgressiveShake,
 	prepareCompaction,
@@ -520,14 +521,16 @@ interface SpeculationRun {
 
 const NO_METHODS: ReadonlySet<CompactionMethod> = new Set();
 
-/** Summary output a bridge compaction is priced at (measured remote summaries run ~3–5k tokens). */
-const BRIDGE_SUMMARY_TOKENS = 5_000;
+/** Output a summary not yet written is priced at (measured remote summaries run ~3–5k tokens). */
+const TYPICAL_SUMMARY_TOKENS = 5_000;
+
+const NEWEST_BLOCKS_SHAKE_CONFIG: ShakeConfig = { ...RESCUE_SHAKE_CONFIG, newestUserBlocks: "only" };
 
 /**
  * Index of the newest assistant message whose tool calls have not all been answered by a later tool result,
- * or -1. A bridge compaction runs while that call is pending: summarizing the message would record the call
- * as failed (the provider transform pairs it with a synthetic "No result provided"), and the request would no
- * longer match the prefix the cache holds.
+ * or -1. A background compaction can start while that call is pending (a bridge) or its results are still being
+ * stored (a turn boundary does not wait for the journal). Summarizing the message then would record the call as
+ * failed (the provider transform pairs it with a synthetic "No result provided") and part it from its results.
  */
 function findPendingToolCall<T>(items: readonly T[], messageOf: (item: T) => AgentMessage | undefined): number {
 	const answered = new Set<string>();
@@ -1382,7 +1385,7 @@ export class SessionMaintenance {
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const config = this.#shakePlanConfig(opts.config ?? AGGRESSIVE_SHAKE_CONFIG, branchEntries);
+		const config = this.#shakePlanConfig(opts.config ?? MANUAL_SHAKE_CONFIG, branchEntries);
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
 		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
@@ -1559,6 +1562,7 @@ export class SessionMaintenance {
 	#idleShakeConfig(contextTokens: number): ShakeConfig {
 		return {
 			...AGGRESSIVE_SHAKE_CONFIG,
+			protectUnread: true,
 			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
 			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
 		};
@@ -1654,7 +1658,7 @@ export class SessionMaintenance {
 		const targetTokens =
 			opts.targetTokens ?? this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await this.shake("elide", {
-			config: { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens },
+			config: { ...MANUAL_SHAKE_CONFIG, targetTokens },
 			query,
 			useSpotlight: true,
 			requireSpotlight: opts.requireSpotlight,
@@ -1933,7 +1937,7 @@ export class SessionMaintenance {
 								requireSpotlight: true,
 							})
 						: await this.shake("elide", {
-								config: { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens },
+								config: { ...MANUAL_SHAKE_CONFIG, targetTokens },
 								signal: compactionSignal,
 							});
 				if (selectedMethod === "spotlight" && result.usedSpotlight === false) {
@@ -3152,8 +3156,8 @@ export class SessionMaintenance {
 	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
 		if (!this.#bridgeMethod()) return undefined;
 		const latest = this.#host.sessionManager.getLatestCompaction();
-		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
-		return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
+		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + TYPICAL_SUMMARY_TOKENS;
+		return { summaryTokens: TYPICAL_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
 	}
 
 	/**
@@ -3271,11 +3275,11 @@ export class SessionMaintenance {
 		const settings = this.#compactionSettings;
 		const effectiveSettings = resolveMethodSettings(settings, method);
 		const fullBranch = this.#host.sessionManager.getModelBranch();
-		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
-		// prefix its warm cache entry holds; the call and its coming result stay in the kept tail.
-		const pendingEntry = run.bridge
-			? findPendingToolCall(fullBranch, entry => (entry.type === "message" ? entry.message : undefined))
-			: -1;
+		// Summarize what preceded a call without a stored result; the call and its coming result stay in the
+		// kept tail. For a bridge that is exactly the prefix its warm cache entry holds.
+		const pendingEntry = findPendingToolCall(fullBranch, entry =>
+			entry.type === "message" ? entry.message : undefined,
+		);
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
@@ -3293,8 +3297,13 @@ export class SessionMaintenance {
 		};
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
+			// The handoff reads the live messages: cut them at the same call. They fill up ahead of the journal,
+			// so either one may still lack results.
 			const liveMessages = this.#host.agent.state.messages;
-			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
+			const pendingMessage =
+				pendingEntry < 0
+					? findPendingToolCall(liveMessages, message => message)
+					: liveMessages.findLastIndex(message => message.role === "assistant");
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				model,
 				autoTriggered: true,
@@ -3957,8 +3966,8 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
-	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * The cold-resume idle gate for a user submission or background wake on `model`, shared by the composer
+	 * preview ({@link getPendingColdCompaction}) and the pre-request runs so all decide alike. Passes the
 	 * model's own compaction trigger when its threshold pass would compact this context, so a
 	 * switched submission runs the prefix-free methods first even below the idle threshold.
 	 */
@@ -4092,6 +4101,26 @@ export class SessionMaintenance {
 		});
 	}
 
+	/**
+	 * The cold-resume pass a background wake (a job result, a peer message) owes before its request: the run
+	 * stayed open while it waited, so no idle timer ran and the cache may have expired. A model switch and a
+	 * cancelled chip stay for the user's next submission. Returns undefined when no pass is due, so the caller
+	 * can claim the agent without yielding. `cancelled` is read after the access probe, when no compaction
+	 * exists yet for an abort to cancel.
+	 */
+	runWakeColdResumeIfNeeded(cancelled: () => boolean): Promise<boolean> | undefined {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0 || this.isCompacting) return undefined;
+		const settings = this.#compactionSettings;
+		if (!settings.idleEnabled || this.#isColdCompactionSuppressed() || this.#compactionFailed()) return undefined;
+		const decision = this.#evaluateColdResume(model, contextWindow, settings, false);
+		// Only a missing method can change with the access probe still in flight.
+		if (!decision.shouldRun && !(decision.reason === "no-eligible-methods" && this.#spotlightProbe)) return undefined;
+		const cold = { modelSwitched: false, suppressed: false };
+		return this.#runColdResumePass(model, contextWindow, cold, undefined, undefined, cancelled);
+	}
+
 	/** Settle the model switch and chip cancellation a user submission consumes, whether or not a pass runs. */
 	#takeColdCompactionState(model: Model | undefined): { modelSwitched: boolean; suppressed: boolean } {
 		const modelSwitched = this.#hasOutstandingModelSwitch(model);
@@ -4118,6 +4147,7 @@ export class SessionMaintenance {
 			context: AgentTurnEndContext | undefined;
 			signal: AbortSignal | undefined;
 		},
+		cancelled?: () => boolean,
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
 		const skip = (reason: IdleCompactionGateSkipReason | "dismissed" | "compaction-failed"): false => {
@@ -4138,6 +4168,7 @@ export class SessionMaintenance {
 		const probe = this.#spotlightProbe;
 		if (probe) {
 			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
+			if (cancelled?.()) return false;
 			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		}
 		if (!decision.shouldRun) return skip(decision.reason);
@@ -6054,8 +6085,10 @@ export class SessionMaintenance {
 	 * prior behavior). A model that stands on another compaction boundary (see
 	 * `BuildSessionContextOptions.model`) is judged on its own rebuilt context,
 	 * so a switch never lands on re-expanded history its window cannot hold.
+	 * `freedTokens` is what a reduction under consideration would take off the
+	 * context.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean {
+	contextFitsModel(model: Model, excludedMessage?: AssistantMessage, freedTokens = 0): boolean {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const fitBudget = Math.max(
@@ -6108,7 +6141,7 @@ export class SessionMaintenance {
 				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
 					excludeEncryptedReasoning: true,
 				});
-			return readerTokens <= fitBudget;
+			return readerTokens - freedTokens <= fitBudget;
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
@@ -6132,7 +6165,7 @@ export class SessionMaintenance {
 			),
 			Math.max(0, this.#estimateStoredContextTokens([], tokenizer, sentMessages) - storedExcludedTokens),
 		);
-		return residualTokens <= fitBudget;
+		return residualTokens - freedTokens <= fitBudget;
 	}
 
 	/**
@@ -6186,8 +6219,33 @@ export class SessionMaintenance {
 	 * compacted from overflow down to ~150k is retryable even though it sits above
 	 * `0.8 × 170k` (PR #3412 review).
 	 */
-	#compactionCreatedRetryFit(): boolean {
-		return this.#model ? this.contextFitsModel(this.#model) : true;
+	#compactionCreatedRetryFit(freedTokens = 0): boolean {
+		return this.#model ? this.contextFitsModel(this.#model, undefined, freedTokens) : true;
+	}
+
+	/**
+	 * Whether dropping the newest user message's large blocks makes a retry fit where a summary that keeps the
+	 * message whole would not.
+	 */
+	#newestBlocksBlockRetry(): boolean {
+		const branch = this.#host.sessionManager.getModelBranch();
+		const { tokensFreed } = planProgressiveShake(
+			branch,
+			this.#tokenizer,
+			this.#shakePlanConfig(NEWEST_BLOCKS_SHAKE_CONFIG, branch),
+		);
+		if (tokensFreed === 0 || !this.#compactionCreatedRetryFit(tokensFreed)) return false;
+		const preparation = prepareCompaction(branch, this.#compactionSettings, this.#model, this.#tokenizer);
+		// The kept messages are the end of the branch, so any user message among them means the newest one is.
+		if (!preparation?.recentMessages.some(message => message.role === "user")) return true;
+		const summarizedTokens =
+			this.#projectCurrentBranchContextTokens() -
+			this.#projectCompactedContextTokens({
+				summary: "",
+				tokensBefore: 0,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+			});
+		return !this.#compactionCreatedRetryFit(summarizedTokens - TYPICAL_SUMMARY_TOKENS);
 	}
 
 	/**
@@ -7332,6 +7390,7 @@ export class SessionMaintenance {
 				options.followupQuery,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				!laterMethodUsable(methodIndex),
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
 			return await tryNextMethod(outcome.tokensFreed);
@@ -8778,12 +8837,14 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
+		lastMethod = false,
 	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		const signal = controller.signal;
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
+		let reclaimed = false;
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const tokensBefore =
@@ -8797,7 +8858,7 @@ export class SessionMaintenance {
 					? idleConfig
 					: action === "spotlight"
 						? { ...idleConfig, minSavings: 0 }
-						: DEFAULT_SHAKE_CONFIG;
+						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8813,20 +8874,9 @@ export class SessionMaintenance {
 				requireSpotlight: action === "spotlight",
 				query: action === "spotlight" ? followupQuery : undefined,
 			});
-			const reclaimed = countShakenItems(result) > 0;
-			if (signal.aborted) {
-				await emitAuto(
-					{
-						type: "auto_compaction_end",
-						action,
-						result: undefined,
-						aborted: true,
-						willRetry: false,
-					},
-					detachPostCommit,
-				);
-				return COMPACTION_CHECK_NONE;
-			}
+			let { tokensFreed } = result;
+			reclaimed = countShakenItems(result) > 0;
+			signal.throwIfAborted();
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
 			// fires, shake runs, but residual context is still above the configured
 			// threshold. The next agent_end would re-trigger shake, which has nothing
@@ -8852,7 +8902,7 @@ export class SessionMaintenance {
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
-					const correctedTokens = Math.max(0, triggerContextTokens - result.tokensFreed);
+					const correctedTokens = Math.max(0, triggerContextTokens - tokensFreed);
 					const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 					const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 					stillOverThreshold = correctedTokens > recoveryBand;
@@ -8863,6 +8913,26 @@ export class SessionMaintenance {
 			}
 			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
 			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
+			if (reason === "overflow" && willRetry && !spotlightFailed && (!reclaimed || stillOverThreshold)) {
+				if (this.#dropUnactionableTrailingTurn(reason) || reclaimed) this.#host.rebaseAfterCompaction();
+				// The newest user message gives up its large blocks when the retry has no other way to fit: no method is
+				// left, or the next one would summarize the history and still not make room.
+				let rescueConfig: ShakeConfig | undefined;
+				if (!reclaimed || !this.#compactionCreatedRetryFit()) {
+					if (lastMethod) rescueConfig = RESCUE_SHAKE_CONFIG;
+					else if (this.#newestBlocksBlockRetry()) rescueConfig = NEWEST_BLOCKS_SHAKE_CONFIG;
+				}
+				if (rescueConfig) {
+					const rescue = await this.#host.shake("elide", { config: rescueConfig, signal });
+					if (countShakenItems(rescue) > 0) {
+						reclaimed = true;
+						tokensFreed += rescue.tokensFreed;
+						this.#host.rebaseAfterCompaction();
+					}
+					signal.throwIfAborted();
+					stillOverThreshold = !this.#compactionCreatedRetryFit();
+				}
+			}
 			const shouldFallBack =
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
@@ -8886,7 +8956,7 @@ export class SessionMaintenance {
 						: spotlightFailed
 							? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
 							: reclaimed
-								? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+								? `${label} reclaimed ~${tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
 								: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
 				await emitAuto(
 					{
@@ -8900,7 +8970,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return { tokensFreed: result.tokensFreed };
+				return { tokensFreed };
 			}
 			await emitAuto(
 				{
@@ -8957,7 +9027,10 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_NONE;
+				// The saved edit shrank the history, so the overflow error must not come back on top of it.
+				return reason === "overflow" && reclaimed
+					? { ...COMPACTION_CHECK_NONE, historyRewritten: true }
+					: COMPACTION_CHECK_NONE;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
 			await emitAuto(

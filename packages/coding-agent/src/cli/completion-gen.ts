@@ -380,21 +380,27 @@ _omp_call() {
 	# the prepended options can be either flags or option/value pairs.
 	local kind=\${argv[-1]}
 	local -a items
-	local line
+	local line value
 	for line in "\${(@f)$(command ${bin} __complete $kind -- "$PREFIX" 2>/dev/null)}"; do
 		[[ -z $line ]] && continue
-		items+=( "\${line//$'\\t'/:}" )
+		# Escape only the value. The first unescaped colon introduces the description.
+		value=\${line%%$'\\t'*}
+		value=\${value//\\\\/\\\\\\\\}
+		items+=( "\${value//:/\\\\:}:\${line#*$'\\t'}" )
 	done
 	_describe -t "$kind" "$kind" items
 }
 _omp_models_list() {
-	local -a items
-	local line
-	for line in "\${(@f)$(command ${bin} __complete models 2>/dev/null)}"; do
-		[[ -z $line ]] && continue
-		items+=( "\${line%%$'\\t'*}" )
-	done
-	_values -s , 'models' $items
+	local -a items used
+	items=( "\${(@f)$(command ${bin} __complete models 2>/dev/null)}" )
+	items=( \${items%%$'\\t'*} )
+	# _values cannot match a literal colon in an earlier ID against its escaped spec.
+	if compset -P '*:*,'; then
+		used=( \${(s:,:)IPREFIX} )
+		items=( \${items:|used} )
+	fi
+	items=( \${items//\\\\/\\\\\\\\} )
+	_values -s , 'models' \${items//:/\\\\:}
 }
 _omp_tools() { _values -s , 'tools' ${toolNames} }`,
 		`_omp_commands() {
