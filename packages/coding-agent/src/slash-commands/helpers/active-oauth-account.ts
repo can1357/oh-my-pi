@@ -87,6 +87,14 @@ export function sessionActiveAccount(
 }
 
 /**
+ * `org` when it adds to an account labelled `identity`, for the `(org)` suffix of account labels.
+ * An organization named after the account (Anthropic's default is `<email>'s Organization`) does not.
+ */
+export function distinctOrg(org: string | undefined, identity: string): string | undefined {
+	return org && org !== identity && org !== `${identity}'s Organization` ? org : undefined;
+}
+
+/**
  * Session marker label for an active OAuth identity: the base identifier
  * (email → accountId → projectId) suffixed with the organization when present
  * and distinct. Same-email Anthropic multi-org accounts share the base, so the
@@ -98,8 +106,8 @@ export function formatActiveAccountLabel(identity: OAuthAccountIdentity | undefi
 	if (!identity) return undefined;
 	const base = identity.email || identity.accountId || identity.projectId;
 	if (!base) return undefined;
-	const org = identity.orgName || identity.orgId;
-	return org && org !== base ? `${base} (${org})` : base;
+	const org = distinctOrg(identity.orgName || identity.orgId, base);
+	return org ? `${base} (${org})` : base;
 }
 
 /**

@@ -102,23 +102,88 @@ describe("renderUsageReports multi-account column alignment (#6067)", () => {
 		expect(fiveHOrder).toEqual(totalOrder);
 	});
 
-	it.each([false, true])("aligns narrow spend columns (mixed capped and used-only: %s)", mixed => {
-		const width = mixed ? 20 : 11;
-		const reports = [
-			spendAcct("first@example.test", mixed ? 50 : 67.89, mixed ? 100 : undefined),
-			spendAcct("second@example.test", 123.45),
-		];
-		const [labels, amounts] = quotaRows(rows(reports, width), "Claude Extra Usage");
-		if (mixed) {
-			const summary = amounts.lastIndexOf(" 2 accts");
-			expect(summary).toBeGreaterThanOrEqual(0);
-			expect(Bun.stringWidth(labels)).toBe(11);
-			expect(Bun.stringWidth(amounts.slice(2, summary))).toBe(9);
-		} else {
-			const cells = amounts.trim().split(/\s+/);
-			expect(cells).toHaveLength(2);
-			for (const cell of cells) expect(Bun.stringWidth(cell)).toBeLessThanOrEqual(4);
-			expect(Bun.stringWidth(amounts)).toBeLessThanOrEqual(width);
-		}
+	it("aligns spend under its account when columns mix capped and used-only limits", () => {
+		const reports = [spendAcct("a@example.test", 50, 100), spendAcct("b@example.test", 123.45)];
+		const [labels, amounts] = quotaRows(rows(reports, 60), "Claude Extra Usage");
+		expect(labels.indexOf("b@example.test")).toBeGreaterThan(0);
+		expect(amounts.indexOf("$123.45 used")).toBe(labels.indexOf("b@example.test"));
+		expect(amounts).toEndWith(" 2 accts");
+	});
+});
+
+describe("renderUsageReports with more accounts than fit side by side (#25373)", () => {
+	const NOW = Date.parse("2026-01-01T00:00:00Z");
+	const claude = (name: string, plan: string, frac: number, resetHours: number, orgName?: string): UsageReport => {
+		const email = `${name}@example.com`;
+		const claudeWindow = (label: string, id: string, usedFraction: number) => ({
+			id: `anthropic:${id}`,
+			label,
+			scope: { provider: "anthropic" as const, windowId: id },
+			window: { id, label, resetsAt: NOW + resetHours * HOUR },
+			amount: { unit: "percent" as const, usedFraction },
+			status: "ok" as const,
+		});
+		return {
+			provider: "anthropic",
+			fetchedAt: NOW,
+			metadata: {
+				email,
+				orgId: `org-${name}`,
+				orgName: orgName ?? `${email}'s Organization`,
+				subscriptionPlan: plan,
+			},
+			limits: [claudeWindow("Claude 5 Hour", "5h", 0), claudeWindow("Claude 7 Day", "7d", frac)],
+		};
+	};
+	const accounts = [
+		claude("ops", "Max 20x", 1, 27),
+		claude("sales", "Max 5x", 0.9, 102),
+		claude("dev", "Pro", 1, 51),
+		claude("billing", "Max 20x", 0.1, 68),
+		claude("backup", "Max 5x", 0.9, 34),
+		claude("support", "Pro", 0.65, 24),
+		claude("team", "Max 20x", 0.57, 79, "Team Org"),
+		claude("backupteam", "Max 5x", 0, 149),
+		claude("admin", "Pro", 0, 142),
+	];
+	const details = (reports: UsageReport[], width: number) =>
+		stripVTControlCharacters(
+			renderUsageReports(reports, currentTheme(), NOW, width, () => ({
+				email: "team@example.com",
+				orgId: "org-team",
+				orgName: "Team Org",
+			})),
+		).split("\n");
+
+	it.each([85, 116])("gives each account a row with its plan, amount and reset at %d columns", width => {
+		const lines = details(accounts, width);
+		const week = lines.slice(lines.findIndex(line => line.includes("Claude 7 Day ·")));
+		expect(week[0]).toEndWith("Claude 7 Day · 43.1% free");
+		const row = (start: string) => week.find(line => line.startsWith(start));
+		expect(row("  backup@example.com (Max 5x) ")).toMatch(/ 10% free +\(1d10h\)$/);
+		expect(row("  backupteam@example.com (Max 5x) ")).toMatch(/ 100% free +\(6d5h\)$/);
+		expect(row("  ● team@example.com (Team Org · Max 20x) ")).toMatch(/ 43% free +\(3d7h\)$/);
+		const bars = lines.filter(line => /[█░]/.test(line));
+		expect(bars).toHaveLength(18);
+		expect(new Set(bars.map(line => line.search(/[█▓▒░]/))).size).toBe(1);
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(width);
+	});
+
+	it.each([50, 24])("keeps label, plan and amount whole above and below the bar at %d columns", width => {
+		const lines = details(accounts, width);
+		const week = lines.slice(lines.findIndex(line => line.includes("Claude 7 Day ·")) + 1);
+		const text = week.join(" ").replace(/\s+/g, " ");
+		for (const account of ["backup@example.com (Max 5x)", "backupteam@example.com (Max 5x)"])
+			expect(text).toContain(account);
+		expect(text).toContain("● team@example.com (Team Org · Max 20x)");
+		expect(text).toContain("43% free (3d7h)");
+		for (const line of week) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(width);
+	});
+
+	it("keeps accounts side by side while their labels fit", () => {
+		const lines = details([claude("backup", "Max 5x", 0.9, 34), claude("backupteam", "Pro", 0, 149)], 116);
+		expect(lines.some(line => /backup@example\.com \(Max 5x\) .*backupteam@example\.com \(Pro\) /.test(line))).toBe(
+			true,
+		);
 	});
 });
