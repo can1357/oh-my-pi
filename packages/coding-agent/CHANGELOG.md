@@ -37,6 +37,8 @@
 - Extensions now work in `/tan` clones as they do in task subagents: `session_start` runs, and `pi.*` actions such as `getActiveTools` no longer throw "Extension runtime not initialized", which could end omp ([#25354](https://github.com/can1357/oh-my-pi/issues/25354)).
 - `omp --cwd ""` and `omp --cwd=` now fail instead of starting a session in the launch directory ([#24538](https://github.com/can1357/oh-my-pi/issues/24538), [#25298](https://github.com/can1357/oh-my-pi/pull/25298) by [@hexwander](https://github.com/hexwander)).
 - `get_forge_items` now refreshes the repository selection when `origin` changes, for both GitHub and GitLab ([#25352](https://github.com/can1357/oh-my-pi/pull/25352) by [@eggpeat](https://github.com/eggpeat))
+- Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337)).
+- Starting without cached model lists no longer builds bundled model rows for built-in providers that have no credential until the catalog is actually read ([#25337](https://github.com/can1357/oh-my-pi/issues/25337), [#25362](https://github.com/can1357/oh-my-pi/pull/25362) by [@krishna-bairagi](https://github.com/krishna-bairagi)).
 
 ## [19.9.2] - 2027-01-01
 
