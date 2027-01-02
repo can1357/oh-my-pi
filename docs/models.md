@@ -211,7 +211,7 @@ providers:
 | `mistral.rs`   | `mistralrs serve`        | top-level `reasoning_effort: none` / the effort (`minimal` → `low`, `max` → `xhigh`); no streamed usage                      |
 | `koboldcpp`    | KoboldCpp                | top-level `reasoning_effort: none` / the effort as a thinking budget (`xhigh`, `max` → `high`)                               |
 | `xinference`   | Xinference               | top-level `enable_thinking` false / true; no effort is sent                                                                  |
-| `llama.cpp`    | llama-server             | no effort field; Qwen templates: top-level `enable_thinking` false / true                                                    |
+| `llama.cpp`    | llama-server             | Qwen4: `chat_template_kwargs.enable_thinking: false`, no `reasoning_effort` / top-level `enable_thinking` true + effort      |
 | `lm-studio`    | LM Studio                | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |
 | `ollama`       | Ollama                   | top-level `reasoning_effort: none` / the effort                                                                              |
 | `litellm`      | LiteLLM proxy (gateway)  | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |

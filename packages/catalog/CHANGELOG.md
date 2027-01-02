@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Fixed Qwen4 models served by llama.cpp not offering thinking `off` ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Added Anthropic's 2x Fast mode pricing multiplier for direct Anthropic models with published Fast mode rates (`claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-fable-5-2`, and `claude-mythos-5-2`) ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Muse Ember 1.1 and MiniMax M4 on Command Code now accept image attachments, expose thinking levels, and show their published prices without model overrides ([#24900](https://github.com/can1357/oh-my-pi/issues/24900)).
 
