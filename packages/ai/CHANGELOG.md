@@ -30,7 +30,20 @@
 - Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
 - Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `omp usage clients` counting a continuously active client's older requests in a recent window ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).
+- On Linux, a locked keyring no longer makes omp wait at startup or replace its encryption key, which made saved logins and secrets unreadable. Until you unlock it and restart omp, new logins and secrets are refused instead of saved unencrypted ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
+- Muse Ember and Muse Wonder sessions on OpenRouter no longer fail every turn with "Remove `content` from reasoning items in `input`"; sessions already stuck on it work again ([#25316](https://github.com/can1357/oh-my-pi/issues/25316))
+- OpenCode Go HTTP 402 errors stating the Go limit is used up and the workspace balance is empty now trigger credential rotation and usage-limit fallback instead of stopping as unclassified errors ([#25320](https://github.com/can1357/oh-my-pi/pull/25320) by [@eggpeat](https://github.com/eggpeat))
+- Resumed Antigravity CLI turns with no new input now fail immediately instead of hanging until the stream timeout ([#25302](https://github.com/can1357/oh-my-pi/pull/25302) by [@eggpeat](https://github.com/eggpeat))
+- Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.9.2] - 2027-01-01
+
+### Fixed
+
 - Devin now retries temporary `unavailable` stream errors when no output has been committed ([#25177](https://github.com/can1357/oh-my-pi/pull/25177) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI Responses and Codex sessions no longer keep a second copy of the conversation in memory to send only what is new on the next turn ([#25208](https://github.com/can1357/oh-my-pi/pull/25208))
+- Codex websockets opened for side conversations now close after five idle minutes instead of staying open until the session ends
 
 ## [19.9.1] - 2026-12-30
 

@@ -165,7 +165,6 @@ impl Interp<'_> {
 			self.compile_status = if self.special_value("main::^C").truthy() { status }
 			else {
 				self.pop_scope();
-				let _ = func::sys::finish_argv(self);
 				self.finish_main(status).await
 			};
 			return PStr::default();
@@ -255,8 +254,7 @@ impl Interp<'_> {
 		if self.is_cancelled() { self.vanish(); }
 		self.pop_scope();
 		let cleanup = self.drain_destructors(false);
-		let finish = func::sys::finish_argv(self);
-		let status = main.and(cleanup).and(finish).err().map_or(0, |flow| self.flow_status(flow));
+		let status = main.and(cleanup).err().map_or(0, |flow| self.flow_status(flow));
 		self.finish_main(status).await
 	}
 
@@ -271,6 +269,11 @@ impl Interp<'_> {
 				let status = self.flow_status(flow);
 				self.sv("main::?").replace(Value::Int(i64::from(status)));
 			}
+		}
+		let status = self.special_value("main::?").to_i64() as i32;
+		if let Err(flow) = func::sys::finish_argv(self, status) {
+			let status = self.flow_status(flow);
+			self.sv("main::?").replace(Value::Int(i64::from(status)));
 		}
 		self.phase = "DESTRUCT";
 		if let Err(flow) = self.drain_destructors(true) {
