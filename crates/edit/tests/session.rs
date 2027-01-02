@@ -735,6 +735,102 @@ async fn begin_apply_url_targets_cover_every_url_before_the_first_stage() {
 }
 
 #[tokio::test]
+async fn replace_reports_the_reformatted_lines_the_writer_persisted() {
+	let ws = Workspace::new(EditMode::Replace);
+	ws.write("a.txt", "one\ntwo\nthree\n");
+	// A format-on-write bridge wraps the replacement onto its own line and
+	// inserts a blank line, shifting `three` from line 3 to line 4.
+	let writer = DiskWriter {
+		rewrite: Some(Box::new(|_| "one\ntwo\n\nTWO\nthree\n".to_owned())),
+		..Default::default()
+	};
+	let outcome = ws
+		.apply_json(
+			&serde_json::json!({ "path": "a.txt", "old_string": "two", "new_string": "TWO" }),
+			&writer,
+		)
+		.await
+		.expect("apply");
+	let text = &outcome.text;
+	assert_eq!(ws.read("a.txt").as_deref(), Some("one\ntwo\n\nTWO\nthree\n"));
+	assert!(text.contains("\n4:TWO\n"), "{text}");
+	assert!(!text.contains("2:TWO"), "shows the pre-format line number: {text}");
+	assert!(text.contains("reformatted on write"), "{text}");
+	assert!(!text.contains("and tag above"), "path header has no tag: {text}");
+	assert_eq!(outcome.files[0].first_changed_line, Some(3));
+	assert!(outcome.files[0].diff.contains("+4|TWO"), "{}", outcome.files[0].diff);
+	assert!(!outcome.files[0].diff.contains("+2|TWO"), "{}", outcome.files[0].diff);
+}
+
+#[tokio::test]
+async fn patch_reports_the_reformatted_lines_the_writer_persisted() {
+	let ws = Workspace::new(EditMode::Patch);
+	ws.write("a.txt", "one\ntwo\nthree\n");
+	let writer = DiskWriter {
+		rewrite: Some(Box::new(|_| "one\ntwo\n\nTWO\nthree\n".to_owned())),
+		..Default::default()
+	};
+	let outcome = ws
+		.apply_json(
+			&serde_json::json!({
+				"path": "a.txt",
+				"edits": [{ "op": "update", "diff": "@@\n two\n-three\n+THREE" }],
+			}),
+			&writer,
+		)
+		.await
+		.expect("apply");
+	let text = &outcome.text;
+	// The model-facing preview is the numbered diff of the formatted file,
+	// while the structured diff stays the unified hunk form.
+	assert!(text.contains("\n4:TWO\n"), "{text}");
+	assert!(!text.contains("2:TWO"), "shows the pre-format line number: {text}");
+	assert!(text.contains("reformatted on write"), "{text}");
+	assert_eq!(outcome.files[0].first_changed_line, Some(3));
+	assert!(outcome.files[0].diff.contains("@@ -1,3 +1,5 @@"), "{}", outcome.files[0].diff);
+	assert!(outcome.files[0].diff.contains("+4|TWO"), "{}", outcome.files[0].diff);
+}
+
+#[tokio::test]
+async fn sloppy_reports_the_reformatted_lines_the_writer_persisted() {
+	let ws = Workspace::new(EditMode::Sloppy);
+	ws.write("a.txt", "one\ntwo\nthree\n");
+	let writer = DiskWriter {
+		rewrite: Some(Box::new(|_| "one\ntwo\n\nTWO\nthree\n".to_owned())),
+		..Default::default()
+	};
+	let outcome = ws
+		.apply_raw("@@:open a.txt\n@@:find\ntwo\n@@:rep\nTWO\n", &writer)
+		.await
+		.expect("apply");
+	let text = &outcome.text;
+	assert!(text.contains("\n4:TWO\n"), "{text}");
+	assert!(!text.contains("2:TWO"), "shows the pre-format line number: {text}");
+	assert!(text.contains("reformatted on write"), "{text}");
+	assert_eq!(outcome.files[0].first_changed_line, Some(3));
+	assert!(outcome.files[0].diff.contains("+4|TWO"), "{}", outcome.files[0].diff);
+}
+
+#[tokio::test]
+async fn apply_patch_reports_the_reformatted_lines_the_writer_persisted() {
+	let ws = Workspace::new(EditMode::ApplyPatch);
+	ws.write("a.txt", "one\ntwo\nthree\n");
+	let writer = DiskWriter {
+		rewrite: Some(Box::new(|_| "one\ntwo\n\nTWO\nthree\n".to_owned())),
+		..Default::default()
+	};
+	let outcome = ws
+		.apply_raw("*** Begin Patch\n*** Update File: a.txt\n@@\n-two\n+TWO\n*** End Patch", &writer)
+		.await
+		.expect("apply");
+	let text = &outcome.text;
+	assert!(text.contains("\n4:TWO\n"), "{text}");
+	assert!(!text.contains("2:TWO"), "shows the pre-format line number: {text}");
+	assert!(text.contains("reformatted on write"), "{text}");
+	assert_eq!(outcome.files[0].first_changed_line, Some(3));
+}
+
+#[tokio::test]
 async fn result_text_uses_compact_preview_and_header() {
 	let ws = Workspace::new(EditMode::Replace);
 	ws.write("a.txt", "one\ntwo\nthree\n");
