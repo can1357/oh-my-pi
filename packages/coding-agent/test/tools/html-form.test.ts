@@ -37,6 +37,29 @@ it("parses booldeck cards with side labels, questions, and verdicts, leaving the
 	expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
 });
 
+it("distinguishes generated labels, explicit labels and nested legends", () => {
+	const form = parseHtmlForm(
+		`<form><fieldset><legend>Where?</legend><p>Frozen.</p><input name="target"></fieldset><fieldset><legend>Outer</legend><fieldset><legend>Inner</legend><p>Info</p><input type="radio" name="x" value="y"></fieldset></fieldset><fieldset><legend>Details</legend><label>reason<textarea name="reason"></textarea></label></fieldset></form>`,
+	);
+	const questions = fieldQuestions(form);
+	expect(form.fields.map(field => questions.get(field))).toEqual(["Where?", "Inner", "reason"]);
+});
+it("uses a lone fieldset's legend as its question and keeps paragraphs as context", () => {
+	const single = parseHtmlForm(`<form><fieldset><legend>Roll the importer out?</legend>
+		<p>It is ready.</p><p>The policy page changes first.</p>
+		<label><input type="radio" name="roll" value="yes" checked> Yes</label>
+		<label><input type="radio" name="roll" value="no"> No</label>
+	</fieldset></form>`);
+	expect(fieldQuestions(single).get(single.fields[0]!)).toBe("Roll the importer out?");
+	expect(formAnswers(single, { roll: "yes" })[0]!.question).toBe("Roll the importer out?");
+
+	const multiple = parseHtmlForm(`<form><fieldset><legend>Choose a rollout plan</legend>
+		<p>Which branch?</p><input type="text" name="branch">
+		<p>Why?</p><textarea name="reason"></textarea>
+	</fieldset></form>`);
+	expect(multiple.fields.map(field => fieldQuestions(multiple).get(field))).toEqual(["Which branch?", "Why?"]);
+});
+
 it("gives a <mark> inside <strong> its own style", () => {
 	const html = `<form><p>a <strong>b <mark>c</mark></strong> d</p></form>`;
 	expect(parseHtmlForm(html).sections[0]!.blocks[0]).toMatchObject({
