@@ -248,8 +248,9 @@ describe("tool calls written as text in a session", () => {
 			const reply = replies.shift() ?? "done";
 			const [delta, finish_reason] =
 				typeof reply === "string" ? [{ content: reply }, "stop"] : [reply, "tool_calls"];
+			const role = { choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] };
 			const chunk = { choices: [{ index: 0, delta, finish_reason }] };
-			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+			return new Response(`data: ${JSON.stringify(role)}\n\ndata: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
 				headers: { "content-type": "text/event-stream" },
 			});
 		}) as typeof fetch);
@@ -273,6 +274,33 @@ describe("tool calls written as text in a session", () => {
 		expect(results.map(result => result.isError)).toEqual([true, true]);
 		expect(JSON.stringify(results)).not.toContain("MARKER-CONTENT");
 		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([0, 66_000])("keeps a %d ms frame gap separate from 90s of text tool consent", async gap => {
+		const { session, select } = await start([leak], KEEP_OFF);
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		// Advance between the role and content frames of the first reply only.
+		const unwatch = session.requests.subscribe(trace => {
+			unwatch();
+			const unsubscribe = trace.subscribe(() => {
+				if (trace.firstFrameAt === undefined) return;
+				unsubscribe();
+				now += gap;
+			});
+		});
+		let liveAtPrompt: boolean | undefined;
+		select.mockImplementationOnce(async () => {
+			liveAtPrompt = session.requests.live !== undefined;
+			now += 90_000;
+			return KEEP_OFF;
+		});
+
+		await session.sendUserMessage("go");
+
+		const reply = session.messages.find(message => message.role === "assistant");
+		expect(reply!.longestSilenceMs).toBe(gap || undefined);
+		expect(liveAtPrompt).toBe(false);
 	});
 
 	it("refuses the first call and runs the model's next attempt in the same turn once enabled", async () => {
