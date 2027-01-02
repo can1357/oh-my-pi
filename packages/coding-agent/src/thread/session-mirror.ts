@@ -61,7 +61,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
-	UsageWait,
+	HeldUsageWait,
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
@@ -249,7 +249,7 @@ export function meteredDelta(event: AgentSessionEvent): string | undefined {
 export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
-	usageWait: UsageWait | undefined;
+	usageWait: HeldUsageWait | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */

@@ -479,6 +479,19 @@ export interface ModelUsageAccountHealth {
 	 * hold it there. Absent when one of them reports no reset.
 	 */
 	recoversAt?: number;
+	/** The windows that hold the account in `reserve` or `depleted`, without the released ones. */
+	heldBy?: UsageHold[];
+}
+
+/** One window of an account that is exhausted or inside the reserve. */
+export interface UsageHold {
+	/** {@link UsageLimit.id}. */
+	id: string;
+	label: string;
+	/** Nothing is left and the provider refuses; a window at 0 that credits still serve is not exhausted. */
+	exhausted: boolean;
+	remainingFraction: number;
+	resetsAt?: number;
 }
 
 /** Aggregate model usage health and account detail. */
@@ -493,6 +506,11 @@ export interface ModelUsageHealthOptions {
 	sessionId?: string;
 	baseUrl?: string;
 	reserveFraction: number;
+	/**
+	 * Reserves that may be used up, as `provider/credentialId/limitId` to the reset (epoch ms) each was released
+	 * for. Such a window holds the account only once it is exhausted.
+	 */
+	releases?: Readonly<Record<string, number>>;
 	signal?: AbortSignal;
 }
 

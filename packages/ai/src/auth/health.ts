@@ -33,7 +33,13 @@ import type { UsageService } from "./usage";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
-import { isUsageLimitExhausted, reserveRecoveryAt, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
+import {
+	isUsageLimitExhausted,
+	reserveRecoveryAt,
+	reserveUsageLimits,
+	usageHolds,
+	usageReportMetadataValue,
+} from "./usage-report";
 
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
@@ -105,10 +111,11 @@ export class CredentialHealth implements HealthApi {
 			return { state: "unknown", accounts: [] };
 		}
 
-		const stored = this.#deps.pool.entries(provider).map((entry, index) => ({
-			entry,
-			index,
-		}));
+		// An account the session may not use says nothing about the quota its requests have.
+		const stored = this.#deps.pool
+			.entries(provider)
+			.map((entry, index) => ({ entry, index }))
+			.filter(({ entry }) => this.#deps.affinity.allows(provider, options.sessionId, entry.credential));
 		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
 		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
 		const loginApiKeyPool = apiKeyPool.filter(
@@ -193,6 +200,12 @@ export class CredentialHealth implements HealthApi {
 				const limits = reserveUsageLimits(strategy, report, rankingContext);
 				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
 				const accountReserve = resolveReserveFraction(entry);
+				const heldBy = usageHolds(
+					limits,
+					accountReserve,
+					nowMs,
+					limit => options.releases?.[`${provider}/${entry.id}/${limit.id}`],
+				);
 				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 				if (activeExhausted.length > 0) {
 					const futureResets = activeExhausted
@@ -203,7 +216,8 @@ export class CredentialHealth implements HealthApi {
 						credentialType,
 						state: "depleted",
 						resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
-						recoversAt: reserveRecoveryAt(limits, accountReserve, nowMs),
+						recoversAt: reserveRecoveryAt(heldBy, nowMs),
+						heldBy,
 					};
 				}
 
@@ -222,7 +236,8 @@ export class CredentialHealth implements HealthApi {
 					credentialType,
 					state: "reserve",
 					remainingFraction,
-					recoversAt: reserveRecoveryAt(limits, accountReserve, nowMs),
+					recoversAt: reserveRecoveryAt(heldBy, nowMs),
+					heldBy,
 				};
 			}),
 		);

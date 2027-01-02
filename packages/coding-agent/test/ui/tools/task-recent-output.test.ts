@@ -64,6 +64,7 @@ test("a held subagent says at what time it goes on, with the day when that is no
 					...progress([]),
 					usageWait: {
 						provider: "anthropic",
+						window: "7 Day",
 						remainingPercent: 5,
 						depleted: false,
 						resetsAt: resumesAt,
@@ -75,6 +76,6 @@ test("a held subagent says at what time it goes on, with the day when that is no
 				120,
 			),
 		);
-	expect(text(new Date(2026, 9, 16, 23, 52).getTime())).toMatch(/resumes at [^\n]*52/);
+	expect(text(new Date(2026, 9, 16, 23, 52).getTime())).toMatch(/quota \(7 Day, 5% left\).*resumes at [^\n]*52/);
 	expect(text(new Date(2026, 9, 17, 3, 10).getTime())).toMatch(/resumes (?!at)[^\n]*17[^\n]*10/);
 });

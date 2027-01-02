@@ -1,4 +1,4 @@
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { describeUsageWait, describeWaitedQuota } from "../session/retry-fallback-reason";
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
 import { markdownView, reportTextView } from "../modes/controllers/command-views";
 import {
@@ -138,12 +138,14 @@ function usageContinueReply(session: AgentSession): string {
 	const waits = session.releaseUsageReserve();
 	if (waits.length === 0) return "No agent is waiting for its quota.";
 	return waits
-		.map(({ provider, depleted, resetsAt }) => {
-			const quota = `${providerDisplayName(provider)} quota`;
-			const reset = formatDuration(Math.max(0, resetsAt - Date.now()));
-			return depleted
-				? `The ${quota} is used up; it resets in ${reset}.`
-				: `Using the rest of the ${quota}, which resets in ${reset}.`;
+		.map(wait => {
+			if (wait.depleted) {
+				const later = Object.keys(wait.reserves).length > 0 ? "; then its reserve may be used" : "";
+				return `Still ${describeUsageWait(wait)} to reset${later}.`;
+			}
+			// Without a window, the time is that of an account beside the released one.
+			const reset = wait.window && `, which resets in ${formatDuration(Math.max(0, wait.resetsAt - Date.now()))}`;
+			return `Using the rest of the ${describeWaitedQuota(wait)}${reset ?? ""}.`;
 		})
 		.join(" ");
 }

@@ -4600,7 +4600,10 @@ pub struct UsageWaitStartEvent {
 	/// Epoch ms the request should go out at the latest: when the first model it can use is back.
 	#[serde(rename = "resumesAt")]
 	pub resumes_at: f64,
-	/// Quota left on the account, 0 to 100.
+	/// The window waited for, as the provider calls it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub window: Option<String>,
+	/// Quota left in that window, 0 to 100.
 	#[serde(rename = "remainingPercent", default, skip_serializing_if = "Option::is_none")]
 	pub remaining_percent: Option<f64>,
 }

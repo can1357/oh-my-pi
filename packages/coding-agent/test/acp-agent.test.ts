@@ -1900,6 +1900,7 @@ describe("ACP agent", () => {
 		session.emit({
 			type: "usage_wait_start",
 			provider: "anthropic",
+			window: "5 Hour",
 			remainingPercent: 5,
 			depleted: false,
 			resetsAt: 3_600_000,
@@ -1913,6 +1914,7 @@ describe("ACP agent", () => {
 				params: {
 					sessionId,
 					provider: "anthropic",
+					window: "5 Hour",
 					remainingPercent: 5,
 					depleted: false,
 					resetsAt: 3_600_000,

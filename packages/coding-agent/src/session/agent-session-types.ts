@@ -207,14 +207,22 @@ export interface PlanYolo {
 export interface UsageWait {
 	/** Provider whose quota is waited for. */
 	provider: string;
-	/** Quota left on the account, 0 to 100, when it reports it. */
+	/** The window waited for, as the provider calls it (`5 Hour`), when it reports one. */
+	window?: string;
+	/** Quota left in that window, 0 to 100. */
 	remainingPercent?: number;
 	/** Nothing of the quota is left: only its reset, another account or model ends the wait, not `/usage continue`. */
 	depleted: boolean;
-	/** Epoch ms this quota should be back, which `/usage continue` releases it until. */
+	/** Epoch ms this quota should be back. */
 	resetsAt: number;
 	/** Epoch ms the agent should go on at the latest: this quota's reset, or that of a model it can move to when earlier. */
 	resumesAt: number;
+}
+
+/** A {@link UsageWait} with what `/usage continue` has to release to end it. */
+export interface HeldUsageWait extends UsageWait {
+	/** The low windows that hold the request, as `provider/account/window`, each with its reset (epoch ms). */
+	reserves: Record<string, number>;
 }
 
 /** Details shown when confirming a usage-reserve-triggered model fallback. */

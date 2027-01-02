@@ -2330,10 +2330,10 @@ export class AcpAgent implements Agent {
 				},
 			};
 		} else if (event.type === "usage_wait_start") {
-			const { provider, remainingPercent, depleted, resetsAt, resumesAt } = event;
+			const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = event;
 			notification = {
 				method: "_omp/usage_wait/start",
-				params: { sessionId, provider, remainingPercent, depleted, resetsAt, resumesAt },
+				params: { sessionId, provider, window, remainingPercent, depleted, resetsAt, resumesAt },
 			};
 		} else if (event.type === "usage_wait_end") {
 			notification = { method: "_omp/usage_wait/end", params: { sessionId } };

@@ -72,8 +72,6 @@ export interface JobSnapshot {
 	 * wait left when the snapshot was taken; see `AgentProgress.retryState`.
 	 */
 	retry?: { attempt: number; maxAttempts: number; remainingMs: number };
-	/** Running task only: the quota its next request waits for; see `AgentProgress.usageWait`. */
-	usageWait?: { provider: string; depleted: boolean; remainingMs: number };
 	/** The job's live widget, while one is being drawn; frozen at its last state once the job settles. */
 	widget?: JobWidgetView;
 	resultText?: string;

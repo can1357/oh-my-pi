@@ -10,7 +10,7 @@ import type {
 } from "../usage";
 import type { UsageLimitBlock } from "./blocks";
 import type { StoredCredential } from "./pool";
-import type { OAuthAccountIdentity } from "./types";
+import type { OAuthAccountIdentity, UsageHold } from "./types";
 
 /** Read a string identity field from report metadata. */
 export function usageReportMetadataValue(report: UsageReport, key: string): string | undefined {
@@ -344,22 +344,45 @@ export function reserveUsageLimits(
 	});
 }
 
+/** Providers can state the same reset a little differently from one report to the next. */
+const RELEASE_TOLERANCE_MS = 5 * 60_000;
+
 /**
- * When every window of `limits` that is exhausted or inside the reserve has reset (epoch ms);
- * undefined when one of them has no future reset to wait for.
+ * The windows of `limits` that are exhausted or inside the reserve. `releasedUntil` names the reset a limit's
+ * reserve was released for: a later one belongs to a new period, which is held again.
  */
-export function reserveRecoveryAt(
+export function usageHolds(
 	limits: readonly UsageLimit[],
 	reserveFraction: number,
 	nowMs: number,
-): number | undefined {
-	let recoversAt: number | undefined;
+	releasedUntil: (limit: UsageLimit) => number | undefined,
+): UsageHold[] {
+	const holds: UsageHold[] = [];
 	for (const limit of limits) {
 		const used = resolveUsedFraction(limit);
-		const holds =
-			isUsageLimitExhausted(limit) || (used !== undefined && isWithinUsageReserve(1 - used, reserveFraction));
-		if (!holds) continue;
-		const resetsAt = limit.window?.resetsAt;
+		const exhausted = isUsageLimitExhausted(limit);
+		if (!exhausted) {
+			if (used === undefined || !isWithinUsageReserve(1 - used, reserveFraction)) continue;
+			const released = releasedUntil(limit);
+			const resetsAt = limit.window?.resetsAt;
+			if (released !== undefined && released > nowMs && (resetsAt ?? 0) <= released + RELEASE_TOLERANCE_MS) continue;
+		}
+		holds.push({
+			id: limit.id,
+			// A limit of one model shares its window's name with the account's own.
+			label: (limit.scope.tier ?? limit.scope.modelId) ? limit.label : (limit.window?.label ?? limit.label),
+			exhausted,
+			remainingFraction: exhausted ? 0 : Math.max(0, 1 - (used ?? 0)),
+			resetsAt: limit.window?.resetsAt,
+		});
+	}
+	return holds;
+}
+
+/** When every one of `holds` has reset (epoch ms); undefined when one of them has no future reset to wait for. */
+export function reserveRecoveryAt(holds: readonly UsageHold[], nowMs: number): number | undefined {
+	let recoversAt: number | undefined;
+	for (const { resetsAt } of holds) {
 		if (resetsAt === undefined || resetsAt <= nowMs) return undefined;
 		recoversAt = Math.max(recoversAt ?? 0, resetsAt);
 	}

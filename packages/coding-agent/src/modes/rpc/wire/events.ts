@@ -152,7 +152,8 @@ export const eventDefs = {
 		{
 			type: "'usage_wait_start'",
 			provider: "string",
-			"remainingPercent?": doc("number", "Quota left on the account, 0 to 100."),
+			"window?": doc("string", "The window waited for, as the provider calls it."),
+			"remainingPercent?": doc("number", "Quota left in that window, 0 to 100."),
 			depleted: doc("boolean", "Nothing is left, so `/usage continue` does not end the wait."),
 			resetsAt: doc("number", "Epoch ms this quota should be back."),
 			resumesAt: doc(

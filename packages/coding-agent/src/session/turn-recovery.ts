@@ -80,7 +80,7 @@ import type {
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
-	UsageWait,
+	HeldUsageWait,
 } from "./agent-session-types";
 import {
 	COMPOSER_PREDICTION_MAX_TOKENS,
@@ -157,6 +157,8 @@ import {
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
 	cfgRetryUsageReserveReleases,
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -189,12 +191,15 @@ function noteRecovery(recovery: ChainRecovery, health: ModelUsageHealth | undefi
 	const at = quotaAt === undefined ? 0 : Math.max(quotaAt, cooldownUntil);
 	if (at > 0) recovery.at = Math.min(at, recovery.at ?? at);
 }
-/** The settings that decide whether a request is held for its quota; a change is checked at once. */
+/** The settings that decide whether a request is held for its quota, and where it could go; a change is checked at once. */
 const usageWaitSettings = combine({
 	enabled: cfgRetryUsageAwareFallback,
 	reserve: cfgRetryUsageReservePct,
 	policy: cfgRetryUsageReservePolicy,
 	releases: cfgRetryUsageReserveReleases,
+	modelFallback: cfgRetryModelFallback,
+	chains: cfgRetryFallbackChains,
+	revert: cfgRetryFallbackRevertPolicy,
 });
 const STREAM_STALL_ERROR_RE = /stream stall/i;
 const HTTP2_STREAM_RESET_ERROR_RE =
@@ -578,7 +583,7 @@ export class TurnRecovery {
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
-	#usageWait: UsageWait | undefined;
+	#usageWait: HeldUsageWait | undefined;
 	#wakeUsageWait: (() => void) | undefined;
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
@@ -2839,6 +2844,7 @@ export class TurnRecovery {
 			sessionId: this.#host.sessionId(),
 			baseUrl: model.baseUrl,
 			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			releases: cfgRetryUsageReserveReleases.get(this.#host.settings),
 			signal,
 		});
 	}
@@ -2860,14 +2866,18 @@ export class TurnRecovery {
 				if (typeof outcome === "boolean") return outcome;
 				const shown = this.#usageWait;
 				this.#usageWait = outcome;
-				if (
-					shown?.provider !== outcome.provider ||
-					shown.remainingPercent !== outcome.remainingPercent ||
-					shown.resetsAt !== outcome.resetsAt ||
-					shown.resumesAt !== outcome.resumesAt ||
-					shown.depleted !== outcome.depleted
-				) {
-					await this.#host.emitSessionEvent({ type: "usage_wait_start", ...outcome });
+				// Also when only `reserves` changed: the event carries the state of a session on a worker thread across.
+				if (!Bun.deepEquals(shown, outcome)) {
+					const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = outcome;
+					await this.#host.emitSessionEvent({
+						type: "usage_wait_start",
+						provider,
+						window,
+						remainingPercent,
+						depleted,
+						resetsAt,
+						resumesAt,
+					});
 				}
 				if (!agentPauseGate.paused) {
 					const deadlineMs = Math.min(outcome.resumesAt, Date.now() + USAGE_WAIT_POLL_MS);
@@ -2895,7 +2905,7 @@ export class TurnRecovery {
 	}
 
 	/** One check of the live usage: whether it switched the model, or the wait the next request needs first. */
-	async #usagePreflight(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean | UsageWait> {
+	async #usagePreflight(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean | HeldUsageWait> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2946,13 +2956,6 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		const remainingFraction =
-			selectedAccount?.remainingFraction ??
-			health.accounts.reduce<number | undefined>((minimum, account) => {
-				if (account.remainingFraction === undefined) return minimum;
-				return minimum === undefined ? account.remainingFraction : Math.min(minimum, account.remainingFraction);
-			}, undefined);
-		const remainingPercent = remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100);
 		const chainRecovery: ChainRecovery | undefined = reservePolicy === "wait" ? {} : undefined;
 		const active = this.#activeRetryFallback;
 		// A primary left in this retry saga for another failure would only fail again, after every cooldown.
@@ -2978,22 +2981,46 @@ export class TurnRecovery {
 			if (!chainRecovery || signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) {
 				return false;
 			}
+			// An account whose windows were all released has quota to use, also beside one that is used up.
+			const low = health.accounts.filter(account => account.state === "reserve");
+			if (low.length > 0 && low.every(account => account.heldBy?.length === 0)) return false;
 			// Without a reported reset there is nothing to wait for: the provider decides, as under the other policies.
 			const resetsAt = earliestUsageRecovery(health, Date.now());
 			if (resetsAt === undefined) return false;
 			const resumesAt = Math.min(resetsAt, chainRecovery.at ?? resetsAt);
 			const { provider } = currentModel;
 			const depleted = health.state === "depleted";
-			const released = cfgRetryUsageReserveReleases.get(this.#host.settings)[provider] ?? 0;
-			if (!depleted && released > Date.now()) return false;
-			return { provider, remainingPercent, depleted, resetsAt, resumesAt };
+			// The request may go to any of these accounts, so each window that holds one of them has to be released.
+			const reserves: Record<string, number> = {};
+			for (const { credentialId, heldBy = [] } of health.accounts) {
+				for (const { id, exhausted, resetsAt: reset = 0 } of heldBy) {
+					if (exhausted) continue;
+					// A low window without a reset of its own is released until the one waited for.
+					reserves[`${provider}/${credentialId}/${id}`] = reset > Date.now() ? reset : resetsAt;
+				}
+			}
+			const hold = health.accounts
+				.find(account => account.state === health.state && account.recoversAt === resetsAt)
+				?.heldBy?.find(hold => hold.resetsAt === resetsAt);
+			const remainingPercent = hold && hold.remainingFraction * 100;
+			return { provider, window: hold?.label, remainingPercent, depleted, resetsAt, resumesAt, reserves };
 		}
 
 		let shouldFallback = health.state === "depleted" || reservePolicy !== "confirm" || !confirmer;
 		if (!shouldFallback && health.state === "reserve" && confirmer) {
+			const remainingFraction =
+				selectedAccount?.remainingFraction ??
+				health.accounts.reduce<number | undefined>((minimum, account) => {
+					if (account.remainingFraction === undefined) return minimum;
+					return minimum === undefined ? account.remainingFraction : Math.min(minimum, account.remainingFraction);
+				}, undefined);
 			shouldFallback = await this.#confirmUsageFallback(
 				confirmer,
-				{ from: currentSelector, to: fallback.selector.raw, remainingPercent },
+				{
+					from: currentSelector,
+					to: fallback.selector.raw,
+					remainingPercent: remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100),
+				},
 				signal,
 			);
 			if (
@@ -4656,7 +4683,7 @@ export class TurnRecovery {
 	}
 
 	/** The quota the next request is held for, while it is. */
-	get usageWait(): UsageWait | undefined {
+	get usageWait(): HeldUsageWait | undefined {
 		return this.#usageWait;
 	}
 

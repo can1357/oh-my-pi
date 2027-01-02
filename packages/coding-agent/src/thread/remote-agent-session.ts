@@ -89,7 +89,7 @@ import type {
 	SessionStats,
 	SteerOptions,
 	HeadReload,
-	UsageWait,
+	HeldUsageWait,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -451,7 +451,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.runStartedAt;
 	}
 
-	get usageWait(): UsageWait | undefined {
+	get usageWait(): HeldUsageWait | undefined {
 		return this.#state.usageWait;
 	}
 

@@ -2911,8 +2911,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			if (event.type === "usage_wait_start" || event.type === "usage_wait_end") {
 				if (event.type === "usage_wait_end") progress.usageWait = undefined;
 				else {
-					const { provider, remainingPercent, depleted, resetsAt, resumesAt } = event;
-					progress.usageWait = { provider, remainingPercent, depleted, resetsAt, resumesAt };
+					const { provider, window, remainingPercent, depleted, resetsAt, resumesAt } = event;
+					progress.usageWait = { provider, window, remainingPercent, depleted, resetsAt, resumesAt };
 				}
 				scheduleProgress(true);
 				return;

@@ -22,6 +22,9 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
+	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePolicy,
 	cfgRetryUsageReserveReleases,
@@ -108,9 +111,24 @@ function reserveUsage(): ModelUsageHealth {
 function stubAnthropicUsage(registry: ModelRegistry, anthropic: () => ModelUsageHealth) {
 	return vi
 		.spyOn(registry.authStorage.health, "model")
-		.mockImplementation(async provider =>
-			provider === "anthropic" ? anthropic() : { state: "healthy", accounts: [] },
+		.mockImplementation(async (provider, { releases }) =>
+			provider === "anthropic" ? released(anthropic(), provider, releases) : { state: "healthy", accounts: [] },
 		);
+}
+
+/** `health` without the reserves that `releases` lets be used up, as the auth storage reports it. */
+function released(health: ModelUsageHealth, provider: string, releases: Readonly<Record<string, number>> = {}) {
+	const accounts = health.accounts.map(account => {
+		const heldBy = account.heldBy?.filter(({ id, resetsAt = 0 }) => {
+			const until = releases[`${provider}/${account.credentialId}/${id}`] ?? 0;
+			return account.state !== "reserve" || until <= Date.now() || until < resetsAt;
+		});
+		const resets = heldBy?.map(({ resetsAt = 0 }) => resetsAt) ?? [];
+		return heldBy && heldBy.length < account.heldBy!.length
+			? { ...account, heldBy, recoversAt: resets.length > 0 ? Math.max(...resets) : undefined }
+			: account;
+	});
+	return { ...health, accounts };
 }
 
 /** Responder whose first reply streams `firstReply` once it resolves, resolving `started` when that stream opens. */
@@ -1169,12 +1187,29 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("reserve policy wait", () => {
+		const HOUR = 3_600_000;
+
+		/** An account that one window holds in its reserve until `recoversAt`. */
+		function held(recoversAt: number, credentialId = 1, id = "5h", remainingFraction = 0.05) {
+			return account(credentialId, "reserve", {
+				remainingFraction,
+				recoversAt,
+				heldBy: [{ id, label: id, exhausted: false, remainingFraction, resetsAt: recoversAt }],
+			});
+		}
+
+		/** An account that used up one window until `recoversAt`. */
+		function spent(recoversAt: number, credentialId = 1, id = "5h") {
+			const { heldBy = [], ...rest } = held(recoversAt, credentialId, id, 0);
+			return { ...rest, state: "depleted" as const, heldBy: heldBy.map(hold => ({ ...hold, exhausted: true })) };
+		}
+
 		/** Anthropic inside its reserve until `recoversAt`, healthy from then on. */
 		function reservedUntil(recoversAt: number, state: "reserve" | "depleted" = "reserve") {
 			return stubAnthropicUsage(h.registry, () =>
 				Date.now() >= recoversAt
 					? usageHealthReport(false)
-					: { state, accounts: [account(1, state, { remainingFraction: 0.05, recoversAt })] },
+					: { state, accounts: [state === "depleted" ? spent(recoversAt) : held(recoversAt)] },
 			);
 		}
 
@@ -1201,7 +1236,8 @@ describe("AgentSession retry fallback", () => {
 					{
 						type: "usage_wait_start",
 						provider: "anthropic",
-						remainingPercent: 5,
+						window: "5h",
+						remainingPercent: state === "depleted" ? 0 : 5,
 						depleted: state === "depleted",
 						resetsAt: recoversAt,
 						resumesAt: recoversAt,
@@ -1301,24 +1337,176 @@ describe("AgentSession retry fallback", () => {
 			expect(session.usageWait).toBeUndefined();
 		});
 
-		it("lets the released reserve be used until the reset waited for, and no other provider's", async () => {
+		it("lets a released window be used until its reset, and no other window or account", async () => {
 			mockSchedulerWaitWithClock();
-			const recoversAt = Date.now() + 3_600_000;
-			reservedUntil(recoversAt);
-			const { session, settings, requested, events } = h.fallback({ settings: RESERVE_WAIT });
+			const start = Date.now();
+			const HOLDS = { first: held(start + HOUR), week: held(start + HOUR, 1, "7d"), other: held(start + HOUR, 2) };
+			let accounts = [HOLDS.first];
+			stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts }));
+			const { session, requested, events } = h.fallback({ settings: RESERVE_WAIT });
 			session.subscribe(event => {
 				if (event.type === "usage_wait_start") expect(session.releaseUsageReserve()).toHaveLength(1);
 			});
 
 			await turn(session);
-			expect(Date.now()).toBeLessThan(recoversAt);
 			await turn(session);
 			expect(requested).toEqual([SONNET, SONNET]);
 			expect(events("usage_wait_start")).toHaveLength(1);
 
-			cfgRetryUsageReserveReleases.override(settings, { anthropic: Date.now(), openai: recoversAt });
+			// Each of these is waited for, and released, on its own.
+			accounts = [HOLDS.week];
 			await turn(session);
 			expect(events("usage_wait_start")).toHaveLength(2);
+			accounts = [HOLDS.first, HOLDS.other];
+			await turn(session);
+			expect(events("usage_wait_start")).toHaveLength(3);
+			await turn(session);
+			expect(events("usage_wait_start")).toHaveLength(3);
+			expect(Date.now()).toBeLessThan(start + HOUR);
+
+			// The next period of the window is a new reserve.
+			vi.spyOn(Date, "now").mockImplementation(() => start + HOUR + 1);
+			accounts = [held(start + 6 * HOUR)];
+			await turn(session);
+			expect(events("usage_wait_start")).toHaveLength(4);
+		});
+
+		it.each([
+			{ name: "a low window", reset: HOUR },
+			{ name: "a low window whose reset has passed", reset: -1 },
+			{ name: "a low window without a reset", reset: undefined },
+		])("uses a released reserve beside an account that is used up: $name", async ({ reset }) => {
+			const start = Date.now();
+			const resetsAt = reset === undefined ? undefined : start + reset;
+			const low = account(1, "reserve", {
+				recoversAt: reset === HOUR ? resetsAt : undefined,
+				heldBy: [{ id: "5h", label: "5h", exhausted: false, remainingFraction: 0.05, resetsAt }],
+			});
+			const usedUp = spent(start + HOUR / 2, 2);
+			stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [low, usedUp] }));
+			const { session, requested, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET]);
+			expect(events("usage_wait_start")).toHaveLength(1);
+			// The time is the used-up account's, so the row does not pass its window off as the one to release.
+			expect(events("usage_wait_start")[0]).toMatchObject({ window: undefined, resetsAt: start + HOUR / 2 });
+		});
+
+		it("releases a low window beside a used-up one for afterwards", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const week = held(start + 60 * HOUR, 1, "7d").heldBy!;
+			const short = spent(start + HOUR).heldBy;
+			stubAnthropicUsage(h.registry, () => {
+				const usedUp = Date.now() < start + HOUR;
+				const state = usedUp ? "depleted" : "reserve";
+				const heldBy = usedUp ? [...short, ...week] : week;
+				return { state, accounts: [account(1, state, { recoversAt: start + 60 * HOUR, heldBy })] };
+			});
+			const { session, settings, requested } = h.fallback({ settings: RESERVE_WAIT });
+			// Once, while the short window is used up: nobody is there when it comes back.
+			let asked = false;
+			session.subscribe(event => {
+				if (event.type !== "usage_wait_start" || asked) return;
+				asked = true;
+				session.releaseUsageReserve();
+			});
+
+			await turn(session);
+
+			expect(cfgRetryUsageReserveReleases.get(settings)).toEqual({ "anthropic/1/7d": start + 60 * HOUR });
+			expect(requested).toEqual([SONNET]);
+			expect(Date.now()).toBeGreaterThanOrEqual(start + HOUR);
+			expect(Date.now()).toBeLessThan(start + 2 * HOUR);
+		});
+
+		it("releases a window at 0% that the provider still serves", async () => {
+			const start = Date.now();
+			stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [held(start + HOUR, 1, "5h", 0)] }));
+			const { session, requested, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+
+			expect(requested).toEqual([SONNET]);
+			expect(events("usage_wait_start")).toHaveLength(1);
+		});
+
+		it("says so when another account holds the request as well", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			let accounts = [held(start + HOUR)];
+			stubAnthropicUsage(h.registry, () =>
+				Date.now() < start + HOUR ? { state: "reserve", accounts } : usageHealthReport(false),
+			);
+			const { session, events } = h.fallback({ settings: RESERVE_WAIT });
+			const reserves: string[][] = [];
+			session.subscribe(event => {
+				if (event.type !== "usage_wait_start") return;
+				reserves.push(Object.keys(session.usageWait!.reserves));
+				accounts = [held(start + HOUR), held(start + HOUR, 2)];
+			});
+
+			await turn(session);
+
+			// Nothing a person sees changed, but a parent on another thread has to learn what there is to release.
+			expect(reserves).toEqual([["anthropic/1/5h"], ["anthropic/1/5h", "anthropic/2/5h"]]);
+			expect(events("usage_wait_start")).toHaveLength(2);
+		});
+
+		it("names the window that holds it longest", async () => {
+			const start = Date.now();
+			const [short, week] = [held(start + HOUR, 1, "5h", 0.08), held(start + 60 * HOUR, 1, "7d")];
+			const both = { ...week, heldBy: [...short.heldBy!, ...week.heldBy!] };
+			stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [both] }));
+			const { session, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+
+			expect(events("usage_wait_start")).toMatchObject([{ window: "7d", remainingPercent: 5 }]);
+		});
+
+		it("names the window it still waits for after another one was released", async () => {
+			mockSchedulerWaitWithClock();
+			const start = Date.now();
+			const week = held(start + 60 * HOUR, 1, "7d").heldBy!;
+			const short = held(start + HOUR, 1, "5h", 0.08).heldBy!;
+			let heldBy = week;
+			stubAnthropicUsage(h.registry, () => {
+				const open = heldBy.filter(({ resetsAt = 0 }) => resetsAt > Date.now());
+				const recoversAt = Math.max(...open.map(({ resetsAt = 0 }) => resetsAt));
+				return { state: "reserve", accounts: [account(1, "reserve", { recoversAt, heldBy: open })] };
+			});
+			const { session, events } = h.fallback({ settings: RESERVE_WAIT });
+			session.subscribe(event => {
+				if (event.type === "usage_wait_start" && event.window === "7d") session.releaseUsageReserve();
+			});
+
+			await turn(session);
+			heldBy = [...week, ...short];
+			await turn(session);
+
+			expect(
+				events("usage_wait_start").map(({ window, remainingPercent, resumesAt }) => [
+					window,
+					remainingPercent,
+					resumesAt - start,
+				]),
+			).toEqual([
+				["7d", 5, 60 * HOUR],
+				["5h", 8, HOUR],
+			]);
+			expect(Date.now()).toBeLessThan(start + 2 * HOUR);
 		});
 
 		it("waits again once a released reserve is used up", async () => {
@@ -1328,7 +1516,7 @@ describe("AgentSession retry fallback", () => {
 			stubAnthropicUsage(h.registry, () =>
 				Date.now() >= recoversAt
 					? usageHealthReport(false)
-					: { state, accounts: [account(1, state, { remainingFraction: 0.05, recoversAt })] },
+					: { state, accounts: [state === "depleted" ? spent(recoversAt) : held(recoversAt)] },
 			);
 			const sentAt: number[] = [];
 			const { session, events } = h.fallback({
@@ -1374,9 +1562,10 @@ describe("AgentSession retry fallback", () => {
 
 			const prompt = child.session.prompt("Work through the night");
 			await waiting;
-			expect(parent.session.releaseUsageReserve()).toEqual([
+			expect(parent.session.releaseUsageReserve()).toMatchObject([
 				{
 					provider: "anthropic",
+					window: "5h",
 					remainingPercent: 5,
 					depleted: false,
 					resetsAt: recoversAt,
@@ -1390,15 +1579,15 @@ describe("AgentSession retry fallback", () => {
 
 		/** Each model in its reserve until its own time; a model without one is healthy. */
 		function reservedModels(until: Record<string, number>) {
-			vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (provider, { modelId }) => {
-				const recoversAt = until[`${provider}/${modelId}`] ?? 0;
-				return Date.now() >= recoversAt
-					? { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.8 })] }
-					: { state: "reserve", accounts: [account(1, "reserve", { remainingFraction: 0.05, recoversAt })] };
-			});
+			vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(
+				async (provider, { modelId, releases }) => {
+					const recoversAt = until[`${provider}/${modelId}`] ?? 0;
+					return Date.now() >= recoversAt
+						? { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.8 })] }
+						: released({ state: "reserve", accounts: [held(recoversAt)] }, provider, releases);
+				},
+			);
 		}
-
-		const HOUR = 3_600_000;
 
 		it("returns from a fallback to the session's own model as soon as that is back", async () => {
 			mockSchedulerWaitWithClock();
@@ -1575,7 +1764,7 @@ describe("AgentSession retry fallback", () => {
 			await turn(session);
 
 			expect(requested).toEqual([MINI, MINI]);
-			expect(cfgRetryUsageReserveReleases.get(settings)).toEqual({ openai: start + 10 * HOUR });
+			expect(cfgRetryUsageReserveReleases.get(settings)).toEqual({ "openai/1/5h": start + 10 * HOUR });
 		});
 
 		it.each([
@@ -1630,7 +1819,7 @@ describe("AgentSession retry fallback", () => {
 			stubAnthropicUsage(h.registry, () =>
 				Date.now() >= recoversAt
 					? usageHealthReport(false)
-					: { state: "reserve", accounts: [account(1, "reserve", { remainingFraction, recoversAt })] },
+					: { state: "reserve", accounts: [held(recoversAt, 1, "5h", remainingFraction)] },
 			);
 			const { session, events } = h.fallback({ settings: RESERVE_WAIT });
 			session.subscribe(event => {
@@ -1640,6 +1829,50 @@ describe("AgentSession retry fallback", () => {
 			await turn(session);
 
 			expect(events("usage_wait_start").map(event => event.remainingPercent)).toEqual([5, 3]);
+		});
+
+		it.each([
+			{
+				change: "a fallback is configured",
+				before: {},
+				apply: (s: Settings) => cfgRetryFallbackChains.override(s, { default: [MINI] }),
+			},
+			{
+				change: "fallbacks are turned on",
+				before: { "retry.modelFallback": false, "retry.fallbackChains": { default: [MINI] } },
+				apply: (s: Settings) => cfgRetryModelFallback.override(s, true),
+			},
+		])("moves to the fallback at once when $change during the wait", async ({ before, apply }) => {
+			reservedModels({ [SONNET]: Date.now() + HOUR });
+			const { session, settings, requested } = h.fallback({ settings: { ...RESERVE_WAIT, ...before } });
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+
+			const prompt = session.prompt("Work through the night");
+			await waiting;
+			apply(settings);
+			await prompt;
+
+			expect(requested).toEqual([MINI]);
+		});
+
+		it("returns to the session's own model at once when that is allowed during the wait", async () => {
+			const until: Record<string, number> = { [SONNET]: Date.now() + HOUR };
+			reservedModels(until);
+			const { session, settings, requested } = h.fallback({
+				chains: [MINI],
+				settings: { ...RESERVE_WAIT, "retry.fallbackRevertPolicy": "never" },
+			});
+			await turn(session);
+			until[MINI] = Date.now() + HOUR;
+			until[SONNET] = 0;
+			const waiting = untilEvent(session, event => event.type === "usage_wait_start");
+
+			const prompt = session.prompt("Work through the night");
+			await waiting;
+			cfgRetryFallbackRevertPolicy.override(settings, "cooldown-expiry");
+			await prompt;
+
+			expect(requested).toEqual([MINI, SONNET]);
 		});
 
 		it("goes on at once with a model picked during the wait", async () => {

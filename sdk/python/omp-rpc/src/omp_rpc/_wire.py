@@ -1504,8 +1504,10 @@ class UsageWaitStartEvent:
     """Epoch ms this quota should be back."""
     resumes_at: float
     """Epoch ms the request should go out at the latest: when the first model it can use is back."""
+    window: str | None = None
+    """The window waited for, as the provider calls it."""
     remaining_percent: float | None = None
-    """Quota left on the account, 0 to 100."""
+    """Quota left in that window, 0 to 100."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3303,6 +3305,7 @@ def parse_usage_wait_start_event(value: object, path: str = "UsageWaitStartEvent
         depleted=required(payload, "depleted", decode_bool, path),
         resets_at=required(payload, "resetsAt", decode_float, path),
         resumes_at=required(payload, "resumesAt", decode_float, path),
+        window=optional(payload, "window", decode_str, path),
         remaining_percent=optional(payload, "remainingPercent", decode_float, path),
     )
 

@@ -23,6 +23,8 @@ describe("EventController — request held for its quota", () => {
 
 		const usageWait: UsageWait = {
 			provider: "anthropic",
+			// Names come from providers and configs: nothing of them may break the row.
+			window: "5\tHour\u001b[31m\n",
 			remainingPercent: 5,
 			depleted: false,
 			resetsAt: now + 7_200_000,
@@ -31,7 +33,9 @@ describe("EventController — request held for its quota", () => {
 		Object.assign(ctx.viewSession, { usageWait });
 		controller.restoreUsageWait();
 		// Nothing is left to release, so the row does not offer it.
-		Object.assign(ctx.viewSession, { usageWait: { ...usageWait, remainingPercent: 0, depleted: true } });
+		Object.assign(ctx.viewSession, {
+			usageWait: { ...usageWait, provider: "my\tproxy\n", remainingPercent: 0, depleted: true },
+		});
 		controller.restoreUsageWait();
 
 		const rows = showWorking.mock.calls.map(([kind, spec]) => [
@@ -39,8 +43,11 @@ describe("EventController — request held for its quota", () => {
 			workingMessage({ ...spec, interruptKey: "escape" }, now, () => "Esc"),
 		]);
 		expect(rows).toEqual([
-			["usage-wait", "Waiting for Anthropic quota (5% left) or /usage continue · resumes in 1h (Esc to cancel)"],
-			["usage-wait", "Waiting for Anthropic quota (used up) · resumes in 1h (Esc to cancel)"],
+			[
+				"usage-wait",
+				"Waiting for Anthropic quota (5 Hour, 5% left) or /usage continue · resumes in 1h (Esc to cancel)",
+			],
+			["usage-wait", "Waiting for my proxy quota (used up) · resumes in 1h (Esc to cancel)"],
 		]);
 	});
 });

@@ -1038,11 +1038,14 @@ export const cfgRetryUsageReservePolicy = register({
 	},
 });
 
-/** Per provider, the epoch ms until which its reserve may be used up. Set for the running omp by `/usage continue`. */
+/**
+ * Per window of an account ({@link HeldUsageWait.reserves}), the reset (epoch ms) until which its reserve may be used up.
+ * Set for the running omp by `/usage continue`.
+ */
 export const cfgRetryUsageReserveReleases = register({
 	id: "retry.usageReserveReleases",
 	type: "record",
-	default: {} as Record<string, number>,
+	default: EMPTY_NUMBER_RECORD,
 });
 
 export const cfgRetryFallbackChains = register({

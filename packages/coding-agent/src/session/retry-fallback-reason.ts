@@ -65,18 +65,26 @@ export function earliestUsageRecovery(health: ModelUsageHealth, now: number): nu
 	return earliest;
 }
 
-/** What a request held for its quota waits for: `waiting for Anthropic quota (5% left)`. */
-export function describeUsageWait({
+/** A name from a config or a provider may hold anything. */
+function shortName(name: string): string {
+	return previewLine(sanitizeText(name), TRUNCATE_LENGTHS.SHORT);
+}
+
+/** The quota waited for: `Anthropic quota (5 Hour, 5% left)`. */
+export function describeWaitedQuota({
 	provider,
+	window,
 	remainingPercent,
 	depleted,
 }: Omit<UsageWait, "resetsAt" | "resumesAt">): string {
-	const left = depleted
-		? " (used up)"
-		: remainingPercent === undefined
-			? ""
-			: ` (${Math.round(remainingPercent)}% left)`;
-	return `waiting for ${providerDisplayName(provider)} quota${left}`;
+	const left = remainingPercent === undefined ? undefined : `${Math.round(remainingPercent)}% left`;
+	const detail = depleted ? "used up" : [window && shortName(window), left].filter(Boolean).join(", ");
+	return `${shortName(providerDisplayName(provider))} quota${detail && ` (${detail})`}`;
+}
+
+/** What a request held for its quota waits for: `waiting for Anthropic quota (5 Hour, 5% left)`. */
+export function describeUsageWait(wait: Omit<UsageWait, "resetsAt" | "resumesAt">): string {
+	return `waiting for ${describeWaitedQuota(wait)}`;
 }
 
 /** {@link describeUsageWait} for somebody who can end the wait: names the command while it would help. */

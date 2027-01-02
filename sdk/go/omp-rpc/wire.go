@@ -5182,7 +5182,9 @@ type UsageWaitStartEvent struct {
 	ResetsAt float64 `json:"resetsAt"`
 	// Epoch ms the request should go out at the latest: when the first model it can use is back.
 	ResumesAt float64 `json:"resumesAt"`
-	// Quota left on the account, 0 to 100.
+	// The window waited for, as the provider calls it.
+	Window *string `json:"window,omitempty"`
+	// Quota left in that window, 0 to 100.
 	RemainingPercent *float64 `json:"remainingPercent,omitempty"`
 }
 
@@ -5198,6 +5200,7 @@ func (v *UsageWaitStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("depleted", &out.Depleted)
 	d.required("resetsAt", &out.ResetsAt)
 	d.required("resumesAt", &out.ResumesAt)
+	d.optional("window", &out.Window)
 	d.optional("remainingPercent", &out.RemainingPercent)
 	if d.err != nil {
 		return d.err

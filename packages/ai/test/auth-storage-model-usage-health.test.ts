@@ -256,20 +256,117 @@ describe("AuthStorage model usage health", () => {
 		{ short: 0.05, long: 0.08, state: "reserve", until: "long" },
 		{ short: 0, long: 0.5, state: "depleted", until: "short" },
 		{ short: 0, long: 0.08, state: "depleted", until: "long" },
-	])("recovers when the last window holding it resets: $short / $long left", async ({ short, long, state, until }) => {
-		const resets = { short: Date.now() + 60_000, long: Date.now() + 600_000 };
-		const held = (id: "short" | "long", remaining: number): UsageLimit => ({
-			...limit(id, 1 - remaining),
-			window: { id, label: id, resetsAt: resets[id] },
-		});
-		const storage = await createStorage([oauthRow(1)], {
-			"account-1": report("account-1", [held("short", short), held("long", long)]),
+	] satisfies { short: number; long: number; state: string; until: "short" | "long" }[])(
+		"recovers when the last window holding it resets: $short / $long left",
+		async ({ short, long, state, until }) => {
+			const resets = { short: Date.now() + 60_000, long: Date.now() + 600_000 };
+			const held = (id: "short" | "long", remaining: number): UsageLimit => ({
+				...limit(id, 1 - remaining),
+				window: { id, label: id, resetsAt: resets[id] },
+			});
+			const storage = await createStorage([oauthRow(1)], {
+				"account-1": report("account-1", [held("short", short), held("long", long)]),
+			});
+
+			const health = await storage.health.model("anthropic", model);
+
+			expect(health.accounts[0]).toMatchObject({ state, recoversAt: resets[until] });
+		},
+	);
+
+	describe("releases", () => {
+		const SOON = 60 * 60_000;
+		const LATE = 72 * 60 * 60_000;
+		/** One account with the given quota left per window; `shift` moves the short window's reset. */
+		async function health(left: { short: number; long: number }, released: string[], shift = 0) {
+			const now = Date.now();
+			const resets = { short: now + SOON, long: now + LATE };
+			const window = (id: "short" | "long", resetsAt: number): UsageLimit => ({
+				...limit(id, 1 - left[id]),
+				window: { id, label: id, resetsAt },
+			});
+			const storage = await createStorage([oauthRow(1)], {
+				"account-1": report("account-1", [window("short", resets.short + shift), window("long", resets.long)]),
+			});
+			const releases = Object.fromEntries(
+				Object.entries(resets)
+					.filter(([id]) => released.includes(id))
+					.map(([id, resetsAt]) => [`anthropic/1/${id}`, resetsAt]),
+			);
+			const { state, accounts } = await storage.health.model("anthropic", { ...model, releases });
+			const { heldBy = [], recoversAt } = accounts[0]!;
+			return { state, by: heldBy.map(({ id }) => id), recoversIn: recoversAt && recoversAt - now };
+		}
+
+		it("lets a released window hold the account only once it is used up", async () => {
+			const low = { short: 0.05, long: 0.05 };
+			expect(await health(low, ["long"])).toEqual({ state: "reserve", by: ["short"], recoversIn: SOON });
+			expect(await health({ short: 0, long: 0.05 }, ["long"])).toEqual({
+				state: "depleted",
+				by: ["short"],
+				recoversIn: SOON,
+			});
+			expect(await health({ short: 0.5, long: 0 }, ["long"])).toMatchObject({ state: "depleted", by: ["long"] });
+			expect(await health(low, ["short", "long"])).toEqual({ state: "reserve", by: [], recoversIn: undefined });
 		});
 
-		const health = await storage.health.model("anthropic", model);
+		it("names a window of one model differently from the account's own", async () => {
+			const window = { id: "7d", label: "7 Day", resetsAt: Date.now() + LATE };
+			const own = { ...limit("7d", 0.95), label: "Claude 7 Day", window };
+			const opus = { ...limit("7d-opus", 0.95, model.modelId), label: "Claude 7 Day (Opus)", window };
+			const storage = await createStorage([oauthRow(1)], { "account-1": report("account-1", [own, opus]) });
 
-		expect(health.state).toBe(state as typeof health.state);
-		expect(health.accounts[0]?.recoversAt).toBe(resets[until as keyof typeof resets]);
+			const { accounts } = await storage.health.model("anthropic", model);
+
+			expect(accounts[0]?.heldBy?.map(({ label }) => label)).toEqual(["7 Day", "Claude 7 Day (Opus)"]);
+		});
+
+		it("does not take a window at 0% for used up while credits still serve it", async () => {
+			const left = (status: UsageLimit["status"]) => ({ ...limit("7d", 1), status });
+			const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+				"account-1": report("account-1", [left("warning")]),
+				"account-2": report("account-2", [left("exhausted")]),
+			});
+
+			const { accounts } = await storage.health.model("anthropic", model);
+
+			expect(accounts).toMatchObject([
+				{ state: "reserve", heldBy: [{ remainingFraction: 0, exhausted: false }] },
+				{ state: "depleted", heldBy: [{ remainingFraction: 0, exhausted: true }] },
+			]);
+		});
+
+		it("does not take an expired release for the period that follows", async () => {
+			const soon = { ...limit("5h", 0.95), window: { id: "5h", label: "5h", resetsAt: Date.now() + 60_000 } };
+			const storage = await createStorage([oauthRow(1)], { "account-1": report("account-1", [soon]) });
+			const releases = { "anthropic/1/5h": Date.now() - 1 };
+
+			const { accounts } = await storage.health.model("anthropic", { ...model, releases });
+
+			expect(accounts[0]?.heldBy).toHaveLength(1);
+		});
+
+		it("ends a release with the period it was for, also when that ended early", async () => {
+			const low = { short: 0.05, long: 0.5 };
+			// The same reset, stated a little differently.
+			expect(await health(low, ["short"], 2_000)).toMatchObject({ by: [] });
+			expect(await health(low, ["short"], 5 * SOON)).toMatchObject({ state: "reserve", by: ["short"] });
+		});
+	});
+
+	it("judges a session restricted to an account by that account alone", async () => {
+		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+			"account-1": report("account-1", [limit("5-hour", 0.95)]),
+			"account-2": report("account-2", [limit("5-hour", 0.2)]),
+		});
+		storage.sessions.restrict("anthropic", "pooled", ["account:account-1"]);
+
+		const pooled = await storage.health.model("anthropic", { ...model, sessionId: "pooled" });
+		const open = await storage.health.model("anthropic", { ...model, sessionId: "open" });
+
+		expect(pooled.state).toBe("reserve");
+		expect(pooled.accounts.map(({ credentialId }) => credentialId)).toEqual([1]);
+		expect(open.state).toBe("healthy");
 	});
 
 	it("reports no recovery while a window without a reset holds the account", async () => {

@@ -459,8 +459,8 @@ import type {
 	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
+	HeldUsageWait,
 	UsageFallbackConfirmer,
-	UsageWait,
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
@@ -8693,23 +8693,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * `/usage continue`: this agent and those below it may use up the reserves they wait for, each until the last
-	 * reset waited for. Held in a runtime override, which subagents read live, on worker threads too. Returns one
-	 * wait per provider; a depleted quota has nothing to release.
+	 * `/usage continue`: this agent and those below it may use up the reserves they wait for, each window of an
+	 * account until its own reset. Held in a runtime override, which subagents read live, on worker threads too.
+	 * Returns one wait per provider. A used-up window cannot be released, but a low one beside it can, for afterwards.
 	 */
-	releaseUsageReserve(): UsageWait[] {
-		const waits = new Map<string, UsageWait>();
+	releaseUsageReserve(): HeldUsageWait[] {
+		const waits = new Map<string, HeldUsageWait>();
+		const now = Date.now();
+		const releases = Object.fromEntries(
+			Object.entries(cfgRetryUsageReserveReleases.get(this.settings)).filter(([, until]) => until > now),
+		);
 		const below = this.#agentRegistry && this.#agentId ? this.#descendants(this.#agentRegistry) : [];
 		for (const wait of [this.usageWait, ...below.map(ref => ref.session?.usageWait)]) {
 			if (!wait) continue;
+			Object.assign(releases, wait.reserves);
 			const known = waits.get(wait.provider);
 			// One model of a provider can be used up while another is only in its reserve: name the one to release.
 			const replaces =
 				!known || (wait.depleted === known.depleted ? wait.resetsAt > known.resetsAt : known.depleted);
 			if (replaces) waits.set(wait.provider, wait);
 		}
-		const releases = { ...cfgRetryUsageReserveReleases.get(this.settings) };
-		for (const { provider, depleted, resetsAt } of waits.values()) if (!depleted) releases[provider] = resetsAt;
 		cfgRetryUsageReserveReleases.override(this.settings, releases);
 		return [...waits.values()];
 	}
@@ -17692,7 +17695,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** The quota the next request is held for, while it is (`retry.usageReservePolicy: wait`). */
-	get usageWait(): UsageWait | undefined {
+	get usageWait(): HeldUsageWait | undefined {
 		return this.#recovery.usageWait;
 	}
 

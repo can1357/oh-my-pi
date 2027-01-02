@@ -5127,9 +5127,13 @@
 					"type": "number",
 					"description": "Epoch ms the request should go out at the latest: when the first model it can use is back."
 				},
+				"window": {
+					"type": "string",
+					"description": "The window waited for, as the provider calls it."
+				},
 				"remainingPercent": {
 					"type": "number",
-					"description": "Quota left on the account, 0 to 100."
+					"description": "Quota left in that window, 0 to 100."
 				}
 			},
 			"required": [

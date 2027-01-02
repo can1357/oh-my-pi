@@ -1270,7 +1270,9 @@ export interface UsageWaitStartEvent {
 	resetsAt: number;
 	/** Epoch ms the request should go out at the latest: when the first model it can use is back. */
 	resumesAt: number;
-	/** Quota left on the account, 0 to 100. */
+	/** The window waited for, as the provider calls it. */
+	window?: string;
+	/** Quota left in that window, 0 to 100. */
 	remainingPercent?: number;
 }
 

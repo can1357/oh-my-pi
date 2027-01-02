@@ -1,3 +1,4 @@
+import type { HeldUsageWait } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -464,17 +465,37 @@ describe("ACP builtin slash commands", () => {
 	it("/usage continue says what was released, and what is used up", async () => {
 		const { output, runtime } = createRuntime();
 		const resetsAt = Date.now() + 3_600_000;
-		runtime.session.releaseUsageReserve = () => [
-			{ provider: "anthropic", remainingPercent: 5, depleted: false, resetsAt, resumesAt: resetsAt },
-			{ provider: "openai-codex", remainingPercent: 0, depleted: true, resetsAt, resumesAt: resetsAt },
+		const waits: HeldUsageWait[] = [
+			{
+				provider: "anthropic",
+				window: "5 Hour",
+				depleted: false,
+				resetsAt,
+				resumesAt: resetsAt,
+				reserves: { "anthropic/1/5h": resetsAt },
+			},
+			{ provider: "openai-codex", depleted: true, resetsAt, resumesAt: resetsAt, reserves: {} },
 		];
+		runtime.session.releaseUsageReserve = () => waits;
 		await run("/usage continue", runtime);
 		expect(output).toHaveLength(1);
-		expect(output[0]).toMatch(/Using the rest of the Anthropic quota.*Codex\b.* is used up/);
+		expect(output[0]).toMatch(
+			/Using the rest of the Anthropic quota \(5 Hour\).*Still waiting for .*Codex\b.*used up/,
+		);
 
 		runtime.session.releaseUsageReserve = () => [];
 		await run("/usage continue", runtime);
 		expect(output[1]).toBe("No agent is waiting for its quota.");
+
+		// The time of a wait that names no window is another account's: no answer may pass it off as the released one's.
+		const [low, usedUp] = waits;
+		runtime.session.releaseUsageReserve = () => [
+			{ ...low!, window: undefined },
+			{ ...usedUp!, reserves: { "openai-codex/1/7d": resetsAt } },
+		];
+		await run("/usage continue", runtime);
+		expect(output[2]).not.toContain("resets in");
+		expect(output[2]).toMatch(/Using the rest of the Anthropic quota\. Still waiting .*then its reserve may be used/);
 	});
 
 	it("/usage show renders the same report as plain /usage", async () => {
