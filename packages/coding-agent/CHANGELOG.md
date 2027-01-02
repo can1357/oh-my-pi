@@ -85,6 +85,10 @@
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 
+### Fixed
+
+- `lsp` calls waiting for a language server that another call is starting no longer fail when that other call is cancelled or times out, and can be cancelled themselves right away ([#24162](https://github.com/can1357/oh-my-pi/pull/24162) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
