@@ -83,8 +83,12 @@ async function resolveGitlabProjectFromCwd(cwd: string): Promise<string> {
 }
 
 /** `glab repo view` for `cwd`, memoized per absolute cwd. */
-export function resolveDefaultGitlabProjectMemoized(cwd: string, signal?: AbortSignal): Promise<string> {
-	return defaultProjectMemo.get(cwd, signal);
+export function resolveDefaultGitlabProjectMemoized(
+	cwd: string,
+	signal?: AbortSignal,
+	remotes?: string,
+): Promise<string> {
+	return defaultProjectMemo.get(cwd, signal, remotes);
 }
 
 export function resetDefaultGitlabProjectMemoForTests(): void {
