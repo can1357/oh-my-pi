@@ -37,6 +37,7 @@ import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
 import { Composer } from "../../src/ui/composer/composer";
+import { github } from "../../src/utils/github";
 import { key, sendKey } from "../ui/composer/harness";
 
 type Category = MentionItem["category"];
@@ -404,6 +405,37 @@ describe("PeerMentions", () => {
 
 describe("GithubMentionPart (the GitHub half of Git)", () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	it("skips live search for five GitHub-prefixed titles but not four indexed hits plus a synthetic issue", async () => {
+		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
+		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
+		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
+		vi.spyOn(githubCache, "getForgeIndexFreshnessSync").mockReturnValue(Date.now());
+		vi.spyOn(githubCache, "readForgeIndexSync").mockReturnValue(
+			[120, 121, 122, 123, 130].map(number => ({
+				kind: "issue" as const,
+				number,
+				title: `GitHub integration ${number}`,
+				state: "open",
+				author: "tester",
+				updatedAt: "",
+				fetchedAt: 0,
+			})),
+		);
+		vi.spyOn(github, "available").mockReturnValue(true);
+		const search = vi.spyOn(github, "json").mockResolvedValue([]);
+		const part = new GithubMentionPart(() => "/repo");
+
+		const full = await part.queryAsync(ask("@git:issue:github"), signal(), () => {});
+		expect(full?.items).toHaveLength(5);
+		expect(search).not.toHaveBeenCalled();
+
+		const partial = await part.queryAsync(ask("@git:issue:12"), signal(), () => {});
+		expect(partial?.items).toHaveLength(5);
+		expect(inserts(partial)).toContain("issue://12");
+		expect(search).toHaveBeenCalledTimes(1);
+		expect(search.mock.calls[0]![1]).toContain("--search");
+	});
 
 	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
