@@ -14,7 +14,6 @@ import {
 } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
@@ -127,6 +126,7 @@ function formatResetLines(report: UsageReport, peers: readonly UsageReport[], no
 function renderUsageReports(
 	reports: UsageReport[],
 	nowMs: number,
+	providerDisplayName: (id: string) => string,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
 ): string {
@@ -186,6 +186,8 @@ function renderUsageReports(
  */
 export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
 	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
+	// This session's registry supplies the labels; nothing global is read across the awaits below.
+	const displayName = runtime.session.modelRegistry.providerDisplayName;
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;
 		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
@@ -199,7 +201,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		const currentProvider = runtime.session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
-				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				? `${displayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider
@@ -209,6 +211,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			const report = renderUsageReports(
 				reports,
 				Date.now(),
+				displayName,
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,
 			);

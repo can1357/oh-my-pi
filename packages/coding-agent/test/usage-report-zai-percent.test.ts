@@ -20,6 +20,7 @@ describe("/usage with Z.AI credit quotas", () => {
 		const text = await buildUsageReportText({
 			session: {
 				model: undefined,
+				modelRegistry: { providerDisplayName: (id: string) => id },
 				settings: Settings.isolated(),
 				getSessionStats: () => ({}),
 				fetchUsageReports: async () => [report!],

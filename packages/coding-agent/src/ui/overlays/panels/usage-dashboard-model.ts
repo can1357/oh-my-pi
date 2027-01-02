@@ -11,7 +11,7 @@ import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCodexUsageReportLabel } from "../../../slash-commands/helpers/active-oauth-account";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
@@ -200,6 +200,7 @@ export function buildProviderCards(
 	reports: readonly UsageReport[],
 	nowMs: number,
 	unavailable: readonly UnavailableUsageAccount[] = [],
+	providerDisplayName: (id: string) => string = catalogProviderDisplayName,
 ): ProviderCard[] {
 	const byProvider = new Map<string, UsageReport[]>();
 	for (const report of bindExhaustedUsageWindows(collapseSharedUsageReports([...reports]))) {
@@ -482,6 +483,8 @@ export interface UsageDashboardData {
 	readonly reports: UsageReport[];
 	readonly sessionAiu?: AiuTotals;
 	readonly unavailableAccounts?: readonly UnavailableUsageAccount[];
+	/** Label source for provider ids (the session registry's); catalog fallback when omitted. */
+	readonly providerDisplayName?: (id: string) => string;
 }
 
 export interface UsageDashboardOptions extends UsageDashboardData {
@@ -538,7 +541,13 @@ export class UsageDashboardModel {
 	#setData(data: UsageDashboardData): void {
 		this.data = data;
 		this.nowMs = this.now();
-		this.cards = buildProviderCards(data.reports, this.nowMs, data.unavailableAccounts);
+		// Labels are constructor-stable: refresh payloads need not carry them.
+		this.cards = buildProviderCards(
+			data.reports,
+			this.nowMs,
+			data.unavailableAccounts,
+			this.options.providerDisplayName ?? data.providerDisplayName,
+		);
 		this.#detail = null;
 	}
 

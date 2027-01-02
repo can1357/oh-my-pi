@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `providers.<id>.name` in `models.yml` to display and search for a friendly provider name without changing model selectors ([#25008](https://github.com/can1357/oh-my-pi/pull/25008) by [@iamfat](https://github.com/iamfat))
+
 ### Fixed
 
 - On macOS, a draft of more than 256 different lines no longer has its spelling checked over and over, which kept omp busy and made typing lag for as long as the draft was open.

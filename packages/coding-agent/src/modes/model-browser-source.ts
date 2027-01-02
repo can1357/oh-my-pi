@@ -23,8 +23,10 @@ import type { ModelHubSource } from "./view-model/overlays/model-hub";
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	providerDisplayName?: (id: string) => string,
 ): ModelHubSource {
 	return {
+		...(providerDisplayName ? { providerDisplayName } : {}),
 		get revision() {
 			return settings.revision;
 		},

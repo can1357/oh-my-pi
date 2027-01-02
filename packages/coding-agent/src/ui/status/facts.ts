@@ -28,7 +28,7 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
-	/** Canonical provider ID; the renderer formats it according to the display mode. */
+	/** Canonical provider ID; the renderer prefixes it in `provider/model` composites. */
 	readonly provider?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;

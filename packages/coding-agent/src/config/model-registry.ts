@@ -30,6 +30,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -101,6 +102,7 @@ import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability
 import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
@@ -190,7 +192,9 @@ import {
 	PartialDiscoveryLandings,
 } from "./partial-discovery-landings";
 import {
+	configuredProviderNames,
 	getUnknownCompatKeys,
+	hasProviderRoutingSettings,
 	ModelsConfigFile,
 	type ProviderValidationModel,
 	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
@@ -704,6 +708,11 @@ export class ModelRegistry {
 	/** Findings copied from {@link #publishedModelsLoad}, replaced when a new load is published. */
 	#publishedModelsFileWarnings: string[] = [];
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
+	/** Display labels for this registry only, replaced on config reload. Private: callers take {@link ModelRegistry.providerDisplayName}. */
+	#providerNames = signal<ReadonlyMap<string, string> | undefined>(undefined);
+	/** Display label for a provider id: this registry's configured names, else the catalog's. Pass it; never rebind globals. */
+	readonly providerDisplayName = (id: string): string =>
+		this.#providerNames()?.get(id) ?? catalogProviderDisplayName(id);
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
@@ -2094,6 +2103,7 @@ export class ModelRegistry {
 		// see the modality warning the first one already published.
 		if (result === this.#publishedModelsLoad) return;
 		this.#publishedModelsLoad = result;
+		this.#providerNames.set(configuredProviderNames(result.value));
 		if (this.#publishedModelsFileWarnings.length > 0) {
 			const published = new Set(this.#publishedModelsFileWarnings);
 			this.#configWarnings = this.#configWarnings.filter(warning => !published.has(warning));
@@ -3266,8 +3276,13 @@ export class ModelRegistry {
 		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
 		const providerEntries = Object.entries(value.providers ?? {});
-		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
+		const configuredProviders = new Set<string>();
 		for (const [providerName, providerConfig] of providerEntries) {
+			// Same predicate the validation uses: a label alone — also with empty
+			// models/overrides or only dropped models — must not disable implicit
+			// local discovery.
+			if (!hasProviderRoutingSettings(providerConfig)) continue;
+			configuredProviders.add(providerName);
 			const commandConfigs = new Set<string>();
 			this.#collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);
 			for (const modelDef of providerConfig.models ?? []) {

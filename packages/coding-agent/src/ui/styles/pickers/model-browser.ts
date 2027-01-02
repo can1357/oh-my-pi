@@ -26,7 +26,6 @@ import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type DetailView,
 	type ModelBrowserState,
@@ -151,7 +150,7 @@ function modelRow(
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
 	const providerPrefix =
 		view.providerPlacement === "prefix" && row.displayName === undefined
-			? theme.style("dim", `${providerDisplayName(row.provider)}/`)
+			? theme.style("dim", `${row.provider}/`)
 			: "";
 	const label = row.displayName ?? row.id;
 	const name = row.labelColor
@@ -172,7 +171,7 @@ function modelRow(
 	const available = Math.max(1, width - used - (cells.length > 0 ? 1 : 0));
 	let title = name;
 	if (view.providerPlacement === "suffix") {
-		const provider = `  ${providerDisplayName(row.provider)}`;
+		const provider = `  ${row.providerLabel}`;
 		const nameWidth =
 			available - visibleWidth(prefix) - visibleWidth(provider) - visibleWidth(current) - visibleWidth(over);
 		if (nameWidth >= MIN_NAME_WIDTH || nameWidth >= visibleWidth(label)) {

@@ -89,7 +89,7 @@ import {
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
@@ -2867,6 +2867,7 @@ export function renderUsageReports(
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
 	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
+	providerDisplayName: (id: string) => string = catalogProviderDisplayName,
 ): string {
 	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];

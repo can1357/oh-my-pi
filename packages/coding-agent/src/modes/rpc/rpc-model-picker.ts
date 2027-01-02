@@ -76,7 +76,11 @@ export class RpcModelPicker {
 
 	constructor(session: AgentSession) {
 		this.#session = session;
-		this.#source = createModelBrowserSource(session.settings, model => session.effectiveServiceTier(model));
+		this.#source = createModelBrowserSource(
+			session.settings,
+			model => session.effectiveServiceTier(model),
+			session.modelRegistry.providerDisplayName,
+		);
 	}
 
 	/**
@@ -136,6 +140,7 @@ export class RpcModelPicker {
 					roles: scope.roles,
 					mruOrder: scope.mruOrder,
 					affinity: buildSearchAffinity(providerOrder, scope.roles, scope.mruOrder),
+					providerName: this.#source.providerDisplayName,
 				}),
 			};
 			this.#ranker = cached;
@@ -154,7 +159,11 @@ export class RpcModelPicker {
 			selector: `@${entry.role}`,
 			index,
 		}));
-		const matched = query.trim() ? fuzzyRank(items, query, modelSearchText).map(result => result.item) : items;
+		const matched = query.trim()
+			? fuzzyRank(items, query, item => modelSearchText(item, this.#source.providerDisplayName)).map(
+					result => result.item,
+				)
+			: items;
 		const rows = matched.slice(0, limit).map(({ index }): RpcModelPickerRow => {
 			const entry = cycle.models[index]!;
 			return {

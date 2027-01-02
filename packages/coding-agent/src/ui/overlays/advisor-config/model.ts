@@ -5,7 +5,6 @@
  */
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import type {
 	AdvisorConfig,
@@ -119,7 +118,6 @@ export interface ModelEntry {
 	/** `provider/id`. */
 	readonly selector: string;
 	readonly provider: string;
-	readonly providerLabel: string;
 	readonly id: string;
 	readonly model: Model;
 	/** In the "Recent" group. */
@@ -135,7 +133,6 @@ export function modelCatalogue(models: readonly Model[], mruOrder: readonly stri
 			entries.set(selector, {
 				selector,
 				provider: model.provider,
-				providerLabel: providerDisplayName(model.provider),
 				id: model.id,
 				model,
 				recent: mruOrder.includes(selector),

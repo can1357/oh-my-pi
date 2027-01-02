@@ -10,6 +10,7 @@ const reportText = (reports: UsageReport[], extra: object = {}) =>
 	buildUsageReportText({
 		session: {
 			model: undefined,
+			modelRegistry: { providerDisplayName: (id: string) => id },
 			settings: Settings.isolated(),
 			fetchUsageReports: async () => reports,
 			getSessionStats: () => ({}),

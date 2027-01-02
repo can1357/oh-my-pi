@@ -544,6 +544,7 @@ export class SelectorController {
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
+								providerDisplayName: this.ctx.session.modelRegistry.providerDisplayName,
 								settings: createSettingsHost(),
 								plugins: createPluginSettingsHost(getProjectDir()),
 								composerPreviewStatus: {
@@ -957,7 +958,11 @@ export class SelectorController {
 		if (signal.aborted) return;
 		const viewed = this.ctx.viewSession;
 		await prewarmModelPicker({
-			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
+			source: createModelBrowserSource(
+				this.ctx.settings,
+				model => viewed.effectiveServiceTier(model),
+				registry.providerDisplayName,
+			),
 			registry,
 			scopedModels: this.ctx.session.scopedModels.map(entry => entry.model),
 			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
@@ -1080,8 +1085,10 @@ export class SelectorController {
 				release();
 			}
 		};
-		const source = createModelBrowserSource(this.ctx.settings, model =>
-			targets && targets.length > 1 ? undefined : viewed.effectiveServiceTier(model),
+		const source = createModelBrowserSource(
+			this.ctx.settings,
+			model => (targets && targets.length > 1 ? undefined : viewed.effectiveServiceTier(model)),
+			this.ctx.session.modelRegistry.providerDisplayName,
 		);
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
@@ -1220,7 +1227,11 @@ export class SelectorController {
 			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
-		const source = createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model));
+		const source = createModelBrowserSource(
+			this.ctx.settings,
+			model => this.ctx.session.effectiveServiceTier(model),
+			this.ctx.session.modelRegistry.providerDisplayName,
+		);
 		const roleLabel = (role: string): string => {
 			const info = source.getRoleInfo(role);
 			return info.tag ?? info.name;
@@ -1538,10 +1549,11 @@ export class SelectorController {
 			ProviderIconSheet({
 				providerId,
 				current: configuredProviderIconValue(providerId),
+				providerDisplayName: registry.providerDisplayName,
 				choosePicture: () => this.#choosePicture(),
 				onSave: choice => {
 					handle.close();
-					const name = providerDisplayName(providerId);
+					const name = registry.providerDisplayName(providerId);
 					saveProviderIcon(configPath, providerId, choice).then(
 						() =>
 							this.ctx.showStatus(

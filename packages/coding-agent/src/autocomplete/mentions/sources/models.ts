@@ -14,6 +14,7 @@ import type { TspText } from "@oh-my-pi/pi-wire";
 import {
 	buildSearchAffinity,
 	buildSessionModelScope,
+	providerLabel,
 	compactModelSearchText,
 	type ModelBrowserItem,
 	type ModelBrowserSource,
@@ -199,7 +200,7 @@ export class ModelsMentionSource implements MentionSource {
 
 	readonly #host: ModelsMentionHost;
 	#ranker?: ModelItemRanker;
-	#searchIndex = new ModelSearchIndex();
+	#searchIndex = new ModelSearchIndex(id => providerLabel(this.#host.source, id));
 	#rankerProviderOrder?: readonly string[];
 	#providerCache?: { items: ReadonlyArray<ModelBrowserItem>; keys: ReadonlySet<string> };
 	#availableCache?: { models: readonly Model[]; ids: ReadonlySet<string> };
@@ -219,8 +220,9 @@ export class ModelsMentionSource implements MentionSource {
 				roles: scope.roles,
 				mruOrder: scope.mruOrder,
 				affinity: buildSearchAffinity(providerOrder, scope.roles, scope.mruOrder),
+				providerName: this.#host.source.providerDisplayName,
 			});
-			this.#searchIndex = new ModelSearchIndex();
+			this.#searchIndex = new ModelSearchIndex(id => providerLabel(this.#host.source, id));
 			this.#rankerProviderOrder = providerOrder;
 		}
 		return this.#ranker;

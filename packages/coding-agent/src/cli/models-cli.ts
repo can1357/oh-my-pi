@@ -140,8 +140,10 @@ function boxTable(rows: string[][]): string[] {
 	];
 }
 
-/** The two registry reads the listing performs; structural so rendering needs no full {@link ModelRegistry}. */
+/** Registry reads for a listing; structural so rendering needs no full {@link ModelRegistry}. */
 export interface ModelsListingSource {
+	/** Display label for a provider id (the caller registry's configured names); falls back to the catalog when omitted. */
+	providerDisplayName?: (id: string) => string;
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
 	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
 	getError(): ConfigError | undefined;
@@ -155,6 +157,7 @@ export function renderProviderModels(
 	json: boolean,
 	kind: ModelKind | "all" = "chat",
 ): void {
+	const displayName = source.providerDisplayName ?? providerDisplayName;
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
 	// `ls <provider>` prefers an exact provider match; otherwise (and always for `find`) match by substring.
@@ -167,7 +170,7 @@ export function renderProviderModels(
 					model =>
 						`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
 						model.name.toLowerCase().includes(needle) ||
-						providerDisplayName(model.provider).toLowerCase().includes(needle),
+						displayName(model.provider).toLowerCase().includes(needle),
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
@@ -199,7 +202,7 @@ export function renderProviderModels(
 	for (const [provider, models] of Map.groupBy(sorted, model => model.provider)) {
 		if (!firstProvider) writeLine();
 		firstProvider = false;
-		writeLine(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`(${models.length})`)}`);
+		writeLine(`${chalk.bold.cyan(displayName(provider))} ${chalk.dim(`(${models.length})`)}`);
 		const rows = models.map(model => [
 			model.id,
 			formatLimit(model.contextWindow),

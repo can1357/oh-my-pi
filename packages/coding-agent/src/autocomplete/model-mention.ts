@@ -13,6 +13,7 @@ import {
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
 	ModelItemRanker,
+	providerLabel,
 } from "../modes/view-model/overlays/model-browser";
 import { supportedModelSpeeds } from "../config/service-tier";
 import {
@@ -194,6 +195,7 @@ export function createModelMentionSource(host: {
 				roles: scope.roles,
 				mruOrder: scope.mruOrder,
 				affinity: buildSearchAffinity(providerOrder, scope.roles, scope.mruOrder),
+				providerName: (id: string) => providerLabel(host.source, id),
 			});
 			rankerProviderOrder = providerOrder;
 		}

@@ -27,12 +27,13 @@ import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { configuredProviderNames, ModelsConfigFile } from "../config/models-config";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
@@ -866,6 +867,7 @@ function formatResetExpiryBanner(
 	nowMs: number,
 	redaction: Map<string, string> | undefined,
 	options: UsageResetExpiryOptions,
+	providerDisplayName: (id: string) => string,
 ): string[] {
 	const verdicts = expiring.map(({ report, warning }) => resetSpendVerdict(report, warning, options.settings, nowMs));
 	const count = expiring.reduce((sum, { warning }) => sum + warning.count, 0);
@@ -915,7 +917,9 @@ export function formatUsageBreakdown(
 	disabled: DisabledCredentialSummary[] = [],
 	policyOptions?: UsagePolicyDiagnosticsOptions,
 	resetOptions?: UsageResetExpiryOptions,
+	providerDisplayName?: (id: string) => string,
 ): string {
+	const displayName = providerDisplayName ?? catalogProviderDisplayName;
 	const displayReports = collapseSharedUsageReports(reports);
 	const reportsByProvider = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
@@ -951,7 +955,10 @@ export function formatUsageBreakdown(
 		return warning?.tier === "imminent" ? [{ report, warning }] : [];
 	});
 	if (resetOptions && expiring.length > 0) {
-		lines.push("", ...formatResetExpiryBanner(expiring, reportsByProvider, nowMs, redaction, resetOptions));
+		lines.push(
+			"",
+			...formatResetExpiryBanner(expiring, reportsByProvider, nowMs, redaction, resetOptions, displayName),
+		);
 	}
 
 	for (const provider of providers) {
@@ -960,7 +967,7 @@ export function formatUsageBreakdown(
 		const accountCount = providerReports.length + providerUnreported.length;
 		lines.push("");
 		lines.push(
-			`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accountCount} ${accountCount === 1 ? "account" : "accounts"}`)}`,
+			`${chalk.bold.cyan(displayName(provider))} ${chalk.dim(`— ${accountCount} ${accountCount === 1 ? "account" : "accounts"}`)}`,
 		);
 		// Provider-wide disclaimers render once per provider, not per limit.
 		const providerNotes = [...new Set(providerReports.flatMap(report => report.notes ?? []))];
@@ -1127,7 +1134,9 @@ export function formatUsageHistory(
 	sinceMs: number,
 	nowMs: number,
 	redaction?: Map<string, string>,
+	providerDisplayName?: (id: string) => string,
 ): string {
+	const displayName = providerDisplayName ?? catalogProviderDisplayName;
 	const providers = new Map<string, Map<string, HistoryAccount>>();
 	for (const entry of entries) {
 		let accounts = providers.get(entry.provider);
@@ -1159,7 +1168,7 @@ export function formatUsageHistory(
 		const accounts = providers.get(provider) ?? new Map<string, HistoryAccount>();
 		lines.push("");
 		lines.push(
-			`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accounts.size} ${accounts.size === 1 ? "account" : "accounts"}`)}`,
+			`${chalk.bold.cyan(displayName(provider))} ${chalk.dim(`— ${accounts.size} ${accounts.size === 1 ? "account" : "accounts"}`)}`,
 		);
 		const sortedAccounts = [...accounts.values()].sort((a, b) => a.label.localeCompare(b.label));
 		const reports = provider === "openai-codex" ? sortedAccounts.map(historyIdentityReport) : undefined;
@@ -1269,6 +1278,7 @@ function formatOrgPolicyRejections(
 	rejected: OrgPolicyRejectedAccount[],
 	nowMs: number,
 	redaction?: Map<string, string>,
+	providerDisplayName: (id: string) => string = catalogProviderDisplayName,
 ): string {
 	return [
 		chalk.bold("OAuth eligibility"),
@@ -1520,6 +1530,7 @@ async function runUsageResetCommand(
 		providers = [provider];
 	}
 	const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+	const displayName = modelRegistry.providerDisplayName;
 	const baseUrlResolver = (provider: string) => modelRegistry.getProviderBaseUrl(provider);
 	// Codex's listing requests carry no timeout of their own (Claude's discovery
 	// bounds each request), so a stalled endpoint cannot hang a script.
@@ -1597,7 +1608,7 @@ async function runUsageResetCommand(
 			return;
 		}
 		if (accounts.length === 0) {
-			const names = providers.map(providerDisplayName).join(" or ");
+			const names = providers.map(displayName).join(" or ");
 			process.stderr.write(chalk.yellow(`No ${names} accounts found. Run \`omp\` and use /login to add one.\n`));
 			process.exitCode = 1;
 			return;
@@ -1617,7 +1628,7 @@ async function runUsageResetCommand(
 		return;
 	}
 	const { label, provider, availableCount, target } = resolved.account;
-	const who = `${oneLine(label)} (${providerDisplayName(provider)})`;
+	const who = `${oneLine(label)} (${displayName(provider)})`;
 	const lockKey = resetAccountLockKey(target);
 	if (!lockKey) {
 		failUsageReset(
@@ -1833,7 +1844,10 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				process.exitCode = 1;
 				return;
 			}
-			process.stdout.write(`${formatUsageHistory(entries, sinceMs, nowMs, redaction)}\n`);
+			// History has no registry here; labels come from models config, falling back to the catalog.
+			const names = configuredProviderNames(ModelsConfigFile.load());
+			const historyDisplayName = (id: string) => names?.get(id) ?? catalogProviderDisplayName(id);
+			process.stdout.write(`${formatUsageHistory(entries, sinceMs, nowMs, redaction, historyDisplayName)}\n`);
 			return;
 		}
 		const policyOptions: UsagePolicyDiagnosticsOptions = {
@@ -1841,6 +1855,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+		const displayName = modelRegistry.providerDisplayName;
 		let brokerFailed = false;
 		const reports =
 			(await authStorage.usage.reports({
@@ -1958,10 +1973,19 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			accounts: provider => authStorage.oauth.accounts(provider),
 		};
 		const sections = [
-			formatUsageBreakdown(filteredReports, accounts, nowMs, redaction, disabled, policyOptions, resetOptions),
+			formatUsageBreakdown(
+				filteredReports,
+				accounts,
+				nowMs,
+				redaction,
+				disabled,
+				policyOptions,
+				resetOptions,
+				displayName,
+			),
 		];
 		if (orgPolicyRejectedAccounts.length > 0) {
-			sections.push(formatOrgPolicyRejections(orgPolicyRejectedAccounts, nowMs, redaction));
+			sections.push(formatOrgPolicyRejections(orgPolicyRejectedAccounts, nowMs, redaction, displayName));
 		}
 		process.stdout.write(`${sections.join("\n\n")}\n`);
 	} catch (error) {

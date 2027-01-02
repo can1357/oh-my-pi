@@ -93,6 +93,8 @@ export interface SettingsContext {
 	readonly runtimeOptions?: ReadonlyMap<string, readonly SubmenuOption[]>;
 	/** Provider ids for the in-flight limits editor. */
 	readonly providers: readonly string[];
+	/** Session registry lookup for provider display names; the catalog's stand in when absent. */
+	readonly providerDisplayName?: (id: string) => string;
 	/** The live status line's settings and facts: the composer shape preview draws its own line from them. */
 	readonly composerPreviewStatus?: PreviewStatusSource;
 	/** The active model: what the snapcompact shape `auto` resolves to. */
@@ -380,7 +382,9 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
+		return pairs
+			.map(([provider, limit]) => `${(context.providerDisplayName ?? providerDisplayName)(provider)}: ${limit}`)
+			.join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {
@@ -708,7 +712,7 @@ export function SettingsWindow(props: {
 				editing.set({
 					kind: "limits",
 					row: id,
-					editor: createProviderLimitsEditor(settings, context.providers, {
+					editor: createProviderLimitsEditor(settings, context.providers, context.providerDisplayName, {
 						onChange: value => {
 							callbacks.onChange("providers.maxInFlightRequests", value);
 							bump();

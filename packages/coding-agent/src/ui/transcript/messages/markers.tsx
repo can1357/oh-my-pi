@@ -11,7 +11,7 @@
  *
  * Terminal look: `omp.divider` / `omp.marker.*` (`src/ui/styles/messages/divider.ts`).
  */
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -107,9 +107,13 @@ export interface ServedModelMismatch {
 }
 
 /** The served-model marker. */
-export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode {
+export function ServedModelMarker(props: {
+	info: ServedModelMismatch;
+	/** Session registry lookup; the catalog's display names stand in when absent. */
+	providerDisplayName?: (id: string) => string;
+}): JSXNode {
 	const { requested, served, provider } = props.info;
-	const providerName = providerDisplayName(provider);
+	const providerName = props.providerDisplayName?.(provider) ?? catalogProviderDisplayName(provider);
 	return (
 		<MessageDivider
 			glyph="status.warning"

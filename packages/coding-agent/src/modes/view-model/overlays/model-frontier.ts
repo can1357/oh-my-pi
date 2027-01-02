@@ -12,7 +12,7 @@ import {
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
 import type { TspChartPoint } from "@oh-my-pi/pi-wire";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	formatCostLeg,
 	heldRolesByModel,
@@ -48,6 +48,8 @@ export interface FrontierModel {
 export interface FrontierOptions {
 	/** The configured provider order (`modelProviderOrder`), ahead of the built-in one. */
 	readonly providerOrder?: readonly string[];
+	/** Provider label a route shows; absent routes show the catalog label. */
+	readonly providerName?: (id: string) => string;
 	/** A route's output speed (measured or catalog); default the catalog's `tps`. */
 	readonly speedOf?: (item: ModelBrowserItem) => number | undefined;
 }
@@ -255,6 +257,7 @@ interface Group {
  * selecting it highlights.
  */
 export function frontierModels(items: readonly ModelBrowserItem[], options: FrontierOptions = {}): FrontierModel[] {
+	const providerName = options.providerName;
 	const groups = new Map<string, Group>();
 	items.forEach((item, order) => {
 		const { stem, variant } = modelStem(item);
@@ -311,7 +314,10 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 			price,
 			int,
 			...(tps !== undefined ? { tps } : {}),
-			providers: [...new Set(routes.map(({ item }) => providerDisplayName(item.provider)))],
+			// Same-named providers stay distinct routes: dedupe on the id, label each survivor.
+			providers: [...new Set(routes.map(({ item }) => item.provider))].map(id =>
+				providerName ? providerName(id) : catalogProviderDisplayName(id),
+			),
 			routes: routes.map(({ item }) => item.selector),
 		});
 	}
@@ -394,13 +400,17 @@ export interface FrontierChart {
  */
 export function frontierChart(
 	items: readonly ModelBrowserItem[],
-	source: Pick<ModelBrowserSource, "modelPerf" | "modelProviderOrder" | "serviceTierFor" | "getRoleInfo">,
+	source: Pick<
+		ModelBrowserSource,
+		"modelPerf" | "modelProviderOrder" | "serviceTierFor" | "getRoleInfo" | "providerDisplayName"
+	>,
 	roles: RoleAssignments = {},
 ): FrontierChart {
 	const perf = source.modelPerf;
 	const tiers = tieredPerf(perf);
 	const models = frontierModels(items, {
 		providerOrder: source.modelProviderOrder,
+		providerName: source.providerDisplayName,
 		speedOf: item =>
 			measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ?? item.model.tps ?? undefined,
 	});

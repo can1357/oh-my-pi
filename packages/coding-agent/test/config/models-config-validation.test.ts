@@ -6,8 +6,10 @@ import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
 import { OmpErrors } from "@oh-my-pi/omptype";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
+	hasProviderRoutingSettings,
 	ModelsConfigFile,
 	type ProviderValidationConfig,
+	skippedModelsConfigEntries,
 	validateProviderConfiguration,
 } from "@oh-my-pi/pi-coding-agent/config/models-config";
 import { getModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
@@ -314,5 +316,103 @@ describe("models.yml values older files may carry", () => {
 			expect.stringContaining('reasoningDisableMode "off" is not supported'),
 			expect.stringContaining('type "tgi" is not supported'),
 		]);
+	});
+});
+
+describe("provider labels and implicit discovery", () => {
+	const writeModels = (providers: Record<string, unknown>): string => {
+		const file = path.join(TempDir.createSync("models-config-labels-").path(), "models.yml");
+		fs.writeFileSync(file, JSON.stringify({ providers }));
+		return file;
+	};
+
+	test("the shared predicate counts a label alone, empty models and empty overrides as no settings", () => {
+		expect(hasProviderRoutingSettings({ name: "Local Lab" })).toBe(false);
+		expect(hasProviderRoutingSettings({ name: "Local Lab", models: [], modelOverrides: {} })).toBe(false);
+		// What the registry actually consumes as an override is a setting, even when falsy.
+		expect(hasProviderRoutingSettings({ name: "Local Lab", authHeader: false })).toBe(true);
+		expect(hasProviderRoutingSettings({ name: "Local Lab", transport: "pi-native" })).toBe(true);
+		expect(hasProviderRoutingSettings({ models: [{ id: "m" }] })).toBe(true);
+		expect(hasProviderRoutingSettings({ baseUrl })).toBe(true);
+	});
+
+	test("a label with a real override is configured, not display-only", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(
+				authStorage,
+				writeModels({ ollama: { name: "Local Lab", authHeader: false } }),
+			);
+			expect(registry.getDiscoverableProviders()).not.toContain("ollama");
+			expect(registry.providerDisplayName("ollama")).toBe("Local Lab");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	test("a label-only provider passes validation and keeps the label without settings", () => {
+		validateProviderConfiguration("pixel", { name: "Pixel Studio", models: [] }, "models-config");
+		expect(() => validateProviderConfiguration("pixel", { models: [] }, "models-config")).toThrow(
+			"Provider pixel: must specify",
+		);
+	});
+
+	test("an unnamed provider with only an auth header switch or a transport still fails to load", () => {
+		const result = ModelsConfigFile.relocate(
+			writeModels({ p: { authHeader: false }, q: { transport: "pi-native" } }),
+		).tryLoad();
+		if (result.status !== "ok") throw new Error(`expected the file to load: ${JSON.stringify(result)}`);
+		const skipped = skippedModelsConfigEntries(result.value).join("\n");
+		expect(skipped).toContain("Provider p: must specify");
+		expect(skipped).toContain("Provider q: must specify");
+		expect(result.value?.providers?.p).toBeUndefined();
+		expect(result.value?.providers?.q).toBeUndefined();
+	});
+
+	test("a label-only provider keeps implicit local discovery and its label", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(authStorage, writeModels({ ollama: { name: "Local Lab" } }));
+			expect(registry.getDiscoverableProviders()).toContain("ollama");
+			expect(registry.providerDisplayName("ollama")).toBe("Local Lab");
+			expect(registry.providerDisplayName("not-a-provider")).toBe("not-a-provider");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	test("empty models, empty overrides and fully dropped models also keep implicit discovery", async () => {
+		const file = writeModels({
+			ollama: { name: "Local Lab", models: [], modelOverrides: {} },
+			gateway: { name: "Gateway", models: [{ id: "bad-model", api: "openai-completions" }] },
+		});
+		const result = ModelsConfigFile.relocate(file).tryLoad();
+		if (result.status !== "ok") throw new Error(`expected the file to load: ${JSON.stringify(result)}`);
+		expect(skippedModelsConfigEntries(result.value)).toEqual([
+			expect.stringContaining('"baseUrl" is required when defining custom models'),
+		]);
+		expect(result.value?.providers?.gateway?.name).toBe("Gateway");
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(authStorage, file);
+			expect(registry.getDiscoverableProviders()).toContain("ollama");
+			expect(registry.providerDisplayName("ollama")).toBe("Local Lab");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	test("explicit settings still take the provider over and disable implicit discovery", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(
+				authStorage,
+				writeModels({ ollama: { name: "Local Lab", baseUrl: "http://127.0.0.1:11434" } }),
+			);
+			expect(registry.getDiscoverableProviders()).not.toContain("ollama");
+			expect(registry.providerDisplayName("ollama")).toBe("Local Lab");
+		} finally {
+			authStorage.close();
+		}
 	});
 });

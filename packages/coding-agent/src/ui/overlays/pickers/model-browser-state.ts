@@ -44,6 +44,7 @@ import {
 	nextPriceChange,
 	parseProviderScopedQuery,
 	pickerPrice,
+	providerLabel,
 	providerMark,
 	recentBlockLength,
 	type RoleAssignments,
@@ -54,7 +55,6 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -197,6 +197,8 @@ export interface ModelRowView {
 	readonly selector: string;
 	readonly provider: string;
 	readonly id: string;
+	/** The provider's display label (`Team Gateway`); rows show it beside the model id. */
+	readonly providerLabel: string;
 	readonly displayName?: string;
 	readonly labelColor?: string;
 	readonly current: boolean;
@@ -701,6 +703,7 @@ export class ModelBrowserState {
 			selector: item.selector,
 			provider: item.provider,
 			id: item.id,
+			providerLabel: this.providerLabel(item.provider),
 			...(item.labelColor ? { labelColor: item.labelColor } : {}),
 			...(displayName !== undefined ? { displayName } : {}),
 			current: item.selector === this.#current(),
@@ -756,10 +759,15 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
-	/** A picker row's label: a quick role's `@role` key, a model name, or a provider label and model id. */
+	/** The provider's display label: this registry's configured name, else the catalog label. */
+	providerLabel(id: string): string {
+		return providerLabel(this.source, id);
+	}
+
+	/** A picker row's label: a quick role's `@role` key, a model name, or a provider id and model id. */
 	pickerLabel(item: ModelBrowserItem): string {
 		if (item.provider === "") return item.id;
-		return this.#displayName(item) ?? `${providerDisplayName(item.provider)}/${item.id}`;
+		return this.#displayName(item) ?? `${item.provider}/${item.id}`;
 	}
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
@@ -949,7 +957,7 @@ export class ModelBrowserState {
 					while (end < rest.length && (rest[end] as ModelBrowserItem).provider === provider) end++;
 					order.push({
 						group: `provider:${provider}:${start}`,
-						label: providerDisplayName(provider),
+						label: this.providerLabel(provider),
 						count: end - start,
 					});
 					push(rest.slice(start, end));
@@ -998,11 +1006,10 @@ export class ModelBrowserState {
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
 		const name = this.#displayName(item);
 		if (name !== undefined) return fuzzyHits(name, model);
-		const providerLabel = providerDisplayName(item.provider);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		const offset = providerLabel.length + 1;
+		const offset = item.provider.length + 1;
 		const ranges = [
-			...(fuzzyHits(providerLabel, provider) ?? []),
+			...(fuzzyHits(item.provider, provider) ?? []),
 			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
 		];
 		return ranges.length > 0 ? ranges : undefined;
@@ -1024,7 +1031,9 @@ export class ModelBrowserState {
 		const items = this.#items.peek();
 		const models = items.filter((row): row is ModelBrowserItem => !isSeparator(row));
 		if (this.#preserveOrder.peek()) {
-			const matches = this.#searchIndex?.rank(models, query) ?? fuzzyRank(models, query, modelSearchText);
+			const matches =
+				this.#searchIndex?.rank(models, query) ??
+				fuzzyRank(models, query, item => modelSearchText(item, this.source.providerDisplayName));
 			return this.#withSeparator(matches.map(r => r.item));
 		}
 		let cached = this.#ranker;
@@ -1036,6 +1045,7 @@ export class ModelBrowserState {
 					roles: this.#roles.peek(),
 					mruOrder: this.#mru.peek(),
 					affinity: this.#affinity,
+					providerName: this.source.providerDisplayName,
 				}),
 			};
 			this.#ranker = cached;

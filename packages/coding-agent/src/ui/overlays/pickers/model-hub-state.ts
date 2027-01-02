@@ -26,16 +26,12 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
-import {
-	providerAccessOff,
-	providerDisplayName,
-	providerManageUrl,
-	providerRequiredScope,
-} from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
+	providerLabel,
 	type ModelBrowserItem,
 	type ModelRoleLookup,
 	type ResolvedModelRoleValue,
@@ -232,7 +228,7 @@ export class ModelHubState {
 
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
 	#roles: RoleAssignments = {};
-	readonly #searchIndex = new ModelSearchIndex();
+	readonly #searchIndex = new ModelSearchIndex(id => providerLabel(this.source, id));
 	#availableItems: ModelBrowserItem[] = [];
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
@@ -748,7 +744,10 @@ export class ModelHubState {
 			}
 		}
 		this.#applyScope();
-		this.#bump();
+		// A live query's sidebar counts and provider-scope fallback follow the rebuilt scope too
+		// (the browser list itself re-filtered in #applyScope); an empty query just bumps.
+		if (this.browser.query.trim()) this.#onQueryChanged(this.browser.query);
+		else this.#bump();
 	}
 
 	#buildSidebar(allModels: ReadonlyArray<Model>, availableItems: ReadonlyArray<ModelBrowserItem>): void {
@@ -786,7 +785,7 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
+			label: `${providerLabel(this.source, providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),
