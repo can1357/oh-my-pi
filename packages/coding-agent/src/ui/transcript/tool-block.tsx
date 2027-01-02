@@ -42,13 +42,13 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
-import { readMediaPath } from "../../session/transcript/tool-execution";
+import { asyncJobId, readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
@@ -68,7 +68,8 @@ import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
 import type { FileChangeCall } from "../../session/transcript/file-change-calls";
-import type { ShellRanIn } from "../tools/bash";
+import type { BashRenderContext, ShellRanIn } from "../tools/bash";
+import type { FleetView } from "../fleet/types";
 import type { WaitRun } from "../tools/wait";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
@@ -101,6 +102,7 @@ export interface ToolCallResult extends ToolResult {
 		readonly text?: string;
 		readonly data?: string;
 		readonly mimeType?: string;
+		readonly original?: string;
 	}[];
 }
 
@@ -205,6 +207,11 @@ function runningJob(result: ToolCallResult | undefined): boolean {
 	return typeof job === "object" && job !== null && "state" in job && job.state === "running";
 }
 
+/** Host-provided fields shared with the call's presenter. */
+interface ToolRenderContext extends Readonly<Record<string, unknown>> {
+	readonly fleet?: FleetView;
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly #id: Signal<string>;
@@ -231,7 +238,8 @@ export class ToolCall {
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
-	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
+	readonly #renderContext = signal<ToolRenderContext | undefined>(undefined);
+	readonly #followed?: Accessor<BashRenderContext["followed"]>;
 	readonly #streamPreview = signal<unknown>(undefined);
 	/** Unfolded as a job's thread. */
 	readonly #thread = signal<ToolThread | undefined>(undefined);
@@ -319,6 +327,21 @@ export class ToolCall {
 				return output === undefined ? frame : { ...frame, output };
 			}),
 		);
+		// The fleet ticks for every job and on pipe polls. Only a change to this card's
+		// selected stream should rebuild its presenter and all its nested tool commands.
+		if (this.name === "bash") {
+			this.#followed = scoped(() =>
+				structural<BashRenderContext["followed"]>(previous => {
+					const details = this.#result()?.details;
+					const id = asyncJobId(details) ?? (isRecord(details) ? details.job : undefined);
+					if (typeof id !== "string") return undefined;
+					const run = this.#renderContext()?.fleet?.job(id);
+					if (run?.source === undefined) return undefined;
+					if (previous?.source === run.source && previous.output === run.output) return previous;
+					return { source: run.source, output: run.output };
+				}),
+			);
+		}
 		const renderContext = scoped(() => computed(() => this.#buildRenderContext()));
 		this.state = scoped(() => computed(() => this.#stateOf(renderContext())));
 		this.view = scoped(() => structural(() => this.#viewOf()));
@@ -624,6 +647,8 @@ export class ToolCall {
 			if (typeof timeout === "number" && Number.isFinite(timeout))
 				context.timeout = Math.max(1, Math.min(MAX_TIMEOUT_SECONDS, timeout));
 			if (this.#resolveToolCommand) context.resolveToolCommandMounted = this.#resolveToolCommand;
+			const followed = this.#followed?.();
+			if (followed) context.followed = followed;
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
@@ -657,7 +682,7 @@ export class ToolCall {
 	};
 
 	/** Tool-specific context threaded to the presenter. */
-	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
+	setRenderContext(context: ToolRenderContext | undefined): void {
 		this.#renderContext.set(context);
 	}
 
@@ -918,6 +943,8 @@ export interface ImagePlaceholderLink {
 interface ResultImage {
 	readonly data: string;
 	readonly mimeType?: string;
+	/** Blob ref of the picture `data` was shrunk from (`ImageContent.original`). */
+	readonly original?: string;
 }
 
 /**
@@ -928,7 +955,8 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 	if (!result) return [];
 	const images: ResultImage[] = [];
 	for (const block of result.content) {
-		if (block.type === "image" && block.data) images.push({ data: block.data, mimeType: block.mimeType });
+		if (block.type === "image" && block.data)
+			images.push({ data: block.data, mimeType: block.mimeType, original: block.original });
 	}
 	const details = result.details;
 	if (typeof details !== "object" || details === null || !("images" in details) || !Array.isArray(details.images))
@@ -937,9 +965,15 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 		if (typeof image !== "object" || image === null || !("data" in image)) continue;
 		if (typeof image.data !== "string" || !image.data) continue;
 		const mimeType = "mimeType" in image && typeof image.mimeType === "string" ? image.mimeType : undefined;
-		images.push({ data: image.data, mimeType });
+		const original = "original" in image && typeof image.original === "string" ? image.original : undefined;
+		images.push({ data: image.data, mimeType, original });
 	}
 	return images;
+}
+
+/** The blob a result image draws from. */
+function resultImageBlob(image: ResultImage): string {
+	return imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png", original: image.original });
 }
 
 /** The placeholders of a result's images, in order, with the images they link to. */
@@ -948,7 +982,7 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 	const source = readMediaPath(result.details);
 	const links = resultImages(result).map(image => ({
 		text: imagePlaceholder(image),
-		blob: imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png" }),
+		blob: resultImageBlob(image),
 		...(source ? { source } : {}),
 	}));
 	return links.length > 0 ? links : undefined;
@@ -1043,14 +1077,15 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const bytes = Buffer.from(image.data, "base64");
+		const blob = resultImageBlob(image);
+		const { bytes, mime } = getBlob(blob)!;
 		const size = imageSize(bytes);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
-				alt={image.mimeType}
+				blob={blob}
+				alt={mime}
 				w={size?.w}
 				h={size?.h}
 			/>

@@ -48,7 +48,7 @@ export interface AuthGatewayParsedRequestOptions {
 	seed?: number;
 	/** OpenAI `logit_bias` map (token id → bias). */
 	logitBias?: Record<string, number>;
-	/** OpenAI `response_format` (text | json_object | json_schema). Opaque passthrough. */
+	/** OpenAI `response_format` (text | json_object | json_schema), Chat Completions shape. Responses `text.format` is converted to it. */
 	responseFormat?: unknown;
 
 	// ── Tools ─────────────────────────────────────────────────────────────

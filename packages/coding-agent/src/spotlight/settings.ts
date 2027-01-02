@@ -24,6 +24,14 @@ export const cfgSpotlightExperimentEnabled = register({
 	},
 });
 
+/** Whether `find` ranks candidate files with Spotlight when the experiment is on. */
+export const cfgSpotlightExperimentFind = register({
+	id: "spotlight.experiment.find",
+	env: "PI_SPOTLIGHT_FIND",
+	type: "boolean",
+	default: true,
+});
+
 /**
  * Share of would-be cuts held out at random: the model gets the unshaped (plain) result instead, and the trace records
  * the cut it would have made, as the counterfactual for the cuts applied.

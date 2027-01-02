@@ -24,7 +24,7 @@ describe("executeCompaction UI lifecycle", () => {
 				working = undefined;
 				return true;
 			}),
-			maintenanceInterruptKey: () => "escape",
+			viewInterruptKey: () => "escape",
 			present: vi.fn(),
 			session,
 			viewSession: session,

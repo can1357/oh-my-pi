@@ -368,17 +368,11 @@ function formatCapturedHttpErrorParts(
 	const stringError = errorPayload === payload ? getStringProperty(payload, "error") : undefined;
 	const core =
 		getStringProperty(errorPayload, "message") ?? getStringProperty(payload, "message") ?? stringError ?? bodyText;
-	const extras = [
-		getStringProperty(errorPayload, "type") ?? getStringProperty(payload, "type"),
-		getStringProperty(errorPayload, "param") ?? getStringProperty(payload, "param"),
-		getStringProperty(errorPayload, "code") ?? getStringProperty(payload, "code"),
-	]
-		.filter(Boolean)
-		.map((value, index) => {
-			if (index === 0) return `type=${value}`;
-			if (index === 1) return `param=${value}`;
-			return `code=${value}`;
-		});
+	const extras: string[] = [];
+	for (const key of ["type", "param", "code"] as const) {
+		const value = getStringProperty(errorPayload, key) ?? getStringProperty(payload, key);
+		if (value) extras.push(`${key}=${value}`);
+	}
 	if (extras.length === 0) return { core, text: core };
 	const suffix = ` (${extras.join(" ")})`;
 	return { core, text: `${core}${suffix}`, suffix };

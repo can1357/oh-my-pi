@@ -60,18 +60,24 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# 直接运行预编译版本，支持 Linux 和 macOS（x86_64 和 ARM64）
+nix run github:can1357/oh-my-pi/nix-release
 
-# Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
+# 或安装到当前配置（Nix < 2.30 使用 `nix profile install`）
+nix profile add github:can1357/oh-my-pi/nix-release
+
+# 从源码编译。可将 main 替换为测试版标签或提交哈希。
+nix run github:can1357/oh-my-pi/main
 ```
 
-Flake 使用者可以使用 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 或 `homeManagerModules.default`。Home Manager 配置可以安装 OMP 并以声明式方式管理其设置：
+`nix-release` 分支跟踪稳定版。将 `flake.lock` 提交到版本库，即可在不同机器上使用相同版本。升级时运行 `nix flake update omp`，无需修改 URL。
+
+预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`（Linux 上同样支持 `cudaSupport` 和 `withWaylandScreencast` 覆盖项）。以 Home Manager 为例：
 
 ```nix
 {
-  inputs.omp.url = "github:can1357/oh-my-pi";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
+  # 如需从源码编译，将 URL 改为 "github:can1357/oh-my-pi/main"。
 
   # In your Home Manager module:
   imports = [ inputs.omp.homeManagerModules.default ];
@@ -311,8 +317,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 - `computer` — 针对宿主桌面的持久化 JS：窗口、截图、原生输入、AX 树、剪贴板。
 - `web_search` — 一次查询覆盖所有已配置的提供商，返回答案和引用。
 - `github` — GitHub CLI 操作——仓库、PR、issue、代码搜索、Actions 运行监视。
-- `generate_image` — 通过 Gemini、GPT 或 xAI Grok 图像模型生成或编辑位图。
-- `tts` — 通过 xAI Grok Voice 进行文本转语音——五种内置音色，支持 WAV 或 MP3。
+- `media` — eval 中的对象：通过 Gemini、GPT 或 xAI Grok 图像模型生成或编辑图像；在本地或通过 xAI Grok Voice 等云端语音将文本转为 WAV 或 MP3 语音文件；并可用 omp pass 运行视频、3D、音乐等 fal 模型。
 
 **记忆与技能**
 
@@ -325,7 +330,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 - `learn` — 记录一条可复用的经验；可选择将其提升为托管技能。
 - `manage_skill` — 创建、更新或删除一个独立的托管技能。
 
-需在设置中开启、默认关闭的工具：`github`、`security_scan`、`generate_image`、`tts`、`checkpoint`、`rewind`，以及记忆工具（`retain`/`recall`/`reflect`/`memory_edit`，取决于 `memory.backend`）。
+需在设置中开启、默认关闭的工具：`github`、`security_scan`、`checkpoint`、`rewind`，以及记忆工具（`retain`/`recall`/`reflect`/`memory_edit`，取决于 `memory.backend`）。
 
 [完整参考 →](https://omp.sh/docs/tools)
 
@@ -357,13 +362,13 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 
 直连 API 和网关。可按角色混用不同提供商。
 
-Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
+Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda · Sarvam
 
 ### 编程套餐
 
 走订阅额度。用 `/login` 登录后即可在会话中使用。
 
-Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
+Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · StepFun Step Plan `plan` · StepFun Step Plan CN `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
 
 ### 本地部署
 
@@ -495,15 +500,15 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 | snapcompact   | 用于上下文压缩的位图帧光栅化 + PNG 编码                               | image · png                               |   1,760 |
 | keys          | Kitty 键盘协议，带 xterm 回退 · PHF 完美哈希查找                      | phf                                       |   1,740 |
 | ast           | ast-grep 模式匹配与结构化重写                                         | ast-grep-core                             |   1,510 |
-| diff          | 为工具和预览提供结构化文件 diff                                       | 自研                                      |   1,030 |
-| pty           | 为 sudo · ssh 交互式提示分配原生 PTY                                  | in-tree                                   |     630 |
+| diff          | 为工具和预览提供结构化文件 diff                                       | stencil-diff                              |     880 |
+| pty           | 为 sudo · ssh 交互式提示分配原生 PTY                                  | 自研                                      |     630 |
 | crash_handler | 原生崩溃捕获与上报                                                    | 自研                                      |     610 |
-| highlight     | 语法高亮 · 11 种语义类别 · 30+ 个别名                                 | syntect                                   |     550 |
+| highlight     | 语法高亮 · 11 种语义类别 · 30+ 个别名                                 | stencil-syntax                            |   1,060 |
 | appearance    | Mode 2031 + 通过 CoreFoundation FFI 实现 macOS 原生深色/浅色检测      | core-foundation                           |     450 |
 | task          | 在 libuv 线程池上执行阻塞任务 · 取消 · 超时 · 性能分析                | tokio · napi                              |     440 |
 | glob          | 基于 glob 的发现 · 类型过滤 · 按 mtime 排序 · 遵循 gitignore          | ignore · globset                          |     430 |
 | fd            | 用于替代 find 工具的文件系统遍历器                                    | ignore                                    |     385 |
-| clipboard     | 系统剪贴板的文本复制与图片读取 · 无需 xclip/pbcopy                    | arboard                                   |     370 |
+| clipboard     | 原生文本、图片和 Finder 文件粘贴                                      | stencil-clipboard                         |      80 |
 | workspace     | 一次遍历完成 gitignore 处理和 AGENTS.md 发现的工作区遍历器            | ignore                                    |     275 |
 | power         | 用于阻止空闲/系统/显示器休眠的 macOS 电源断言 API                     | IOKit FFI                                 |     270 |
 | prof          | 环形缓冲区性能分析器，输出折叠栈和 SVG 火焰图                         | inferno                                   |     240 |
@@ -511,7 +516,7 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 | ps            | 跨平台进程树终止与子孙进程列举                                        | libc · libproc · CreateToolhelp32Snapshot |     195 |
 | tokens        | O200k / Cl100k BPE token 计数 · 两张表均已内嵌                        | tiktoken-rs                               |      70 |
 | html          | HTML 转 Markdown，可选内容清理                                        | html-to-markdown-rs                       |      60 |
-| sixel         | 终端图像渲染 · 解码 PNG · JPEG · WebP · GIF · 缩放 · SIXEL 编码       | icy_sixel · image                         |      55 |
+| sixel         | 终端图像编码和有资源限制的 SIXEL 解码                                 | stencil-sixel                             |      80 |
 
 ## 四种入口：_交互式_、_单次执行_、RPC 和 ACP。
 

@@ -8,7 +8,7 @@
  * nodes only while they own the keys. The terminal draws the whole sheet
  * through the `omp.app.git.side` look from the {@link SidebarModel}.
  */
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { ChangedFile, HeadCommit } from "../../../cli/git-tui/model/state";
 import "../../styles/apps/git/sidebar";
@@ -433,6 +433,8 @@ export interface GitSidebarProps {
 	readonly nodeKey?: string;
 	/** A native event reached the sidebar (the app gives it the keyboard). */
 	readonly onInteract?: () => void;
+	/** Keys on the sheet (default: the model's; the app routes them itself). */
+	readonly onKey?: (key: KeyEvent) => boolean;
 }
 
 /** The sidebar (see the module docs). */
@@ -450,7 +452,7 @@ export function GitSidebar(props: GitSidebarProps): JSXNode {
 			onEdit={event => {
 				if (model.applyEdit(event)) interact?.();
 			}}
-			onKey={key => model.handleKey(key)}
+			onKey={props.onKey ?? (key => model.handleKey(key))}
 		>
 			{() =>
 				model.state.clean ? (
