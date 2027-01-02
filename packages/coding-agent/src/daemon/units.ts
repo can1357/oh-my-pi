@@ -539,10 +539,13 @@ export class UnitTable {
 		for (const module of options.modules) this.#modules.set(module.kind, module);
 	}
 
-	/** Module kind -> protocol version, for the welcome. */
+	/** Module kind (and any extra module capabilities) -> protocol version, for the welcome. */
 	caps(): Record<string, number> {
 		const caps: Record<string, number> = {};
-		for (const [kind, module] of this.#modules) caps[kind] = module.version;
+		for (const [kind, module] of this.#modules) {
+			if (module.caps) Object.assign(caps, module.caps);
+			caps[kind] = module.version;
+		}
 		return caps;
 	}
 

@@ -132,6 +132,8 @@ export interface DaemonModule {
 	readonly kind: string;
 	/** Advertised in `DaemonWelcome.caps`; clients fall back or `upgrade` on mismatch. */
 	readonly version: number;
+	/** Additional feature flags advertised in `DaemonWelcome.caps` alongside `[kind]: version`. */
+	readonly caps?: Readonly<Record<string, number>>;
 	/** Policy of a unit opened with `params`, before the request's overrides. */
 	policy(params: unknown): UnitPolicy;
 	init?(context: ModuleContext): Promise<void> | void;
