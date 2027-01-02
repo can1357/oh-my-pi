@@ -330,6 +330,7 @@ export class Transcript {
 					if (!borrowed.has(block)) block.dispose();
 				}
 				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
+				this.#nativeRuns.reclaim(this.#parkedWrappers.values());
 				this.#parkedWrappers.clear();
 				for (const { finish } of finalizers.values()) finish();
 			}
@@ -351,6 +352,7 @@ export class Transcript {
 			const tail = this.staged ? this.#blocks.take() : [];
 			this.#target.set(this.#shown);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
+			this.#nativeRuns.reclaim(this.#parkedWrappers.values());
 			this.#parkedWrappers = new Map();
 			const retired = this.#swap(parked, "dispose", tail);
 			if (options?.renew) this.#host?.renew();
@@ -528,8 +530,16 @@ export class Transcript {
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
 		this.#nativeRuns.checkOrder = true;
-		const removed = (this.staged && this.#parked.remove(block)) || this.#shown.remove(block);
-		if (removed && retired) this.#host?.replayHistory();
+		if (this.#shown.remove(block)) {
+			if (retired) this.#host?.replayHistory();
+			return;
+		}
+		// A parked block is off-screen (e.g. a main-session card dropped while viewing a subagent);
+		// removing it even after staging commits keeps `unpark()` from resurrecting an orphan.
+		if (this.#parked.remove(block)) {
+			this.#parkedWrappers.get(block.node)?.dispose();
+			this.#parkedWrappers.delete(block.node);
+		}
 	}
 
 	/**
@@ -774,7 +784,7 @@ class NativeRuns {
 			if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
 		});
 		for (const wrapper of this.#dropped) {
-			if (wrapper.holds > 0) continue;
+			if (wrapper.holds > 0 || wrapper.node.disposed) continue;
 			const first = wrapper.blocks[0]!.node;
 			if (this.#parked().get(first) === wrapper) continue;
 			const registry = this.#registry();
@@ -788,6 +798,11 @@ class NativeRuns {
 			if (i === nodes.length) return previous;
 		}
 		return nodes.slice();
+	}
+
+	/** Queue restored parked wrappers so the next pass disposes any that no run holds. */
+	reclaim(wrappers: Iterable<CompactRun>): void {
+		for (const wrapper of wrappers) this.#dropped.push(wrapper);
 	}
 
 	#release(previous: readonly CompactRun[], from = 0): void {
