@@ -892,9 +892,10 @@ const OPENAI_CODEX_FREE_PLAN_TOKENS: Record<string, true> = {
 /**
  * Account tier needed for model-aware Codex OAuth routing.
  *
- * GPT-5.6 Terra (including its local pro-mode alias) remains available on every
- * plan. Sol and Luna pro-mode aliases inherit their base models' paid tier;
- * only Spark currently has a documented Pro-plan preference in Codex.
+ * OMP applies no plan-tier filter to GPT-5.6 Terra or Luna (including their
+ * local pro-mode aliases); the backend decides whether to allow them. The Sol
+ * pro-mode alias inherits its base model's paid tier; only Spark currently has
+ * a documented Pro-plan preference in Codex.
  */
 function resolveOpenAICodexPlanRequirement(modelId: string | undefined): OpenAICodexPlanRequirement {
 	if (typeof modelId !== "string") return "none";

@@ -123,11 +123,17 @@ behavior {
 	// (https://openai.com/index/introducing-gpt-6-1-terra/, 2026-10-26); so did
 	// GPT-6.2 Astra and Sol (https://openai.com/index/introducing-gpt-6-2-astra-sol/,
 	// 2026-11-17).
+	// GPT-5.6 Luna carries no tier. The Codex pricing page lists GPT-6 Luna on the
+	// Free and Go plans, "subject to rollout", desktop app
+	// (https://developers.openai.com/codex/pricing, read 2026-12-31). The Codex plan
+	// help article says "GPT-5.6 Luna remains available"
+	// (https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan,
+	// read 2026-12-31). Live Free-account turns on 2026-09-25 also completed (issue #13273).
 	plan-requirement provider="openai-codex" {
 		tier "pro" substring="-spark"
 		tier "paid" exact="gpt-5.6" exact="gpt-5.6-sol" exact="gpt-5.6-sol-pro" \
-			exact="gpt-5.6-luna" exact="gpt-5.6-luna-pro" glob="*/gpt-5.6" glob="*/gpt-5.6-sol" \
-			glob="*/gpt-5.6-sol-pro" glob="*/gpt-5.6-luna" glob="*/gpt-5.6-luna-pro" \
+			glob="*/gpt-5.6" glob="*/gpt-5.6-sol" \
+			glob="*/gpt-5.6-sol-pro" \
 			glob="gpt-6.1-terra*" glob="*/gpt-6.1-terra*" glob="gpt-6.2-astra*" glob="*/gpt-6.2-astra*" \
 			glob="gpt-6.2-sol*" glob="*/gpt-6.2-sol*" glob="gpt-6.3-astra*" glob="*/gpt-6.3-astra*"
 	}
