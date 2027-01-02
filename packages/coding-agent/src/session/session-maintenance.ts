@@ -7643,7 +7643,15 @@ export class SessionMaintenance {
 					}
 				}
 				if (!preparation) {
-					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom;
+					// A summarizer with nothing to cut must not discard a smolscan result this pass
+					// already paid for: the chain continues so later configured methods still get
+					// their turn, and the held result is committed once they run out
+					// (docs/compaction.md: "is committed, with the local rescue above, if none of
+					// them succeeds"). Without a held result this exit stays the dead end it is, and
+					// so does a cancelled pass or one whose frame rescue already created headroom.
+					const chainContinues =
+						!autoCompactionSignal.aborted && !frameRescueCreatedHeadroom && options.heldSmolscan !== undefined;
+					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom && !chainContinues;
 					const implicatedFrames =
 						frameRescueResult && !frameRescueCreatedHeadroom
 							? (snapcompact.getPreservedArchive(frameRescueResult.preserveData)?.frames.length ?? 0)
@@ -7689,6 +7697,37 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
+					if (chainContinues) {
+						// A subscriber can abort this pass during auto_compaction_end; advancing
+						// would install a fresh controller and commit despite the cancellation.
+						if (autoCompactionSignal.aborted) {
+							return rescueRewroteHistory
+								? { ...COMPACTION_CHECK_NONE, historyRewritten: true }
+								: COMPACTION_CHECK_NONE;
+						}
+						// The rest of the chain builds on whatever the rescue rewrote; that rewrite
+						// still counts for the caller's rollback decision.
+						const chained = await tryNextMethod();
+						const result = rescueRewroteHistory ? { ...chained, historyRewritten: true } : chained;
+						// A hook veto ends the pass as it does everywhere else; otherwise nothing in
+						// the chain scheduled a turn while the user has messages waiting, and this
+						// pass must not strand them, exactly as the dead end below does.
+						if (
+							result.continuationScheduled ||
+							result.vetoedByHook === true ||
+							suppressContinuation ||
+							!this.#host.agent.hasQueuedMessages()
+						) {
+							return result;
+						}
+						this.#host.scheduleAgentContinue({
+							source: "frame-rescue-queued-message",
+							delayMs: 100,
+							generation,
+							shouldContinue: () => this.#host.agent.hasQueuedMessages(),
+						});
+						return { ...result, continuationScheduled: true, automaticContinuationBlocked: false };
+					}
 					let continuationScheduled = false;
 					if (frameRescueCreatedHeadroom) {
 						continuationScheduled = this.#host.scheduleCompactionContinuation({

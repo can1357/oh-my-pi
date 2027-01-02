@@ -6,6 +6,8 @@
 
 - Fixed omp using gigabytes of memory, and sometimes being killed, when an agent searched the tool calls or messages of very long past sessions ([#25338](https://github.com/can1357/oh-my-pi/pull/25338), found by [@BarryTheShen](https://github.com/BarryTheShen)).
 - Coming back to a long session after a break no longer cuts what you typed out of the context. In your older messages only large fenced or XML blocks are cut, and your newest message loses one only when you run `/shake`, `/compact shake` or `/compact spotlight`, or when the usual compaction doesn't free enough room ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+- Automatic compaction no longer throws away a `smolscan` result it already paid for when a later summarizer has nothing to summarize; the remaining methods still run, and the held result is committed when none of them succeeds ([#25016](https://github.com/can1357/oh-my-pi/pull/25016) by [@eggpeat](https://github.com/eggpeat))
+- Cancelling automatic compaction as a skipped summarizer finishes no longer continues to fallback methods or saves a held smolscan result ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
 - In Tern, `/btw` cards have a button that branches the side conversation into its own chat, in a new pane beside the original.
